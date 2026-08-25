@@ -10,6 +10,7 @@ import (
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 
+	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -81,10 +82,10 @@ func publicIPv4(server *hcloud.Server) string {
 //
 // It returns errServerNotFound if the server has disappeared, so the caller
 // can fall through and recreate it.
-func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*state.Box, error) {
+func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Client, st *state.Box) error {
 	server, err := getServer(ctx, client, st)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	switch server.Status {
@@ -93,31 +94,31 @@ func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Clien
 		st.SetUp(publicIPv4(server))
 		h.log.Debug("server IP", "ip", st.IP)
 
-		return st, nil
+		return nil
 
 	case hcloud.ServerStatusOff:
 		h.log.Info("powering on server", "name", st.Name)
 
 		action, _, err := client.Server.Poweron(ctx, server)
 		if err != nil {
-			return nil, fmt.Errorf("powering on server: %w", err)
+			return fmt.Errorf("powering on server: %w", err)
 		}
 
 		if err := client.Action.WaitFor(ctx, action); err != nil {
-			return nil, fmt.Errorf("waiting for power on: %w", err)
+			return fmt.Errorf("waiting for power on: %w", err)
 		}
 
 		// Re-fetch: the address is assigned as part of powering on, so the
 		// pre-power-on copy may not carry it yet.
 		server, err = getServer(ctx, client, st)
 		if err != nil {
-			return nil, err
+			return err
 		}
 
 		st.SetUp(publicIPv4(server))
 		h.log.Debug("server IP", "ip", st.IP)
 
-		return st, nil
+		return nil
 
 	case hcloud.ServerStatusInitializing, hcloud.ServerStatusStarting,
 		hcloud.ServerStatusStopping, hcloud.ServerStatusMigrating,
@@ -128,19 +129,19 @@ func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Clien
 
 		settled, err := h.waitForStableStatus(ctx, client, st)
 		if err != nil {
-			return nil, err
+			return err
 		}
 
 		if settled.Status != hcloud.ServerStatusRunning {
-			return nil, fmt.Errorf("server settled in status %s, expected running", settled.Status)
+			return fmt.Errorf("server settled in status %s, expected running", settled.Status)
 		}
 
 		st.SetUp(publicIPv4(settled))
 
-		return st, nil
+		return nil
 
 	default:
-		return nil, fmt.Errorf("server is in unexpected status: %s", server.Status)
+		return fmt.Errorf("server is in unexpected status: %s", server.Status)
 	}
 }
 
@@ -176,17 +177,17 @@ func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hclou
 	}
 }
 
-func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.Box, error) {
+func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
 	cfg, err := configFrom(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	client, err := getClient()
 	if err != nil {
-		return nil, fmt.Errorf("creating hcloud client: %w", err)
+		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
 	serverType, location, image := cfg.ServerType, cfg.Location, cfg.Image
@@ -195,16 +196,16 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.
 	if _, ok := st.ProviderData[KeyServerID]; ok {
 		h.log.Debug("server ID found in state", "server_id", st.ProviderData[KeyServerID])
 
-		resumed, err := h.resumeServer(ctx, client, st)
+		err := h.resumeServer(ctx, client, st)
 		if err == nil {
-			return resumed, nil
+			return nil
 		}
 
 		// A server deleted outside codebox (console, or a previous Delete
 		// that left the ID behind) must not wedge the box permanently.
 		// Fall through and build a new one.
 		if !errors.Is(err, errServerNotFound) {
-			return nil, fmt.Errorf("fetching existing server: %w", err)
+			return fmt.Errorf("fetching existing server: %w", err)
 		}
 
 		h.log.Warn("recorded server no longer exists; creating a replacement",
@@ -217,11 +218,11 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.
 	st.EnsureProviderData()
 
 	// Create or reuse SSH key in Hetzner.
-	sshKeyName := fmt.Sprintf("codebox-%s", st.Name)
+	sshKeyName := boxname.HostPrefix + st.Name
 
 	sshKey, _, err := client.SSHKey.GetByName(ctx, sshKeyName)
 	if err != nil {
-		return nil, fmt.Errorf("looking up SSH key: %w", err)
+		return fmt.Errorf("looking up SSH key: %w", err)
 	}
 
 	if sshKey == nil {
@@ -232,7 +233,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.
 			PublicKey: req.SSHPublicKey,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("creating SSH key: %w", err)
+			return fmt.Errorf("creating SSH key: %w", err)
 		}
 	} else {
 		h.log.Debug("SSH key already exists", "name", sshKeyName)
@@ -242,6 +243,18 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.
 
 	// Create server.
 	h.log.Info("creating server", "name", st.Name, "type", serverType, "location", location, "image", image)
+
+	// Create the firewall before the server and attach it at creation time,
+	// so there is no window in which the box is reachable without one.
+	// req.AllowedSSHCIDRs is empty by default, which produces a firewall with
+	// no inbound rules: Hetzner then denies all inbound traffic and the box is
+	// reached over Tailscale.
+	fw, err := h.ensureFirewall(ctx, client, st, req.AllowedSSHCIDRs)
+	if err != nil {
+		return err
+	}
+
+	st.ProviderData[KeyFirewallID] = strconv.FormatInt(fw.ID, 10)
 
 	result, _, err := client.Server.Create(ctx, hcloud.ServerCreateOpts{
 		Name: st.Name,
@@ -254,28 +267,29 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.
 		Image: &hcloud.Image{
 			Name: image,
 		},
-		SSHKeys:  []*hcloud.SSHKey{sshKey},
-		UserData: req.UserData.Reveal(),
+		SSHKeys:   []*hcloud.SSHKey{sshKey},
+		Firewalls: []*hcloud.ServerCreateFirewall{{Firewall: hcloud.Firewall{ID: fw.ID}}},
+		UserData:  req.UserData.Reveal(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("creating server: %w", err)
+		return fmt.Errorf("creating server: %w", err)
 	}
 
 	// Wait for the create action to complete.
 	if err := client.Action.WaitFor(ctx, result.Action); err != nil {
-		return nil, fmt.Errorf("waiting for server creation: %w", err)
+		return fmt.Errorf("waiting for server creation: %w", err)
 	}
 
 	// Wait for additional actions (e.g. network setup) that are part of
 	// server creation.
 	for _, a := range result.NextActions {
 		if err := client.Action.WaitFor(ctx, a); err != nil {
-			return nil, fmt.Errorf("waiting for server next action: %w", err)
+			return fmt.Errorf("waiting for server next action: %w", err)
 		}
 	}
 
 	if result.Server == nil {
-		return nil, fmt.Errorf("server creation reported success but returned no server")
+		return fmt.Errorf("server creation reported success but returned no server")
 	}
 
 	st.ProviderData[KeyServerID] = fmt.Sprintf("%d", result.Server.ID)
@@ -288,15 +302,15 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.
 
 	h.log.Debug("server created", "server_id", result.Server.ID, "ip", st.IP)
 
-	return st, nil
+	return nil
 }
 
-func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) (*state.Box, error) {
+func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
 	client, err := getClient()
 	if err != nil {
-		return nil, fmt.Errorf("creating hcloud client: %w", err)
+		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
 	server, err := getServer(ctx, client, st)
@@ -305,26 +319,26 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) (*stat
 			h.log.Info("server already gone, skipping power off", "name", st.Name)
 			st.SetDown()
 
-			return st, nil
+			return nil
 		}
 
-		return nil, fmt.Errorf("fetching server for power off: %w", err)
+		return fmt.Errorf("fetching server for power off: %w", err)
 	}
 
 	h.log.Info("powering off server", "name", st.Name)
 
 	action, _, err := client.Server.Poweroff(ctx, server)
 	if err != nil {
-		return nil, fmt.Errorf("powering off server: %w", err)
+		return fmt.Errorf("powering off server: %w", err)
 	}
 
 	if err := client.Action.WaitFor(ctx, action); err != nil {
-		return nil, fmt.Errorf("waiting for power off: %w", err)
+		return fmt.Errorf("waiting for power off: %w", err)
 	}
 
 	st.SetDown()
 
-	return st, nil
+	return nil
 }
 
 func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {
@@ -418,6 +432,12 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		}
 	}
 
+	// Remove the firewall once the server is gone; an orphan would otherwise
+	// count against the project quota forever.
+	if err := h.deleteFirewall(ctx, client, st); err != nil {
+		h.log.Warn("could not delete firewall", "name", st.Name, "error", err)
+	}
+
 	// Drop the identifiers of resources that no longer exist. Leaving them
 	// behind made a later Up fetch a deleted server and fail permanently,
 	// with no way to recover short of deleting the local box directory.
@@ -475,17 +495,17 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 	}
 }
 
-func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) (*state.Box, error) {
+func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
 	client, err := getClient()
 	if err != nil {
-		return nil, fmt.Errorf("creating hcloud client: %w", err)
+		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
 	server, err := getServer(ctx, client, st)
 	if err != nil {
-		return nil, fmt.Errorf("fetching server status: %w", err)
+		return fmt.Errorf("fetching server status: %w", err)
 	}
 
 	switch server.Status {
@@ -503,5 +523,5 @@ func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) (*st
 
 	st.UpdatedAt = time.Now()
 
-	return st, nil
+	return nil
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
+	"github.com/plombardi89/codebox/internal/publicip"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -36,7 +37,12 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 
 	cmd.Flags().String("provider", hetzner.Name,
 		fmt.Sprintf("cloud provider to use (one of: %s)", strings.Join(reg.Names(), ", ")))
-	cmd.Flags().Bool("tailscale", false, "enable TailScale setup on the VM")
+	cmd.Flags().Bool("no-tailscale", false,
+		"provision without Tailscale; the box is reached over its public IP and the "+
+			"firewall is scoped to this machine's address")
+	cmd.Flags().String("ssh-allow-cidr", "",
+		"source range permitted to reach SSH when --no-tailscale is used "+
+			"(defaults to this machine's public address)")
 	cmd.Flags().Bool("recreate", false, "delete and recreate the box with fresh cloud-init config")
 	cmd.Flags().String("profile", "", "box profile name to load from ~/.codebox/profiles/<name>.yaml")
 
@@ -72,18 +78,38 @@ func buildRequest(
 		BoxName:       boxName,
 	}
 
-	tailscale, err := getBoolFlag(cmd, "tailscale")
+	noTailscale, err := getBoolFlag(cmd, "no-tailscale")
 	if err != nil {
 		return provider.Request{}, err
 	}
 
-	if tailscale {
+	var allowedSSH []string
+
+	if noTailscale {
+		// Without a tailnet the box is only reachable over its public
+		// address, so the firewall is scoped to a single source rather than
+		// left open.
+		cidr, err := resolveBootstrapCIDR(cmd)
+		if err != nil {
+			return provider.Request{}, err
+		}
+
+		allowedSSH = []string{cidr}
+
+		log.Warn("provisioning without Tailscale; SSH will be reachable from the public internet",
+			"allowed_from", cidr)
+	} else {
 		authKey := os.Getenv("TAILSCALE_AUTHKEY")
 		if authKey == "" {
-			return provider.Request{}, fmt.Errorf("--tailscale requires TAILSCALE_AUTHKEY environment variable to be set")
+			return provider.Request{}, errors.New(
+				"TAILSCALE_AUTHKEY is not set. Codeboxes join a tailnet so their SSH port " +
+					"never has to be exposed to the internet: set TAILSCALE_AUTHKEY to an " +
+					"ephemeral, pre-authorized key, or pass --no-tailscale to provision a box " +
+					"reachable over its public address instead")
 		}
 
 		ciCfg.TailScaleAuth = authKey
+		st.TailscaleHost = cloudinit.TailscaleHostname(boxName)
 	}
 
 	userData, err := cloudinit.Generate(ciCfg, log)
@@ -97,10 +123,11 @@ func buildRequest(
 	}
 
 	req := provider.Request{
-		Box:          st,
-		Config:       cfg,
-		SSHPublicKey: pubKey,
-		UserData:     provider.NewSecret(userData),
+		Box:             st,
+		Config:          cfg,
+		SSHPublicKey:    pubKey,
+		UserData:        provider.NewSecret(userData),
+		AllowedSSHCIDRs: allowedSSH,
 	}
 
 	// Azure escrows the private key in Key Vault so a box can be adopted from
@@ -343,21 +370,22 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 	}
 
 	if timeout > 0 {
-		if st.IP == "" {
-			return fmt.Errorf("box %s is up but the provider reported no IP address; "+
-				"re-run with --verbose, or pass --wait 0 to skip the readiness check", name)
+		if !st.HasHost() {
+			return fmt.Errorf("box %s is up but has no reachable address: the provider reported no "+
+				"public IP and the box is not on a tailnet; re-run with --verbose, "+
+				"or pass --wait 0 to skip the readiness check", name)
 		}
 
 		keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
-		if err := waitForSSH(cmd.Context(), keyPath, st.IP, st.SSHPort, timeout, log); err != nil {
+		if err := waitForSSH(cmd.Context(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
 			return err
 		}
 	}
 
 	// Keep the host alias current, and make sure ~/.ssh/config includes it so
 	// `ssh codebox-<name>` works without running filesync first.
-	if st.IP != "" {
-		if err := sshconfig.WriteBoxEntry(dataDir, name, st.IP, st.SSHPort); err != nil {
+	if st.HasHost() {
+		if err := sshconfig.WriteBoxEntry(dataDir, name, st.Host(), st.SSHPort); err != nil {
 			log.Warn("could not update SSH config entry", "error", err)
 		}
 
@@ -434,4 +462,24 @@ func waitForSSH(ctx context.Context, keyPath, ip string, port int, timeout time.
 		fmt.Print(".")
 		time.Sleep(pollInterval)
 	}
+}
+
+// resolveBootstrapCIDR determines which source range may reach a box created
+// with --no-tailscale.
+func resolveBootstrapCIDR(cmd *cobra.Command) (string, error) {
+	explicit, err := getFlag(cmd, "ssh-allow-cidr")
+	if err != nil {
+		return "", err
+	}
+
+	if explicit != "" {
+		return provider.NormaliseCIDR(explicit)
+	}
+
+	addr, err := publicip.Detect(cmd.Context(), nil)
+	if err != nil {
+		return "", fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
+	}
+
+	return provider.NormaliseCIDR(addr.String())
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
+	"github.com/plombardi89/codebox/internal/boxname"
 )
 
 // Status constants for Box.
@@ -66,8 +67,32 @@ type Box struct {
 	Image         string            `json:"image"`
 	Profile       string            `json:"profile"`
 	ProviderData  map[string]string `json:"provider_data"`
-	CreatedAt     time.Time         `json:"created_at"`
-	UpdatedAt     time.Time         `json:"updated_at"`
+
+	// TailscaleHost is the box's MagicDNS name, set when it was provisioned
+	// with Tailscale. It is preferred over IP for every connection.
+	TailscaleHost string `json:"tailscale_host"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Host returns the address to connect to.
+//
+// The tailnet name is preferred: it is stable across stop/start cycles, works
+// while the cloud firewall denies public inbound SSH, and does not depend on
+// the box having a public address at all. The public IP is a fallback for
+// boxes created without Tailscale.
+func (s *Box) Host() string {
+	if s.TailscaleHost != "" {
+		return s.TailscaleHost
+	}
+
+	return s.IP
+}
+
+// HasHost reports whether the box has any reachable address.
+func (s *Box) HasHost() bool {
+	return s.Host() != ""
 }
 
 // EnsureProviderData initialises the ProviderData map if it is nil.
@@ -107,6 +132,56 @@ func Path(boxDir string) string {
 	return filepath.Join(boxDir, "state.json")
 }
 
+// boxV0 mirrors the on-disk layout used before schema versioning existed.
+//
+// That format had no struct tags, so its JSON keys are the Go field names
+// ("ProviderData", "SSHPort", "CreatedAt"). Those do not bind to the current
+// snake_case tags: encoding/json accepts a case-insensitive match but not one
+// across a separator, so "ProviderData" and "provider_data" are unrelated keys.
+// Decoding a v0 file through the current struct therefore silently yields an
+// empty ProviderData, discarding the cloud resource identifiers that are the
+// only way to find and delete a running VM.
+type boxV0 struct {
+	Name         string
+	Provider     string
+	Status       string
+	IP           string
+	SSHPort      int
+	Image        string
+	Profile      string
+	ProviderData map[string]string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// toBox converts a v0 record to the current representation.
+func (v boxV0) toBox() *Box {
+	b := &Box{
+		SchemaVersion: SchemaVersion,
+		Name:          v.Name,
+		Provider:      v.Provider,
+		Status:        v.Status,
+		IP:            v.IP,
+		SSHPort:       v.SSHPort,
+		Image:         v.Image,
+		Profile:       v.Profile,
+		ProviderData:  v.ProviderData,
+		CreatedAt:     v.CreatedAt,
+		UpdatedAt:     v.UpdatedAt,
+	}
+
+	// v0 predates Tailscale support, so such boxes are reached by IP.
+	if b.SSHPort == 0 {
+		b.SSHPort = DefaultSSHPort
+	}
+
+	if b.Status == "" {
+		b.Status = StatusUnknown
+	}
+
+	return b
+}
+
 // Load reads and unmarshals a state file, migrating older schema versions.
 func Load(stateFile string) (*Box, error) {
 	data, err := os.ReadFile(stateFile) //nolint:gosec // G304: path is built from the data dir and a validated box name.
@@ -114,46 +189,36 @@ func Load(stateFile string) (*Box, error) {
 		return nil, fmt.Errorf("reading state file: %w", err)
 	}
 
+	// Read the version first: the field layout to decode into depends on it.
+	var probe struct {
+		SchemaVersion int `json:"schema_version"`
+	}
+
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil, fmt.Errorf("unmarshaling state: %w", err)
+	}
+
+	switch {
+	case probe.SchemaVersion > SchemaVersion:
+		return nil, fmt.Errorf("%w: file reports version %d, this build supports %d",
+			ErrSchemaTooNew, probe.SchemaVersion, SchemaVersion)
+
+	case probe.SchemaVersion == 0:
+		// No version field: a pre-versioning file.
+		var v0 boxV0
+		if err := json.Unmarshal(data, &v0); err != nil {
+			return nil, fmt.Errorf("unmarshaling v0 state: %w", err)
+		}
+
+		return v0.toBox(), nil
+	}
+
 	var s Box
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, fmt.Errorf("unmarshaling state: %w", err)
 	}
 
-	if err := migrate(&s); err != nil {
-		return nil, err
-	}
-
 	return &s, nil
-}
-
-// migrate upgrades a loaded box to the current schema version in place.
-func migrate(s *Box) error {
-	if s.SchemaVersion > SchemaVersion {
-		return fmt.Errorf("%w: file reports version %d, this build supports %d",
-			ErrSchemaTooNew, s.SchemaVersion, SchemaVersion)
-	}
-
-	if s.SchemaVersion == SchemaVersion {
-		return nil
-	}
-
-	// v0 -> v1: files predating versioning used Go field names as JSON keys
-	// (Name, ProviderData, ...) rather than snake_case tags. Those keys no
-	// longer bind, so a v0 file loads with zero values and is repaired here
-	// from whatever did survive.
-	if s.SchemaVersion == 0 {
-		if s.SSHPort == 0 {
-			s.SSHPort = DefaultSSHPort
-		}
-
-		if s.Status == "" {
-			s.Status = StatusUnknown
-		}
-	}
-
-	s.SchemaVersion = SchemaVersion
-
-	return nil
 }
 
 // Save marshals and writes the state file atomically and durably.
@@ -174,16 +239,6 @@ func Save(stateFile string, state *Box, log *slog.Logger) error {
 	return nil
 }
 
-// nonBoxDirs are entries in the data directory that are not boxes and must be
-// skipped when enumerating.
-//
-//nolint:gochecknoglobals // Effectively a constant; Go has no const maps.
-var nonBoxDirs = map[string]bool{
-	// profile.Dir() stores box profiles here.
-	"profiles": true,
-	"ssh":      true,
-}
-
 // ListAll reads all box subdirectories of dataDir and returns their state.
 //
 // Entries that are not boxes are skipped silently. Directories that look like
@@ -202,7 +257,7 @@ func ListAll(dataDir string, log *slog.Logger) ([]*Box, error) {
 	var states []*Box
 
 	for _, entry := range entries {
-		if !entry.IsDir() || nonBoxDirs[entry.Name()] {
+		if !entry.IsDir() || boxname.Reserved[entry.Name()] {
 			continue
 		}
 

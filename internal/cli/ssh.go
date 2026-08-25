@@ -53,7 +53,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	}
 
 	if timeout > 0 && !manual {
-		if err := waitForSSH(cmd.Context(), keyPath, st.IP, st.SSHPort, timeout, log); err != nil {
+		if err := waitForSSH(cmd.Context(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
 			return err
 		}
 	}
@@ -64,7 +64,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		"-p", fmt.Sprintf("%d", st.SSHPort),
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
-		fmt.Sprintf("%s@%s", state.DefaultUser, st.IP),
+		fmt.Sprintf("%s@%s", state.DefaultUser, st.Host()),
 	}
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))

@@ -69,8 +69,13 @@ type Config any
 
 // Request carries everything a provider needs to act on a box.
 type Request struct {
-	// Box is the box being operated on. Providers may mutate it to record
-	// resource identifiers and status.
+	// Box is the box being operated on.
+	//
+	// Providers mutate it in place to record resource identifiers and status,
+	// and record each identifier as soon as the resource exists. That is the
+	// caller's only handle on what was created, so it stays meaningful even
+	// when a method returns an error partway through: the caller persists it
+	// on every path, including cancellation.
 	Box *state.Box
 
 	// Config is the provider's own parsed configuration.
@@ -86,6 +91,13 @@ type Request struct {
 	// UserData is the rendered cloud-init document. It embeds bootstrap
 	// credentials, so it is treated as a secret.
 	UserData Secret
+
+	// AllowedSSHCIDRs lists the source ranges permitted to reach the box's
+	// SSH port from the public internet.
+	//
+	// Empty means deny all, which is the default: boxes are reached over
+	// Tailscale, and public access is a deliberate break-glass action.
+	AllowedSSHCIDRs []string
 }
 
 // Provider manages the lifecycle of a box on one cloud backend.
@@ -102,10 +114,10 @@ type Provider interface {
 	ParseConfig(fs *pflag.FlagSet) (Config, error)
 
 	// Up creates the box if it does not exist, or starts it if it does.
-	Up(ctx context.Context, req Request) (*state.Box, error)
+	Up(ctx context.Context, req Request) error
 
 	// Down stops the box, leaving its resources in place.
-	Down(ctx context.Context, req Request) (*state.Box, error)
+	Down(ctx context.Context, req Request) error
 
 	// Delete removes all remote resources belonging to the box.
 	Delete(ctx context.Context, req Request) error
@@ -116,7 +128,7 @@ type Provider interface {
 	DestroyVM(ctx context.Context, req Request) error
 
 	// Status refreshes the box's status and network details from the cloud.
-	Status(ctx context.Context, req Request) (*state.Box, error)
+	Status(ctx context.Context, req Request) error
 }
 
 // Discoverer is implemented by providers that can enumerate a user's existing
@@ -128,6 +140,19 @@ type Discoverer interface {
 	// Discover returns the boxes belonging to the caller, writing any
 	// recovered SSH keys under dataDir.
 	Discover(ctx context.Context, cfg Config, dataDir string) ([]*state.Box, error)
+}
+
+// KeyEscrower is implemented by providers that store a box's SSH private key
+// in a managed secret store, so the box can be adopted from another machine.
+//
+// This is deliberately separate from Discoverer. The two happen to coincide in
+// Azure today, but "can enumerate a user's boxes" and "wants the private key"
+// are different capabilities, and using one as a proxy for the other would
+// silently do the wrong thing for a provider that supports only one of them.
+type KeyEscrower interface {
+	// EscrowsPrivateKey reports whether Request.SSHPrivateKey must be
+	// populated for this provider.
+	EscrowsPrivateKey() bool
 }
 
 // Registry holds named Provider implementations and allows lookup by name.

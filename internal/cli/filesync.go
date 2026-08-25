@@ -89,7 +89,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 		return fmt.Errorf("setting up SSH config include: %w", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, name, st.IP, st.SSHPort); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, name, st.Host(), st.SSHPort); err != nil {
 		return fmt.Errorf("writing SSH config entry: %w", err)
 	}
 

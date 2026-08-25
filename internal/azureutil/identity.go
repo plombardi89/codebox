@@ -68,7 +68,14 @@ func userPrincipalName(claims *jwtClaims) string {
 }
 
 // IsMicrosoftUser reports whether the identity belongs to a @microsoft.com
-// user, based on the UPN or email address in the JWT.
+// account.
+//
+// This is diagnostic only and must not be used as a security control. It once
+// decided whether a box's SSH port was opened to the whole internet or only to
+// a corporate service tag, which was unsound twice over: the UPN comes from a
+// JWT this process decodes without verifying its signature, and service
+// principals and managed identities carry no UPN at all, so the check failed
+// open for every CI and automation run.
 func IsMicrosoftUser(info *IdentityInfo) bool {
 	return strings.HasSuffix(strings.ToLower(info.UPN), "@microsoft.com")
 }

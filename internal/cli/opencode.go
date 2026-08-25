@@ -63,7 +63,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	}
 
 	if timeout > 0 {
-		if err := waitForSSH(cmd.Context(), keyPath, st.IP, st.SSHPort, timeout, log); err != nil {
+		if err := waitForSSH(cmd.Context(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
 			return err
 		}
 	}
@@ -79,7 +79,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-N",
 		"-L", localForward,
-		fmt.Sprintf("%s@%s", state.DefaultUser, st.IP),
+		fmt.Sprintf("%s@%s", state.DefaultUser, st.Host()),
 	}
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))

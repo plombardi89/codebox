@@ -80,6 +80,7 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		newOpenCodeCmd(&dataDir, log),
 		newSyncCmd(reg, &dataDir, log),
 		newFileSyncCmd(&dataDir, log),
+		newFirewallCmd(reg, &dataDir, log),
 		newLsCmd(reg, &dataDir, log),
 	)
 

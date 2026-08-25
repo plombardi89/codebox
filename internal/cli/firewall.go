@@ -1,0 +1,345 @@
+package cli
+
+import (
+	"fmt"
+	"log/slog"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/publicip"
+)
+
+func newFirewallCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "firewall",
+		Short: "Inspect and adjust public SSH access to a codebox",
+		Long: "Codeboxes are reached over Tailscale, so the cloud firewall denies inbound\n" +
+			"SSH from the public internet by default.\n\n" +
+			"These commands are a break-glass path for when the tailnet is unavailable\n" +
+			"and a box must be reached over its public address. Grants are not automatic:\n" +
+			"revoke them when you are done, or use --ttl to have codebox do it for you.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		},
+	}
+
+	cmd.AddCommand(
+		newFirewallLsCmd(reg, dataDir),
+		newFirewallAllowCmd(reg, dataDir, log),
+		newFirewallRevokeCmd(reg, dataDir, log),
+	)
+
+	return cmd
+}
+
+// firewallerFor resolves the box and its provider, requiring firewall support.
+func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name string) (
+	provider.Firewaller, provider.Request, error,
+) {
+	var req provider.Request
+
+	st, err := loadBoxByName(dataDir, name)
+	if err != nil {
+		return nil, req, err
+	}
+
+	p, err := reg.Get(st.Provider)
+	if err != nil {
+		return nil, req, err
+	}
+
+	fw, ok := p.(provider.Firewaller)
+	if !ok {
+		return nil, req, fmt.Errorf("provider %q does not support firewall management", st.Provider)
+	}
+
+	cfg, err := p.ParseConfig(cmd.Flags())
+	if err != nil {
+		return nil, req, err
+	}
+
+	return fw, provider.Request{Box: st, Config: cfg}, nil
+}
+
+// registerProviderFlags lets provider config be parsed by firewall commands.
+func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {
+	for _, p := range reg.All() {
+		p.RegisterFlags(cmd.Flags())
+	}
+}
+
+func newFirewallLsCmd(reg *provider.Registry, dataDir *string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "ls <name>",
+		Short: "List the public SSH allowances for a codebox",
+		Args:  withBoxName(cobra.ExactArgs(1)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fw, req, err := firewallerFor(cmd, reg, *dataDir, args[0])
+			if err != nil {
+				return err
+			}
+
+			rules, err := fw.ListSSHRules(cmd.Context(), req)
+			if err != nil {
+				return fmt.Errorf("listing firewall rules: %w", err)
+			}
+
+			if len(rules) == 0 {
+				_, err := fmt.Fprintf(cmd.ErrOrStderr(),
+					"No public SSH access to %s. The box is reachable over Tailscale only.\n", args[0])
+
+				return err
+			}
+
+			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+			if _, err := fmt.Fprintln(w, "CIDR\tDESCRIPTION"); err != nil {
+				return err
+			}
+
+			for _, r := range rules {
+				if _, err := fmt.Fprintf(w, "%s\t%s\n", r.CIDR, dash(r.Description)); err != nil {
+					return err
+				}
+			}
+
+			return w.Flush()
+		},
+	}
+
+	registerProviderFlags(cmd, reg)
+
+	return cmd
+}
+
+func newFirewallAllowCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "allow <name> [cidr]",
+		Short: "Temporarily permit public SSH to a codebox",
+		Long: "Permit inbound SSH from a source range.\n\n" +
+			"With no CIDR the address of this machine is detected and a single-host\n" +
+			"rule is added. Opening a box to the whole internet requires --allow-any\n" +
+			"and is never the default.",
+		Args: withBoxName(cobra.RangeArgs(1, 2)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runFirewallAllow(cmd, args, reg, *dataDir, log)
+		},
+	}
+
+	cmd.Flags().Bool("allow-any", false,
+		"allow SSH from the entire internet (0.0.0.0/0) instead of a specific range")
+	cmd.Flags().Duration("ttl", 0,
+		"revoke the allowance automatically after this duration; codebox stays running until then")
+	cmd.Flags().String("description", "break-glass access", "note recorded alongside the rule")
+
+	registerProviderFlags(cmd, reg)
+
+	return cmd
+}
+
+func runFirewallAllow(
+	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+) error {
+	name := args[0]
+
+	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
+	if err != nil {
+		return err
+	}
+
+	cidr, err := resolveAllowCIDR(cmd, args)
+	if err != nil {
+		return err
+	}
+
+	description, err := getFlag(cmd, "description")
+	if err != nil {
+		return err
+	}
+
+	log.Info("permitting public SSH", "box", name, "cidr", cidr)
+
+	if err := fw.AllowSSH(cmd.Context(), req, provider.FirewallRule{CIDR: cidr, Description: description}); err != nil {
+		return fmt.Errorf("allowing SSH from %s: %w", cidr, err)
+	}
+
+	out := cmd.OutOrStdout()
+
+	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+		return err
+	}
+
+	ttl, err := cmd.Flags().GetDuration("ttl")
+	if err != nil {
+		return fmt.Errorf("reading --ttl flag: %w", err)
+	}
+
+	if ttl <= 0 {
+		_, err := fmt.Fprintf(out,
+			"Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr)
+
+		return err
+	}
+
+	return waitAndRevoke(cmd, fw, req, name, cidr, ttl, log)
+}
+
+// waitAndRevoke holds the allowance open for ttl and then removes it.
+//
+// Revocation also runs if the command is interrupted, so a Ctrl-C does not
+// silently leave a box exposed.
+func waitAndRevoke(
+	cmd *cobra.Command, fw provider.Firewaller, req provider.Request,
+	name, cidr string, ttl time.Duration, log *slog.Logger,
+) error {
+	out := cmd.OutOrStdout()
+
+	if _, err := fmt.Fprintf(out,
+		"Holding the allowance open for %s. Press Ctrl-C to revoke immediately.\n", ttl); err != nil {
+		return err
+	}
+
+	ctx := cmd.Context()
+
+	select {
+	case <-ctx.Done():
+		log.Warn("interrupted; revoking the allowance", "box", name, "cidr", cidr)
+	case <-time.After(ttl):
+		log.Info("time limit reached; revoking the allowance", "box", name, "cidr", cidr)
+	}
+
+	// The command context may already be cancelled, so revocation gets a fresh
+	// bounded context of its own; otherwise the box would stay exposed.
+	revokeCtx, cancel := contextWithTimeoutDetached(ctx, 2*time.Minute)
+	defer cancel()
+
+	if err := fw.RevokeSSH(revokeCtx, req, cidr); err != nil {
+		return fmt.Errorf(
+			"could not revoke SSH access from %s; the box is still exposed, "+
+				"revoke it manually with 'codebox firewall revoke %s %s': %w", cidr, name, cidr, err)
+	}
+
+	_, err := fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
+
+	return err
+}
+
+// resolveAllowCIDR determines which source range to permit.
+func resolveAllowCIDR(cmd *cobra.Command, args []string) (string, error) {
+	allowAny, err := getBoolFlag(cmd, "allow-any")
+	if err != nil {
+		return "", err
+	}
+
+	const nameAndCIDR = 2
+
+	if allowAny {
+		if len(args) == nameAndCIDR {
+			return "", fmt.Errorf("--allow-any cannot be combined with an explicit CIDR")
+		}
+
+		return provider.AllowAnyCIDR, nil
+	}
+
+	if len(args) == nameAndCIDR {
+		return provider.NormaliseCIDR(args[1])
+	}
+
+	addr, err := publicip.Detect(cmd.Context(), nil)
+	if err != nil {
+		return "", err
+	}
+
+	return provider.NormaliseCIDR(addr.String())
+}
+
+func newFirewallRevokeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "revoke <name> [cidr]",
+		Short: "Remove public SSH access to a codebox",
+		Long: "Remove a source range from the box's inbound SSH rules.\n\n" +
+			"With no CIDR and --all, every public allowance is removed and the box\n" +
+			"returns to being reachable over Tailscale only.",
+		Args: withBoxName(cobra.RangeArgs(1, 2)),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runFirewallRevoke(cmd, args, reg, *dataDir, log)
+		},
+	}
+
+	cmd.Flags().Bool("all", false, "remove every public SSH allowance")
+
+	registerProviderFlags(cmd, reg)
+
+	return cmd
+}
+
+func runFirewallRevoke(
+	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+) error {
+	name := args[0]
+
+	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
+	if err != nil {
+		return err
+	}
+
+	all, err := getBoolFlag(cmd, "all")
+	if err != nil {
+		return err
+	}
+
+	const nameAndCIDR = 2
+
+	var targets []string
+
+	switch {
+	case all && len(args) == nameAndCIDR:
+		return fmt.Errorf("--all cannot be combined with an explicit CIDR")
+
+	case all:
+		rules, err := fw.ListSSHRules(cmd.Context(), req)
+		if err != nil {
+			return fmt.Errorf("listing firewall rules: %w", err)
+		}
+
+		for _, r := range rules {
+			targets = append(targets, r.CIDR)
+		}
+
+	case len(args) == nameAndCIDR:
+		cidr, err := provider.NormaliseCIDR(args[1])
+		if err != nil {
+			return err
+		}
+
+		targets = []string{cidr}
+
+	default:
+		return fmt.Errorf("specify a CIDR to revoke, or pass --all to remove every allowance")
+	}
+
+	out := cmd.OutOrStdout()
+
+	if len(targets) == 0 {
+		_, err := fmt.Fprintf(cmd.ErrOrStderr(), "No public SSH allowances to revoke for %s.\n", name)
+
+		return err
+	}
+
+	for _, cidr := range targets {
+		log.Info("revoking public SSH", "box", name, "cidr", cidr)
+
+		if err := fw.RevokeSSH(cmd.Context(), req, cidr); err != nil {
+			return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
+		}
+
+		if _, err := fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
