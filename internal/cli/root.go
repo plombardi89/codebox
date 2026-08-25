@@ -24,6 +24,13 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		timeout time.Duration
 	)
 
+	// Resolved eagerly so --help still works without $HOME, but the failure is
+	// reported from PersistentPreRunE below. Attaching it to rootCmd.RunE
+	// alone meant subcommands never saw it: they ran with an empty data
+	// directory and scattered SSH keys into the working directory, which is
+	// exactly what defaultDataDirectory refuses to do.
+	defaultDataDir, dataDirErr := defaultDataDirectory()
+
 	rootCmd := &cobra.Command{
 		Use:   "codebox",
 		Short: "Manage remote development environments",
@@ -39,6 +46,11 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			if verbose {
 				levelVar.Set(slog.LevelDebug)
+			}
+
+			// Only an explicit --data-dir can rescue an unresolvable default.
+			if dataDirErr != nil && !cmd.Flags().Changed("data-dir") {
+				return dataDirErr
 			}
 
 			if timeout > 0 {
@@ -61,13 +73,6 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	// "codebox version <x>" single line.
 	rootCmd.SetVersionTemplate("{{.Version}}")
 
-	defaultDataDir, err := defaultDataDirectory()
-	if err != nil {
-		// Surface this at run time rather than panicking during construction,
-		// so `codebox --help` still works on a machine without $HOME.
-		rootCmd.RunE = func(_ *cobra.Command, _ []string) error { return err }
-	}
-
 	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", defaultDataDir, "path to codebox data directory")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
 	rootCmd.PersistentFlags().DurationVar(&timeout, "timeout", 0,
@@ -76,6 +81,7 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	rootCmd.AddCommand(
 		newUpCmd(reg, &dataDir, log),
 		newDownCmd(reg, &dataDir, log),
+		newRmCmd(reg, &dataDir, log),
 		newSSHCmd(&dataDir, log),
 		newOpenCodeCmd(&dataDir, log),
 		newSyncCmd(reg, &dataDir, log),
@@ -102,7 +108,8 @@ func defaultDataDirectory() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf(
 			"cannot determine the home directory (%w); "+
-				"set CODEBOX_DATA_DIR or pass --data-dir to choose where codebox stores state and SSH keys", err)
+				"set CODEBOX_DATA_DIR or pass --data-dir to choose where codebox stores state and SSH keys", err,
+		)
 	}
 
 	return filepath.Join(home, ".codebox"), nil

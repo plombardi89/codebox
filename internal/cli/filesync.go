@@ -39,9 +39,10 @@ func loadBoxForSync(dataDir, name string) (*state.Box, error) {
 
 func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "start <name> <local>:<remote> [<local>:<remote> ...]",
-		Short: "Start file sync sessions between local and remote paths",
-		Args:  withBoxName(cobra.MinimumNArgs(2)),
+		Use:               "start <name> <local>:<remote> [<local>:<remote> ...]",
+		Short:             "Start file sync sessions between local and remote paths",
+		Args:              withBoxName(cobra.MinimumNArgs(2)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStart(cmd, args, *dataDir, log)
 		},
@@ -109,7 +110,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 			return err
 		}
 
-		if err := mutagen.CreateSession(cmd.Context(), opts, log); err != nil {
+		if err := mutagen.CreateSession(cmd.Context(), cmdStreams(cmd), opts, log); err != nil {
 			// Report what is already running so the user knows the state
 			// they have been left in.
 			if i > 0 {
@@ -167,9 +168,10 @@ func parsePathPairs(args []string) ([]pathPair, error) {
 
 func newFileSyncStopCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
-		Use:   "stop <name>",
-		Short: "Stop all file sync sessions for a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "stop <name>",
+		Short:             "Stop all file sync sessions for a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStop(cmd, args, *dataDir, log)
 		},
@@ -189,7 +191,7 @@ func runFileSyncStop(cmd *cobra.Command, args []string, dataDir string, log *slo
 		return err
 	}
 
-	if err := mutagen.StopSessions(cmd.Context(), name, log); err != nil {
+	if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
 		return fmt.Errorf("stopping sync sessions: %w", err)
 	}
 
@@ -200,9 +202,10 @@ func runFileSyncStop(cmd *cobra.Command, args []string, dataDir string, log *slo
 
 func newFileSyncPauseCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
-		Use:   "pause <name>",
-		Short: "Pause all file sync sessions for a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "pause <name>",
+		Short:             "Pause all file sync sessions for a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncPause(cmd, args, *dataDir, log)
 		},
@@ -222,7 +225,7 @@ func runFileSyncPause(cmd *cobra.Command, args []string, dataDir string, log *sl
 		return err
 	}
 
-	if err := mutagen.PauseSessions(cmd.Context(), name, log); err != nil {
+	if err := mutagen.PauseSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
 		return fmt.Errorf("pausing sync sessions: %w", err)
 	}
 
@@ -233,9 +236,10 @@ func runFileSyncPause(cmd *cobra.Command, args []string, dataDir string, log *sl
 
 func newFileSyncResumeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
-		Use:   "resume <name>",
-		Short: "Resume all file sync sessions for a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "resume <name>",
+		Short:             "Resume all file sync sessions for a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncResume(cmd, args, *dataDir, log)
 		},
@@ -255,7 +259,7 @@ func runFileSyncResume(cmd *cobra.Command, args []string, dataDir string, log *s
 		return err
 	}
 
-	if err := mutagen.ResumeSessions(cmd.Context(), name, log); err != nil {
+	if err := mutagen.ResumeSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
 		return fmt.Errorf("resuming sync sessions: %w", err)
 	}
 
@@ -266,9 +270,10 @@ func runFileSyncResume(cmd *cobra.Command, args []string, dataDir string, log *s
 
 func newFileSyncStatusCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
-		Use:   "status <name>",
-		Short: "Show sync status for a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "status <name>",
+		Short:             "Show sync status for a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStatus(cmd, args, *dataDir, log)
 		},
@@ -288,7 +293,7 @@ func runFileSyncStatus(cmd *cobra.Command, args []string, dataDir string, log *s
 		return err
 	}
 
-	out, err := mutagen.StatusSession(cmd.Context(), name, log)
+	out, err := mutagen.StatusSession(cmd.Context(), cmdStreams(cmd), name, log)
 	if err != nil {
 		return fmt.Errorf("getting sync status: %w", err)
 	}
@@ -300,9 +305,10 @@ func runFileSyncStatus(cmd *cobra.Command, args []string, dataDir string, log *s
 
 func newFileSyncLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
-		Use:   "ls [<name>]",
-		Short: "List file sync sessions",
-		Args:  withBoxName(cobra.MaximumNArgs(1)),
+		Use:               "ls [<name>]",
+		Short:             "List file sync sessions",
+		Args:              withBoxName(cobra.MaximumNArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncLs(cmd, args, *dataDir, log)
 		},
@@ -324,7 +330,7 @@ func runFileSyncLs(cmd *cobra.Command, args []string, dataDir string, log *slog.
 		}
 	}
 
-	out, err := mutagen.ListSessions(cmd.Context(), boxName, log)
+	out, err := mutagen.ListSessions(cmd.Context(), cmdStreams(cmd), boxName, log)
 	if err != nil {
 		return fmt.Errorf("listing sync sessions: %w", err)
 	}

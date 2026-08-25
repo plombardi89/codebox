@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -21,9 +22,10 @@ import (
 
 func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "opencode <name>",
-		Short: "Attach to the OpenCode server running on a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "opencode <name>",
+		Short:             "Attach to the OpenCode server running on a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runOpenCode(cmd, args, *dataDir, log)
 		},
@@ -44,6 +46,7 @@ const remoteOpenCodePort = 4096
 
 func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
+
 	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
 		return err
@@ -63,7 +66,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	}
 
 	if timeout > 0 {
-		if err := waitForSSH(cmd.Context(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
+		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
 			return err
 		}
 	}
@@ -126,7 +129,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	// Wait for the remote opencode server to become reachable through the tunnel.
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d/global/health", localPort)
-	if err := waitForHealth(cmd.Context(), healthURL, 2*time.Minute, tunnelDone, log); err != nil {
+	if err := waitForHealth(cmd.Context(), cmd.ErrOrStderr(), healthURL, 2*time.Minute, tunnelDone, log); err != nil {
 		return err
 	}
 
@@ -166,6 +169,8 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	// G204: opencodePath comes from exec.LookPath; attachArgs are typed flags.
 	attachCmd := exec.CommandContext(ctx, opencodePath, attachArgs...) //nolint:gosec // See note above.
+	// The TUI is interactive and needs the real terminal, so these are the
+	// process streams rather than the command's captured writers.
 	attachCmd.Stdin = os.Stdin
 	attachCmd.Stdout = os.Stdout
 	attachCmd.Stderr = os.Stderr
@@ -185,28 +190,31 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 // waitForHealth polls a URL until it returns HTTP 200 or the timeout expires.
 // It also watches tunnelDone — if the tunnel process exits early, we return
 // immediately with an error instead of polling until timeout.
-func waitForHealth(ctx context.Context, url string, timeout time.Duration, tunnelDone <-chan struct{}, log *slog.Logger) error {
+func waitForHealth(
+	ctx context.Context, progress io.Writer, url string, timeout time.Duration,
+	tunnelDone <-chan struct{}, log *slog.Logger,
+) error {
 	const pollInterval = 2 * time.Second
 
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 3 * time.Second}
 
-	fmt.Fprintf(os.Stderr, "Waiting for OpenCode server...")
+	writeProgress(progress, "Waiting for OpenCode server...")
 
 	for {
 		if time.Now().After(deadline) {
-			fmt.Fprintln(os.Stderr)
+			writeProgress(progress, "\n")
 			return fmt.Errorf("OpenCode server not ready after %s", timeout)
 		}
 
 		if ctx.Err() != nil {
-			fmt.Fprintln(os.Stderr)
+			writeProgress(progress, "\n")
 			return ctx.Err()
 		}
 
 		select {
 		case <-tunnelDone:
-			fmt.Fprintln(os.Stderr)
+			writeProgress(progress, "\n")
 			return fmt.Errorf("SSH tunnel exited before OpenCode server became ready")
 		default:
 		}
@@ -214,18 +222,18 @@ func waitForHealth(ctx context.Context, url string, timeout time.Duration, tunne
 		log.Debug("polling OpenCode health", "url", url)
 
 		if healthOK(ctx, client, url, log) {
-			fmt.Fprintln(os.Stderr, " ready")
+			writeProgress(progress, " ready"+"\n")
 			return nil
 		}
 
-		fmt.Fprint(os.Stderr, ".")
+		writeProgress(progress, ".")
 
 		select {
 		case <-ctx.Done():
-			fmt.Fprintln(os.Stderr)
+			writeProgress(progress, "\n")
 			return ctx.Err()
 		case <-tunnelDone:
-			fmt.Fprintln(os.Stderr)
+			writeProgress(progress, "\n")
 			return fmt.Errorf("SSH tunnel exited before OpenCode server became ready")
 		case <-time.After(pollInterval):
 		}

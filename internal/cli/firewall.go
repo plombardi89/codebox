@@ -10,6 +10,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/publicip"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 func newFirewallCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -28,7 +29,7 @@ func newFirewallCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *
 	}
 
 	cmd.AddCommand(
-		newFirewallLsCmd(reg, dataDir),
+		newFirewallLsCmd(reg, dataDir, log),
 		newFirewallAllowCmd(reg, dataDir, log),
 		newFirewallRevokeCmd(reg, dataDir, log),
 	)
@@ -72,11 +73,12 @@ func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {
 	}
 }
 
-func newFirewallLsCmd(reg *provider.Registry, dataDir *string) *cobra.Command {
+func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "ls <name>",
-		Short: "List the public SSH allowances for a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "ls <name>",
+		Short:             "List the public SSH allowances for a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fw, req, err := firewallerFor(cmd, reg, *dataDir, args[0])
 			if err != nil {
@@ -123,7 +125,8 @@ func newFirewallAllowCmd(reg *provider.Registry, dataDir *string, log *slog.Logg
 			"With no CIDR the address of this machine is detected and a single-host\n" +
 			"rule is added. Opening a box to the whole internet requires --allow-any\n" +
 			"and is never the default.",
-		Args: withBoxName(cobra.RangeArgs(1, 2)),
+		Args:              withBoxName(cobra.RangeArgs(1, 2)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFirewallAllow(cmd, args, reg, *dataDir, log)
 		},
@@ -135,6 +138,7 @@ func newFirewallAllowCmd(reg *provider.Registry, dataDir *string, log *slog.Logg
 		"revoke the allowance automatically after this duration; codebox stays running until then")
 	cmd.Flags().String("description", "break-glass access", "note recorded alongside the rule")
 
+	addConfirmFlag(cmd)
 	registerProviderFlags(cmd, reg)
 
 	return cmd
@@ -144,6 +148,17 @@ func runFirewallAllow(
 	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
 ) error {
 	name := args[0]
+
+	unlock, err := state.LockBox(dataDir, name)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}()
 
 	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
 	if err != nil {
@@ -158,6 +173,22 @@ func runFirewallAllow(
 	description, err := getFlag(cmd, "description")
 	if err != nil {
 		return err
+	}
+
+	// Opening a box to the entire internet is as consequential as deleting
+	// one, so it gets the same confirmation.
+	if cidr == provider.AllowAnyCIDR {
+		ok, err := confirm(cmd, fmt.Sprintf(
+			"Allow SSH to %q from the entire internet (%s)?", name, cidr))
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
+
+			return err
+		}
 	}
 
 	log.Info("permitting public SSH", "box", name, "cidr", cidr)
@@ -219,7 +250,8 @@ func waitAndRevoke(
 	if err := fw.RevokeSSH(revokeCtx, req, cidr); err != nil {
 		return fmt.Errorf(
 			"could not revoke SSH access from %s; the box is still exposed, "+
-				"revoke it manually with 'codebox firewall revoke %s %s': %w", cidr, name, cidr, err)
+				"revoke it manually with 'codebox firewall revoke %s %s': %w", cidr, name, cidr, err,
+		)
 	}
 
 	_, err := fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
@@ -263,7 +295,8 @@ func newFirewallRevokeCmd(reg *provider.Registry, dataDir *string, log *slog.Log
 		Long: "Remove a source range from the box's inbound SSH rules.\n\n" +
 			"With no CIDR and --all, every public allowance is removed and the box\n" +
 			"returns to being reachable over Tailscale only.",
-		Args: withBoxName(cobra.RangeArgs(1, 2)),
+		Args:              withBoxName(cobra.RangeArgs(1, 2)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFirewallRevoke(cmd, args, reg, *dataDir, log)
 		},
@@ -280,6 +313,17 @@ func runFirewallRevoke(
 	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
 ) error {
 	name := args[0]
+
+	unlock, err := state.LockBox(dataDir, name)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}()
 
 	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
 	if err != nil {

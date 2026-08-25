@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,11 +28,10 @@ func newLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 	}
 
 	cmd.Flags().Bool("refresh", false, "query each provider for live status instead of using cached state")
+	cmd.Flags().Bool("json", false, "emit JSON instead of a table")
 
 	// --refresh calls into each provider, which reads its own flags.
-	for _, p := range reg.All() {
-		p.RegisterFlags(cmd.Flags())
-	}
+	registerProviderFlags(cmd, reg)
 
 	return cmd
 }
@@ -51,20 +51,45 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		refreshBoxes(cmd, reg, dataDir, boxes, log)
 	}
 
+	asJSON, err := getBoolFlag(cmd, "json")
+	if err != nil {
+		return err
+	}
+
+	if asJSON {
+		return writeBoxJSON(cmd.OutOrStdout(), boxes)
+	}
+
 	if len(boxes) == 0 {
 		// Guidance goes to stderr so it never contaminates piped output.
 		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found. Create one with 'codebox up <name>'.")
+
 		return err
 	}
 
 	return writeBoxTable(cmd.OutOrStdout(), boxes)
 }
 
+// writeBoxJSON emits the listing as machine-readable JSON.
+//
+// An empty listing is rendered as [] rather than null so consumers can iterate
+// unconditionally.
+func writeBoxJSON(out io.Writer, boxes []*state.Box) error {
+	if boxes == nil {
+		boxes = []*state.Box{}
+	}
+
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+
+	return enc.Encode(boxes)
+}
+
 // writeBoxTable renders boxes as an aligned table.
 func writeBoxTable(out io.Writer, boxes []*state.Box) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 
-	if _, err := fmt.Fprintln(w, "NAME\tSTATUS\tPROVIDER\tIMAGE\tPROFILE\tIP\tSSH PORT"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tSTATUS\tPROVIDER\tIMAGE\tPROFILE\tHOST\tSSH PORT"); err != nil {
 		return fmt.Errorf("writing header: %w", err)
 	}
 
@@ -75,7 +100,7 @@ func writeBoxTable(out io.Writer, boxes []*state.Box) error {
 			dash(b.Provider),
 			dash(b.Image),
 			dash(b.Profile),
-			dash(b.IP),
+			dash(b.Host()),
 			port(b.SSHPort),
 		); err != nil {
 			return fmt.Errorf("writing row: %w", err)
@@ -131,8 +156,7 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 			continue
 		}
 
-		updated, err := p.Status(cmd.Context(), provider.Request{Box: box, Config: cfg})
-		if err != nil {
+		if err := p.Status(cmd.Context(), provider.Request{Box: box, Config: cfg}); err != nil {
 			log.Warn("cannot refresh box", "name", box.Name, "error", err)
 			box.Status = state.StatusUnknown
 
@@ -140,7 +164,7 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 		}
 
 		stateFile := state.Path(datadir.BoxDir(dataDir, box.Name))
-		if err := state.Save(stateFile, updated, log); err != nil {
+		if err := state.Save(stateFile, box, log); err != nil {
 			log.Warn("could not persist refreshed state", "name", box.Name, "error", err)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -27,9 +28,10 @@ import (
 
 func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "up <name>",
-		Short: "Create or start a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "up <name>",
+		Short:             "Create or start a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runUp(cmd, args, reg, *dataDir, log)
 		},
@@ -46,11 +48,13 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 	cmd.Flags().Bool("recreate", false, "delete and recreate the box with fresh cloud-init config")
 	cmd.Flags().String("profile", "", "box profile name to load from ~/.codebox/profiles/<name>.yaml")
 
+	if err := cmd.RegisterFlagCompletionFunc("provider", completeProviderNames(reg)); err != nil {
+		panic(err) // Only fails if the flag is undefined, which is a programming error.
+	}
+
 	// Each provider contributes its own namespaced flags, so adding a
 	// provider requires no changes here.
-	for _, p := range reg.All() {
-		p.RegisterFlags(cmd.Flags())
-	}
+	registerProviderFlags(cmd, reg)
 
 	addWaitFlag(cmd, "5m")
 
@@ -105,7 +109,8 @@ func buildRequest(
 				"TAILSCALE_AUTHKEY is not set. Codeboxes join a tailnet so their SSH port " +
 					"never has to be exposed to the internet: set TAILSCALE_AUTHKEY to an " +
 					"ephemeral, pre-authorized key, or pass --no-tailscale to provision a box " +
-					"reachable over its public address instead")
+					"reachable over its public address instead",
+			)
 		}
 
 		ciCfg.TailScaleAuth = authKey
@@ -130,9 +135,8 @@ func buildRequest(
 		AllowedSSHCIDRs: allowedSSH,
 	}
 
-	// Azure escrows the private key in Key Vault so a box can be adopted from
-	// another machine. Only read it for providers that ask for it.
-	if _, wantsKey := p.(provider.Discoverer); wantsKey {
+	// Only read the private key for providers that escrow it.
+	if e, ok := p.(provider.KeyEscrower); ok && e.EscrowsPrivateKey() {
 		privKeyData, err := os.ReadFile(sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, boxName)))
 		if err != nil {
 			return provider.Request{}, fmt.Errorf("reading private key for escrow: %w", err)
@@ -338,25 +342,32 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	}
 
 	// Record the intent to create cloud resources *before* calling the
-	// provider. If Up fails partway, or the process is interrupted, the state
-	// file still names the box and its provider so the resources can be found
-	// and deleted. Previously state was written only after a successful Up,
-	// so an interruption left a running, billed VM with no local record.
+	// provider, so a box that fails partway is still named in local state.
 	st.SetProvisioning()
 
 	if err := state.Save(stateFile, st, log); err != nil {
 		return fmt.Errorf("recording provisioning state: %w", err)
 	}
 
+	// The provider records each resource identifier into req.Box as soon as
+	// that resource exists, so persist on every exit path -- including a
+	// mid-creation failure or a cancelled context. Without this, an interrupt
+	// between creating the server and returning leaves a running, billed VM
+	// with no local record of it.
+	//
+	// Registered after the unlock defer so that, running last-in-first-out,
+	// the save completes while the box lock is still held.
+	defer func() {
+		if err := state.Save(stateFile, req.Box, log); err != nil {
+			log.Error("could not persist box state; cloud resources may be unrecorded",
+				"name", name, "error", err)
+		}
+	}()
+
 	log.Info("calling provider.Up", "provider", st.Provider, "name", name)
 
-	st, err = p.Up(cmd.Context(), req)
-	if err != nil {
+	if err := p.Up(cmd.Context(), req); err != nil {
 		return fmt.Errorf("bringing up box: %w", err)
-	}
-
-	if err := state.Save(stateFile, st, log); err != nil {
-		return fmt.Errorf("saving state: %w", err)
 	}
 
 	return finishUp(cmd, st, dataDir, name, log)
@@ -377,7 +388,19 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 		}
 
 		keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
-		if err := waitForSSH(cmd.Context(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
+		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
+			// TailscaleHost is recorded optimistically, before the box has had
+			// a chance to join the tailnet. If it never did, keeping the name
+			// would make Host() prefer an address that never resolves, with no
+			// fallback, for the life of the box.
+			if st.TailscaleHost != "" {
+				log.Warn("box did not become reachable over the tailnet; "+
+					"falling back to its public address",
+					"name", name, "tailscale_host", st.TailscaleHost)
+
+				st.TailscaleHost = ""
+			}
+
 			return err
 		}
 	}
@@ -396,15 +419,18 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 
 	out := cmd.OutOrStdout()
 
-	_, err = fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nIP:       %s\nSSH Port: %d\n",
-		st.Name, st.Provider, st.Status, st.IP, st.SSHPort)
+	_, err = fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
+		st.Name, st.Provider, st.Status, dash(st.Host()), st.SSHPort)
 
 	return err
 }
 
 // waitForSSH polls the VM until an SSH connection with key auth succeeds.
 // It retries for up to timeout, using a 5-second poll interval.
-func waitForSSH(ctx context.Context, keyPath, ip string, port int, timeout time.Duration, log *slog.Logger) error {
+func waitForSSH(
+	ctx context.Context, progress io.Writer, keyPath, host string, port int,
+	timeout time.Duration, log *slog.Logger,
+) error {
 	keyData, err := os.ReadFile(keyPath) //nolint:gosec // G304: path is built from the data dir and a validated box name.
 	if err != nil {
 		return fmt.Errorf("reading private key: %w", err)
@@ -418,30 +444,35 @@ func waitForSSH(ctx context.Context, keyPath, ip string, port int, timeout time.
 	cfg := &ssh.ClientConfig{
 		User: state.DefaultUser,
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		// G106: this probe runs against a VM whose host key is not yet known.
-		// Replaced by trust-on-first-use host key pinning in the Tailscale work;
-		// until then the probe only reports reachability and carries no payload.
+		// G106: host key verification is not implemented. This probe runs
+		// against a VM whose host key codebox has never seen, and it carries
+		// no payload -- it only reports reachability.
+		//
+		// The interactive paths (ssh, opencode, and the generated ssh_config)
+		// are likewise unverified, which matters most on the break-glass
+		// public path where the network is hostile by assumption. Tracked for
+		// trust-on-first-use pinning; see the Security notes in the README.
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // See note above.
 		Timeout:         5 * time.Second,
 	}
 
-	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
+	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 
 	const pollInterval = 5 * time.Second
 
 	deadline := time.Now().Add(timeout)
 	attempt := 0
 
-	fmt.Printf("Waiting for SSH to become ready...")
+	writeProgress(progress, "Waiting for SSH to become ready...")
 
 	for {
 		if time.Now().After(deadline) {
-			fmt.Println()
+			writeProgress(progress, "\n")
 			return fmt.Errorf("SSH not ready after %s", timeout)
 		}
 
 		if ctx.Err() != nil {
-			fmt.Println()
+			writeProgress(progress, "\n")
 			return ctx.Err()
 		}
 
@@ -454,12 +485,12 @@ func waitForSSH(ctx context.Context, keyPath, ip string, port int, timeout time.
 				log.Debug("closing SSH probe connection", "error", closeErr)
 			}
 
-			fmt.Println(" ready")
+			writeProgress(progress, " ready"+"\n")
 
 			return nil
 		}
 
-		fmt.Print(".")
+		writeProgress(progress, ".")
 		time.Sleep(pollInterval)
 	}
 }

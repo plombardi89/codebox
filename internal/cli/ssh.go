@@ -17,9 +17,10 @@ import (
 
 func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "ssh <name>",
-		Short: "SSH into a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Use:               "ssh <name>",
+		Short:             "SSH into a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSSH(cmd, args, *dataDir, log)
 		},
@@ -34,6 +35,7 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 
 func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
+
 	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
 		return err
@@ -53,7 +55,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	}
 
 	if timeout > 0 && !manual {
-		if err := waitForSSH(cmd.Context(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
+		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
 			return err
 		}
 	}
