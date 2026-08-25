@@ -5,19 +5,32 @@ package sshconfig
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
+	"github.com/plombardi89/codebox/internal/atomicfile"
+	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
+// configPerm is the mode used for every SSH config file codebox writes.
+// OpenSSH rejects group- or world-writable configs, and these files reference
+// private key paths, so they are kept owner-only.
+const configPerm = 0o600
+
+// backupSuffix names the one-time backup taken before codebox first modifies
+// a user-owned SSH config.
+const backupSuffix = ".codebox-backup"
+
 // HostAlias returns the SSH config host alias for a box name.
 func HostAlias(name string) string {
-	return "codebox-" + name
+	return boxname.HostPrefix + name
 }
 
 // ConfigPath returns the path to the codebox SSH config file.
@@ -35,8 +48,8 @@ func WriteBoxEntry(dataDir, name, ip string, port int) error {
 
 	entry := formatEntry(alias, ip, port, state.DefaultUser, keyPath)
 
-	existing, err := os.ReadFile(configPath)
-	if err != nil && !os.IsNotExist(err) {
+	existing, err := readIfExists(configPath)
+	if err != nil {
 		return fmt.Errorf("reading SSH config: %w", err)
 	}
 
@@ -47,7 +60,7 @@ func WriteBoxEntry(dataDir, name, ip string, port int) error {
 		updated = entry
 	}
 
-	if err := os.WriteFile(configPath, []byte(updated), 0o644); err != nil {
+	if err := atomicfile.Write(configPath, []byte(updated), configPerm); err != nil {
 		return fmt.Errorf("writing SSH config: %w", err)
 	}
 
@@ -60,18 +73,18 @@ func RemoveBoxEntry(dataDir, name string) error {
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
 
-	existing, err := os.ReadFile(configPath)
+	existing, err := readIfExists(configPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-
 		return fmt.Errorf("reading SSH config: %w", err)
+	}
+
+	if len(existing) == 0 {
+		return nil
 	}
 
 	updated := removeEntry(string(existing), alias)
 
-	if err := os.WriteFile(configPath, []byte(updated), 0o644); err != nil {
+	if err := atomicfile.Write(configPath, []byte(updated), configPerm); err != nil {
 		return fmt.Errorf("writing SSH config: %w", err)
 	}
 
@@ -82,6 +95,10 @@ func RemoveBoxEntry(dataDir, name string) error {
 // the codebox SSH config file. The Include is prepended at the top of the file
 // because OpenSSH requires Include directives before any Host blocks.
 // Creates ~/.ssh/ and ~/.ssh/config if they do not exist.
+//
+// This modifies a file the user owns and that codebox did not create, so the
+// previous contents are backed up once before the first modification and the
+// rewrite itself is atomic.
 func EnsureInclude(dataDir string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -97,35 +114,101 @@ func EnsureInclude(dataDir string) error {
 	configPath := ConfigPath(dataDir)
 	includeLine := "Include " + configPath
 
-	existing, err := os.ReadFile(sshConfigPath)
-	if err != nil && !os.IsNotExist(err) {
+	existing, err := readIfExists(sshConfigPath)
+	if err != nil {
 		return fmt.Errorf("reading %s: %w", sshConfigPath, err)
 	}
 
-	// Check if the Include is already present.
-	if len(existing) > 0 {
-		scanner := bufio.NewScanner(strings.NewReader(string(existing)))
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == includeLine {
-				return nil // already included
-			}
-		}
+	if hasIncludeLine(string(existing), includeLine) {
+		return nil
+	}
+
+	if err := backupOnce(sshConfigPath, existing); err != nil {
+		return err
 	}
 
 	// Prepend the Include directive.
-	var content string
+	content := includeLine + "\n"
 	if len(existing) > 0 {
 		content = includeLine + "\n\n" + string(existing)
-	} else {
-		content = includeLine + "\n"
 	}
 
-	if err := os.WriteFile(sshConfigPath, []byte(content), 0o600); err != nil {
+	if err := atomicfile.Write(sshConfigPath, []byte(content), configPerm); err != nil {
 		return fmt.Errorf("writing %s: %w", sshConfigPath, err)
 	}
 
 	return nil
+}
+
+// hasIncludeLine reports whether content already contains the Include
+// directive. OpenSSH keywords are case-insensitive and the separator may be
+// any run of whitespace, so matching normalises both before comparing;
+// a stricter comparison would append a duplicate Include on every run.
+func hasIncludeLine(content, includeLine string) bool {
+	want := normaliseDirective(includeLine)
+
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	for scanner.Scan() {
+		if normaliseDirective(scanner.Text()) == want {
+			return true
+		}
+	}
+
+	return false
+}
+
+// normaliseDirective lowercases an SSH config keyword and collapses runs of
+// whitespace so that "Include  /p", "include /p" and "\tInclude /p" compare
+// equal.
+func normaliseDirective(line string) string {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return ""
+	}
+
+	fields[0] = strings.ToLower(strings.TrimSuffix(fields[0], "="))
+
+	return strings.Join(fields, " ")
+}
+
+// backupOnce copies the original file to <path>.codebox-backup the first time
+// codebox modifies it. Later calls do not overwrite the backup, so it always
+// reflects the state before codebox first touched the file.
+func backupOnce(path string, contents []byte) error {
+	if len(contents) == 0 {
+		return nil
+	}
+
+	backupPath := path + backupSuffix
+
+	if _, err := os.Stat(backupPath); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("checking for %s: %w", backupPath, err)
+	}
+
+	if err := atomicfile.Write(backupPath, contents, configPerm); err != nil {
+		return fmt.Errorf("backing up %s: %w", path, err)
+	}
+
+	return nil
+}
+
+// readIfExists reads a file, treating a missing file as empty rather than an
+// error.
+func readIfExists(path string) ([]byte, error) {
+	// The path is derived from the data directory and a validated box name,
+	// or from the user's own home directory.
+	data, err := os.ReadFile(path) //nolint:gosec // G304: path is caller-controlled by design.
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+
+		return nil, err
+	}
+
+	return data, nil
 }
 
 // formatEntry renders a single Host block for the SSH config.

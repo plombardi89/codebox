@@ -17,7 +17,7 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 	cmd := &cobra.Command{
 		Use:   "down <name>",
 		Short: "Stop a codebox",
-		Args:  cobra.ExactArgs(1),
+		Args:  withBoxName(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDown(cmd, args, reg, *dataDir, log)
 		},

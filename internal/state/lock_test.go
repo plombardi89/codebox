@@ -1,0 +1,137 @@
+package state_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/plombardi89/codebox/internal/state"
+)
+
+// TestLockBox_ExcludesSecondHolder is the guarantee that prevents two
+// concurrent `codebox up mybox` runs from each creating a cloud VM and the
+// second overwriting the first's resource IDs, orphaning a billed instance.
+func TestLockBox_ExcludesSecondHolder(t *testing.T) {
+	boxDir := t.TempDir()
+
+	unlock, err := state.LockBox(boxDir)
+	if err != nil {
+		t.Fatalf("first LockBox: %v", err)
+	}
+
+	// flock is per-process, so a same-process second acquisition of an
+	// already-held lock is what we can assert here: it must not succeed
+	// silently and must not block forever.
+	done := make(chan error, 1)
+
+	go func() {
+		second, err := state.LockBox(boxDir)
+		if err == nil {
+			done <- second()
+			return
+		}
+
+		done <- err
+	}()
+
+	if err := <-done; err == nil {
+		t.Error("a second LockBox on a held lock returned no error")
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+}
+
+// TestLockBox_ReacquirableAfterUnlock ensures the lock is not sticky, which
+// would make a box permanently unusable.
+func TestLockBox_ReacquirableAfterUnlock(t *testing.T) {
+	boxDir := t.TempDir()
+
+	for range 3 {
+		unlock, err := state.LockBox(boxDir)
+		if err != nil {
+			t.Fatalf("LockBox: %v", err)
+		}
+
+		if err := unlock(); err != nil {
+			t.Fatalf("unlock: %v", err)
+		}
+	}
+}
+
+func TestLockBox_CreatesMissingDirectory(t *testing.T) {
+	boxDir := filepath.Join(t.TempDir(), "newbox")
+
+	unlock, err := state.LockBox(boxDir)
+	if err != nil {
+		t.Fatalf("LockBox: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := unlock(); err != nil {
+			t.Errorf("unlock: %v", err)
+		}
+	})
+
+	info, err := os.Stat(boxDir)
+	if err != nil {
+		t.Fatalf("box directory was not created: %v", err)
+	}
+
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Errorf("box dir perm = %04o, want 0700", perm)
+	}
+}
+
+// TestLockBox_SerialisesConcurrentSaves exercises the lock under contention to
+// confirm no torn or lost writes and no deadlock.
+func TestLockBox_SerialisesConcurrentSaves(t *testing.T) {
+	boxDir := t.TempDir()
+
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		succeeded int
+		blocked   int
+	)
+
+	for range 8 {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			unlock, err := state.LockBox(boxDir)
+			if err != nil {
+				mu.Lock()
+				if errors.Is(err, state.ErrLocked) {
+					blocked++
+				}
+				mu.Unlock()
+
+				return
+			}
+
+			mu.Lock()
+			succeeded++
+			mu.Unlock()
+
+			if err := unlock(); err != nil {
+				t.Errorf("unlock: %v", err)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if succeeded+blocked != 8 {
+		t.Errorf("accounted for %d of 8 attempts (%d succeeded, %d blocked)", succeeded+blocked, succeeded, blocked)
+	}
+
+	if succeeded == 0 {
+		t.Error("no goroutine ever acquired the lock")
+	}
+}

@@ -2,12 +2,14 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
@@ -161,26 +163,11 @@ func syncBox(
 
 	// 2. Retrieve SSH private key from Key Vault.
 	rgID := azureutil.ResourceGroupID(subID, rgName)
-	kvName := azureutil.KeyVaultName(rgID)
-	kvURL := azureutil.KeyVaultURL(kvName)
 
-	log.Info("retrieving SSH key from Key Vault", "vault", kvName)
-
-	secretClient, err := azsecrets.NewClient(kvURL, cred, nil)
+	kvName, privKeyPEM, err := fetchSSHPrivateKey(ctx, cred, rgID, log)
 	if err != nil {
-		return nil, fmt.Errorf("creating Key Vault secrets client: %w", err)
+		return nil, err
 	}
-
-	resp, err := secretClient.GetSecret(ctx, azureutil.SSHPrivateKeySecretName, "", nil)
-	if err != nil {
-		return nil, fmt.Errorf("retrieving SSH private key from Key Vault: %w", err)
-	}
-
-	if resp.Value == nil {
-		return nil, fmt.Errorf("SSH private key secret has no value")
-	}
-
-	privKeyPEM := []byte(*resp.Value)
 
 	pubKey, err := sshkey.DerivePublicKey(privKeyPEM)
 	if err != nil {
@@ -268,7 +255,7 @@ func syncBox(
 
 	return &state.Box{
 		Name:     name,
-		Provider: "azure",
+		Provider: azureprovider.Name,
 		Status:   status,
 		IP:       ip,
 		SSHPort:  sshPort,
@@ -282,4 +269,57 @@ func syncBox(
 		CreatedAt: now,
 		UpdatedAt: now,
 	}, nil
+}
+
+// fetchSSHPrivateKey retrieves a box's SSH private key from its Key Vault,
+// returning the vault name that actually served it.
+//
+// Vault names are derived from a hash of the resource group ID. The hash was
+// widened from 32 to 64 bits, so a vault created by an older codebox lives
+// under the legacy name. The current name is tried first and the legacy name
+// is used as a fallback, which keeps existing boxes recoverable.
+func fetchSSHPrivateKey(
+	ctx context.Context,
+	cred azcore.TokenCredential,
+	rgID string,
+	log *slog.Logger,
+) (kvName string, privKeyPEM []byte, err error) {
+	candidates := []struct {
+		name   string
+		legacy bool
+	}{
+		{name: azureutil.KeyVaultName(rgID)},
+		{name: azureutil.LegacyKeyVaultName(rgID), legacy: true},
+	}
+
+	var errs []error
+
+	for _, c := range candidates {
+		log.Info("retrieving SSH key from Key Vault", "vault", c.name, "legacy_name", c.legacy)
+
+		secretClient, clientErr := azsecrets.NewClient(azureutil.KeyVaultURL(c.name), cred, nil)
+		if clientErr != nil {
+			return "", nil, fmt.Errorf("creating Key Vault secrets client: %w", clientErr)
+		}
+
+		resp, getErr := secretClient.GetSecret(ctx, azureutil.SSHPrivateKeySecretName, "", nil)
+		if getErr != nil {
+			errs = append(errs, fmt.Errorf("vault %s: %w", c.name, getErr))
+			continue
+		}
+
+		if resp.Value == nil {
+			errs = append(errs, fmt.Errorf("vault %s: SSH private key secret has no value", c.name))
+			continue
+		}
+
+		if c.legacy {
+			log.Warn("found SSH key under the legacy Key Vault name; "+
+				"recreate this box to migrate it to the current name", "vault", c.name)
+		}
+
+		return c.name, []byte(*resp.Value), nil
+	}
+
+	return "", nil, fmt.Errorf("retrieving SSH private key from Key Vault: %w", errors.Join(errs...))
 }

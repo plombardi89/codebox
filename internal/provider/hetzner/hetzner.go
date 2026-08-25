@@ -25,6 +25,10 @@ const (
 	KeySSHKeyID = "ssh_key_id"
 )
 
+// Name is the identifier under which this provider is registered and the
+// value accepted by the --provider flag.
+const Name = "hetzner"
+
 // New returns a new Hetzner provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &hetznerProvider{log: log}

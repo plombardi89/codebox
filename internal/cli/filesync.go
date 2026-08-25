@@ -20,11 +20,11 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 
 	cmd.AddCommand(
 		newFileSyncStartCmd(dataDir, log),
-		newFileSyncStopCmd(dataDir, log),
-		newFileSyncPauseCmd(dataDir, log),
-		newFileSyncResumeCmd(dataDir, log),
-		newFileSyncStatusCmd(dataDir, log),
-		newFileSyncLsCmd(dataDir, log),
+		newFileSyncStopCmd(log),
+		newFileSyncPauseCmd(log),
+		newFileSyncResumeCmd(log),
+		newFileSyncStatusCmd(log),
+		newFileSyncLsCmd(log),
 	)
 
 	return cmd
@@ -52,7 +52,7 @@ func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "start <name> <local>:<remote> [<local>:<remote> ...]",
 		Short: "Start file sync sessions between local and remote paths",
-		Args:  cobra.MinimumNArgs(2),
+		Args:  withBoxName(cobra.MinimumNArgs(2)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStart(cmd, args, *dataDir, log)
 		},
@@ -118,11 +118,11 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 	return nil
 }
 
-func newFileSyncStopCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newFileSyncStopCmd(log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop <name>",
 		Short: "Stop all file sync sessions for a codebox",
-		Args:  cobra.ExactArgs(1),
+		Args:  withBoxName(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStop(cmd, args, log)
 		},
@@ -145,11 +145,11 @@ func runFileSyncStop(cmd *cobra.Command, args []string, log *slog.Logger) error 
 	return nil
 }
 
-func newFileSyncPauseCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newFileSyncPauseCmd(log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
 		Use:   "pause <name>",
 		Short: "Pause all file sync sessions for a codebox",
-		Args:  cobra.ExactArgs(1),
+		Args:  withBoxName(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncPause(cmd, args, log)
 		},
@@ -172,11 +172,11 @@ func runFileSyncPause(cmd *cobra.Command, args []string, log *slog.Logger) error
 	return nil
 }
 
-func newFileSyncResumeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newFileSyncResumeCmd(log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
 		Use:   "resume <name>",
 		Short: "Resume all file sync sessions for a codebox",
-		Args:  cobra.ExactArgs(1),
+		Args:  withBoxName(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncResume(cmd, args, log)
 		},
@@ -199,11 +199,11 @@ func runFileSyncResume(cmd *cobra.Command, args []string, log *slog.Logger) erro
 	return nil
 }
 
-func newFileSyncStatusCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newFileSyncStatusCmd(log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status <name>",
 		Short: "Show sync status for a codebox",
-		Args:  cobra.ExactArgs(1),
+		Args:  withBoxName(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStatus(cmd, args, log)
 		},
@@ -227,11 +227,11 @@ func runFileSyncStatus(cmd *cobra.Command, args []string, log *slog.Logger) erro
 	return nil
 }
 
-func newFileSyncLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newFileSyncLsCmd(log *slog.Logger) *cobra.Command {
 	return &cobra.Command{
 		Use:   "ls [<name>]",
 		Short: "List file sync sessions",
-		Args:  cobra.MaximumNArgs(1),
+		Args:  withBoxName(cobra.MaximumNArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncLs(cmd, args, log)
 		},

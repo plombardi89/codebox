@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -43,6 +44,10 @@ const (
 	KeyKeyVaultName   = "key_vault_name"
 	KeySubscriptionID = "subscription_id"
 )
+
+// Name is the identifier under which this provider is registered and the
+// value accepted by the --provider flag.
+const Name = "azure"
 
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
@@ -504,7 +509,7 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 	kvName := azureutil.KeyVaultName(rgID)
 	a.log.Info("creating Key Vault", "name", kvName, "resource_group", rgName)
 
-	if err := a.ensureKeyVaultPurged(ctx, subID, cred, kvName, location); err != nil {
+	if err := a.ensureKeyVaultPurged(ctx, subID, cred, kvName, location, rgID); err != nil {
 		return "", fmt.Errorf("purging stale Key Vault: %w", err)
 	}
 
@@ -792,14 +797,21 @@ func fetchPublicIP(ctx context.Context, subID string, cred azcore.TokenCredentia
 
 // ensureKeyVaultPurged checks if there is a soft-deleted Key Vault with the
 // given name and purges it so a new vault can be created with the same name.
-func (a *azureProvider) ensureKeyVaultPurged(ctx context.Context, subID string, cred azcore.TokenCredential, kvName, location string) error {
+//
+// Purging is irreversible and Key Vault names are globally unique across all
+// of Azure, so the soft-deleted vault is first confirmed to have belonged to
+// wantRGID. Without that check a hash collision would make codebox attempt to
+// permanently destroy an unrelated tenant's vault.
+func (a *azureProvider) ensureKeyVaultPurged(
+	ctx context.Context, subID string, cred azcore.TokenCredential, kvName, location, wantRGID string,
+) error {
 	kvClient, err := armkeyvault.NewVaultsClient(subID, cred, nil)
 	if err != nil {
 		return fmt.Errorf("creating Key Vault client: %w", err)
 	}
 
 	// Check if a soft-deleted vault with this name exists.
-	_, err = kvClient.GetDeleted(ctx, kvName, location, nil)
+	deleted, err := kvClient.GetDeleted(ctx, kvName, location, nil)
 	if err != nil {
 		if isNotFound(err) {
 			return nil
@@ -807,6 +819,10 @@ func (a *azureProvider) ensureKeyVaultPurged(ctx context.Context, subID string, 
 
 		// Any other error is unexpected and should be surfaced.
 		return fmt.Errorf("checking for soft-deleted Key Vault: %w", err)
+	}
+
+	if err := verifyVaultOwnership(deleted.Properties, kvName, wantRGID); err != nil {
+		return err
 	}
 
 	a.log.Info("purging soft-deleted Key Vault", "name", kvName)
@@ -818,6 +834,30 @@ func (a *azureProvider) ensureKeyVaultPurged(ctx context.Context, subID string, 
 
 	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("waiting for Key Vault purge: %w", err)
+	}
+
+	return nil
+}
+
+// verifyVaultOwnership reports whether a soft-deleted vault originally lived in
+// the expected resource group. It refuses to confirm ownership when the
+// originating resource ID is unavailable, so an ambiguous response never
+// results in a purge.
+func verifyVaultOwnership(props *armkeyvault.DeletedVaultProperties, kvName, wantRGID string) error {
+	if props == nil || props.VaultID == nil {
+		return fmt.Errorf(
+			"refusing to purge soft-deleted Key Vault %q: Azure did not report which resource group it belonged to",
+			kvName)
+	}
+
+	// VaultID is the full ARM ID of the original vault; the resource group ID
+	// is its prefix. Compare case-insensitively, as ARM IDs are not
+	// case-normalised.
+	if !strings.HasPrefix(strings.ToLower(*props.VaultID), strings.ToLower(wantRGID)+"/") {
+		return fmt.Errorf(
+			"refusing to purge soft-deleted Key Vault %q: it belongs to %q, not to %q "+
+				"(this indicates a Key Vault name collision)",
+			kvName, *props.VaultID, wantRGID)
 	}
 
 	return nil

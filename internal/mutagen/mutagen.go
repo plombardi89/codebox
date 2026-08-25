@@ -173,14 +173,30 @@ func StatusSession(ctx context.Context, boxName string, log *slog.Logger) (strin
 	return runOutput(ctx, args, log)
 }
 
+// describe renders a mutagen subcommand for use in log and error messages.
+// It tolerates short argument slices so that error formatting can never panic.
+func describe(args []string) string {
+	const maxParts = 2
+
+	if len(args) > maxParts {
+		args = args[:maxParts]
+	}
+
+	return strings.Join(args, " ")
+}
+
 // run executes a mutagen command.
 func run(ctx context.Context, args []string, log *slog.Logger) error {
-	cmd := exec.CommandContext(ctx, "mutagen", args...)
+	log.Debug("running mutagen", "args", args)
+
+	// G204: mutagen is resolved from PATH and args are built internally from
+	// validated box names and user-supplied sync paths, never a shell string.
+	cmd := exec.CommandContext(ctx, "mutagen", args...) //nolint:gosec // See note above.
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("mutagen %s: %w", args[0]+" "+args[1], err)
+		return fmt.Errorf("mutagen %s: %w", describe(args), err)
 	}
 
 	return nil
@@ -188,12 +204,15 @@ func run(ctx context.Context, args []string, log *slog.Logger) error {
 
 // runOutput executes a mutagen command and captures its stdout.
 func runOutput(ctx context.Context, args []string, log *slog.Logger) (string, error) {
-	cmd := exec.CommandContext(ctx, "mutagen", args...)
+	log.Debug("running mutagen", "args", args)
+
+	// G204: see the note in run; args are built internally, not shell-parsed.
+	cmd := exec.CommandContext(ctx, "mutagen", args...) //nolint:gosec // See note above.
 	cmd.Stderr = os.Stderr
 
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("mutagen %s: %w", args[0]+" "+args[1], err)
+		return "", fmt.Errorf("mutagen %s: %w", describe(args), err)
 	}
 
 	return string(out), nil

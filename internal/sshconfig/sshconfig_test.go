@@ -293,3 +293,155 @@ func TestEnsureInclude_PreservesExistingContent(t *testing.T) {
 		t.Error("existing SSH config content should be preserved")
 	}
 }
+
+// TestEnsureInclude_ToleratesFormattingVariants covers a duplication bug: the
+// Include check compared lines with an exact string match, so a config the
+// user had reformatted (extra spaces, lowercase keyword, a tab indent) was not
+// recognised and a second Include was appended on every single run.
+func TestEnsureInclude_ToleratesFormattingVariants(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	includePath := sshconfig.ConfigPath(dataDir)
+
+	variants := []struct {
+		name string
+		line string
+	}{
+		{"canonical", "Include " + includePath},
+		{"lowercase keyword", "include " + includePath},
+		{"uppercase keyword", "INCLUDE " + includePath},
+		{"extra spaces", "Include    " + includePath},
+		{"tab separator", "Include\t" + includePath},
+		{"leading indent", "    Include " + includePath},
+	}
+
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			sshDir := filepath.Join(home, ".ssh")
+			if err := os.MkdirAll(sshDir, 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+
+			configPath := filepath.Join(sshDir, "config")
+			if err := os.WriteFile(configPath, []byte(v.line+"\n\nHost example\n    User me\n"), 0o600); err != nil {
+				t.Fatalf("seeding config: %v", err)
+			}
+
+			if err := sshconfig.EnsureInclude(dataDir); err != nil {
+				t.Fatalf("EnsureInclude: %v", err)
+			}
+
+			data, err := os.ReadFile(configPath)
+			if err != nil {
+				t.Fatalf("reading config: %v", err)
+			}
+
+			if n := strings.Count(string(data), includePath); n != 1 {
+				t.Errorf("Include path appears %d times, want 1:\n%s", n, data)
+			}
+		})
+	}
+}
+
+// TestEnsureInclude_BacksUpUserConfig verifies that codebox preserves a copy
+// of the user's original ~/.ssh/config before modifying it.
+func TestEnsureInclude_BacksUpUserConfig(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	configPath := filepath.Join(sshDir, "config")
+
+	const original = "Host prod\n    HostName prod.example.com\n    User admin\n"
+
+	if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
+		t.Fatalf("seeding config: %v", err)
+	}
+
+	if err := sshconfig.EnsureInclude(dataDir); err != nil {
+		t.Fatalf("EnsureInclude: %v", err)
+	}
+
+	backup, err := os.ReadFile(configPath + ".codebox-backup")
+	if err != nil {
+		t.Fatalf("reading backup: %v", err)
+	}
+
+	if string(backup) != original {
+		t.Errorf("backup = %q, want the original contents %q", backup, original)
+	}
+
+	// The user's original directives must survive in the live config too.
+	live, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+
+	if !strings.Contains(string(live), "Host prod") {
+		t.Errorf("user's Host block was lost:\n%s", live)
+	}
+}
+
+// TestEnsureInclude_BackupNotOverwritten ensures the backup keeps reflecting
+// the pre-codebox state rather than being clobbered on later runs.
+func TestEnsureInclude_BackupNotOverwritten(t *testing.T) {
+	dataDir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	configPath := filepath.Join(sshDir, "config")
+	backupPath := configPath + ".codebox-backup"
+
+	if err := os.WriteFile(configPath, []byte("Host original\n"), 0o600); err != nil {
+		t.Fatalf("seeding config: %v", err)
+	}
+
+	if err := sshconfig.EnsureInclude(dataDir); err != nil {
+		t.Fatalf("EnsureInclude (1): %v", err)
+	}
+
+	// Simulate a later run against a different data dir.
+	if err := sshconfig.EnsureInclude(t.TempDir()); err != nil {
+		t.Fatalf("EnsureInclude (2): %v", err)
+	}
+
+	backup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("reading backup: %v", err)
+	}
+
+	if string(backup) != "Host original\n" {
+		t.Errorf("backup = %q, want the pre-codebox contents", backup)
+	}
+}
+
+// TestWriteBoxEntry_Permissions checks that the generated config is owner-only.
+// It was previously written 0644, exposing private key paths to other users.
+func TestWriteBoxEntry_Permissions(t *testing.T) {
+	dataDir := t.TempDir()
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "box1", "1.2.3.4", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	info, err := os.Stat(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("ssh_config perm = %04o, want 0600", perm)
+	}
+}

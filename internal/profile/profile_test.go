@@ -115,3 +115,78 @@ func TestPath(t *testing.T) {
 		t.Errorf("Path() = %q, want %q", got, want)
 	}
 }
+
+// TestLoad_RejectsPathTraversal covers reading an arbitrary file via
+// --profile: the name was joined onto the profiles directory unvalidated.
+func TestLoad_RejectsPathTraversal(t *testing.T) {
+	dataDir := t.TempDir()
+
+	attacks := []string{
+		"../../../etc/passwd",
+		"..",
+		"../secret",
+		"/etc/passwd",
+		`..\..\secret`,
+		"foo/bar",
+		"",
+	}
+
+	for _, name := range attacks {
+		if _, err := profile.Load(dataDir, name); err == nil {
+			t.Errorf("Load(%q) = nil error, want a rejection", name)
+		}
+	}
+}
+
+// TestLoad_RejectsUnknownFields covers a silent-failure mode: a mistyped key
+// such as "packagess:" previously parsed cleanly and produced an empty
+// profile, so the box came up missing every tool the user asked for.
+func TestLoad_RejectsUnknownFields(t *testing.T) {
+	dataDir := t.TempDir()
+	profilesDir := profile.Dir(dataDir)
+
+	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	typos := map[string]string{
+		"typo-plural":   "packagess:\n  - git\n",
+		"typo-singular": "package:\n  - git\n",
+		"wrong-key":     "pkgs:\n  - git\n",
+	}
+
+	for name, content := range typos {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(profilesDir, name+".yaml")
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatalf("writing profile: %v", err)
+			}
+
+			if _, err := profile.Load(dataDir, name); err == nil {
+				t.Errorf("Load(%q) = nil error, want a rejection for the mistyped key", name)
+			}
+		})
+	}
+}
+
+func TestLoad_EmptyFileIsValid(t *testing.T) {
+	dataDir := t.TempDir()
+	profilesDir := profile.Dir(dataDir)
+
+	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(profilesDir, "empty.yaml"), nil, 0o600); err != nil {
+		t.Fatalf("writing profile: %v", err)
+	}
+
+	p, err := profile.Load(dataDir, "empty")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if len(p.Packages) != 0 {
+		t.Errorf("Packages = %v, want empty", p.Packages)
+	}
+}
