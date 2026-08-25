@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # Must match GOLANGCI_VERSION in the Makefile. The Makefile enforces the
+  # match locally so a skew cannot reach CI: an older golangci-lint rejects
+  # config keys a newer one requires, which fails `config verify` rather than
+  # producing a useful lint message.
+  GOLANGCI_VERSION: 2.13.1
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -46,17 +53,12 @@ jobs:
         run: go vet ./...
       - uses: golangci/golangci-lint-action@v8
         with:
-          version: v2.11.4
+          version: v${{ env.GOLANGCI_VERSION }}
           args: -c .golangci.yaml --timeout=5m
+      # Uses golangci-lint's own formatters at the version pinned above, so
+      # CI and local runs cannot disagree.
       - name: Verify formatting
-        run: |
-          go install mvdan.cc/gofumpt@latest
-          gofumpt -l . > /tmp/unformatted.txt
-          if [ -s /tmp/unformatted.txt ]; then
-            echo "::error::The following files are not gofumpt-formatted:"
-            cat /tmp/unformatted.txt
-            exit 1
-          fi
+        run: make fmt-check
 
   test:
     name: Test
