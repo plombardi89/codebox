@@ -146,8 +146,23 @@ func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, op
 		return nil, err
 	}
 
+	// These IDs are dereferenced by the calls below. A nil NSG ID in
+	// particular would silently produce a NIC with no security group, and
+	// therefore a VM with no SSH firewall rule at all.
+	if err := requireID(nsgResp.ID, "network security group"); err != nil {
+		return nil, err
+	}
+
+	if err := requireID(pipResp.ID, "public IP"); err != nil {
+		return nil, err
+	}
+
 	nicResp, err := a.createNIC(ctx, subID, cred, rgName, location, nsgResp.ID, subnetID, pipResp.ID)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := requireID(nicResp.ID, "network interface"); err != nil {
 		return nil, err
 	}
 
@@ -176,6 +191,34 @@ func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, op
 	a.log.Debug("VM created", "resource_group", rgName, "ip", st.IP)
 
 	return st, nil
+}
+
+// requireProviderData reads a required entry from Box.ProviderData.
+//
+// The ARM SDK rejects empty resource names with messages like "parameter
+// resourceGroupName cannot be empty", which tells the user nothing. A box can
+// legitimately have no recorded resources if creation failed before they were
+// persisted, so say that instead.
+func requireProviderData(st *state.Box, key, description string) (string, error) {
+	v := st.ProviderData[key]
+	if v == "" {
+		return "", fmt.Errorf(
+			"box %q has no %s recorded in its local state; "+
+				"its cloud resources may never have finished being created", st.Name, description)
+	}
+
+	return v, nil
+}
+
+// requireID validates that Azure returned an ID for a resource it reported as
+// created. The ARM SDK models every field as a pointer, so a partial response
+// would otherwise surface as a nil-pointer panic deep in a later call.
+func requireID(id *string, resource string) error {
+	if id == nil || *id == "" {
+		return fmt.Errorf("the %s was reported as created but Azure returned no resource ID", resource)
+	}
+
+	return nil
 }
 
 // resumeExistingVM handles the idempotent Up() path when a VM already exists.
@@ -232,8 +275,80 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 
 		return st, nil
 
+	case "starting", "stopping", "deallocating", "stopped":
+		// Transient states settle on their own. Failing here turned an
+		// 'up' issued shortly after a 'down' into a hard error the user
+		// would simply retry.
+		a.log.Info("waiting for VM to settle", "name", st.Name, "power_state", powerState)
+
+		settled, err := a.waitForStablePowerState(ctx, vmClient, rg, vmName)
+		if err != nil {
+			return nil, err
+		}
+
+		if settled == "deallocated" {
+			a.log.Info("starting deallocated VM", "name", st.Name)
+
+			poller, err := vmClient.BeginStart(ctx, rg, vmName, nil)
+			if err != nil {
+				return nil, fmt.Errorf("starting VM: %w", err)
+			}
+
+			if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+				return nil, fmt.Errorf("waiting for VM start: %w", err)
+			}
+		}
+
+		ip, err := fetchPublicIP(ctx, subID, cred, rg)
+		if err != nil {
+			return nil, fmt.Errorf("fetching public IP: %w", err)
+		}
+
+		st.SetUp(ip)
+
+		return st, nil
+
 	default:
 		return nil, fmt.Errorf("VM is in unexpected power state: %s", powerState)
+	}
+}
+
+// waitForStablePowerState polls until a VM leaves a transient power state,
+// returning the settled state.
+func (a *azureProvider) waitForStablePowerState(
+	ctx context.Context, vmClient *armcompute.VirtualMachinesClient, rg, vmName string,
+) (string, error) {
+	const (
+		pollInterval = 5 * time.Second
+		maxWait      = 5 * time.Minute
+	)
+
+	deadline := time.Now().Add(maxWait)
+
+	for {
+		resp, err := vmClient.InstanceView(ctx, rg, vmName, nil)
+		if err != nil {
+			if isNotFound(err) {
+				return "", errVMNotFound
+			}
+
+			return "", fmt.Errorf("getting VM instance view: %w", err)
+		}
+
+		switch powerState := azureutil.ExtractPowerState(resp.Statuses); powerState {
+		case "running", "deallocated":
+			return powerState, nil
+		}
+
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("VM %s did not reach a stable power state within %s", vmName, maxWait)
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(pollInterval):
+		}
 	}
 }
 
@@ -349,8 +464,12 @@ func (a *azureProvider) createVNet(ctx context.Context, subID string, cred azcor
 		return "", fmt.Errorf("waiting for VNet creation: %w", err)
 	}
 
+	// The length check alone is not enough: Subnets[0].ID is itself a pointer
+	// and dereferencing it unguarded panics on a partial response.
 	if vnetResp.Properties != nil && len(vnetResp.Properties.Subnets) > 0 {
-		return *vnetResp.Properties.Subnets[0].ID, nil
+		if id := vnetResp.Properties.Subnets[0].ID; id != nil && *id != "" {
+			return *id, nil
+		}
 	}
 
 	return "", fmt.Errorf("subnet not found in VNet response")
@@ -575,8 +694,15 @@ func (a *azureProvider) Down(ctx context.Context, st *state.Box) (*state.Box, er
 		return nil, err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
-	vmName := st.ProviderData[KeyVMName]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return nil, err
+	}
+
+	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	if err != nil {
+		return nil, err
+	}
 
 	a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
 
@@ -619,8 +745,15 @@ func (a *azureProvider) DestroyVM(ctx context.Context, st *state.Box) error {
 		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
-	vmName := st.ProviderData[KeyVMName]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	if err != nil {
+		return err
+	}
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
 	if err != nil {
@@ -699,7 +832,10 @@ func (a *azureProvider) Delete(ctx context.Context, st *state.Box) error {
 		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
 
 	a.log.Info("deleting resource group", "name", rg)
 
@@ -738,8 +874,15 @@ func (a *azureProvider) Status(ctx context.Context, st *state.Box) (*state.Box, 
 		return nil, err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
-	vmName := st.ProviderData[KeyVMName]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return nil, err
+	}
+
+	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	if err != nil {
+		return nil, err
+	}
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
 	if err != nil {

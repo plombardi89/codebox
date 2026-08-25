@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,7 +77,10 @@ func runSync(cmd *cobra.Command, dataDir string, log *slog.Logger) error {
 
 	fmt.Println("Syncing Azure codeboxes...")
 
-	var syncedCount, skippedCount int
+	var (
+		syncedCount, skippedCount int
+		failures                  []error
+	)
 
 	pager := rgClient.NewListPager(nil)
 	for pager.More() {
@@ -121,12 +125,12 @@ func runSync(cmd *cobra.Command, dataDir string, log *slog.Logger) error {
 
 			st, err := syncBox(cmd.Context(), subID, cred, dataDir, name, *rg.Name, rg.Tags, log)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "  %s: error: %v\n", name, err)
+				failures = append(failures, fmt.Errorf("%s: %w", name, err))
 				continue
 			}
 
 			if err := state.Save(stateFile, st, log); err != nil {
-				fmt.Fprintf(os.Stderr, "  %s: error saving state: %v\n", name, err)
+				failures = append(failures, fmt.Errorf("%s: saving state: %w", name, err))
 				continue
 			}
 
@@ -141,7 +145,14 @@ func runSync(cmd *cobra.Command, dataDir string, log *slog.Logger) error {
 		}
 	}
 
-	fmt.Printf("Done. Synced %d new box(es), %d already local.\n", syncedCount, skippedCount)
+	fmt.Printf("Done. Synced %d new box(es), %d already local, %d failed.\n",
+		syncedCount, skippedCount, len(failures))
+
+	// Per-box failures used to be printed and then forgotten, so `codebox
+	// sync` exited 0 even when every box failed and no script could detect it.
+	if len(failures) > 0 {
+		return fmt.Errorf("%d box(es) could not be synced: %w", len(failures), errors.Join(failures...))
+	}
 
 	return nil
 }
@@ -237,19 +248,23 @@ func syncBox(
 
 		pipResp, err := pipClient.Get(ctx, rgName, "codebox", nil)
 		if err != nil {
-			log.Debug("could not fetch public IP", "error", err)
+			// A running box with no IP cannot be reached, and the resulting
+			// state would send the readiness probe to ":2222". Say so.
+			log.Warn("could not fetch public IP; the box will have no reachable address",
+				"resource_group", rgName, "error", err)
 		} else if pipResp.Properties != nil && pipResp.Properties.IPAddress != nil {
 			ip = *pipResp.Properties.IPAddress
+		}
+
+		if ip == "" {
+			log.Warn("box reports as running but has no public IP address", "name", name)
+
+			status = state.StatusUnknown
 		}
 	}
 
 	// 4. Read SSH port from resource group tag.
-	sshPort := state.DefaultSSHPort
-	if portStr := azureutil.TagValue(tags, "codebox-ssh-port"); portStr != "" {
-		if _, err := fmt.Sscanf(portStr, "%d", &sshPort); err != nil {
-			log.Warn("could not parse SSH port tag, using default", "port_str", portStr, "error", err)
-		}
-	}
+	sshPort := parseSSHPortTag(azureutil.TagValue(tags, "codebox-ssh-port"), log)
 
 	now := time.Now()
 
@@ -260,6 +275,7 @@ func syncBox(
 		IP:       ip,
 		SSHPort:  sshPort,
 		Image:    image,
+		Profile:  azureutil.TagValue(tags, "codebox-profile"),
 		ProviderData: map[string]string{
 			azureprovider.KeyResourceGroup:  rgName,
 			azureprovider.KeyVMName:         "codebox",
@@ -322,4 +338,33 @@ func fetchSSHPrivateKey(
 	}
 
 	return "", nil, fmt.Errorf("retrieving SSH private key from Key Vault: %w", errors.Join(errs...))
+}
+
+// parseSSHPortTag reads the SSH port from a resource group tag.
+//
+// fmt.Sscanf was previously used and silently accepted trailing garbage, so
+// "2222abc" parsed as 2222 with no warning and "-1" produced "ssh -p -1".
+func parseSSHPortTag(raw string, log *slog.Logger) int {
+	if raw == "" {
+		return state.DefaultSSHPort
+	}
+
+	port, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		log.Warn("could not parse SSH port tag, using default",
+			"port_str", raw, "default", state.DefaultSSHPort, "error", err)
+
+		return state.DefaultSSHPort
+	}
+
+	const maxPort = 65535
+
+	if port < 1 || port > maxPort {
+		log.Warn("SSH port tag out of range, using default",
+			"port", port, "default", state.DefaultSSHPort)
+
+		return state.DefaultSSHPort
+	}
+
+	return port
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -55,11 +56,20 @@ func LockBox(boxDir string) (Unlock, error) {
 		return nil, errors.Join(fmt.Errorf("locking %s: %w", lockPath, err), closeErr)
 	}
 
-	return func() error {
-		// Closing the descriptor releases the flock; unlocking first makes
-		// the intent explicit and surfaces errors separately.
-		unlockErr := unix.Flock(fd, unix.LOCK_UN)
+	// Unlock is idempotent: callers that must release the lock early (for
+	// example before deleting the directory that contains it) still run their
+	// deferred release, and that second call must be a harmless no-op.
+	var once sync.Once
 
-		return errors.Join(unlockErr, f.Close())
+	var unlockErr error
+
+	return func() error {
+		once.Do(func() {
+			// Closing the descriptor releases the flock; unlocking first
+			// makes the intent explicit and surfaces errors separately.
+			unlockErr = errors.Join(unix.Flock(fd, unix.LOCK_UN), f.Close())
+		})
+
+		return unlockErr
 	}, nil
 }

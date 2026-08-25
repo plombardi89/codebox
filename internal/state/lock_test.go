@@ -135,3 +135,33 @@ func TestLockBox_SerialisesConcurrentSaves(t *testing.T) {
 		t.Error("no goroutine ever acquired the lock")
 	}
 }
+
+// TestLockBox_UnlockIsIdempotent matters for 'down --delete-local-storage',
+// which releases the lock early so the directory containing the lock file can
+// be removed, and then releases it again from its deferred cleanup.
+func TestLockBox_UnlockIsIdempotent(t *testing.T) {
+	boxDir := t.TempDir()
+
+	unlock, err := state.LockBox(boxDir)
+	if err != nil {
+		t.Fatalf("LockBox: %v", err)
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("first unlock: %v", err)
+	}
+
+	if err := unlock(); err != nil {
+		t.Errorf("second unlock returned %v, want nil; a redundant release must be a no-op", err)
+	}
+
+	// The lock must be genuinely free afterwards.
+	again, err := state.LockBox(boxDir)
+	if err != nil {
+		t.Fatalf("re-acquiring after double unlock: %v", err)
+	}
+
+	if err := again(); err != nil {
+		t.Errorf("unlock after re-acquire: %v", err)
+	}
+}

@@ -1,6 +1,7 @@
 package cloudinit_test
 
 import (
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -363,5 +364,128 @@ func TestGenerate_WithoutBoxName(t *testing.T) {
 
 	if strings.Contains(out, "source ~/.codebox-prompt") {
 		t.Error("output should NOT contain prompt source runcmd when BoxName is empty")
+	}
+}
+
+// TestGenerate_RejectsOversizedUserData covers a late-failure mode: an
+// oversized document is rejected by the cloud API, and on Azure that happens
+// only after the resource group, VNet, NIC and public IP already exist and are
+// billing. Failing during generation costs nothing.
+func TestGenerate_RejectsOversizedUserData(t *testing.T) {
+	packages := make([]string, 4000)
+	for i := range packages {
+		packages[i] = fmt.Sprintf("some-rather-long-package-name-%05d", i)
+	}
+
+	cfg := cloudinit.Config{
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+		ExtraPackages: packages,
+	}
+
+	_, err := cloudinit.Generate(cfg, slog.New(slog.DiscardHandler))
+	if err == nil {
+		t.Fatal("Generate accepted an oversized document, want an error")
+	}
+
+	if !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("error = %q, want it to explain the size limit", err)
+	}
+}
+
+// TestGenerate_TypicalProfileIsWellUnderLimit guards against the check being
+// so tight that ordinary use trips it.
+func TestGenerate_TypicalProfileIsWellUnderLimit(t *testing.T) {
+	cfg := cloudinit.Config{
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+		BoxName:       "mybox",
+		ExtraPackages: []string{"python3", "python3-pip", "nodejs", "npm", "rustup", "golang"},
+	}
+
+	out, err := cloudinit.Generate(cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if len(out) > cloudinit.MaxUserDataBytes/2 {
+		t.Errorf("a typical profile rendered %d bytes, uncomfortably close to the %d limit",
+			len(out), cloudinit.MaxUserDataBytes)
+	}
+}
+
+// TestGenerate_TailscaleRunsBeforeSlowSetup pins the ordering that makes
+// `codebox up --wait` viable. The cloud firewall denies public SSH, so the box
+// is unreachable until it joins the tailnet. tailscale up was previously the
+// last runcmd, behind a Go tarball download, oh-my-zsh and the opencode
+// installer, so readiness could not be observed for many minutes.
+func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
+	cfg := cloudinit.Config{
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+		BoxName:       "mybox",
+		TailScaleAuth: "tskey-auth-example",
+	}
+
+	out, err := cloudinit.Generate(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	tailscale := strings.Index(out, "tailscale up")
+	if tailscale < 0 {
+		t.Fatal("tailscale up is missing from the rendered document")
+	}
+
+	for _, slow := range []string{
+		"go.dev/dl/",
+		"ohmyzsh",
+		"opencode.ai/install",
+		"codebox-upgrade",
+	} {
+		at := strings.Index(out, slow)
+		if at < 0 {
+			t.Errorf("expected %q in the rendered document", slow)
+			continue
+		}
+
+		if at < tailscale {
+			t.Errorf("%q runs before 'tailscale up'; the box is unreachable until the tailnet is joined", slow)
+		}
+	}
+}
+
+// TestGenerate_DoesNotBlockBootOnFullUpgrade guards the other half of the same
+// problem: cloud-init runs package_upgrade to completion before any runcmd, so
+// leaving it enabled delays the tailnet join regardless of runcmd ordering.
+func TestGenerate_DoesNotBlockBootOnFullUpgrade(t *testing.T) {
+	cfg := cloudinit.Config{
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+		TailScaleAuth: "tskey-auth-example",
+	}
+
+	out, err := cloudinit.Generate(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if strings.Contains(out, "package_upgrade: true") {
+		t.Error("package_upgrade is enabled; it runs before any runcmd and delays the tailnet join")
+	}
+
+	// The upgrade must still happen, just detached.
+	if !strings.Contains(out, "systemd-run") {
+		t.Error("the deferred upgrade is missing; the box would never be upgraded")
+	}
+}
+
+// TestGenerate_NoTailscaleOmitsTheBlock covers --no-tailscale.
+func TestGenerate_NoTailscaleOmitsTheBlock(t *testing.T) {
+	cfg := cloudinit.Config{SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example"}
+
+	out, err := cloudinit.Generate(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if strings.Contains(out, "tailscale") {
+		t.Errorf("tailscale appears in the document despite no auth key:\n%s", out)
 	}
 }

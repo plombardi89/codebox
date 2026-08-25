@@ -44,16 +44,9 @@ const remoteOpenCodePort = 4096
 
 func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
-	boxDir := datadir.BoxDir(dataDir, name)
-	stateFile := state.Path(boxDir)
-
-	st, err := state.Load(stateFile)
+	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
-		return fmt.Errorf("loading state: %w", err)
-	}
-
-	if st.Status != state.StatusUp {
-		return fmt.Errorf("codebox %s is not running", name)
+		return err
 	}
 
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))

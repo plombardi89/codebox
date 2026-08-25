@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -21,14 +23,94 @@ const LabelBoxKey = "codebox-box"
 // DefaultSyncMode is the default mutagen sync mode.
 const DefaultSyncMode = "two-way-safe"
 
-// EnsureInstalled checks that the mutagen binary is available in PATH.
-func EnsureInstalled() error {
-	_, err := exec.LookPath("mutagen")
+// SyncModes lists the sync modes mutagen accepts.
+//
+//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
+var SyncModes = []string{
+	"two-way-safe",
+	"two-way-resolved",
+	"one-way-safe",
+	"one-way-replica",
+}
+
+// ValidateSyncMode reports whether mode is one mutagen understands.
+//
+// Without this an invalid --mode was passed straight through and only failed
+// inside mutagen, after the SSH config files had already been modified.
+func ValidateSyncMode(mode string) error {
+	if slices.Contains(SyncModes, mode) {
+		return nil
+	}
+
+	return fmt.Errorf("invalid sync mode %q: valid modes are %s", mode, strings.Join(SyncModes, ", "))
+}
+
+// MinVersion is the oldest mutagen release codebox supports. The commands here
+// depend on --label-selector, which was introduced in v0.12.
+const MinVersion = "0.12"
+
+// EnsureInstalled checks that a usable mutagen binary is available in PATH.
+func EnsureInstalled(ctx context.Context) error {
+	path, err := exec.LookPath("mutagen")
 	if err != nil {
-		return fmt.Errorf("mutagen is not installed or not in PATH; install it from https://mutagen.io")
+		return fmt.Errorf(
+			"mutagen is not installed or not in PATH; install it from https://mutagen.io: %w", err)
+	}
+
+	// A too-old mutagen fails with an opaque "unknown flag" error deep inside
+	// a sync command, so check up front.
+	out, err := exec.CommandContext(ctx, path, "version").Output() //nolint:gosec // path comes from exec.LookPath.
+	if err != nil {
+		return fmt.Errorf("running 'mutagen version' (is the mutagen daemon available?): %w", err)
+	}
+
+	version := strings.TrimSpace(string(out))
+	if !versionAtLeast(version, MinVersion) {
+		return fmt.Errorf("mutagen %s is too old; codebox requires %s or newer", version, MinVersion)
 	}
 
 	return nil
+}
+
+// versionAtLeast reports whether a dotted version string is >= min.
+// Unparseable input is accepted rather than blocking on a format change.
+func versionAtLeast(version, minimum string) bool {
+	parse := func(v string) []int {
+		// Tolerate suffixes such as "0.18.1-beta".
+		if i := strings.IndexAny(v, "-+ "); i >= 0 {
+			v = v[:i]
+		}
+
+		var out []int
+
+		for _, part := range strings.Split(v, ".") {
+			n, err := strconv.Atoi(part)
+			if err != nil {
+				return nil
+			}
+
+			out = append(out, n)
+		}
+
+		return out
+	}
+
+	got, want := parse(version), parse(minimum)
+	if got == nil || want == nil {
+		return true
+	}
+
+	for i := range want {
+		if i >= len(got) {
+			return false
+		}
+
+		if got[i] != want[i] {
+			return got[i] > want[i]
+		}
+	}
+
+	return true
 }
 
 // SessionName returns a deterministic session name for a box + path pair.

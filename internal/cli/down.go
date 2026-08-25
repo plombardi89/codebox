@@ -10,6 +10,7 @@ import (
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	azureprovider "github.com/plombardi89/codebox/internal/provider/azure"
+	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -17,7 +18,10 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 	cmd := &cobra.Command{
 		Use:   "down <name>",
 		Short: "Stop a codebox",
-		Args:  withBoxName(cobra.ExactArgs(1)),
+		Long: "Stop a codebox, leaving its cloud resources and local state in place\n" +
+			"so it can be restarted with 'codebox up'.\n\n" +
+			"Use --delete to also destroy the remote resources.",
+		Args: withBoxName(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDown(cmd, args, reg, *dataDir, log)
 		},
@@ -35,9 +39,39 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	boxDir := datadir.BoxDir(dataDir, name)
 	stateFile := state.Path(boxDir)
 
-	st, err := state.Load(stateFile)
+	deleteRemote, err := getBoolFlag(cmd, "delete")
 	if err != nil {
-		return fmt.Errorf("loading state: %w", err)
+		return err
+	}
+
+	deleteLocal, err := getBoolFlag(cmd, "delete-local-storage")
+	if err != nil {
+		return err
+	}
+
+	// Removing the local state while leaving the cloud resources running
+	// destroys the only record of what was created. For Hetzner there is no
+	// discovery path at all, so the VM keeps billing with no way to find it.
+	if deleteLocal && !deleteRemote {
+		return fmt.Errorf(
+			"--delete-local-storage without --delete would leave the cloud resources for %q running "+
+				"with no local record of them; pass --delete as well, or stop the box without either flag", name)
+	}
+
+	unlock, err := state.LockBox(boxDir)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}()
+
+	st, err := loadBox(stateFile, name)
+	if err != nil {
+		return err
 	}
 
 	p, err := reg.Get(st.Provider)
@@ -61,25 +95,17 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	log.Info("stopping box", "name", name)
 
 	// Best-effort: terminate any mutagen file sync sessions for this box.
-	if err := mutagen.EnsureInstalled(); err == nil {
+	// Sessions left running retry against a dead host indefinitely, so a
+	// failure here is worth surfacing rather than hiding at debug level.
+	if err := mutagen.EnsureInstalled(cmd.Context()); err == nil {
 		if err := mutagen.StopSessions(cmd.Context(), name, log); err != nil {
-			log.Debug("could not terminate file sync sessions", "error", err)
+			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
 		}
 	}
 
 	st, err = p.Down(cmd.Context(), st)
 	if err != nil {
 		return fmt.Errorf("stopping box: %w", err)
-	}
-
-	deleteRemote, err := getBoolFlag(cmd, "delete")
-	if err != nil {
-		return err
-	}
-
-	deleteLocal, err := getBoolFlag(cmd, "delete-local-storage")
-	if err != nil {
-		return err
 	}
 
 	if deleteRemote {
@@ -90,20 +116,32 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		}
 	}
 
+	// Drop the host alias whenever the box is going away. Previously this was
+	// never done, so every deleted box left a stale "Host codebox-<name>"
+	// block pointing at a recyclable cloud IP with a dangling IdentityFile.
+	if deleteRemote || deleteLocal {
+		if err := sshconfig.RemoveBoxEntry(dataDir, name); err != nil {
+			log.Warn("could not remove SSH config entry", "error", err)
+		}
+	}
+
 	if deleteLocal {
 		log.Info("removing local storage", "name", name)
+
+		// Release the lock first: the lock file lives inside the directory
+		// about to be removed.
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
 
 		if err := datadir.RemoveBoxDir(dataDir, name); err != nil {
 			return fmt.Errorf("removing local storage: %w", err)
 		}
-	} else {
-		// Only save state if we're not deleting local storage.
-		if err := state.Save(stateFile, st, log); err != nil {
-			return fmt.Errorf("saving state: %w", err)
-		}
+	} else if err := state.Save(stateFile, st, log); err != nil {
+		return fmt.Errorf("saving state: %w", err)
 	}
 
-	fmt.Printf("codebox %s stopped\n", name)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "codebox %s stopped\n", name)
 
-	return nil
+	return err
 }

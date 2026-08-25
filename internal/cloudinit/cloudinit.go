@@ -4,6 +4,7 @@ package cloudinit
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"text/template"
 
@@ -89,6 +90,13 @@ var tmpl = template.Must(template.New("cloud-init").Parse(cloudInitTemplate))
 
 // Generate renders cloud-init user-data YAML from the given config.
 // It returns an error if SSHPubKey is empty or the rendered output is not valid YAML.
+// MaxUserDataBytes is the largest cloud-init document codebox will emit.
+//
+// Hetzner caps user_data at 32 KiB. Azure allows 64 KiB before base64
+// encoding. The lower of the two is used so a profile behaves the same on
+// either provider.
+const MaxUserDataBytes = 32 * 1024
+
 func Generate(cfg Config, log *slog.Logger) (string, error) {
 	if cfg.SSHPubKey == "" {
 		return "", errors.New("SSHPubKey must not be empty")
@@ -116,7 +124,18 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 	// Validate the rendered YAML (skip the #cloud-config directive line).
 	var check any
 	if err := yaml.Unmarshal([]byte(out), &check); err != nil {
-		return "", err
+		return "", fmt.Errorf("rendered cloud-init is not valid YAML: %w", err)
+	}
+
+	// A cloud-init document that exceeds the provider limit is rejected by the
+	// cloud API, and on Azure that happens only after the resource group,
+	// network, NIC and public IP have already been created and billed. Fail
+	// here instead, before anything exists.
+	if len(out) > MaxUserDataBytes {
+		return "", fmt.Errorf(
+			"cloud-init user-data is %d bytes, which exceeds the %d byte provider limit; "+
+				"reduce the number of packages in the box profile",
+			len(out), MaxUserDataBytes)
 	}
 
 	return out, nil
