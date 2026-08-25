@@ -4,7 +4,7 @@ CLI tool for managing remote development VMs on Hetzner Cloud or Azure. Spins up
 
 ## Prerequisites
 
-- Go 1.24+ (to build)
+- Go 1.25+ (to build)
 - A Hetzner API token (`HCLOUD_TOKEN`) or Azure credentials (`AZURE_SUBSCRIPTION_ID` + `az login`)
 - [mutagen](https://mutagen.io/) installed locally (only needed for `filesync`)
 - [opencode](https://opencode.ai/) installed locally (only needed for `codebox opencode`)
@@ -14,6 +14,18 @@ CLI tool for managing remote development VMs on Hetzner Cloud or Azure. Spins up
 ```
 make codebox
 ```
+
+## Development
+
+```sh
+make check    # lint + race tests + coverage gate (what CI runs)
+make test     # fast unit tests
+make fmt      # rewrite files with golangci-lint --fix and gofumpt
+make cover    # coverage report, enforces the COVER_MIN floor
+```
+
+`make check` must pass before a change is committed. The coverage floor in the
+`Makefile` is a ratchet: raise it as coverage improves, never lower it.
 
 ## Quick start
 
@@ -239,3 +251,7 @@ codebox ssh work
 ```
 
 `codebox sync` discovers existing boxes and downloads their SSH keys from Azure Key Vault.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
