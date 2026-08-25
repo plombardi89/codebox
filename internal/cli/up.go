@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -15,10 +16,8 @@ import (
 
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/logging"
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
-	azureprovider "github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
@@ -36,28 +35,37 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 	}
 
 	cmd.Flags().String("provider", hetzner.Name,
-		fmt.Sprintf("cloud provider to use (%s or %s)", hetzner.Name, azureprovider.Name))
-	cmd.Flags().String("hetzner-server-type", "cx33", "Hetzner server type")
-	cmd.Flags().String("hetzner-location", "hel1", "Hetzner datacenter location")
-	cmd.Flags().String("hetzner-image", "fedora-43", "Hetzner OS image")
-	cmd.Flags().String("azure-vm-size", "standard_d2ads_v6", "Azure VM size")
-	cmd.Flags().String("azure-location", "canadacentral", "Azure region")
-	cmd.Flags().String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
+		fmt.Sprintf("cloud provider to use (one of: %s)", strings.Join(reg.Names(), ", ")))
 	cmd.Flags().Bool("tailscale", false, "enable TailScale setup on the VM")
 	cmd.Flags().Bool("recreate", false, "delete and recreate the box with fresh cloud-init config")
 	cmd.Flags().String("profile", "", "box profile name to load from ~/.codebox/profiles/<name>.yaml")
+
+	// Each provider contributes its own namespaced flags, so adding a
+	// provider requires no changes here.
+	for _, p := range reg.All() {
+		p.RegisterFlags(cmd.Flags())
+	}
 
 	addWaitFlag(cmd, "5m")
 
 	return cmd
 }
 
-// buildProviderOpts generates the cloud-init user-data and collects all
-// provider-specific flags into an opts map suitable for Provider.Up().
-// It is used by both the new-box and resume paths so that a provider can
-// recreate a deleted VM with the same configuration.
-func buildProviderOpts(cmd *cobra.Command, providerName, dataDir, boxName, pubKey string, extraPackages []string, log *slog.Logger) (map[string]string, error) {
-	// Build cloud-init user-data.
+// buildRequest assembles the provider request for a box: the rendered
+// cloud-init document, the provider's own typed configuration, and the key
+// material it needs.
+//
+// It replaces a stringly-typed option map whose keys were duplicated as
+// literals across the CLI and both providers, and whose secrets were plain
+// strings that a single log call could expose.
+func buildRequest(
+	cmd *cobra.Command,
+	p provider.Provider,
+	st *state.Box,
+	dataDir, boxName, pubKey string,
+	extraPackages []string,
+	log *slog.Logger,
+) (provider.Request, error) {
 	ciCfg := cloudinit.Config{
 		SSHPubKey:     pubKey,
 		ExtraPackages: extraPackages,
@@ -66,13 +74,13 @@ func buildProviderOpts(cmd *cobra.Command, providerName, dataDir, boxName, pubKe
 
 	tailscale, err := getBoolFlag(cmd, "tailscale")
 	if err != nil {
-		return nil, err
+		return provider.Request{}, err
 	}
 
 	if tailscale {
 		authKey := os.Getenv("TAILSCALE_AUTHKEY")
 		if authKey == "" {
-			return nil, fmt.Errorf("--tailscale requires TAILSCALE_AUTHKEY environment variable to be set")
+			return provider.Request{}, fmt.Errorf("--tailscale requires TAILSCALE_AUTHKEY environment variable to be set")
 		}
 
 		ciCfg.TailScaleAuth = authKey
@@ -80,52 +88,33 @@ func buildProviderOpts(cmd *cobra.Command, providerName, dataDir, boxName, pubKe
 
 	userData, err := cloudinit.Generate(ciCfg, log)
 	if err != nil {
-		return nil, fmt.Errorf("generating cloud-init: %w", err)
+		return provider.Request{}, fmt.Errorf("generating cloud-init: %w", err)
 	}
 
-	opts := map[string]string{"user-data": userData}
+	cfg, err := p.ParseConfig(cmd.Flags())
+	if err != nil {
+		return provider.Request{}, err
+	}
 
-	switch providerName {
-	case hetzner.Name:
-		for _, kv := range []struct{ flag, key string }{
-			{"hetzner-server-type", "server-type"},
-			{"hetzner-location", "location"},
-			{"hetzner-image", "image"},
-		} {
-			v, err := getFlag(cmd, kv.flag)
-			if err != nil {
-				return nil, err
-			}
+	req := provider.Request{
+		Box:          st,
+		Config:       cfg,
+		SSHPublicKey: pubKey,
+		UserData:     provider.NewSecret(userData),
+	}
 
-			opts[kv.key] = v
-		}
-	case azureprovider.Name:
-		for _, kv := range []struct{ flag, key string }{
-			{"azure-vm-size", "vm-size"},
-			{"azure-location", "location"},
-			{"azure-subscription-id", "subscription-id"},
-		} {
-			v, err := getFlag(cmd, kv.flag)
-			if err != nil {
-				return nil, err
-			}
-
-			opts[kv.key] = v
-		}
-		// Pass SSH private key so the Azure provider can store it in Key Vault.
+	// Azure escrows the private key in Key Vault so a box can be adopted from
+	// another machine. Only read it for providers that ask for it.
+	if _, wantsKey := p.(provider.Discoverer); wantsKey {
 		privKeyData, err := os.ReadFile(sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, boxName)))
 		if err != nil {
-			return nil, fmt.Errorf("reading private key for Key Vault: %w", err)
+			return provider.Request{}, fmt.Errorf("reading private key for escrow: %w", err)
 		}
 
-		opts["ssh-private-key"] = string(privKeyData)
-
-	default:
-		return nil, fmt.Errorf("unknown provider %q: valid providers are %s and %s",
-			providerName, hetzner.Name, azureprovider.Name)
+		req.SSHPrivateKey = provider.NewSecret(string(privKeyData))
 	}
 
-	return opts, nil
+	return req, nil
 }
 
 // destroyExistingVM deletes only the VM (and its boot disk) for an existing
@@ -135,8 +124,11 @@ func buildProviderOpts(cmd *cobra.Command, providerName, dataDir, boxName, pubKe
 func destroyExistingVM(cmd *cobra.Command, reg *provider.Registry, stateFile string, log *slog.Logger) error {
 	st, err := state.Load(stateFile)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil // nothing to destroy
+		// os.IsNotExist does not unwrap fmt.Errorf, so this was always false
+		// and --recreate on a box with no local state failed instead of being
+		// the documented no-op.
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
 		}
 
 		return fmt.Errorf("loading state for recreate: %w", err)
@@ -147,20 +139,16 @@ func destroyExistingVM(cmd *cobra.Command, reg *provider.Registry, stateFile str
 		return fmt.Errorf("getting provider for recreate: %w", err)
 	}
 
-	// Inject Azure subscription ID override if provided.
-	azSubID, err := getFlag(cmd, "azure-subscription-id")
+	// Provider settings now travel in the typed config rather than being
+	// smuggled through the box's ProviderData map.
+	cfg, err := p.ParseConfig(cmd.Flags())
 	if err != nil {
 		return err
 	}
 
-	if azSubID != "" {
-		st.EnsureProviderData()
-		st.ProviderData[azureprovider.KeySubscriptionID] = azSubID
-	}
-
 	log.Info("recreate: deleting VM", "name", st.Name)
 
-	if err := p.DestroyVM(cmd.Context(), st); err != nil {
+	if err := p.DestroyVM(cmd.Context(), provider.Request{Box: st, Config: cfg}); err != nil {
 		return fmt.Errorf("recreate: deleting VM: %w", err)
 	}
 
@@ -206,7 +194,7 @@ func resolveProfile(cmd *cobra.Command, st *state.Box, dataDir string, log *slog
 
 // loadOrInitBox returns the existing state for a box, or initialises state for
 // a new one, ensuring its directory and SSH key pair exist either way.
-func loadOrInitBox(cmd *cobra.Command, stateFile, dataDir, name string, log *slog.Logger) (*state.Box, error) {
+func loadOrInitBox(cmd *cobra.Command, reg *provider.Registry, stateFile, dataDir, name string, log *slog.Logger) (*state.Box, error) {
 	_, statErr := os.Stat(stateFile)
 
 	switch {
@@ -228,6 +216,19 @@ func loadOrInitBox(cmd *cobra.Command, stateFile, dataDir, name string, log *slo
 		return nil, fmt.Errorf("checking for existing box state: %w", statErr)
 	}
 
+	providerName, err := getFlag(cmd, "provider")
+	if err != nil {
+		return nil, err
+	}
+
+	// Validate the provider before creating anything on disk, so an invalid
+	// --provider does not leave a half-built box directory and SSH key pair
+	// behind for a box that was never created.
+	if _, err := reg.Get(providerName); err != nil {
+		return nil, err
+	}
+
+	log.Debug("provider selected", "provider", providerName)
 	log.Info("creating new box", "name", name)
 
 	if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
@@ -237,13 +238,6 @@ func loadOrInitBox(cmd *cobra.Command, stateFile, dataDir, name string, log *slo
 	if err := sshkey.Generate(datadir.SSHDir(dataDir, name), log); err != nil {
 		return nil, fmt.Errorf("generating SSH key: %w", err)
 	}
-
-	providerName, err := getFlag(cmd, "provider")
-	if err != nil {
-		return nil, err
-	}
-
-	log.Debug("provider selected", "provider", providerName)
 
 	now := time.Now()
 
@@ -266,7 +260,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// two `up` runs both observe "no state", both create a VM, and the second
 	// Save overwrites the first box's resource IDs, orphaning a billed
 	// instance that codebox can no longer see or delete.
-	unlock, err := state.LockBox(boxDir)
+	unlock, err := state.LockBox(dataDir, name)
 	if err != nil {
 		return err
 	}
@@ -289,7 +283,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		}
 	}
 
-	st, err := loadOrInitBox(cmd, stateFile, dataDir, name, log)
+	st, err := loadOrInitBox(cmd, reg, stateFile, dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -311,12 +305,10 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	// Build full opts so the provider can also recreate a deleted VM. For an
 	// ordinary resume the extra fields are ignored.
-	upOpts, err := buildProviderOpts(cmd, st.Provider, dataDir, name, pubKey, extraPackages, log)
+	req, err := buildRequest(cmd, p, st, dataDir, name, pubKey, extraPackages, log)
 	if err != nil {
 		return err
 	}
-
-	log.Debug("provider opts", "opts", logging.RedactMap(upOpts))
 
 	// Record the intent to create cloud resources *before* calling the
 	// provider. If Up fails partway, or the process is interrupted, the state
@@ -331,7 +323,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	log.Info("calling provider.Up", "provider", st.Provider, "name", name)
 
-	st, err = p.Up(cmd.Context(), st, pubKey, upOpts)
+	st, err = p.Up(cmd.Context(), req)
 	if err != nil {
 		return fmt.Errorf("bringing up box: %w", err)
 	}

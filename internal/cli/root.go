@@ -78,9 +78,9 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		newDownCmd(reg, &dataDir, log),
 		newSSHCmd(&dataDir, log),
 		newOpenCodeCmd(&dataDir, log),
-		newSyncCmd(&dataDir, log),
+		newSyncCmd(reg, &dataDir, log),
 		newFileSyncCmd(&dataDir, log),
-		newLsCmd(&dataDir, log),
+		newLsCmd(reg, &dataDir, log),
 	)
 
 	return rootCmd

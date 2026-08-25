@@ -7,13 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
@@ -49,6 +47,9 @@ const (
 // value accepted by the --provider flag.
 const Name = "azure"
 
+// rgPrefix is prepended to a box name to form its resource group name.
+const rgPrefix = "codebox-"
+
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &azureProvider{log: log}
@@ -59,53 +60,21 @@ type azureProvider struct {
 	log *slog.Logger
 }
 
-// resolveSubscriptionID returns the Azure subscription ID by checking the
-// opts map first, then the ProviderData on the box state, and finally the
-// AZURE_SUBSCRIPTION_ID environment variable.
-func resolveSubscriptionID(opts map[string]string, st *state.Box) (string, error) {
-	// 1. Explicit opts (from CLI flag).
-	if id := opts["subscription-id"]; id != "" {
-		return id, nil
-	}
-	// 2. Persisted in state from a previous Up().
-	if st != nil && st.ProviderData != nil {
-		if id := st.ProviderData[KeySubscriptionID]; id != "" {
-			return id, nil
-		}
-	}
-	// 3. Environment variable.
-	if id := os.Getenv("AZURE_SUBSCRIPTION_ID"); id != "" {
-		return id, nil
-	}
+func (a *azureProvider) Up(ctx context.Context, req provider.Request) (*state.Box, error) {
+	st := req.Box
 
-	return "", fmt.Errorf("azure subscription ID is required: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID")
-}
-
-// azureAuth resolves the subscription ID and creates an Azure credential.
-// It is the common preamble for every provider method.
-func azureAuth(opts map[string]string, st *state.Box) (string, *azidentity.DefaultAzureCredential, error) {
-	subID, err := resolveSubscriptionID(opts, st)
-	if err != nil {
-		return "", nil, err
-	}
-
-	cred, err := azidentity.NewDefaultAzureCredential(nil)
-	if err != nil {
-		return "", nil, fmt.Errorf("creating Azure credential: %w", err)
-	}
-
-	return subID, cred, nil
-}
-
-func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, opts map[string]string) (*state.Box, error) {
-	subID, cred, err := azureAuth(opts, st)
+	cfg, err := configFrom(req)
 	if err != nil {
 		return nil, err
 	}
 
-	vmSize := provider.OptOrDefault(opts, "vm-size", "standard_d2ads_v6")
-	location := provider.OptOrDefault(opts, "location", "canadacentral")
-	rgName := fmt.Sprintf("codebox-%s", st.Name)
+	subID, cred, err := authFor(req)
+	if err != nil {
+		return nil, err
+	}
+
+	vmSize, location := cfg.VMSize, cfg.Location
+	rgName := rgPrefix + st.Name
 
 	// Idempotency: if we already have a VM, check its state.
 	if rg, ok := st.ProviderData[KeyResourceGroup]; ok {
@@ -166,12 +135,12 @@ func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, op
 		return nil, err
 	}
 
-	userData := base64.StdEncoding.EncodeToString([]byte(provider.OptOrDefault(opts, "user-data", "")))
-	if err := a.createVM(ctx, subID, cred, rgName, location, vmSize, pubKey, userData, nicResp.ID); err != nil {
+	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
+	if err := a.createVM(ctx, subID, cred, rgName, location, vmSize, req.SSHPublicKey, userData, nicResp.ID); err != nil {
 		return nil, err
 	}
 
-	kvName, err := a.createKeyVaultAndStoreKey(ctx, subID, cred, identity, rgName, location, opts["ssh-private-key"])
+	kvName, err := a.createKeyVaultAndStoreKey(ctx, subID, cred, identity, rgName, location, req.SSHPrivateKey.Reveal())
 	if err != nil {
 		return nil, err
 	}
@@ -688,8 +657,10 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 	return kvName, nil
 }
 
-func (a *azureProvider) Down(ctx context.Context, st *state.Box) (*state.Box, error) {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) Down(ctx context.Context, req provider.Request) (*state.Box, error) {
+	st := req.Box
+
+	subID, cred, err := authFor(req)
 	if err != nil {
 		return nil, err
 	}
@@ -739,8 +710,10 @@ func (a *azureProvider) Down(ctx context.Context, st *state.Box) (*state.Box, er
 	return st, nil
 }
 
-func (a *azureProvider) DestroyVM(ctx context.Context, st *state.Box) error {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
+	subID, cred, err := authFor(req)
 	if err != nil {
 		return err
 	}
@@ -826,8 +799,10 @@ func (a *azureProvider) DestroyVM(ctx context.Context, st *state.Box) error {
 	return nil
 }
 
-func (a *azureProvider) Delete(ctx context.Context, st *state.Box) error {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
+	subID, cred, err := authFor(req)
 	if err != nil {
 		return err
 	}
@@ -868,8 +843,10 @@ func (a *azureProvider) Delete(ctx context.Context, st *state.Box) error {
 	return nil
 }
 
-func (a *azureProvider) Status(ctx context.Context, st *state.Box) (*state.Box, error) {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) Status(ctx context.Context, req provider.Request) (*state.Box, error) {
+	st := req.Box
+
+	subID, cred, err := authFor(req)
 	if err != nil {
 		return nil, err
 	}

@@ -9,7 +9,6 @@ import (
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
-	azureprovider "github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -29,7 +28,10 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 
 	cmd.Flags().Bool("delete", false, "delete the remote resources after stopping")
 	cmd.Flags().Bool("delete-local-storage", false, "remove local box directory after stopping")
-	cmd.Flags().String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
+	// Providers contribute their own flags.
+	for _, p := range reg.All() {
+		p.RegisterFlags(cmd.Flags())
+	}
 
 	return cmd
 }
@@ -58,7 +60,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 				"with no local record of them; pass --delete as well, or stop the box without either flag", name)
 	}
 
-	unlock, err := state.LockBox(boxDir)
+	unlock, err := state.LockBox(dataDir, name)
 	if err != nil {
 		return err
 	}
@@ -79,18 +81,16 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		return fmt.Errorf("getting provider: %w", err)
 	}
 
-	// If the caller supplied --azure-subscription-id, inject it into
-	// ProviderData so the Azure provider's resolveSubscriptionID picks it up
-	// (Down/Delete don't accept an opts map).
-	azSubID, err := getFlag(cmd, "azure-subscription-id")
+	// Provider settings travel in the typed config. This used to be smuggled
+	// through the box's ProviderData map because Down and Delete took no
+	// options, which forced this package to import the Azure provider purely
+	// to know one of its internal map keys.
+	cfg, err := p.ParseConfig(cmd.Flags())
 	if err != nil {
 		return err
 	}
 
-	if azSubID != "" {
-		st.EnsureProviderData()
-		st.ProviderData[azureprovider.KeySubscriptionID] = azSubID
-	}
+	req := provider.Request{Box: st, Config: cfg}
 
 	log.Info("stopping box", "name", name)
 
@@ -103,7 +103,8 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		}
 	}
 
-	st, err = p.Down(cmd.Context(), st)
+	st, err = p.Down(cmd.Context(), req)
+	req.Box = st
 	if err != nil {
 		return fmt.Errorf("stopping box: %w", err)
 	}
@@ -111,7 +112,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	if deleteRemote {
 		log.Info("deleting remote resources", "name", name)
 
-		if err := p.Delete(cmd.Context(), st); err != nil {
+		if err := p.Delete(cmd.Context(), req); err != nil {
 			return fmt.Errorf("deleting remote resources: %w", err)
 		}
 	}
@@ -127,12 +128,6 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 
 	if deleteLocal {
 		log.Info("removing local storage", "name", name)
-
-		// Release the lock first: the lock file lives inside the directory
-		// about to be removed.
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
 
 		if err := datadir.RemoveBoxDir(dataDir, name); err != nil {
 			return fmt.Errorf("removing local storage: %w", err)

@@ -1,3 +1,12 @@
+//go:build unix
+
+// codebox targets Unix-like systems (Linux and macOS).
+//
+// The constraint is on the binary rather than on individual files so that an
+// unsupported platform fails with a single clear "build constraints exclude
+// all Go files" error, instead of a cascade of undefined symbols from the
+// packages that use syscall.Exec, SysProcAttr.Setpgid and flock.
+
 package main
 
 import (
@@ -53,8 +62,8 @@ func run() int {
 	go watchForForcedExit(ctx, finished, log)
 
 	reg := provider.NewRegistry()
-	reg.Register(azure.Name, azure.New(log))
-	reg.Register(hetzner.Name, hetzner.New(log))
+	reg.MustRegister(azure.New(log))
+	reg.MustRegister(hetzner.New(log))
 
 	if err := cli.Execute(ctx, reg, log, &levelVar); err != nil {
 		// A cancelled context means the user interrupted us; the signal

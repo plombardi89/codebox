@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"strconv"
 	"time"
 
@@ -37,17 +36,6 @@ func New(log *slog.Logger) provider.Provider {
 // hetznerProvider implements provider.Provider using the Hetzner Cloud API.
 type hetznerProvider struct {
 	log *slog.Logger
-}
-
-// getClient creates a new hcloud client from the HCLOUD_TOKEN environment
-// variable. It returns an error if the token is not set.
-func getClient() (*hcloud.Client, error) {
-	token := os.Getenv("HCLOUD_TOKEN")
-	if token == "" {
-		return nil, fmt.Errorf("HCLOUD_TOKEN environment variable is not set")
-	}
-
-	return hcloud.NewClient(hcloud.WithToken(token)), nil
 }
 
 // getServer fetches the server identified by the "server_id" entry in
@@ -188,15 +176,20 @@ func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hclou
 	}
 }
 
-func (h *hetznerProvider) Up(ctx context.Context, st *state.Box, pubKey string, opts map[string]string) (*state.Box, error) {
+func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) (*state.Box, error) {
+	st := req.Box
+
+	cfg, err := configFrom(req)
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := getClient()
 	if err != nil {
 		return nil, fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	serverType := provider.OptOrDefault(opts, "server-type", "cx33")
-	location := provider.OptOrDefault(opts, "location", "hel1")
-	image := provider.OptOrDefault(opts, "image", "fedora-43")
+	serverType, location, image := cfg.ServerType, cfg.Location, cfg.Image
 
 	// If a server already exists, handle idempotently.
 	if _, ok := st.ProviderData[KeyServerID]; ok {
@@ -236,7 +229,7 @@ func (h *hetznerProvider) Up(ctx context.Context, st *state.Box, pubKey string, 
 
 		sshKey, _, err = client.SSHKey.Create(ctx, hcloud.SSHKeyCreateOpts{
 			Name:      sshKeyName,
-			PublicKey: pubKey,
+			PublicKey: req.SSHPublicKey,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("creating SSH key: %w", err)
@@ -262,7 +255,7 @@ func (h *hetznerProvider) Up(ctx context.Context, st *state.Box, pubKey string, 
 			Name: image,
 		},
 		SSHKeys:  []*hcloud.SSHKey{sshKey},
-		UserData: opts["user-data"],
+		UserData: req.UserData.Reveal(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating server: %w", err)
@@ -298,7 +291,9 @@ func (h *hetznerProvider) Up(ctx context.Context, st *state.Box, pubKey string, 
 	return st, nil
 }
 
-func (h *hetznerProvider) Down(ctx context.Context, st *state.Box) (*state.Box, error) {
+func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) (*state.Box, error) {
+	st := req.Box
+
 	client, err := getClient()
 	if err != nil {
 		return nil, fmt.Errorf("creating hcloud client: %w", err)
@@ -332,7 +327,9 @@ func (h *hetznerProvider) Down(ctx context.Context, st *state.Box) (*state.Box, 
 	return st, nil
 }
 
-func (h *hetznerProvider) DestroyVM(ctx context.Context, st *state.Box) error {
+func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
 	client, err := getClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
@@ -367,7 +364,9 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, st *state.Box) error {
 	return nil
 }
 
-func (h *hetznerProvider) Delete(ctx context.Context, st *state.Box) error {
+func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
 	client, err := getClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
@@ -476,7 +475,9 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 	}
 }
 
-func (h *hetznerProvider) Status(ctx context.Context, st *state.Box) (*state.Box, error) {
+func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) (*state.Box, error) {
+	st := req.Box
+
 	client, err := getClient()
 	if err != nil {
 		return nil, fmt.Errorf("creating hcloud client: %w", err)

@@ -8,24 +8,47 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-func newLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
-	return &cobra.Command{
+func newLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List all codeboxes",
-		Args:  cobra.NoArgs,
+		Long: "List codeboxes and their last known state.\n\n" +
+			"State is read from the local data directory, so it can be stale if a box was\n" +
+			"changed from the cloud console. Pass --refresh to query each provider.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runLs(cmd, *dataDir, log)
+			return runLs(cmd, reg, *dataDir, log)
 		},
 	}
+
+	cmd.Flags().Bool("refresh", false, "query each provider for live status instead of using cached state")
+
+	// --refresh calls into each provider, which reads its own flags.
+	for _, p := range reg.All() {
+		p.RegisterFlags(cmd.Flags())
+	}
+
+	return cmd
 }
 
-func runLs(cmd *cobra.Command, dataDir string, log *slog.Logger) error {
+func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog.Logger) error {
 	boxes, err := state.ListAll(dataDir, log)
 	if err != nil {
 		return fmt.Errorf("listing boxes: %w", err)
+	}
+
+	refresh, err := getBoolFlag(cmd, "refresh")
+	if err != nil {
+		return err
+	}
+
+	if refresh {
+		refreshBoxes(cmd, reg, dataDir, boxes, log)
 	}
 
 	if len(boxes) == 0 {
@@ -79,4 +102,46 @@ func port(p int) string {
 	}
 
 	return fmt.Sprintf("%d", p)
+}
+
+// refreshBoxes queries each provider for live status and persists what it
+// learns.
+//
+// Provider.Status was implemented by both providers but called from nowhere,
+// so ls reported cached state indefinitely: a box deleted from the cloud
+// console still showed as "up", and a changed public IP was never noticed.
+//
+// A provider error is reported and the box marked unknown rather than failing
+// the whole listing, since one unreachable cloud should not hide the rest.
+func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, boxes []*state.Box, log *slog.Logger) {
+	for _, box := range boxes {
+		p, err := reg.Get(box.Provider)
+		if err != nil {
+			log.Warn("cannot refresh box", "name", box.Name, "error", err)
+			box.Status = state.StatusUnknown
+
+			continue
+		}
+
+		cfg, err := p.ParseConfig(cmd.Flags())
+		if err != nil {
+			log.Warn("cannot refresh box", "name", box.Name, "error", err)
+			box.Status = state.StatusUnknown
+
+			continue
+		}
+
+		updated, err := p.Status(cmd.Context(), provider.Request{Box: box, Config: cfg})
+		if err != nil {
+			log.Warn("cannot refresh box", "name", box.Name, "error", err)
+			box.Status = state.StatusUnknown
+
+			continue
+		}
+
+		stateFile := state.Path(datadir.BoxDir(dataDir, box.Name))
+		if err := state.Save(stateFile, updated, log); err != nil {
+			log.Warn("could not persist refreshed state", "name", box.Name, "error", err)
+		}
+	}
 }

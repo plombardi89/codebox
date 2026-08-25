@@ -7,6 +7,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -127,7 +128,7 @@ func TestDown_MissingProviderDataIsActionable(t *testing.T) {
 
 	p := &azureProvider{log: discardLogger()}
 
-	_, err := p.Down(context.Background(), &state.Box{Name: "mybox"})
+	err := p.Down(context.Background(), provider.Request{Box: &state.Box{Name: "mybox"}})
 	if err == nil {
 		t.Fatal("Down() with no provider data = nil, want an error")
 	}

@@ -10,16 +10,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// lockFileName is the advisory lock guarding a single box directory.
-const lockFileName = ".lock"
+// lockDirName holds per-box lock files.
+//
+// Locks live beside the box directories rather than inside them so that
+// acquiring a lock does not create a box directory for a box that may never
+// exist, and so that deleting a box does not remove the file its own lock is
+// held on. The leading dot keeps ListAll from treating it as a box.
+const lockDirName = ".locks"
 
 // ErrLocked is returned when another codebox process holds a box's lock.
 var ErrLocked = errors.New("another codebox process is operating on this box")
 
-// Unlock releases a box lock.
+// Unlock releases a box lock. It is safe to call more than once.
 type Unlock func() error
 
-// LockBox acquires an exclusive advisory lock on a box directory.
+// LockBox acquires an exclusive advisory lock for a box.
 //
 // Without this, two concurrent `codebox up mybox` invocations both observe "no
 // state", both create a cloud VM, and the second Save overwrites the first
@@ -29,12 +34,13 @@ type Unlock func() error
 // The lock is advisory and cooperative: it only excludes other codebox
 // processes. It is released when Unlock is called or when the process exits,
 // so a crash cannot leave a box permanently locked.
-func LockBox(boxDir string) (Unlock, error) {
-	if err := os.MkdirAll(boxDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating box directory: %w", err)
+func LockBox(dataDir, name string) (Unlock, error) {
+	lockDir := filepath.Join(dataDir, lockDirName)
+	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating lock directory: %w", err)
 	}
 
-	lockPath := filepath.Join(boxDir, lockFileName)
+	lockPath := filepath.Join(lockDir, name+".lock")
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: path is derived from a validated box name.
 	if err != nil {
@@ -50,18 +56,18 @@ func LockBox(boxDir string) (Unlock, error) {
 		closeErr := f.Close()
 
 		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, errors.Join(fmt.Errorf("%w: %s", ErrLocked, boxDir), closeErr)
+			return nil, errors.Join(fmt.Errorf("%w: %s", ErrLocked, name), closeErr)
 		}
 
 		return nil, errors.Join(fmt.Errorf("locking %s: %w", lockPath, err), closeErr)
 	}
 
-	// Unlock is idempotent: callers that must release the lock early (for
-	// example before deleting the directory that contains it) still run their
-	// deferred release, and that second call must be a harmless no-op.
-	var once sync.Once
-
-	var unlockErr error
+	// Unlock is idempotent so a caller that releases early can still run its
+	// deferred release without producing a spurious error.
+	var (
+		once      sync.Once
+		unlockErr error
+	)
 
 	return func() error {
 		once.Do(func() {

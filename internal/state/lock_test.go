@@ -14,9 +14,9 @@ import (
 // concurrent `codebox up mybox` runs from each creating a cloud VM and the
 // second overwriting the first's resource IDs, orphaning a billed instance.
 func TestLockBox_ExcludesSecondHolder(t *testing.T) {
-	boxDir := t.TempDir()
+	dataDir := t.TempDir()
 
-	unlock, err := state.LockBox(boxDir)
+	unlock, err := state.LockBox(dataDir, "mybox")
 	if err != nil {
 		t.Fatalf("first LockBox: %v", err)
 	}
@@ -27,7 +27,7 @@ func TestLockBox_ExcludesSecondHolder(t *testing.T) {
 	done := make(chan error, 1)
 
 	go func() {
-		second, err := state.LockBox(boxDir)
+		second, err := state.LockBox(dataDir, "mybox")
 		if err == nil {
 			done <- second()
 			return
@@ -48,10 +48,10 @@ func TestLockBox_ExcludesSecondHolder(t *testing.T) {
 // TestLockBox_ReacquirableAfterUnlock ensures the lock is not sticky, which
 // would make a box permanently unusable.
 func TestLockBox_ReacquirableAfterUnlock(t *testing.T) {
-	boxDir := t.TempDir()
+	dataDir := t.TempDir()
 
 	for range 3 {
-		unlock, err := state.LockBox(boxDir)
+		unlock, err := state.LockBox(dataDir, "mybox")
 		if err != nil {
 			t.Fatalf("LockBox: %v", err)
 		}
@@ -62,10 +62,10 @@ func TestLockBox_ReacquirableAfterUnlock(t *testing.T) {
 	}
 }
 
-func TestLockBox_CreatesMissingDirectory(t *testing.T) {
-	boxDir := filepath.Join(t.TempDir(), "newbox")
+func TestLockBox_CreatesLockDirectory(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "newdata")
 
-	unlock, err := state.LockBox(boxDir)
+	unlock, err := state.LockBox(dataDir, "mybox")
 	if err != nil {
 		t.Fatalf("LockBox: %v", err)
 	}
@@ -76,20 +76,42 @@ func TestLockBox_CreatesMissingDirectory(t *testing.T) {
 		}
 	})
 
-	info, err := os.Stat(boxDir)
+	info, err := os.Stat(filepath.Join(dataDir, ".locks"))
 	if err != nil {
-		t.Fatalf("box directory was not created: %v", err)
+		t.Fatalf("lock directory was not created: %v", err)
 	}
 
 	if perm := info.Mode().Perm(); perm != 0o700 {
-		t.Errorf("box dir perm = %04o, want 0700", perm)
+		t.Errorf("lock dir perm = %04o, want 0700", perm)
+	}
+}
+
+// TestLockBox_DoesNotCreateBoxDirectory ensures acquiring a lock never
+// materialises a box directory. It previously did, so an 'up' that failed
+// validation left an empty directory behind for a box that never existed.
+func TestLockBox_DoesNotCreateBoxDirectory(t *testing.T) {
+	dataDir := t.TempDir()
+
+	unlock, err := state.LockBox(dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("LockBox: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := unlock(); err != nil {
+			t.Errorf("unlock: %v", err)
+		}
+	})
+
+	if _, err := os.Stat(filepath.Join(dataDir, "mybox")); !os.IsNotExist(err) {
+		t.Error("LockBox created a box directory; locking must not imply the box exists")
 	}
 }
 
 // TestLockBox_SerialisesConcurrentSaves exercises the lock under contention to
 // confirm no torn or lost writes and no deadlock.
 func TestLockBox_SerialisesConcurrentSaves(t *testing.T) {
-	boxDir := t.TempDir()
+	dataDir := t.TempDir()
 
 	var (
 		wg        sync.WaitGroup
@@ -104,7 +126,7 @@ func TestLockBox_SerialisesConcurrentSaves(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			unlock, err := state.LockBox(boxDir)
+			unlock, err := state.LockBox(dataDir, "mybox")
 			if err != nil {
 				mu.Lock()
 				if errors.Is(err, state.ErrLocked) {
@@ -140,9 +162,9 @@ func TestLockBox_SerialisesConcurrentSaves(t *testing.T) {
 // which releases the lock early so the directory containing the lock file can
 // be removed, and then releases it again from its deferred cleanup.
 func TestLockBox_UnlockIsIdempotent(t *testing.T) {
-	boxDir := t.TempDir()
+	dataDir := t.TempDir()
 
-	unlock, err := state.LockBox(boxDir)
+	unlock, err := state.LockBox(dataDir, "mybox")
 	if err != nil {
 		t.Fatalf("LockBox: %v", err)
 	}
@@ -156,7 +178,7 @@ func TestLockBox_UnlockIsIdempotent(t *testing.T) {
 	}
 
 	// The lock must be genuinely free afterwards.
-	again, err := state.LockBox(boxDir)
+	again, err := state.LockBox(dataDir, "mybox")
 	if err != nil {
 		t.Fatalf("re-acquiring after double unlock: %v", err)
 	}
