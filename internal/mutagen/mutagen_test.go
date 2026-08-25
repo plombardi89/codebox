@@ -161,3 +161,77 @@ func TestDefaultSyncModeIsValid(t *testing.T) {
 		t.Errorf("the default sync mode is not itself valid: %v", err)
 	}
 }
+
+func TestCreateArgs(t *testing.T) {
+	t.Parallel()
+
+	args := mutagen.CreateArgsForTest(mutagen.CreateOpts{
+		BoxName:    "mybox",
+		LocalPath:  "/home/me/project",
+		RemotePath: "/home/dev/project",
+		HostAlias:  "codebox-mybox",
+		SyncMode:   "two-way-safe",
+	})
+
+	joined := strings.Join(args, " ")
+
+	// Both labels must be present: codebox finds its own sessions by them,
+	// and a missing one makes stop/pause/resume silently match nothing.
+	if !strings.Contains(joined, mutagen.LabelManaged) {
+		t.Errorf("args missing the managed label: %v", args)
+	}
+
+	if !strings.Contains(joined, mutagen.LabelBoxKey+"=mybox") {
+		t.Errorf("args missing the box label: %v", args)
+	}
+
+	if !strings.Contains(joined, "--sync-mode two-way-safe") {
+		t.Errorf("args missing the sync mode: %v", args)
+	}
+
+	// The remote endpoint must go through the SSH host alias so mutagen picks
+	// up the identity file and port from the generated config.
+	if !strings.Contains(joined, "codebox-mybox:/home/dev/project") {
+		t.Errorf("args missing the aliased remote endpoint: %v", args)
+	}
+
+	if !strings.Contains(joined, "/home/me/project") {
+		t.Errorf("args missing the local path: %v", args)
+	}
+}
+
+// TestCreateArgs_DefaultsSyncMode covers the empty-mode path.
+func TestCreateArgs_DefaultsSyncMode(t *testing.T) {
+	t.Parallel()
+
+	args := mutagen.CreateArgsForTest(mutagen.CreateOpts{
+		BoxName: "mybox", LocalPath: "/l", RemotePath: "/r", HostAlias: "h",
+	})
+
+	if !strings.Contains(strings.Join(args, " "), mutagen.DefaultSyncMode) {
+		t.Errorf("args did not fall back to the default sync mode: %v", args)
+	}
+}
+
+// TestCreateArgs_SessionNameIsStable lets a repeated filesync start be
+// recognised as the same session rather than a duplicate.
+func TestCreateArgs_SessionNameIsStable(t *testing.T) {
+	t.Parallel()
+
+	opts := mutagen.CreateOpts{BoxName: "mybox", LocalPath: "/l", RemotePath: "/r", HostAlias: "h"}
+
+	first := strings.Join(mutagen.CreateArgsForTest(opts), " ")
+	second := strings.Join(mutagen.CreateArgsForTest(opts), " ")
+
+	if first != second {
+		t.Error("createArgs is not deterministic for identical inputs")
+	}
+
+	// Different paths must not collide.
+	other := opts
+	other.RemotePath = "/different"
+
+	if strings.Join(mutagen.CreateArgsForTest(other), " ") == first {
+		t.Error("different path pairs produced identical session arguments")
+	}
+}
