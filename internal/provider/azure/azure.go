@@ -7,12 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
@@ -20,6 +19,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
 	"github.com/plombardi89/codebox/internal/azureutil"
+	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -44,6 +44,13 @@ const (
 	KeySubscriptionID = "subscription_id"
 )
 
+// Name is the identifier under which this provider is registered and the
+// value accepted by the --provider flag.
+const Name = "azure"
+
+// rgPrefix is prepended to a box name to form its resource group name.
+const rgPrefix = boxname.HostPrefix
+
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &azureProvider{log: log}
@@ -52,66 +59,39 @@ func New(log *slog.Logger) provider.Provider {
 // azureProvider implements provider.Provider using the Azure SDK.
 type azureProvider struct {
 	log *slog.Logger
+
+	// newCredential builds the credential used for every API call. It is a
+	// field so tests can substitute a fake; production wiring leaves it nil
+	// and the default chain is used.
+	newCredential func() (azcore.TokenCredential, error)
 }
 
-// resolveSubscriptionID returns the Azure subscription ID by checking the
-// opts map first, then the ProviderData on the box state, and finally the
-// AZURE_SUBSCRIPTION_ID environment variable.
-func resolveSubscriptionID(opts map[string]string, st *state.Box) (string, error) {
-	// 1. Explicit opts (from CLI flag).
-	if id := opts["subscription-id"]; id != "" {
-		return id, nil
-	}
-	// 2. Persisted in state from a previous Up().
-	if st != nil && st.ProviderData != nil {
-		if id := st.ProviderData[KeySubscriptionID]; id != "" {
-			return id, nil
-		}
-	}
-	// 3. Environment variable.
-	if id := os.Getenv("AZURE_SUBSCRIPTION_ID"); id != "" {
-		return id, nil
-	}
+func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
+	st := req.Box
 
-	return "", fmt.Errorf("azure subscription ID is required: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID")
-}
-
-// azureAuth resolves the subscription ID and creates an Azure credential.
-// It is the common preamble for every provider method.
-func azureAuth(opts map[string]string, st *state.Box) (string, *azidentity.DefaultAzureCredential, error) {
-	subID, err := resolveSubscriptionID(opts, st)
+	cfg, err := configFrom(req)
 	if err != nil {
-		return "", nil, err
+		return err
 	}
 
-	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	subID, cred, err := a.authFor(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("creating Azure credential: %w", err)
+		return err
 	}
 
-	return subID, cred, nil
-}
-
-func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, opts map[string]string) (*state.Box, error) {
-	subID, cred, err := azureAuth(opts, st)
-	if err != nil {
-		return nil, err
-	}
-
-	vmSize := provider.OptOrDefault(opts, "vm-size", "standard_d2ads_v6")
-	location := provider.OptOrDefault(opts, "location", "canadacentral")
-	rgName := fmt.Sprintf("codebox-%s", st.Name)
+	vmSize, location := cfg.VMSize, cfg.Location
+	rgName := rgPrefix + st.Name
 
 	// Idempotency: if we already have a VM, check its state.
 	if rg, ok := st.ProviderData[KeyResourceGroup]; ok {
 		if vmName, ok2 := st.ProviderData[KeyVMName]; ok2 {
-			resumed, err := a.resumeExistingVM(ctx, subID, cred, st, rg, vmName)
+			err := a.resumeExistingVM(ctx, subID, cred, st, rg, vmName)
 			if err == nil {
-				return resumed, nil
+				return nil
 			}
 
 			if !errors.Is(err, errVMNotFound) {
-				return nil, err
+				return err
 			}
 
 			// VM was deleted externally; fall through to recreate it.
@@ -126,40 +106,55 @@ func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, op
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, rgName, location)
+	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, rgName, location, req.AllowedSSHCIDRs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	subnetID, err := a.createVNet(ctx, subID, cred, rgName, location)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	pipResp, err := a.createPublicIP(ctx, subID, cred, rgName, location)
 	if err != nil {
-		return nil, err
+		return err
+	}
+
+	// These IDs are dereferenced by the calls below. A nil NSG ID in
+	// particular would silently produce a NIC with no security group, and
+	// therefore a VM with no SSH firewall rule at all.
+	if err := requireID(nsgResp.ID, "network security group"); err != nil {
+		return err
+	}
+
+	if err := requireID(pipResp.ID, "public IP"); err != nil {
+		return err
 	}
 
 	nicResp, err := a.createNIC(ctx, subID, cred, rgName, location, nsgResp.ID, subnetID, pipResp.ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	userData := base64.StdEncoding.EncodeToString([]byte(provider.OptOrDefault(opts, "user-data", "")))
-	if err := a.createVM(ctx, subID, cred, rgName, location, vmSize, pubKey, userData, nicResp.ID); err != nil {
-		return nil, err
+	if err := requireID(nicResp.ID, "network interface"); err != nil {
+		return err
 	}
 
-	kvName, err := a.createKeyVaultAndStoreKey(ctx, subID, cred, identity, rgName, location, opts["ssh-private-key"])
+	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
+	if err := a.createVM(ctx, subID, cred, rgName, location, vmSize, req.SSHPublicKey, userData, nicResp.ID); err != nil {
+		return err
+	}
+
+	kvName, err := a.createKeyVaultAndStoreKey(ctx, subID, cred, identity, rgName, location, req.SSHPrivateKey.Reveal())
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	// Re-fetch public IP to get assigned address.
 	ip, err := fetchPublicIP(ctx, subID, cred, rgName)
 	if err != nil {
-		return nil, fmt.Errorf("fetching public IP: %w", err)
+		return fmt.Errorf("fetching public IP: %w", err)
 	}
 
 	st.SetUp(ip)
@@ -170,26 +165,55 @@ func (a *azureProvider) Up(ctx context.Context, st *state.Box, pubKey string, op
 	st.ProviderData[KeySubscriptionID] = subID
 	a.log.Debug("VM created", "resource_group", rgName, "ip", st.IP)
 
-	return st, nil
+	return nil
+}
+
+// requireProviderData reads a required entry from Box.ProviderData.
+//
+// The ARM SDK rejects empty resource names with messages like "parameter
+// resourceGroupName cannot be empty", which tells the user nothing. A box can
+// legitimately have no recorded resources if creation failed before they were
+// persisted, so say that instead.
+func requireProviderData(st *state.Box, key, description string) (string, error) {
+	v := st.ProviderData[key]
+	if v == "" {
+		return "", fmt.Errorf(
+			"box %q has no %s recorded in its local state; "+
+				"its cloud resources may never have finished being created", st.Name, description,
+		)
+	}
+
+	return v, nil
+}
+
+// requireID validates that Azure returned an ID for a resource it reported as
+// created. The ARM SDK models every field as a pointer, so a partial response
+// would otherwise surface as a nil-pointer panic deep in a later call.
+func requireID(id *string, resource string) error {
+	if id == nil || *id == "" {
+		return fmt.Errorf("the %s was reported as created but Azure returned no resource ID", resource)
+	}
+
+	return nil
 }
 
 // resumeExistingVM handles the idempotent Up() path when a VM already exists.
-func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box, rg, vmName string) (*state.Box, error) {
+func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box, rg, vmName string) error {
 	a.log.Debug("existing VM found in state", "resource_group", rg, "vm_name", vmName)
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating VM client: %w", err)
+		return fmt.Errorf("creating VM client: %w", err)
 	}
 
 	resp, err := vmClient.InstanceView(ctx, rg, vmName, nil)
 	if err != nil {
 		if isNotFound(err) {
 			a.log.Info("VM recorded in state no longer exists, will recreate", "resource_group", rg, "vm_name", vmName)
-			return nil, errVMNotFound
+			return errVMNotFound
 		}
 
-		return nil, fmt.Errorf("getting VM instance view: %w", err)
+		return fmt.Errorf("getting VM instance view: %w", err)
 	}
 
 	powerState := azureutil.ExtractPowerState(resp.Statuses)
@@ -199,36 +223,108 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 
 		ip, err := fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
-			return nil, fmt.Errorf("fetching public IP: %w", err)
+			return fmt.Errorf("fetching public IP: %w", err)
 		}
 
 		st.SetUp(ip)
 
-		return st, nil
+		return nil
 
 	case "deallocated":
 		a.log.Info("starting deallocated VM", "name", st.Name)
 
 		poller, err := vmClient.BeginStart(ctx, rg, vmName, nil)
 		if err != nil {
-			return nil, fmt.Errorf("starting VM: %w", err)
+			return fmt.Errorf("starting VM: %w", err)
 		}
 
 		if _, err := poller.PollUntilDone(ctx, nil); err != nil {
-			return nil, fmt.Errorf("waiting for VM start: %w", err)
+			return fmt.Errorf("waiting for VM start: %w", err)
 		}
 
 		ip, err := fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
-			return nil, fmt.Errorf("fetching public IP: %w", err)
+			return fmt.Errorf("fetching public IP: %w", err)
 		}
 
 		st.SetUp(ip)
 
-		return st, nil
+		return nil
+
+	case "starting", "stopping", "deallocating", "stopped":
+		// Transient states settle on their own. Failing here turned an
+		// 'up' issued shortly after a 'down' into a hard error the user
+		// would simply retry.
+		a.log.Info("waiting for VM to settle", "name", st.Name, "power_state", powerState)
+
+		settled, err := a.waitForStablePowerState(ctx, vmClient, rg, vmName)
+		if err != nil {
+			return err
+		}
+
+		if settled == "deallocated" {
+			a.log.Info("starting deallocated VM", "name", st.Name)
+
+			poller, err := vmClient.BeginStart(ctx, rg, vmName, nil)
+			if err != nil {
+				return fmt.Errorf("starting VM: %w", err)
+			}
+
+			if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+				return fmt.Errorf("waiting for VM start: %w", err)
+			}
+		}
+
+		ip, err := fetchPublicIP(ctx, subID, cred, rg)
+		if err != nil {
+			return fmt.Errorf("fetching public IP: %w", err)
+		}
+
+		st.SetUp(ip)
+
+		return nil
 
 	default:
-		return nil, fmt.Errorf("VM is in unexpected power state: %s", powerState)
+		return fmt.Errorf("VM is in unexpected power state: %s", powerState)
+	}
+}
+
+// waitForStablePowerState polls until a VM leaves a transient power state,
+// returning the settled state.
+func (a *azureProvider) waitForStablePowerState(
+	ctx context.Context, vmClient *armcompute.VirtualMachinesClient, rg, vmName string,
+) (string, error) {
+	const (
+		pollInterval = 5 * time.Second
+		maxWait      = 5 * time.Minute
+	)
+
+	deadline := time.Now().Add(maxWait)
+
+	for {
+		resp, err := vmClient.InstanceView(ctx, rg, vmName, nil)
+		if err != nil {
+			if isNotFound(err) {
+				return "", errVMNotFound
+			}
+
+			return "", fmt.Errorf("getting VM instance view: %w", err)
+		}
+
+		switch powerState := azureutil.ExtractPowerState(resp.Statuses); powerState {
+		case "running", "deallocated":
+			return powerState, nil
+		}
+
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("VM %s did not reach a stable power state within %s", vmName, maxWait)
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(pollInterval):
+		}
 	}
 }
 
@@ -236,7 +332,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 // and creates the NSG. It returns the identity info and NSG response.
 func (a *azureProvider) createNetworkPrereqs(
 	ctx context.Context, subID string, cred azcore.TokenCredential,
-	rgName, location string,
+	rgName, location string, allowedSSH []string,
 ) (*azureutil.IdentityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
 	var nsgResp armnetwork.SecurityGroupsClientCreateOrUpdateResponse
 
@@ -264,38 +360,17 @@ func (a *azureProvider) createNetworkPrereqs(
 
 	// Create NSG with SSH rule. For Microsoft users, restrict inbound SSH to
 	// the CorpNetPublic service tag.
-	sourcePrefix := "*"
-	if azureutil.IsMicrosoftUser(identity) {
-		sourcePrefix = "CorpNetPublic"
-
-		a.log.Info("using CorpNetPublic service tag for NSG rule")
-	}
-
-	a.log.Info("creating NSG", "name", "codebox", "resource_group", rgName)
+	a.log.Info("creating NSG", "name", nsgName, "resource_group", rgName, "allowed_ssh", allowedSSH)
 
 	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
 	if err != nil {
 		return nil, nsgResp, fmt.Errorf("creating NSG client: %w", err)
 	}
 
-	nsgPoller, err := nsgClient.BeginCreateOrUpdate(ctx, rgName, "codebox", armnetwork.SecurityGroup{
+	nsgPoller, err := nsgClient.BeginCreateOrUpdate(ctx, rgName, nsgName, armnetwork.SecurityGroup{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.SecurityGroupPropertiesFormat{
-			SecurityRules: []*armnetwork.SecurityRule{
-				{
-					Name: to.Ptr("allow-ssh"),
-					Properties: &armnetwork.SecurityRulePropertiesFormat{
-						Priority:                 to.Ptr(int32(100)),
-						Protocol:                 to.Ptr(armnetwork.SecurityRuleProtocolTCP),
-						Access:                   to.Ptr(armnetwork.SecurityRuleAccessAllow),
-						Direction:                to.Ptr(armnetwork.SecurityRuleDirectionInbound),
-						SourceAddressPrefix:      to.Ptr(sourcePrefix),
-						SourcePortRange:          to.Ptr("*"),
-						DestinationAddressPrefix: to.Ptr("*"),
-						DestinationPortRange:     to.Ptr(fmt.Sprintf("%d", state.DefaultSSHPort)),
-					},
-				},
-			},
+			SecurityRules: sshSecurityRules(allowedSSH),
 		},
 	}, nil)
 	if err != nil {
@@ -344,8 +419,12 @@ func (a *azureProvider) createVNet(ctx context.Context, subID string, cred azcor
 		return "", fmt.Errorf("waiting for VNet creation: %w", err)
 	}
 
+	// The length check alone is not enough: Subnets[0].ID is itself a pointer
+	// and dereferencing it unguarded panics on a partial response.
 	if vnetResp.Properties != nil && len(vnetResp.Properties.Subnets) > 0 {
-		return *vnetResp.Properties.Subnets[0].ID, nil
+		if id := vnetResp.Properties.Subnets[0].ID; id != nil && *id != "" {
+			return *id, nil
+		}
 	}
 
 	return "", fmt.Errorf("subnet not found in VNet response")
@@ -504,7 +583,7 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 	kvName := azureutil.KeyVaultName(rgID)
 	a.log.Info("creating Key Vault", "name", kvName, "resource_group", rgName)
 
-	if err := a.ensureKeyVaultPurged(ctx, subID, cred, kvName, location); err != nil {
+	if err := a.ensureKeyVaultPurged(ctx, subID, cred, kvName, location, rgID); err != nil {
 		return "", fmt.Errorf("purging stale Key Vault: %w", err)
 	}
 
@@ -564,20 +643,29 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 	return kvName, nil
 }
 
-func (a *azureProvider) Down(ctx context.Context, st *state.Box) (*state.Box, error) {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
+	subID, cred, err := a.authFor(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
-	vmName := st.ProviderData[KeyVMName]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	if err != nil {
+		return err
+	}
 
 	a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating VM client: %w", err)
+		return fmt.Errorf("creating VM client: %w", err)
 	}
 
 	poller, err := vmClient.BeginDeallocate(ctx, rg, vmName, nil)
@@ -586,10 +674,10 @@ func (a *azureProvider) Down(ctx context.Context, st *state.Box) (*state.Box, er
 			a.log.Info("VM already gone, skipping deallocation", "resource_group", rg, "vm_name", vmName)
 			st.SetDown()
 
-			return st, nil
+			return nil
 		}
 
-		return nil, fmt.Errorf("deallocating VM: %w", err)
+		return fmt.Errorf("deallocating VM: %w", err)
 	}
 
 	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
@@ -597,25 +685,34 @@ func (a *azureProvider) Down(ctx context.Context, st *state.Box) (*state.Box, er
 			a.log.Info("VM disappeared during deallocation", "resource_group", rg, "vm_name", vmName)
 			st.SetDown()
 
-			return st, nil
+			return nil
 		}
 
-		return nil, fmt.Errorf("waiting for VM deallocation: %w", err)
+		return fmt.Errorf("waiting for VM deallocation: %w", err)
 	}
 
 	st.SetDown()
 
-	return st, nil
+	return nil
 }
 
-func (a *azureProvider) DestroyVM(ctx context.Context, st *state.Box) error {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
+	subID, cred, err := a.authFor(req)
 	if err != nil {
 		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
-	vmName := st.ProviderData[KeyVMName]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	if err != nil {
+		return err
+	}
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
 	if err != nil {
@@ -688,13 +785,18 @@ func (a *azureProvider) DestroyVM(ctx context.Context, st *state.Box) error {
 	return nil
 }
 
-func (a *azureProvider) Delete(ctx context.Context, st *state.Box) error {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
+	subID, cred, err := a.authFor(req)
 	if err != nil {
 		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
 
 	a.log.Info("deleting resource group", "name", rg)
 
@@ -727,23 +829,32 @@ func (a *azureProvider) Delete(ctx context.Context, st *state.Box) error {
 	return nil
 }
 
-func (a *azureProvider) Status(ctx context.Context, st *state.Box) (*state.Box, error) {
-	subID, cred, err := azureAuth(nil, st)
+func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
+	st := req.Box
+
+	subID, cred, err := a.authFor(req)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
-	vmName := st.ProviderData[KeyVMName]
+	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	if err != nil {
+		return err
+	}
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating VM client: %w", err)
+		return fmt.Errorf("creating VM client: %w", err)
 	}
 
 	resp, err := vmClient.InstanceView(ctx, rg, vmName, nil)
 	if err != nil {
-		return nil, fmt.Errorf("getting VM instance view: %w", err)
+		return fmt.Errorf("getting VM instance view: %w", err)
 	}
 
 	powerState := azureutil.ExtractPowerState(resp.Statuses)
@@ -759,7 +870,7 @@ func (a *azureProvider) Status(ctx context.Context, st *state.Box) (*state.Box, 
 	if st.Status == state.StatusUp {
 		ip, err := fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
-			return nil, fmt.Errorf("fetching public IP: %w", err)
+			return fmt.Errorf("fetching public IP: %w", err)
 		}
 
 		st.IP = ip
@@ -767,7 +878,7 @@ func (a *azureProvider) Status(ctx context.Context, st *state.Box) (*state.Box, 
 
 	st.UpdatedAt = time.Now()
 
-	return st, nil
+	return nil
 }
 
 // fetchPublicIP retrieves the current IP address of the "codebox" public IP
@@ -792,14 +903,21 @@ func fetchPublicIP(ctx context.Context, subID string, cred azcore.TokenCredentia
 
 // ensureKeyVaultPurged checks if there is a soft-deleted Key Vault with the
 // given name and purges it so a new vault can be created with the same name.
-func (a *azureProvider) ensureKeyVaultPurged(ctx context.Context, subID string, cred azcore.TokenCredential, kvName, location string) error {
+//
+// Purging is irreversible and Key Vault names are globally unique across all
+// of Azure, so the soft-deleted vault is first confirmed to have belonged to
+// wantRGID. Without that check a hash collision would make codebox attempt to
+// permanently destroy an unrelated tenant's vault.
+func (a *azureProvider) ensureKeyVaultPurged(
+	ctx context.Context, subID string, cred azcore.TokenCredential, kvName, location, wantRGID string,
+) error {
 	kvClient, err := armkeyvault.NewVaultsClient(subID, cred, nil)
 	if err != nil {
 		return fmt.Errorf("creating Key Vault client: %w", err)
 	}
 
 	// Check if a soft-deleted vault with this name exists.
-	_, err = kvClient.GetDeleted(ctx, kvName, location, nil)
+	deleted, err := kvClient.GetDeleted(ctx, kvName, location, nil)
 	if err != nil {
 		if isNotFound(err) {
 			return nil
@@ -807,6 +925,10 @@ func (a *azureProvider) ensureKeyVaultPurged(ctx context.Context, subID string, 
 
 		// Any other error is unexpected and should be surfaced.
 		return fmt.Errorf("checking for soft-deleted Key Vault: %w", err)
+	}
+
+	if err := verifyVaultOwnership(deleted.Properties, kvName, wantRGID); err != nil {
+		return err
 	}
 
 	a.log.Info("purging soft-deleted Key Vault", "name", kvName)
@@ -818,6 +940,32 @@ func (a *azureProvider) ensureKeyVaultPurged(ctx context.Context, subID string, 
 
 	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
 		return fmt.Errorf("waiting for Key Vault purge: %w", err)
+	}
+
+	return nil
+}
+
+// verifyVaultOwnership reports whether a soft-deleted vault originally lived in
+// the expected resource group. It refuses to confirm ownership when the
+// originating resource ID is unavailable, so an ambiguous response never
+// results in a purge.
+func verifyVaultOwnership(props *armkeyvault.DeletedVaultProperties, kvName, wantRGID string) error {
+	if props == nil || props.VaultID == nil {
+		return fmt.Errorf(
+			"refusing to purge soft-deleted Key Vault %q: Azure did not report which resource group it belonged to",
+			kvName,
+		)
+	}
+
+	// VaultID is the full ARM ID of the original vault; the resource group ID
+	// is its prefix. Compare case-insensitively, as ARM IDs are not
+	// case-normalised.
+	if !strings.HasPrefix(strings.ToLower(*props.VaultID), strings.ToLower(wantRGID)+"/") {
+		return fmt.Errorf(
+			"refusing to purge soft-deleted Key Vault %q: it belongs to %q, not to %q "+
+				"(this indicates a Key Vault name collision)",
+			kvName, *props.VaultID, wantRGID,
+		)
 	}
 
 	return nil

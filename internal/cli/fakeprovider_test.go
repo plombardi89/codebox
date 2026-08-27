@@ -1,0 +1,180 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/spf13/pflag"
+
+	"github.com/plombardi89/codebox/internal/provider"
+)
+
+// errFakeProvider is returned by fakeProvider when it is configured to fail.
+var errFakeProvider = errors.New("fake provider failure")
+
+// fakeProvider is a provider.Provider that records calls instead of talking to
+// a cloud, so command wiring can be exercised end to end.
+type fakeProvider struct {
+	name string
+
+	upCalls        int
+	downCalls      int
+	deleteCalls    int
+	destroyVMCalls int
+	statusCalls    int
+
+	// err, when set, is returned by every lifecycle method.
+	err error
+
+	// idsBeforeFailure are written into Request.Box before err is returned,
+	// mimicking a provider that has already created cloud resources when a
+	// later step fails or the context is cancelled.
+	idsBeforeFailure map[string]string
+}
+
+// fakeConfig is this provider's opaque configuration value.
+type fakeConfig struct{ size string }
+
+func (f *fakeProvider) Name() string { return f.name }
+
+func (f *fakeProvider) RegisterFlags(fs *pflag.FlagSet) {
+	fs.String(f.name+"-size", "small", "fake size")
+}
+
+func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
+	size, err := fs.GetString(f.name + "-size")
+	if err != nil {
+		return nil, err
+	}
+
+	return &fakeConfig{size: size}, nil
+}
+
+func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
+	f.upCalls++
+
+	// Record identifiers first, exactly as the real providers do: each one is
+	// written as soon as the resource it names exists.
+	if len(f.idsBeforeFailure) > 0 {
+		req.Box.EnsureProviderData()
+
+		for k, v := range f.idsBeforeFailure {
+			req.Box.ProviderData[k] = v
+		}
+	}
+
+	if f.err != nil {
+		return f.err
+	}
+
+	req.Box.SetUp("192.0.2.10")
+
+	return nil
+}
+
+func (f *fakeProvider) Down(_ context.Context, req provider.Request) error {
+	f.downCalls++
+
+	if f.err != nil {
+		return f.err
+	}
+
+	req.Box.SetDown()
+
+	return nil
+}
+
+func (f *fakeProvider) Delete(context.Context, provider.Request) error {
+	f.deleteCalls++
+
+	return f.err
+}
+
+func (f *fakeProvider) DestroyVM(context.Context, provider.Request) error {
+	f.destroyVMCalls++
+
+	return f.err
+}
+
+func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
+	f.statusCalls++
+
+	return f.err
+}
+
+// fakeFirewaller adds provider.Firewaller to fakeProvider, recording the rule
+// set so command behaviour can be asserted without a cloud.
+//
+// Guarded by a mutex: the --ttl path mutates rules from the command goroutine
+// while a test observes them from another.
+type fakeFirewaller struct {
+	*fakeProvider
+
+	mu    sync.Mutex
+	rules []provider.FirewallRule
+}
+
+// Rules returns a copy of the current rule set.
+func (f *fakeFirewaller) Rules() []provider.FirewallRule {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]provider.FirewallRule(nil), f.rules...)
+}
+
+// SetRules replaces the rule set.
+func (f *fakeFirewaller) SetRules(rules []provider.FirewallRule) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.rules = rules
+}
+
+func (f *fakeFirewaller) AllowSSH(_ context.Context, _ provider.Request, rule provider.FirewallRule) error {
+	if f.err != nil {
+		return f.err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, existing := range f.rules {
+		if existing.CIDR == rule.CIDR {
+			return nil
+		}
+	}
+
+	f.rules = append(f.rules, rule)
+
+	return nil
+}
+
+func (f *fakeFirewaller) RevokeSSH(_ context.Context, _ provider.Request, cidr string) error {
+	if f.err != nil {
+		return f.err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	remaining := make([]provider.FirewallRule, 0, len(f.rules))
+
+	for _, existing := range f.rules {
+		if existing.CIDR != cidr {
+			remaining = append(remaining, existing)
+		}
+	}
+
+	f.rules = remaining
+
+	return nil
+}
+
+func (f *fakeFirewaller) ListSSHRules(context.Context, provider.Request) ([]provider.FirewallRule, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	return f.Rules(), nil
+}

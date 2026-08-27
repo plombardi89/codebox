@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -21,9 +22,10 @@ import (
 
 func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "opencode <name>",
-		Short: "Attach to the OpenCode server running on a codebox",
-		Args:  cobra.ExactArgs(1),
+		Use:               "opencode <name>",
+		Short:             "Attach to the OpenCode server running on a codebox",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runOpenCode(cmd, args, *dataDir, log)
 		},
@@ -33,9 +35,7 @@ func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd.Flags().String("dir", "", "working directory for the OpenCode TUI on the remote box")
 	cmd.Flags().StringP("session", "s", "", "session ID to continue")
 
-	wait := cmd.Flags().String("wait", "", `wait for SSH to become ready (optional timeout, default "5m")`)
-	_ = wait
-	cmd.Flags().Lookup("wait").NoOptDefVal = "5m"
+	addWaitFlag(cmd, "")
 
 	return cmd
 }
@@ -46,16 +46,10 @@ const remoteOpenCodePort = 4096
 
 func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
-	boxDir := datadir.BoxDir(dataDir, name)
-	stateFile := state.Path(boxDir)
 
-	st, err := state.Load(stateFile)
+	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
-		return fmt.Errorf("loading state: %w", err)
-	}
-
-	if st.Status != state.StatusUp {
-		return fmt.Errorf("codebox %s is not running", name)
+		return err
 	}
 
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
@@ -66,18 +60,13 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	}
 
 	// --wait: poll until SSH is reachable before proceeding.
-	waitFlag, err := getFlag(cmd, "wait")
+	timeout, err := waitTimeout(cmd)
 	if err != nil {
 		return err
 	}
 
-	if waitFlag != "" {
-		timeout, err := time.ParseDuration(waitFlag)
-		if err != nil {
-			return fmt.Errorf("invalid --wait duration: %w", err)
-		}
-
-		if err := waitForSSH(cmd.Context(), keyPath, st.IP, st.SSHPort, timeout, log); err != nil {
+	if timeout > 0 {
+		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
 			return err
 		}
 	}
@@ -93,7 +82,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-N",
 		"-L", localForward,
-		fmt.Sprintf("%s@%s", state.DefaultUser, st.IP),
+		fmt.Sprintf("%s@%s", state.DefaultUser, st.Host()),
 	}
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))
@@ -103,25 +92,44 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return fmt.Errorf("finding ssh binary: %w", err)
 	}
 
-	tunnelCmd := exec.CommandContext(cmd.Context(), sshPath, sshArgs...)
+	// G204: sshPath comes from exec.LookPath and sshArgs are constructed
+	// below from a validated box name and typed flags, never a shell string.
+	tunnelCmd := exec.CommandContext(cmd.Context(), sshPath, sshArgs...) //nolint:gosec // See note above.
 	tunnelCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := tunnelCmd.Start(); err != nil {
 		return fmt.Errorf("starting SSH tunnel: %w", err)
 	}
 
-	// Ensure the tunnel process is cleaned up on exit.
+	// exec.Cmd.Wait is not safe for concurrent use, so exactly one goroutine
+	// owns it. tunnelDone closes when the tunnel exits for any reason, which
+	// lets waitForHealth abort early instead of polling until timeout.
+	tunnelDone := make(chan struct{})
+
+	go func() {
+		defer close(tunnelDone)
+
+		if err := tunnelCmd.Wait(); err != nil {
+			log.Debug("SSH tunnel exited", "error", err)
+		}
+	}()
+
+	// Ensure the tunnel process is cleaned up and reaped on exit.
 	defer func() {
 		if tunnelCmd.Process != nil {
 			log.Debug("killing SSH tunnel process")
-			_ = tunnelCmd.Process.Kill()
-			_ = tunnelCmd.Wait()
+
+			if err := tunnelCmd.Process.Kill(); err != nil {
+				log.Debug("killing SSH tunnel process", "error", err)
+			}
 		}
+
+		<-tunnelDone
 	}()
 
 	// Wait for the remote opencode server to become reachable through the tunnel.
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d/global/health", localPort)
-	if err := waitForHealth(cmd.Context(), healthURL, 2*time.Minute, tunnelCmd, log); err != nil {
+	if err := waitForHealth(cmd.Context(), cmd.ErrOrStderr(), healthURL, 2*time.Minute, tunnelDone, log); err != nil {
 		return err
 	}
 
@@ -159,7 +167,10 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	attachCmd := exec.CommandContext(ctx, opencodePath, attachArgs...)
+	// G204: opencodePath comes from exec.LookPath; attachArgs are typed flags.
+	attachCmd := exec.CommandContext(ctx, opencodePath, attachArgs...) //nolint:gosec // See note above.
+	// The TUI is interactive and needs the real terminal, so these are the
+	// process streams rather than the command's captured writers.
 	attachCmd.Stdin = os.Stdin
 	attachCmd.Stdout = os.Stdout
 	attachCmd.Stderr = os.Stderr
@@ -177,53 +188,75 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 }
 
 // waitForHealth polls a URL until it returns HTTP 200 or the timeout expires.
-// It also watches the tunnel process — if it exits early, we return immediately
-// with an error instead of polling until timeout.
-func waitForHealth(ctx context.Context, url string, timeout time.Duration, tunnel *exec.Cmd, log *slog.Logger) error {
+// It also watches tunnelDone — if the tunnel process exits early, we return
+// immediately with an error instead of polling until timeout.
+func waitForHealth(
+	ctx context.Context, progress io.Writer, url string, timeout time.Duration,
+	tunnelDone <-chan struct{}, log *slog.Logger,
+) error {
 	const pollInterval = 2 * time.Second
 
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 3 * time.Second}
 
-	// Channel that closes if the tunnel process exits early.
-	tunnelDone := make(chan struct{})
-	go func() {
-		_ = tunnel.Wait()
-		close(tunnelDone)
-	}()
-
-	fmt.Printf("Waiting for OpenCode server...")
+	writeProgress(progress, "Waiting for OpenCode server...")
 
 	for {
 		if time.Now().After(deadline) {
-			fmt.Println()
+			writeProgress(progress, "\n")
 			return fmt.Errorf("OpenCode server not ready after %s", timeout)
 		}
 
 		if ctx.Err() != nil {
-			fmt.Println()
+			writeProgress(progress, "\n")
 			return ctx.Err()
 		}
 
 		select {
 		case <-tunnelDone:
-			fmt.Println()
+			writeProgress(progress, "\n")
 			return fmt.Errorf("SSH tunnel exited before OpenCode server became ready")
 		default:
 		}
 
 		log.Debug("polling OpenCode health", "url", url)
 
-		resp, err := client.Get(url)
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				fmt.Println(" ready")
-				return nil
-			}
+		if healthOK(ctx, client, url, log) {
+			writeProgress(progress, " ready"+"\n")
+			return nil
 		}
 
-		fmt.Print(".")
-		time.Sleep(pollInterval)
+		writeProgress(progress, ".")
+
+		select {
+		case <-ctx.Done():
+			writeProgress(progress, "\n")
+			return ctx.Err()
+		case <-tunnelDone:
+			writeProgress(progress, "\n")
+			return fmt.Errorf("SSH tunnel exited before OpenCode server became ready")
+		case <-time.After(pollInterval):
+		}
 	}
+}
+
+// healthOK performs a single health probe, reporting whether it returned 200.
+func healthOK(ctx context.Context, client *http.Client, url string, log *slog.Logger) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			log.Debug("closing health response body", "error", closeErr)
+		}
+	}()
+
+	return resp.StatusCode == http.StatusOK
 }

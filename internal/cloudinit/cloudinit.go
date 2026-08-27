@@ -4,10 +4,13 @@ package cloudinit
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"text/template"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/plombardi89/codebox/internal/boxname"
 )
 
 // Config holds the parameters for generating cloud-init user-data.
@@ -16,6 +19,22 @@ type Config struct {
 	TailScaleAuth string   // TailScale auth key (empty = skip TailScale setup)
 	ExtraPackages []string // additional OS packages from a box profile
 	BoxName       string   // box name shown in the shell prompt (empty = no prompt customization)
+}
+
+// TailscaleHostname returns the MagicDNS hostname the box joins the tailnet
+// under.
+//
+// It is derived from the box name, which is validated as a DNS label, so the
+// resulting hostname is always resolvable. Clients reach a box by this name
+// rather than by public IP, which is what allows the cloud firewall to deny
+// inbound SSH entirely.
+func (c Config) TailscaleHostname() string {
+	return TailscaleHostname(c.BoxName)
+}
+
+// TailscaleHostname returns the MagicDNS hostname for a box name.
+func TailscaleHostname(boxName string) string {
+	return boxname.HostPrefix + boxName
 }
 
 const cloudInitTemplate = `#cloud-config
@@ -43,7 +62,12 @@ packages:
   - {{.}}
 {{- end}}
 package_update: true
-package_upgrade: true
+# Deliberately false. cloud-init runs package_upgrade to completion before any
+# runcmd, so leaving it on delayed the tailnet join behind a full distro
+# upgrade -- and with the firewall denying public SSH, the box was unreachable
+# for that whole window, so 'codebox up --wait' had no target. The upgrade is
+# instead kicked off in the background at the end of runcmd.
+package_upgrade: false
 
 write_files:
   - path: /etc/fail2ban/jail.d/codebox.conf
@@ -56,6 +80,12 @@ write_files:
       export PATH="/usr/local/go/bin:$PATH"
 
 runcmd:
+{{- if .TailScaleAuth}}
+  # First: the tailnet is how the box is reached. The cloud firewall denies
+  # public SSH, so nothing else can be verified until this succeeds.
+  - curl -fsSL https://tailscale.com/install.sh | sh
+  - tailscale up --authkey={{.TailScaleAuth}} --hostname={{.TailscaleHostname}} --ssh=false
+{{- end}}
   - systemctl mask systemd-binfmt.service
   - systemctl enable --now firewalld
   - firewall-cmd --permanent --add-port=2222/tcp
@@ -79,16 +109,23 @@ runcmd:
   - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service'
   - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service'
   - systemctl reset-failed
-{{- if .TailScaleAuth}}
-  - curl -fsSL https://tailscale.com/install.sh | sh
-  - tailscale up --authkey={{.TailScaleAuth}}
-{{- end}}
+  # Last, and detached: a full upgrade takes minutes and the box is already
+  # usable. systemd-run keeps it alive past the end of cloud-init.
+  - systemd-run --unit=codebox-upgrade --description="codebox deferred package upgrade" dnf -y upgrade
 `
 
 var tmpl = template.Must(template.New("cloud-init").Parse(cloudInitTemplate))
 
+// MaxUserDataBytes is the largest cloud-init document codebox will emit.
+//
+// Hetzner caps user_data at 32 KiB. Azure allows 64 KiB before base64
+// encoding. The lower of the two is used so a profile behaves the same on
+// either provider.
+const MaxUserDataBytes = 32 * 1024
+
 // Generate renders cloud-init user-data YAML from the given config.
-// It returns an error if SSHPubKey is empty or the rendered output is not valid YAML.
+// It returns an error if SSHPubKey is empty or the rendered output is not
+// valid YAML.
 func Generate(cfg Config, log *slog.Logger) (string, error) {
 	if cfg.SSHPubKey == "" {
 		return "", errors.New("SSHPubKey must not be empty")
@@ -116,7 +153,19 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 	// Validate the rendered YAML (skip the #cloud-config directive line).
 	var check any
 	if err := yaml.Unmarshal([]byte(out), &check); err != nil {
-		return "", err
+		return "", fmt.Errorf("rendered cloud-init is not valid YAML: %w", err)
+	}
+
+	// A cloud-init document that exceeds the provider limit is rejected by the
+	// cloud API, and on Azure that happens only after the resource group,
+	// network, NIC and public IP have already been created and billed. Fail
+	// here instead, before anything exists.
+	if len(out) > MaxUserDataBytes {
+		return "", fmt.Errorf(
+			"cloud-init user-data is %d bytes, which exceeds the %d byte provider limit; "+
+				"reduce the number of packages in the box profile",
+			len(out), MaxUserDataBytes,
+		)
 	}
 
 	return out, nil

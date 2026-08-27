@@ -1,14 +1,17 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/version"
 )
 
 // NewRootCommand builds and returns the fully-assembled CLI command tree.
@@ -18,50 +21,105 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	var (
 		dataDir string
 		verbose bool
+		timeout time.Duration
 	)
+
+	// Resolved eagerly so --help still works without $HOME, but the failure is
+	// reported from PersistentPreRunE below. Attaching it to rootCmd.RunE
+	// alone meant subcommands never saw it: they ran with an empty data
+	// directory and scattered SSH keys into the working directory, which is
+	// exactly what defaultDataDirectory refuses to do.
+	defaultDataDir, dataDirErr := defaultDataDirectory()
 
 	rootCmd := &cobra.Command{
 		Use:   "codebox",
 		Short: "Manage remote development environments",
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+		Long: "codebox manages remote development VMs on Hetzner Cloud or Azure.\n\n" +
+			"Each box is a Fedora VM provisioned with cloud-init and reachable over SSH,\n" +
+			"with its own key pair and local state under the data directory.",
+		Version: version.Get().String(),
+		// Runtime failures are reported by the caller. Without these, cobra
+		// prints the error itself and then dumps the full usage block, which
+		// is noise when the flags were fine and the cloud API simply failed.
+		SilenceErrors: true,
+		SilenceUsage:  true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			if verbose {
 				levelVar.Set(slog.LevelDebug)
+			}
+
+			// Only an explicit --data-dir can rescue an unresolvable default.
+			if dataDirErr != nil && !cmd.Flags().Changed("data-dir") {
+				return dataDirErr
+			}
+
+			if timeout > 0 {
+				parent := cmd.Context()
+
+				ctx, cancel := context.WithTimeout(parent, timeout)
+				cmd.SetContext(ctx)
+
+				// The derived context has to outlive this hook, so cancel
+				// cannot be deferred here. Registering it against the parent
+				// releases the timer when the process context finishes.
+				context.AfterFunc(parent, cancel)
 			}
 
 			return nil
 		},
 	}
 
-	defaultDataDir := os.Getenv("CODEBOX_DATA_DIR")
-	if defaultDataDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			defaultDataDir = filepath.Join(".", ".codebox")
-		} else {
-			defaultDataDir = filepath.Join(home, ".codebox")
-		}
-	}
+	// Print the version block verbatim rather than cobra's default
+	// "codebox version <x>" single line.
+	rootCmd.SetVersionTemplate("{{.Version}}")
 
 	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", defaultDataDir, "path to codebox data directory")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
+	rootCmd.PersistentFlags().DurationVar(&timeout, "timeout", 0,
+		"abort if the command runs longer than this duration (0 means no limit)")
 
 	rootCmd.AddCommand(
 		newUpCmd(reg, &dataDir, log),
 		newDownCmd(reg, &dataDir, log),
+		newRmCmd(reg, &dataDir, log),
 		newSSHCmd(&dataDir, log),
 		newOpenCodeCmd(&dataDir, log),
-		newSyncCmd(&dataDir, log),
+		newSyncCmd(reg, &dataDir, log),
 		newFileSyncCmd(&dataDir, log),
-		newLsCmd(&dataDir),
+		newFirewallCmd(reg, &dataDir, log),
+		newLsCmd(reg, &dataDir, log),
 	)
 
 	return rootCmd
 }
 
-// Execute builds the command tree with the given registry and logger and runs it.
-func Execute(reg *provider.Registry, log *slog.Logger, levelVar *slog.LevelVar) {
-	if err := NewRootCommand(reg, log, levelVar).Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+// defaultDataDirectory resolves the default location for codebox state.
+//
+// It deliberately does not fall back to the working directory when $HOME is
+// unset. That fallback silently scattered SSH private keys into whatever
+// directory the user happened to be in, and made `codebox ls` report a
+// different set of boxes depending on where it was run.
+func defaultDataDirectory() (string, error) {
+	if dir := os.Getenv("CODEBOX_DATA_DIR"); dir != "" {
+		return dir, nil
 	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf(
+			"cannot determine the home directory (%w); "+
+				"set CODEBOX_DATA_DIR or pass --data-dir to choose where codebox stores state and SSH keys", err,
+		)
+	}
+
+	return filepath.Join(home, ".codebox"), nil
+}
+
+// Execute builds the command tree with the given registry and logger and runs
+// it, returning any error rather than exiting, so the caller controls the
+// process exit code.
+func Execute(ctx context.Context, reg *provider.Registry, log *slog.Logger, levelVar *slog.LevelVar) error {
+	// contextcheck: the context is threaded through cobra via ExecuteContext
+	// and reaches every RunE as cmd.Context(); it is not dropped.
+	return NewRootCommand(reg, log, levelVar).ExecuteContext(ctx) //nolint:contextcheck // See note above.
 }

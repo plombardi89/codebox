@@ -1,6 +1,7 @@
 package sshkey_test
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"log/slog"
 	"os"
@@ -278,5 +279,153 @@ func TestWriteKeyPair_CreatesDirectory(t *testing.T) {
 
 	if mode := info.Mode().Perm(); mode != 0o700 {
 		t.Errorf("directory mode = %04o, want 0700", mode)
+	}
+}
+
+// TestGenerate_MissingPublicKeyDoesNotDestroyPrivateKey is the regression test
+// for a permanent SSH lockout. Generate previously skipped work only when BOTH
+// files existed, so a missing public key caused a brand-new pair to be
+// generated and the private key to be overwritten. The running VM still
+// trusted the old public key, leaving the box unreachable forever.
+func TestGenerate_MissingPublicKeyDoesNotDestroyPrivateKey(t *testing.T) {
+	sshDir := t.TempDir()
+	log := slog.New(slog.DiscardHandler)
+
+	if err := sshkey.Generate(sshDir, log); err != nil {
+		t.Fatalf("initial Generate: %v", err)
+	}
+
+	privPath := sshkey.PrivateKeyPath(sshDir)
+
+	originalPriv, err := os.ReadFile(privPath)
+	if err != nil {
+		t.Fatalf("reading private key: %v", err)
+	}
+
+	originalPub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		t.Fatalf("reading public key: %v", err)
+	}
+
+	// Simulate the partial state: public key gone, private key intact.
+	if err := os.Remove(sshkey.PublicKeyPath(sshDir)); err != nil {
+		t.Fatalf("removing public key: %v", err)
+	}
+
+	if err := sshkey.Generate(sshDir, log); err != nil {
+		t.Fatalf("Generate after losing public key: %v", err)
+	}
+
+	currentPriv, err := os.ReadFile(privPath)
+	if err != nil {
+		t.Fatalf("reading private key after Generate: %v", err)
+	}
+
+	if !bytes.Equal(originalPriv, currentPriv) {
+		t.Fatal("private key was overwritten; the box is now permanently unreachable")
+	}
+
+	// The restored public key must match the surviving private key.
+	restoredPub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		t.Fatalf("reading restored public key: %v", err)
+	}
+
+	if restoredPub != originalPub {
+		t.Errorf("restored public key does not match the private key:\ngot  %s\nwant %s", restoredPub, originalPub)
+	}
+}
+
+// TestGenerate_MissingPrivateKeyRegenerates covers the opposite partial state.
+// Without the private key the box is already unreachable, so generating a
+// fresh pair is correct.
+func TestGenerate_MissingPrivateKeyRegenerates(t *testing.T) {
+	sshDir := t.TempDir()
+	log := slog.New(slog.DiscardHandler)
+
+	if err := sshkey.Generate(sshDir, log); err != nil {
+		t.Fatalf("initial Generate: %v", err)
+	}
+
+	originalPub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		t.Fatalf("reading public key: %v", err)
+	}
+
+	if err := os.Remove(sshkey.PrivateKeyPath(sshDir)); err != nil {
+		t.Fatalf("removing private key: %v", err)
+	}
+
+	if err := sshkey.Generate(sshDir, log); err != nil {
+		t.Fatalf("Generate after losing private key: %v", err)
+	}
+
+	newPub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		t.Fatalf("reading new public key: %v", err)
+	}
+
+	if newPub == originalPub {
+		t.Error("expected a freshly generated key pair, got the original public key")
+	}
+
+	if _, err := os.Stat(sshkey.PrivateKeyPath(sshDir)); err != nil {
+		t.Errorf("private key was not regenerated: %v", err)
+	}
+}
+
+// TestWriteKeyPair_TightensLoosePermissions covers a real exposure: os.WriteFile
+// ignores its perm argument when the file already exists, so a private key
+// previously stored 0644 stayed 0644 and OpenSSH would refuse to use it.
+func TestWriteKeyPair_TightensLoosePermissions(t *testing.T) {
+	sshDir := t.TempDir()
+	privPath := sshkey.PrivateKeyPath(sshDir)
+
+	if err := os.WriteFile(privPath, []byte("old-key"), 0o644); err != nil {
+		t.Fatalf("seeding loose-permission key: %v", err)
+	}
+
+	if err := sshkey.WriteKeyPair(sshDir, []byte("new-key"), []byte("new-pub")); err != nil {
+		t.Fatalf("WriteKeyPair: %v", err)
+	}
+
+	info, err := os.Stat(privPath)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("private key perm = %04o, want 0600", perm)
+	}
+}
+
+// TestGenerate_IsDeterministicAcrossRuns ensures repeated invocations are a
+// true no-op once a complete pair exists.
+func TestGenerate_IsDeterministicAcrossRuns(t *testing.T) {
+	sshDir := t.TempDir()
+	log := slog.New(slog.DiscardHandler)
+
+	if err := sshkey.Generate(sshDir, log); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	first, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		t.Fatalf("reading key: %v", err)
+	}
+
+	for range 3 {
+		if err := sshkey.Generate(sshDir, log); err != nil {
+			t.Fatalf("repeat Generate: %v", err)
+		}
+	}
+
+	second, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		t.Fatalf("reading key: %v", err)
+	}
+
+	if !bytes.Equal(first, second) {
+		t.Error("repeated Generate calls changed the private key")
 	}
 }

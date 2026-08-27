@@ -1,25 +1,96 @@
 GOCMD=go
-GOFMT=gofumpt
+# Formatting is done by golangci-lint's own formatters (configured under
+# `formatters:` in .golangci.yaml) rather than a separate gofumpt binary.
+# A standalone gofumpt disagreed with the one golangci-lint bundles, so the
+# two checks contradicted each other; using one tool removes that skew.
+GOFMTCMD=golangci-lint fmt -c .golangci.yaml
 GOBUILD=$(GOCMD) build
 GOTEST=$(GOCMD) test
+# Must match GOLANGCI_VERSION in .github/workflows/ci.yml. Formatter and
+# linter config keys change between minor versions, so a skew shows up as a
+# config-schema failure in CI rather than a lint finding.
+GOLANGCI_VERSION=2.13.1
 GOLINT=golangci-lint run -c .golangci.yaml
 
-.PHONY: codebox azure-token-inspect clean
+# Minimum total statement coverage enforced by `make cover`. This is a ratchet:
+# it should only ever go up. Raise it as phases land.
+COVER_MIN=38
+
+COVERPROFILE=tmp/cover.out
+
+# Version metadata injected into the binary. VERSION can be overridden by a
+# release process; otherwise the git describe output is used, and the binary
+# falls back to Go's embedded build info when even that is unavailable.
+VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null)
+COMMIT?=$(shell git rev-parse HEAD 2>/dev/null)
+DATE?=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+VERSIONPKG=github.com/plombardi89/codebox/internal/version
+LDFLAGS=-ldflags "-s -w \
+	-X $(VERSIONPKG).version=$(VERSION) \
+	-X $(VERSIONPKG).commit=$(COMMIT) \
+	-X $(VERSIONPKG).date=$(DATE)"
+
+.PHONY: lint-version default all codebox azure-token-inspect fmt fmt-check lint test test-race cover cover-html check tidy clean
 
 default: fmt lint codebox
 
+all: check codebox
+
 codebox:
-	$(GOBUILD) -o bin/codebox ./cmd/codebox
+	$(GOBUILD) $(LDFLAGS) -o bin/codebox ./cmd/codebox
 
 azure-token-inspect:
 	$(GOBUILD) -o bin/azure-token-inspect ./hack/cmd/azure-token-inspect
 
+# fmt rewrites files in place. Never run this in CI.
 fmt:
-	$(GOLINT) --fix -E wsl_v5 ./...
-	$(GOFMT) -w .
+	$(GOLINT) --fix ./...
+	$(GOFMTCMD)
 
-lint: fmt
+# fmt-check is read-only and is what CI runs.
+fmt-check:
+	@if [ -n "$$($(GOFMTCMD) --diff)" ]; then \
+		echo "Some files are not formatted. Run 'make fmt' to fix:"; \
+		$(GOFMTCMD) --diff; \
+		exit 1; \
+	fi
+
+# lint-version fails fast on a local/CI tool skew.
+lint-version:
+	@have=$$(golangci-lint version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1); \
+	if [ "$$have" != "$(GOLANGCI_VERSION)" ]; then \
+		echo "golangci-lint $$have is installed but this project pins $(GOLANGCI_VERSION)."; \
+		echo "CI uses the pinned version, and config keys differ between releases."; \
+		exit 1; \
+	fi
+
+# lint is read-only so it is safe for CI.
+lint: lint-version
 	$(GOLINT) ./...
 
+test:
+	$(GOTEST) ./...
+
+test-race:
+	$(GOTEST) -race ./...
+
+cover:
+	@mkdir -p tmp
+	$(GOTEST) -covermode=atomic -coverpkg=./... -coverprofile=$(COVERPROFILE) ./...
+	@total=$$($(GOCMD) tool cover -func=$(COVERPROFILE) | tail -1 | grep -oE '[0-9]+\.[0-9]+'); \
+	awk -v t="$$total" -v m="$(COVER_MIN)" 'BEGIN { \
+		if (t+0 < m+0) { printf "FAIL: coverage %s%% is below minimum %s%%\n", t, m; exit 1 } \
+		printf "OK: coverage %s%% meets minimum %s%%\n", t, m \
+	}'
+
+cover-html: cover
+	$(GOCMD) tool cover -html=$(COVERPROFILE)
+
+# check is the gate: everything CI runs, minus the build.
+check: fmt-check lint test-race cover
+
+tidy:
+	$(GOCMD) mod tidy
+
 clean:
-	rm -rf bin/
+	rm -rf bin/ tmp/cover.out

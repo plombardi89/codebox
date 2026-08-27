@@ -1,0 +1,286 @@
+package azure
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
+
+	"github.com/plombardi89/codebox/internal/provider"
+)
+
+// nsgName is the name of the network security group codebox creates per box.
+const nsgName = "codebox"
+
+// sshRuleName is the NSG rule permitting inbound SSH.
+const sshRuleName = "allow-ssh"
+
+// sshRulePriority is the priority of the inbound SSH rule.
+const sshRulePriority = 100
+
+// sshSecurityRules builds the inbound rule set for the given source ranges.
+//
+// An empty slice produces no rules at all. An Azure NSG denies inbound traffic
+// that no rule permits, so this is the deny-all default: boxes are reached
+// over Tailscale and public SSH is a deliberate break-glass action.
+//
+// The previous implementation always emitted a rule with
+// SourceAddressPrefix "*", which in NSG semantics matches every source address
+// and is equivalent to 0.0.0.0/0 plus ::/0. The restrictive alternative was
+// reachable only for identities whose UPN ended in @microsoft.com, and that
+// check failed open for service principals and managed identities, which have
+// no UPN at all -- so every CI and automation run got the wide-open rule.
+func sshSecurityRules(allowed []string) []*armnetwork.SecurityRule {
+	if len(allowed) == 0 {
+		return nil
+	}
+
+	props := &armnetwork.SecurityRulePropertiesFormat{
+		Priority:                 to.Ptr(int32(sshRulePriority)),
+		Protocol:                 to.Ptr(armnetwork.SecurityRuleProtocolTCP),
+		Access:                   to.Ptr(armnetwork.SecurityRuleAccessAllow),
+		Direction:                to.Ptr(armnetwork.SecurityRuleDirectionInbound),
+		SourcePortRange:          to.Ptr("*"),
+		DestinationAddressPrefix: to.Ptr("*"),
+		DestinationPortRange:     to.Ptr(fmt.Sprintf("%d", provider.SSHPort)),
+	}
+
+	// Azure accepts either a single prefix or a list, but not both.
+	if len(allowed) == 1 {
+		props.SourceAddressPrefix = to.Ptr(allowed[0])
+	} else {
+		props.SourceAddressPrefixes = to.SliceOfPtrs(allowed...)
+	}
+
+	return []*armnetwork.SecurityRule{{
+		Name:       to.Ptr(sshRuleName),
+		Properties: props,
+	}}
+}
+
+// mergeSSHRules returns the security group's rules with only the codebox SSH
+// rule replaced.
+//
+// BeginCreateOrUpdate replaces the entire rule collection, so sending just the
+// SSH rule would delete every other rule in the group -- including any an
+// operator added out of band. The rule is identified by name, which is the
+// same identity currentSSHCIDRs already reads by.
+func mergeSSHRules(nsg *armnetwork.SecurityGroup, allowed []string) []*armnetwork.SecurityRule {
+	var merged []*armnetwork.SecurityRule
+
+	if nsg != nil && nsg.Properties != nil {
+		for _, rule := range nsg.Properties.SecurityRules {
+			if rule == nil || isCodeboxSSHRule(rule) {
+				continue
+			}
+
+			merged = append(merged, rule)
+		}
+	}
+
+	return append(merged, sshSecurityRules(allowed)...)
+}
+
+// normaliseSourcePrefix converts an NSG source prefix into a CIDR.
+//
+// Boxes created before the deny-by-default change carry the NSG wildcard "*",
+// which means every source address. provider.NormaliseCIDR rejects it, so
+// 'firewall revoke --all' errored on the very value ListSSHRules had just
+// returned and a legacy box could not be closed except by recreating it.
+//
+// The translation is deliberately confined to this read boundary rather than
+// being added to NormaliseCIDR: accepting "*" as user input would let
+// 'firewall allow <box> "*"' bypass the --allow-any confirmation.
+func normaliseSourcePrefix(prefix string) string {
+	if prefix == "*" {
+		return provider.AllowAnyCIDR
+	}
+
+	return prefix
+}
+
+// isCodeboxSSHRule reports whether a rule is the one codebox manages.
+func isCodeboxSSHRule(rule *armnetwork.SecurityRule) bool {
+	return rule != nil && rule.Name != nil && *rule.Name == sshRuleName
+}
+
+// currentSSHCIDRs returns the source ranges the SSH rule currently permits.
+func currentSSHCIDRs(nsg *armnetwork.SecurityGroup) []string {
+	if nsg == nil || nsg.Properties == nil {
+		return nil
+	}
+
+	for _, rule := range nsg.Properties.SecurityRules {
+		if !isCodeboxSSHRule(rule) || rule.Properties == nil {
+			continue
+		}
+
+		if p := rule.Properties.SourceAddressPrefix; p != nil && *p != "" {
+			return []string{normaliseSourcePrefix(*p)}
+		}
+
+		out := make([]string, 0, len(rule.Properties.SourceAddressPrefixes))
+		for _, p := range rule.Properties.SourceAddressPrefixes {
+			if p != nil {
+				out = append(out, normaliseSourcePrefix(*p))
+			}
+		}
+
+		return out
+	}
+
+	return nil
+}
+
+// setSSHRules rewrites the box's NSG so that inbound SSH is permitted only
+// from allowed.
+func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, allowed []string) error {
+	subID, cred, err := a.authFor(req)
+	if err != nil {
+		return err
+	}
+
+	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
+	if err != nil {
+		return fmt.Errorf("creating NSG client: %w", err)
+	}
+
+	existing, err := nsgClient.Get(ctx, rg, nsgName, nil)
+	if err != nil {
+		return fmt.Errorf("getting network security group: %w", err)
+	}
+
+	location := ""
+	if existing.Location != nil {
+		location = *existing.Location
+	}
+
+	poller, err := nsgClient.BeginCreateOrUpdate(ctx, rg, nsgName, armnetwork.SecurityGroup{
+		Location: to.Ptr(location),
+		Properties: &armnetwork.SecurityGroupPropertiesFormat{
+			SecurityRules: mergeSSHRules(&existing.SecurityGroup, allowed),
+		},
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("updating network security group: %w", err)
+	}
+
+	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+		return fmt.Errorf("waiting for network security group update: %w", err)
+	}
+
+	return nil
+}
+
+// fetchNSG reads the box's network security group.
+func fetchNSG(ctx context.Context, subID string, cred azcore.TokenCredential, rg string) (*armnetwork.SecurityGroup, error) {
+	client, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating NSG client: %w", err)
+	}
+
+	resp, err := client.Get(ctx, rg, nsgName, nil)
+	if err != nil {
+		return nil, fmt.Errorf("getting network security group: %w", err)
+	}
+
+	return &resp.SecurityGroup, nil
+}
+
+// AllowSSH implements provider.Firewaller.
+func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, rule provider.FirewallRule) error {
+	cidr, err := provider.NormaliseCIDR(rule.CIDR)
+	if err != nil {
+		return err
+	}
+
+	subID, cred, err := a.authFor(req)
+	if err != nil {
+		return err
+	}
+
+	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	nsg, err := fetchNSG(ctx, subID, cred, rg)
+	if err != nil {
+		return err
+	}
+
+	allowed := currentSSHCIDRs(nsg)
+	if slices.Contains(allowed, cidr) {
+		a.log.Info("SSH is already permitted from this range", "cidr", cidr)
+		return nil
+	}
+
+	return a.setSSHRules(ctx, req, append(allowed, cidr))
+}
+
+// RevokeSSH implements provider.Firewaller.
+func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cidr string) error {
+	target, err := provider.NormaliseCIDR(cidr)
+	if err != nil {
+		return err
+	}
+
+	subID, cred, err := a.authFor(req)
+	if err != nil {
+		return err
+	}
+
+	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	nsg, err := fetchNSG(ctx, subID, cred, rg)
+	if err != nil {
+		return err
+	}
+
+	remaining := make([]string, 0)
+
+	for _, existing := range currentSSHCIDRs(nsg) {
+		if existing != target {
+			remaining = append(remaining, existing)
+		}
+	}
+
+	return a.setSSHRules(ctx, req, remaining)
+}
+
+// ListSSHRules implements provider.Firewaller.
+func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]provider.FirewallRule, error) {
+	subID, cred, err := a.authFor(req)
+	if err != nil {
+		return nil, err
+	}
+
+	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
+	if err != nil {
+		return nil, err
+	}
+
+	nsg, err := fetchNSG(ctx, subID, cred, rg)
+	if err != nil {
+		return nil, err
+	}
+
+	var out []provider.FirewallRule
+
+	for _, cidr := range currentSSHCIDRs(nsg) {
+		out = append(out, provider.FirewallRule{CIDR: cidr, Description: sshRuleName})
+	}
+
+	return out, nil
+}

@@ -15,7 +15,7 @@ func newTestRegistry(t *testing.T) *provider.Registry {
 	t.Helper()
 
 	reg := provider.NewRegistry()
-	reg.Register("azure", azure.New(slog.New(slog.DiscardHandler)))
+	reg.MustRegister(azure.New(slog.New(slog.DiscardHandler)))
 
 	return reg
 }
@@ -48,7 +48,7 @@ func TestAzureUpMissingSubscription(t *testing.T) {
 		Provider: "azure",
 	}
 
-	_, err = p.Up(context.Background(), st, "ssh-ed25519 AAAA...", nil)
+	err = p.Up(context.Background(), provider.Request{Box: st, SSHPublicKey: "ssh-ed25519 AAAA..."})
 	if err == nil {
 		t.Fatal("Up() should have returned an error when AZURE_SUBSCRIPTION_ID is empty, got nil")
 	}

@@ -15,7 +15,7 @@ func newTestRegistry(t *testing.T) *provider.Registry {
 	t.Helper()
 
 	reg := provider.NewRegistry()
-	reg.Register("hetzner", hetzner.New(slog.New(slog.DiscardHandler)))
+	reg.MustRegister(hetzner.New(slog.New(slog.DiscardHandler)))
 
 	return reg
 }
@@ -61,7 +61,7 @@ func TestHetznerUpMissingToken(t *testing.T) {
 		Provider: "hetzner",
 	}
 
-	_, err = p.Up(context.Background(), st, "ssh-ed25519 AAAA...", nil)
+	err = p.Up(context.Background(), provider.Request{Box: st, SSHPublicKey: "ssh-ed25519 AAAA..."})
 	if err == nil {
 		t.Fatal("Up() should have returned an error when HCLOUD_TOKEN is empty, got nil")
 	}
