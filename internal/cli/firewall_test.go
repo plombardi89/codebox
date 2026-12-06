@@ -41,7 +41,7 @@ func newFirewallEnv(t *testing.T) (*testEnv, *fakeFirewaller) {
 	root.SetIn(strings.NewReader(""))
 
 	env.writeBox(t, &state.Box{
-		Name: "mybox", Provider: "hetzner", Status: state.StatusUp,
+		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, Network: state.NetworkTailscale,
 		IP: "192.0.2.1", SSHPort: 2222,
 	})
 
@@ -439,5 +439,32 @@ func TestFirewallLs_ReportsAMissingFirewall(t *testing.T) {
 
 	if strings.Contains(env.errOut.String(), "Tailscale only") {
 		t.Error("an unprotected box was described as tailnet-only")
+	}
+}
+
+// TestFirewallRevoke_ConfirmsForAPublicBox covers the lockout: a box created
+// without Tailscale has no way in but its public allowances.
+func TestFirewallRevoke_ConfirmsForAPublicBox(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	env.writeBox(t, &state.Box{
+		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, Network: state.NetworkPublic,
+		IP: "192.0.2.1", SSHPort: 2222,
+	})
+	fw.SetRules("203.0.113.7/32")
+
+	if err := env.run("firewall", "revoke", "mybox", "--all"); err == nil {
+		t.Fatal("revoke --all on a public box proceeded without confirmation")
+	}
+
+	if len(fw.Rules()) != 1 {
+		t.Error("the only way into the box was revoked without confirmation")
+	}
+
+	if err := env.run("firewall", "revoke", "mybox", "--all", "--yes"); err != nil {
+		t.Fatalf("revoke --all --yes: %v", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("revoke --all --yes did not revoke")
 	}
 }

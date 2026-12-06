@@ -425,8 +425,9 @@ func newFirewallRevokeCmd(reg *provider.Registry, dataDir *string, log *slog.Log
 		Use:   "revoke <name> [cidr]",
 		Short: "Remove public SSH access to a codebox",
 		Long: "Remove a source range from the box's inbound SSH rules.\n\n" +
-			"With no CIDR and --all, every public allowance is removed and the box\n" +
-			"returns to being reachable over Tailscale only.",
+			"With --all, every public allowance is removed. A tailnet box stays\n" +
+			"reachable over Tailscale; a box created with --no-tailscale has no other\n" +
+			"way in, so revoking its access asks for confirmation.",
 		Args:              withBoxName(cobra.RangeArgs(1, 2)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -436,6 +437,7 @@ func newFirewallRevokeCmd(reg *provider.Registry, dataDir *string, log *slog.Log
 
 	cmd.Flags().Bool("all", false, "remove every public SSH allowance")
 
+	addConfirmFlag(cmd)
 	registerProviderFlags(cmd, reg)
 
 	return cmd
@@ -471,10 +473,29 @@ func runFirewallRevoke(
 
 	out := cmd.OutOrStdout()
 
-	switch {
-	case all && len(args) == nameAndCIDR:
+	if all && len(args) == nameAndCIDR {
 		return fmt.Errorf("--all cannot be combined with an explicit CIDR")
+	}
 
+	// A box without Tailscale is reached only through these allowances, so
+	// removing them can lock the user out. The help text used to promise the
+	// box would stay "reachable over Tailscale only", which for such a box
+	// was not true.
+	if req.Box.Network == state.NetworkPublic {
+		ok, err := confirm(cmd, fmt.Sprintf(
+			"%s was created without Tailscale, so public SSH is the only way to reach it. Revoke anyway?", name))
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
+
+			return err
+		}
+	}
+
+	switch {
 	case all:
 		log.Info("revoking all public SSH", "box", name)
 
