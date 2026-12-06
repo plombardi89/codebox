@@ -44,6 +44,23 @@ var (
 // which is not on PATH by default.
 const macOSAppCLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
+// fallbackCLI is where to look for the CLI when it is not on PATH, or "" for
+// nowhere. Tests replace it, so that what they find does not depend on
+// whether the machine running them has the Tailscale app.
+//
+//nolint:gochecknoglobals // A seam for tests.
+var fallbackCLI = appCLI(runtime.GOOS)
+
+// appCLI returns where the Tailscale app installs the CLI on goos, or "" if
+// it installs none off PATH there.
+func appCLI(goos string) string {
+	if goos == "darwin" {
+		return macOSAppCLI
+	}
+
+	return ""
+}
+
 // status is the subset of 'tailscale status --json' codebox reads.
 type status struct {
 	BackendState   string
@@ -174,9 +191,9 @@ func findCLI() (string, error) {
 		return bin, nil
 	}
 
-	if runtime.GOOS == "darwin" {
-		if _, err := os.Stat(macOSAppCLI); err == nil {
-			return macOSAppCLI, nil
+	if fallbackCLI != "" {
+		if _, err := os.Stat(fallbackCLI); err == nil {
+			return fallbackCLI, nil
 		}
 	}
 
