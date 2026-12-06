@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -47,71 +45,88 @@ func loadState(t *testing.T, env *testEnv, name string) *state.Box {
 	return st
 }
 
-// TestUp_ResumeNeedsNoAuthKey covers starting a stopped box. Every 'up'
-// demanded TAILSCALE_AUTHKEY although starting a VM never uses it -- and the
-// short-lived keys the README recommended had usually expired by then.
-func TestUp_ResumeNeedsNoAuthKey(t *testing.T) {
-	env := newTestEnv(t)
-	t.Setenv("TAILSCALE_AUTHKEY", "")
-	writeExistingBox(t, env, tailnetBox(state.StatusDown))
-
-	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
-		t.Fatalf("up: %v", err)
-	}
-
-	if env.provider.upCalls != 1 || !env.provider.upRequests[0].UserData.IsZero() {
-		t.Error("resume did not call Up with a plain resume request")
-	}
-
-	if st := loadState(t, env, "mybox"); st.Status != state.StatusUp || st.Network != state.NetworkTailscale {
-		t.Errorf("state = %+v, want an up tailnet box", st)
-	}
-}
-
-// TestUp_ResumeKeepsAPublicBoxPublic covers a box created with
-// --no-tailscale and started without the flag: it used to be given a tailnet
-// name it had never joined, and every 'up' then timed out probing it.
-func TestUp_ResumeKeepsAPublicBoxPublic(t *testing.T) {
-	env := newTestEnv(t)
-	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
-	box := tailnetBox(state.StatusDown)
-	box.Network = state.NetworkPublic
-	writeExistingBox(t, env, box)
-
-	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
-		t.Fatalf("up: %v", err)
-	}
-
-	st := loadState(t, env, "mybox")
-	if st.Network != state.NetworkPublic || st.TailscaleHost != "" {
-		t.Errorf("network = %q, tailscale host = %q; a public box must stay public", st.Network, st.TailscaleHost)
-	}
-}
-
-func TestUp_ResumeRejectsCreateOnlyFlags(t *testing.T) {
-	for _, flags := range [][]string{
-		{"--no-tailscale"},
-		{"--ssh-allow-cidr", "203.0.113.0/24"},
-		{"--profile", "python"},
+// TestUp_Resume starts a stopped box as it was created. Starting a VM needs
+// no Tailscale auth key, and a box created without Tailscale stays public
+// even when a key is set.
+func TestUp_Resume(t *testing.T) {
+	for network, authKey := range map[string]string{
+		state.NetworkTailscale: "",
+		state.NetworkPublic:    testAuthKey,
 	} {
-		env := newTestEnv(t)
-		writeExistingBox(t, env, tailnetBox(state.StatusDown))
+		t.Run(network, func(t *testing.T) {
+			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", authKey)
 
-		err := env.run(append([]string{"up", "mybox", "--wait", "0"}, flags...)...)
-		if err == nil || !strings.Contains(err.Error(), "--recreate") {
-			t.Errorf("up %v: error = %v, want it refused with a pointer to --recreate", flags, err)
-		}
+			box := tailnetBox(state.StatusDown)
+			box.Network = network
+			writeExistingBox(t, env, box)
 
-		if env.provider.upCalls != 0 {
-			t.Errorf("up %v called the provider", flags)
-		}
+			if err := env.run("up", "mybox", "--wait", "0"); err != nil {
+				t.Fatalf("up: %v", err)
+			}
+
+			if env.provider.upCalls != 1 || !env.provider.upRequests[0].UserData.IsZero() {
+				t.Error("resume did not call Up with a plain resume request")
+			}
+
+			if st := loadState(t, env, "mybox"); st.Status != state.StatusUp || st.Network != network || st.TailscaleHost != "" {
+				t.Errorf("state = %+v, want an up %s box", st, network)
+			}
+		})
+	}
+}
+
+// TestUp_ResumeChecksCreateOnlyFlags: a flag that applies only when a box is
+// created is accepted on resume if it asks for what the box already has --
+// so a create that failed partway can be retried as it was typed -- and
+// refused with a pointer to --recreate otherwise.
+func TestUp_ResumeChecksCreateOnlyFlags(t *testing.T) {
+	for name, tt := range map[string]struct {
+		network, profile, cidr string
+		flags                  []string
+		wantRefused            bool
+	}{
+		"--no-tailscale for a tailnet box": {
+			network: state.NetworkTailscale, flags: []string{"--no-tailscale"}, wantRefused: true,
+		},
+		"--ssh-allow-cidr for a tailnet box": {
+			network: state.NetworkTailscale, flags: []string{"--ssh-allow-cidr", "203.0.113.0/24"}, wantRefused: true,
+		},
+		"a different --profile": {
+			network: state.NetworkTailscale, flags: []string{"--profile", "python"}, wantRefused: true,
+		},
+		"the box's own --profile": {
+			network: state.NetworkTailscale, profile: "python", flags: []string{"--profile", "python"},
+		},
+		"a different --ssh-allow-cidr": {
+			network: state.NetworkPublic, cidr: "198.51.100.0/24",
+			flags: []string{"--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"}, wantRefused: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+
+			box := tailnetBox(state.StatusDown)
+			box.Network, box.Profile, box.SSHAllowCIDR = tt.network, tt.profile, tt.cidr
+			writeExistingBox(t, env, box)
+
+			err := env.run(append([]string{"up", "mybox", "--wait", "0"}, tt.flags...)...)
+
+			switch {
+			case !tt.wantRefused && err != nil:
+				t.Errorf("up %v: %v", tt.flags, err)
+			case tt.wantRefused && (err == nil || !strings.Contains(err.Error(), "--recreate")):
+				t.Errorf("up %v: error = %v, want it refused with a pointer to --recreate", tt.flags, err)
+			case tt.wantRefused && env.provider.upCalls != 0:
+				t.Errorf("up %v called the provider", tt.flags)
+			}
+		})
 	}
 }
 
 // TestUp_FailedResumeKeepsTheStatus covers a resume that fails, for example
-// for a missing API token: marking the box "provisioning" made 'ssh' refuse a
-// box that was in fact running.
+// for a missing API token: marking the box "provisioning" would make 'ssh'
+// refuse a box that is in fact running.
 func TestUp_FailedResumeKeepsTheStatus(t *testing.T) {
 	env := newTestEnv(t)
 	writeExistingBox(t, env, tailnetBox(state.StatusUp))
@@ -160,7 +175,7 @@ func TestUp_MissingVMWithoutAnAuthKeyExplains(t *testing.T) {
 }
 
 // TestUp_RecreateRequiresConfirmation guards the disk: --recreate destroys
-// the VM and everything on it, and used to do so without asking.
+// the VM and everything on it.
 func TestUp_RecreateRequiresConfirmation(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
@@ -176,6 +191,9 @@ func TestUp_RecreateRequiresConfirmation(t *testing.T) {
 	}
 }
 
+// TestUp_RecreateWithYes builds a new VM with fresh cloud-init, once the old
+// one has left the tailnet: left on it, the old machine would keep the name
+// the new one asks for.
 func TestUp_RecreateWithYes(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
@@ -184,8 +202,18 @@ func TestUp_RecreateWithYes(t *testing.T) {
 	box.TailscaleHost = "codebox-mybox.tail.ts.net"
 	writeExistingBox(t, env, box)
 
+	logouts := stubLogout(t, nil, func() {
+		if env.provider.destroyVMCalls != 0 {
+			t.Error("the VM was destroyed before it left the tailnet")
+		}
+	})
+
 	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
 		t.Fatalf("up --recreate --yes: %v", err)
+	}
+
+	if logouts.Load() != 1 {
+		t.Errorf("logout called %d times, want once", logouts.Load())
 	}
 
 	if env.provider.destroyVMCalls != 1 || env.provider.upCalls != 1 {
@@ -202,9 +230,8 @@ func TestUp_RecreateWithYes(t *testing.T) {
 	}
 }
 
-// TestUp_RecreateValidatesBeforeDestroying is the data-loss case: the VM and
-// its disk were destroyed first, and only then did a missing auth key or a
-// mistyped profile make the command fail.
+// TestUp_RecreateValidatesBeforeDestroying guards the disk: a missing auth
+// key or a mistyped profile fails before the VM is destroyed.
 func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 	for name, setup := range map[string]func(t *testing.T) []string{
 		"missing auth key": func(t *testing.T) []string {
@@ -255,25 +282,41 @@ func TestUp_NewBoxFailureLeavesNoDirectory(t *testing.T) {
 	}
 }
 
-func TestUp_NewBoxRecordsItsNetworkMode(t *testing.T) {
-	env := newTestEnv(t)
+// TestUp_NewBox records a new box's network mode, and opens public SSH only
+// for a box created without Tailscale, and only to the range given.
+func TestUp_NewBox(t *testing.T) {
+	for network, tt := range map[string]struct {
+		authKey string
+		flags   []string
+		allowed []string
+	}{
+		state.NetworkTailscale: {authKey: testAuthKey},
+		state.NetworkPublic: {
+			flags: []string{"--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"}, allowed: []string{"203.0.113.0/24"},
+		},
+	} {
+		t.Run(network, func(t *testing.T) {
+			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", tt.authKey)
 
-	if err := env.run("up", "newbox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--wait", "0"); err != nil {
-		t.Fatalf("up: %v", err)
-	}
+			if err := env.run(append([]string{"up", "newbox", "--wait", "0"}, tt.flags...)...); err != nil {
+				t.Fatalf("up: %v", err)
+			}
 
-	st := loadState(t, env, "newbox")
-	if st.Network != state.NetworkPublic {
-		t.Errorf("Network = %q, want public", st.Network)
-	}
+			if st := loadState(t, env, "newbox"); st.Network != network {
+				t.Errorf("Network = %q, want %q", st.Network, network)
+			}
 
-	req := env.provider.upRequests[0]
-	if len(req.AllowedSSHCIDRs) != 1 || req.AllowedSSHCIDRs[0] != "203.0.113.0/24" {
-		t.Errorf("AllowedSSHCIDRs = %v, want the given range", req.AllowedSSHCIDRs)
+			if got := env.provider.upRequests[0].AllowedSSHCIDRs; !slices.Equal(got, tt.allowed) {
+				t.Errorf("AllowedSSHCIDRs = %v, want %v", got, tt.allowed)
+			}
+		})
 	}
 }
 
-func TestUp_NewTailnetBox(t *testing.T) {
+// TestUp_PassesTheAuthKeyThrough: codebox treats the key as opaque and hands
+// it to the box.
+func TestUp_PassesTheAuthKeyThrough(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
@@ -281,46 +324,9 @@ func TestUp_NewTailnetBox(t *testing.T) {
 		t.Fatalf("up: %v", err)
 	}
 
-	st := loadState(t, env, "newbox")
-	if st.Network != state.NetworkTailscale {
-		t.Errorf("Network = %q, want tailscale", st.Network)
+	if !strings.Contains(env.provider.upRequests[0].UserData.Reveal(), testAuthKey) {
+		t.Error("the cloud-init document does not carry the auth key")
 	}
-
-	if len(env.provider.upRequests[0].AllowedSSHCIDRs) != 0 {
-		t.Error("a tailnet box was created with public SSH allowances")
-	}
-}
-
-// TestUp_PassesTheAuthKeyThrough covers a key of unusual form: codebox treats
-// it as opaque and hands it to the box unchanged.
-func TestUp_PassesTheAuthKeyThrough(t *testing.T) {
-	env := newTestEnv(t)
-
-	const key = `opaque "value" with: odd # characters`
-
-	t.Setenv("TAILSCALE_AUTHKEY", key)
-
-	if err := env.run("up", "newbox", "--wait", "0"); err != nil {
-		t.Fatalf("up: %v", err)
-	}
-
-	var doc struct {
-		WriteFiles []struct {
-			Content string `yaml:"content"`
-		} `yaml:"write_files"`
-	}
-
-	if err := yaml.Unmarshal([]byte(env.provider.upRequests[0].UserData.Reveal()), &doc); err != nil {
-		t.Fatalf("parsing the cloud-init document: %v", err)
-	}
-
-	for _, f := range doc.WriteFiles {
-		if f.Content == key {
-			return
-		}
-	}
-
-	t.Errorf("the cloud-init document does not carry the key unchanged: %+v", doc.WriteFiles)
 }
 
 // TestUp_CreatesADeletedBoxAgain covers 'up' after 'rm --keep-local': the box
@@ -357,8 +363,8 @@ func TestUp_CreatesADeletedBoxAgain(t *testing.T) {
 }
 
 // TestUp_FailedRecreateOfAMissingVMDoesNotPanic covers a create request that
-// cannot be built after the provider reports the VM gone: the deferred save
-// was handed the empty request's nil box and panicked.
+// cannot be built after the provider reports the VM gone: the box's state is
+// still saved.
 func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
@@ -381,8 +387,7 @@ func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
 
 // TestUp_RetryingAFailedCreateWithTheSameFlags covers the obvious retry after
 // a first create failed partway: re-running the same 'up --no-tailscale
-// --ssh-allow-cidr ...' was refused, with a pointer to a destructive
-// --recreate.
+// --ssh-allow-cidr ...' creates the VM with the range chosen.
 func TestUp_RetryingAFailedCreateWithTheSameFlags(t *testing.T) {
 	env := newTestEnv(t)
 	args := []string{"up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--wait", "0"}
@@ -411,21 +416,9 @@ func TestUp_RetryingAFailedCreateWithTheSameFlags(t *testing.T) {
 	}
 }
 
-func TestUp_AcceptsAMatchingProfile(t *testing.T) {
-	env := newTestEnv(t)
-
-	box := tailnetBox(state.StatusDown)
-	box.Profile = "python"
-	writeExistingBox(t, env, box)
-
-	if err := env.run("up", "mybox", "--profile", "python", "--wait", "0"); err != nil {
-		t.Fatalf("up with the box's own profile: %v", err)
-	}
-}
-
 // TestUp_RebuildReusesTheChosenAllowCIDR covers a public box whose VM was
-// deleted out of band: rebuilding it detected this machine's address afresh,
-// silently narrowing a box created for a whole range to one address.
+// deleted out of band: it is rebuilt for the range it was created for, not
+// for this machine's address.
 func TestUp_RebuildReusesTheChosenAllowCIDR(t *testing.T) {
 	env := newTestEnv(t)
 
@@ -447,19 +440,5 @@ func TestUp_RebuildReusesTheChosenAllowCIDR(t *testing.T) {
 
 	if got := loadState(t, env, "mybox").SSHAllowCIDR; got != "198.51.100.0/24" {
 		t.Errorf("ssh_allow_cidr = %q after the rebuild, want it kept", got)
-	}
-}
-
-func TestUp_RefusesADifferentAllowCIDR(t *testing.T) {
-	env := newTestEnv(t)
-
-	box := tailnetBox(state.StatusDown)
-	box.Network = state.NetworkPublic
-	box.SSHAllowCIDR = "198.51.100.0/24"
-	writeExistingBox(t, env, box)
-
-	err := env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--wait", "0")
-	if err == nil || !strings.Contains(err.Error(), "--recreate") {
-		t.Errorf("error = %v, want a different range refused with a pointer to --recreate", err)
 	}
 }

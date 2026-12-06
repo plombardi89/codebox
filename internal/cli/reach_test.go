@@ -562,25 +562,6 @@ func TestRm_LogoutFailureDoesNotBlockDeletion(t *testing.T) {
 	}
 }
 
-func TestUp_RecreateLeavesTheTailnetFirst(t *testing.T) {
-	env := newTestEnvWithBox(t)
-	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
-	calls := stubLogout(t, nil, func() {
-		if env.provider.destroyVMCalls != 0 {
-			t.Error("the VM was destroyed before it left the tailnet")
-		}
-	})
-
-	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
-		t.Fatalf("up --recreate: %v", err)
-	}
-
-	if calls.Load() != 1 {
-		t.Errorf("logout called %d times, want once", calls.Load())
-	}
-}
-
 // fastLogout shortens the logout timing for the duration of a test.
 func fastLogout(t *testing.T) {
 	t.Helper()
