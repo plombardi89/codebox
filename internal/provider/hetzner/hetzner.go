@@ -492,6 +492,15 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 		return fmt.Errorf("fetching server for shutdown: %w", err)
 	}
 
+	// 'codebox down' is safe to repeat, so a server that is already off is
+	// only recorded as such.
+	if server.Status == hcloud.ServerStatusOff {
+		h.log.Info("server is already off", "name", st.Name)
+		st.SetDown()
+
+		return nil
+	}
+
 	if err := h.shutDown(ctx, client, st, server); err != nil {
 		return err
 	}

@@ -483,6 +483,30 @@ func TestDown_ShutsTheGuestDown(t *testing.T) {
 	}
 }
 
+// TestDown_LeavesAStoppedServerAlone covers 'down' on a box that is already
+// stopped, which the CLI no longer skips: it is recorded as stopped and its
+// server is sent nothing.
+func TestDown_LeavesAStoppedServerAlone(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "off", nil)
+	req := existingBox(id)
+	req.Box.Status = state.StatusUp
+
+	if err := p.Down(context.Background(), req); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+
+	if got := api.serverActions(); len(got) != 0 {
+		t.Errorf("server actions = %v, want none", got)
+	}
+
+	if req.Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
 // TestDown_ServerAlreadyGone covers a server deleted out of band: there is
 // nothing to stop, which is not an error.
 func TestDown_ServerAlreadyGone(t *testing.T) {
