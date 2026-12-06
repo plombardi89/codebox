@@ -111,10 +111,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	defer release()
 
-	recreate, err := getBoolFlag(cmd, "recreate")
-	if err != nil {
-		return err
-	}
+	recreate := boolFlag(cmd, "recreate")
 
 	st, err := loadExistingBox(stateFile, name)
 	if err != nil {
@@ -273,15 +270,10 @@ type createInputs struct {
 func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, log *slog.Logger) (createInputs, error) {
 	var in createInputs
 
-	noTailscale, err := getBoolFlag(cmd, "no-tailscale")
-	if err != nil {
-		return in, err
-	}
-
 	switch {
 	case cmd.Flags().Changed("no-tailscale"):
 		in.network = state.NetworkTailscale
-		if noTailscale {
+		if boolFlag(cmd, "no-tailscale") {
 			in.network = state.NetworkPublic
 		}
 	case prev != nil && prev.Network != "":
@@ -325,11 +317,7 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 		}
 	}
 
-	in.profile, err = getFlag(cmd, "profile")
-	if err != nil {
-		return in, err
-	}
-
+	in.profile = stringFlag(cmd, "profile")
 	if in.profile == "" && prev != nil {
 		in.profile = prev.Profile
 	}
@@ -422,11 +410,7 @@ func buildCreateRequest(
 func prepareNewBox(
 	cmd *cobra.Command, reg *provider.Registry, dataDir, name string, prev *state.Box, log *slog.Logger,
 ) (_ provider.Provider, _ *state.Box, _ provider.Request, err error) {
-	providerName, err := getFlag(cmd, "provider")
-	if err != nil {
-		return nil, nil, provider.Request{}, err
-	}
-
+	providerName := stringFlag(cmd, "provider")
 	if prev != nil && !cmd.Flags().Changed("provider") {
 		providerName = prev.Provider
 	}
@@ -552,12 +536,7 @@ func requireSameProvider(cmd *cobra.Command, st *state.Box, hint string) error {
 		return nil
 	}
 
-	want, err := getFlag(cmd, "provider")
-	if err != nil {
-		return err
-	}
-
-	if want != st.Provider {
+	if want := stringFlag(cmd, "provider"); want != st.Provider {
 		return fmt.Errorf("box %q is a %s box, not %s%s", st.Name, st.Provider, want, hint)
 	}
 
@@ -612,33 +591,19 @@ func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (p
 func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool, error) {
 	switch flag {
 	case "no-tailscale":
-		noTailscale, err := getBoolFlag(cmd, flag)
-		if err != nil {
-			return false, err
-		}
-
-		return noTailscale == (st.Network == state.NetworkPublic), nil
+		return boolFlag(cmd, flag) == (st.Network == state.NetworkPublic), nil
 
 	case "ssh-allow-cidr":
-		v, err := getFlag(cmd, flag)
-		if err != nil {
-			return false, err
-		}
-
-		cidr, err := provider.NormaliseCIDR(v)
+		cidr, err := provider.NormaliseCIDR(stringFlag(cmd, flag))
 		if err != nil {
 			return false, err
 		}
 
 		return st.Network == state.NetworkPublic && cidr == st.SSHAllowCIDR, nil
 
-	case "profile":
-		v, err := getFlag(cmd, flag)
-
-		return err == nil && v == st.Profile, err
+	default: // "profile"
+		return stringFlag(cmd, flag) == st.Profile, nil
 	}
-
-	return false, nil
 }
 
 // finishUp waits for SSH, records where the box was reached, refreshes the
@@ -882,12 +847,7 @@ func probeSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) error {
 // afresh even when the box had been created for a wider range, silently
 // narrowing who could reach it.
 func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, chosen bool, err error) {
-	explicit, err := getFlag(cmd, "ssh-allow-cidr")
-	if err != nil {
-		return "", false, err
-	}
-
-	if explicit != "" {
+	if explicit := stringFlag(cmd, "ssh-allow-cidr"); explicit != "" {
 		cidr, err = provider.NormaliseCIDR(explicit)
 
 		return cidr, err == nil, err

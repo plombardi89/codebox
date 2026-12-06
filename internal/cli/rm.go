@@ -56,16 +56,7 @@ func newRmCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 
 func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) error {
 	name := args[0]
-
-	keepLocal, err := getBoolFlag(cmd, "keep-local")
-	if err != nil {
-		return err
-	}
-
-	forget, err := getBoolFlag(cmd, "forget")
-	if err != nil {
-		return err
-	}
+	keepLocal := boolFlag(cmd, "keep-local")
 
 	unlock, err := state.LockBox(dataDir, name)
 	if err != nil {
@@ -78,7 +69,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		}
 	}()
 
-	if forget {
+	if boolFlag(cmd, "forget") {
 		return forgetBox(cmd, dataDir, name, log)
 	}
 

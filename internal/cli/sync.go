@@ -41,12 +41,7 @@ func newSyncCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 }
 
 func runSync(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog.Logger) error {
-	only, err := getFlag(cmd, "provider")
-	if err != nil {
-		return err
-	}
-
-	discoverers, err := selectDiscoverers(reg, only)
+	discoverers, err := selectDiscoverers(reg, stringFlag(cmd, "provider"))
 	if err != nil {
 		return err
 	}

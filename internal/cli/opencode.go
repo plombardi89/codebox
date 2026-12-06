@@ -57,10 +57,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
 
-	localPort, err := cmd.Flags().GetInt("port")
-	if err != nil {
-		return fmt.Errorf("reading --port flag: %w", err)
-	}
+	localPort := mustFlag(cmd.Flags().GetInt("port"))
 
 	// A fixed default port was shared by every 'codebox opencode': a second
 	// one, or a local 'opencode serve', already held it, and the TUI then
@@ -77,12 +74,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	public, err := getBoolFlag(cmd, "public")
-	if err != nil {
-		return err
-	}
-
-	host, err := connectAddress(cmd, st, keyPath, timeout, public, log)
+	host, err := connectAddress(cmd, st, keyPath, timeout, boolFlag(cmd, "public"), log)
 	if err != nil {
 		return err
 	}
@@ -156,21 +148,11 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	attachArgs := []string{"attach", attachURL}
 
-	dir, err := getFlag(cmd, "dir")
-	if err != nil {
-		return err
-	}
-
-	if dir != "" {
+	if dir := stringFlag(cmd, "dir"); dir != "" {
 		attachArgs = append(attachArgs, "--dir", dir)
 	}
 
-	session, err := getFlag(cmd, "session")
-	if err != nil {
-		return err
-	}
-
-	if session != "" {
+	if session := stringFlag(cmd, "session"); session != "" {
 		attachArgs = append(attachArgs, "--session", session)
 	}
 

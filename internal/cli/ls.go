@@ -43,23 +43,13 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		return fmt.Errorf("listing boxes: %w", err)
 	}
 
-	refresh, err := getBoolFlag(cmd, "refresh")
-	if err != nil {
-		return err
-	}
-
-	if refresh {
+	if boolFlag(cmd, "refresh") {
 		if err := refreshBoxes(cmd, reg, dataDir, boxes, log); err != nil {
 			return err
 		}
 	}
 
-	asJSON, err := getBoolFlag(cmd, "json")
-	if err != nil {
-		return err
-	}
-
-	if asJSON {
+	if boolFlag(cmd, "json") {
 		return writeBoxJSON(cmd.OutOrStdout(), boxes)
 	}
 

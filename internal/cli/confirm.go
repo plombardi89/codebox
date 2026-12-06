@@ -19,12 +19,7 @@ import (
 // not a terminal, so a script that forgets --yes fails loudly instead of
 // blocking forever on a prompt nobody can answer.
 func confirm(cmd *cobra.Command, prompt string) (bool, error) {
-	yes, err := getBoolFlag(cmd, "yes")
-	if err != nil {
-		return false, err
-	}
-
-	if yes {
+	if boolFlag(cmd, "yes") {
 		return true, nil
 	}
 

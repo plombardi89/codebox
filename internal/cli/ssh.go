@@ -43,19 +43,11 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	}
 
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
-
-	manual, err := getBoolFlag(cmd, "manual")
-	if err != nil {
-		return err
-	}
+	manual := boolFlag(cmd, "manual")
+	public := boolFlag(cmd, "public")
 
 	// --wait: poll until SSH is reachable before connecting.
 	timeout, err := waitTimeout(cmd)
-	if err != nil {
-		return err
-	}
-
-	public, err := getBoolFlag(cmd, "public")
 	if err != nil {
 		return err
 	}

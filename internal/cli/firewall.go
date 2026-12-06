@@ -190,11 +190,7 @@ func runFirewallAllow(
 	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
 ) error {
 	name := args[0]
-
-	ttl, err := cmd.Flags().GetDuration("ttl")
-	if err != nil {
-		return fmt.Errorf("reading --ttl flag: %w", err)
-	}
+	ttl := mustFlag(cmd.Flags().GetDuration("ttl"))
 
 	unlock, err := state.LockBox(dataDir, name)
 	if err != nil {
@@ -497,14 +493,9 @@ func waitUntil(ctx context.Context, deadline time.Time, tick time.Duration) bool
 
 // resolveAllowCIDR determines which source range to permit.
 func resolveAllowCIDR(cmd *cobra.Command, args []string) (string, error) {
-	allowAny, err := getBoolFlag(cmd, "allow-any")
-	if err != nil {
-		return "", err
-	}
-
 	const nameAndCIDR = 2
 
-	if allowAny {
+	if boolFlag(cmd, "allow-any") {
 		if len(args) == nameAndCIDR {
 			return "", fmt.Errorf("--allow-any cannot be combined with an explicit CIDR")
 		}
@@ -568,10 +559,7 @@ func runFirewallRevoke(
 		return err
 	}
 
-	all, err := getBoolFlag(cmd, "all")
-	if err != nil {
-		return err
-	}
+	all := boolFlag(cmd, "all")
 
 	const nameAndCIDR = 2
 

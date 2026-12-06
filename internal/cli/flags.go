@@ -12,24 +12,24 @@ import (
 	"github.com/plombardi89/codebox/internal/mutagen"
 )
 
-// getFlag reads a string flag, wrapping any lookup failure with the flag name.
-func getFlag(cmd *cobra.Command, name string) (string, error) {
-	v, err := cmd.Flags().GetString(name)
+// mustFlag returns a flag's value from one of pflag's typed getters, which
+// fail only for a flag the command never defined: a programming error.
+func mustFlag[T any](v T, err error) T {
 	if err != nil {
-		return "", fmt.Errorf("reading --%s flag: %w", name, err)
+		panic(err)
 	}
 
-	return v, nil
+	return v
 }
 
-// getBoolFlag reads a bool flag, wrapping any lookup failure with the flag name.
-func getBoolFlag(cmd *cobra.Command, name string) (bool, error) {
-	v, err := cmd.Flags().GetBool(name)
-	if err != nil {
-		return false, fmt.Errorf("reading --%s flag: %w", name, err)
-	}
+// stringFlag returns the value of a string flag the command defines.
+func stringFlag(cmd *cobra.Command, name string) string {
+	return mustFlag(cmd.Flags().GetString(name))
+}
 
-	return v, nil
+// boolFlag returns the value of a bool flag the command defines.
+func boolFlag(cmd *cobra.Command, name string) bool {
+	return mustFlag(cmd.Flags().GetBool(name))
 }
 
 // waitTimeout resolves the --wait flag to a duration, where zero means "do not
@@ -40,12 +40,7 @@ func getBoolFlag(cmd *cobra.Command, name string) (bool, error) {
 // through as a zero timeout and then failed immediately with the confusing
 // "SSH not ready after 0s".
 func waitTimeout(cmd *cobra.Command) (time.Duration, error) {
-	raw, err := getFlag(cmd, "wait")
-	if err != nil {
-		return 0, err
-	}
-
-	raw = strings.TrimSpace(raw)
+	raw := strings.TrimSpace(stringFlag(cmd, "wait"))
 	if raw == "" {
 		return 0, nil
 	}

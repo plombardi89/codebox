@@ -68,10 +68,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 
 	// The mode is mutagen's to judge: an unknown one fails the first
 	// 'mutagen sync create', before any session exists.
-	mode, err := getFlag(cmd, "mode")
-	if err != nil {
-		return err
-	}
+	mode := stringFlag(cmd, "mode")
 
 	// Parse and check every path pair before creating any session. Validation
 	// used to happen inside the creation loop, so a typo in the last argument
