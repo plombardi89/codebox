@@ -18,6 +18,15 @@ import (
 // It is a sentinel so callers can distinguish it with errors.Is.
 var ErrUnknownProvider = errors.New("unknown provider")
 
+// ErrNeedsCreate is returned by Provider.Up when it finds no VM to resume and
+// the request carries no cloud-init document to create one with.
+//
+// Resuming a box needs neither a Tailscale auth key nor a profile, so the
+// caller does not prepare them -- until the provider reports that the VM is
+// gone, at which point the caller builds a full create request and calls Up
+// again.
+var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created")
+
 // Secret wraps a credential so it cannot be logged by accident.
 //
 // The previous option map was a plain map[string]string holding the SSH
@@ -90,6 +99,9 @@ type Request struct {
 
 	// UserData is the rendered cloud-init document. It embeds bootstrap
 	// credentials, so it is treated as a secret.
+	//
+	// It is empty when resuming an existing box. A provider that then finds
+	// it must create a VM returns ErrNeedsCreate instead.
 	UserData Secret
 
 	// AllowedSSHCIDRs lists the source ranges permitted to reach the box's
@@ -113,7 +125,9 @@ type Provider interface {
 	// ParseConfig reads this provider's flags into a typed configuration.
 	ParseConfig(fs *pflag.FlagSet) (Config, error)
 
-	// Up creates the box if it does not exist, or starts it if it does.
+	// Up creates the box if it does not exist, or starts it if it does. It
+	// returns ErrNeedsCreate if a VM must be created but req.UserData is
+	// empty.
 	Up(ctx context.Context, req Request) error
 
 	// Down stops the box, leaving its resources in place.

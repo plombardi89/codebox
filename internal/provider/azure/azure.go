@@ -149,7 +149,12 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		}
 	}
 
-	// No existing VM -- create from scratch.
+	// No existing VM -- create from scratch, which needs the full create
+	// request the caller only builds when told to.
+	if req.UserData.IsZero() {
+		return provider.ErrNeedsCreate
+	}
+
 	st.EnsureProviderData()
 
 	// Record where the box's resources live before creating any of them.

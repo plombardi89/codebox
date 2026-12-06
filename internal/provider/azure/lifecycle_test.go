@@ -616,3 +616,24 @@ func TestUp_RefusesToMoveABox(t *testing.T) {
 		t.Fatal("Up accepted a location different from the box's")
 	}
 }
+
+// TestUp_ResumeOfAMissingVMAsksForACreate is the Azure form of the same case.
+func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	f.deleteVM(rg)
+
+	resume := provider.Request{Box: req.Box, Config: req.Config}
+
+	if err := p.Up(context.Background(), resume); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Fatalf("Up error = %v, want ErrNeedsCreate", err)
+	}
+
+	if _, ok := f.vm(rg); ok {
+		t.Error("a VM was created without a create request")
+	}
+}

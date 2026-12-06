@@ -243,7 +243,12 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		delete(st.ProviderData, KeyServerID)
 	}
 
-	// No existing server -- create from scratch.
+	// No existing server -- create from scratch, which needs the full create
+	// request the caller only builds when told to.
+	if req.UserData.IsZero() {
+		return provider.ErrNeedsCreate
+	}
+
 	st.EnsureProviderData()
 
 	key, err := keyLabel(req.SSHPublicKey)

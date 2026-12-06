@@ -642,9 +642,10 @@ func TestLs_RefreshFailureDoesNotHideOtherBoxes(t *testing.T) {
 	}
 }
 
-// TestUp_ConcurrentRunsAreSerialised is the guard against two 'up' runs each
-// creating a VM and the second orphaning the first.
-func TestUp_ConcurrentRunsAreSerialised(t *testing.T) {
+// TestUp_ConcurrentRunsAreRejected is the guard against two 'up' runs each
+// creating a VM and the second orphaning the first. The lock fails fast
+// rather than queueing.
+func TestUp_ConcurrentRunsAreRejected(t *testing.T) {
 	env := newTestEnv(t)
 
 	unlock, err := state.LockBox(env.dataDir, "mybox")

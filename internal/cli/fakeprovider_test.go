@@ -32,6 +32,13 @@ type fakeProvider struct {
 	// mimicking a provider that has already created cloud resources when a
 	// later step fails or the context is cancelled.
 	idsBeforeFailure map[string]string
+
+	// vmMissing makes Up behave as if the box's VM is gone: it returns
+	// provider.ErrNeedsCreate unless the request can create one.
+	vmMissing bool
+
+	// upRequests records every request passed to Up.
+	upRequests []provider.Request
 }
 
 // fakeConfig is this provider's opaque configuration value.
@@ -54,6 +61,11 @@ func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
 
 func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 	f.upCalls++
+	f.upRequests = append(f.upRequests, req)
+
+	if f.vmMissing && req.UserData.IsZero() {
+		return provider.ErrNeedsCreate
+	}
 
 	// Record identifiers before failing, as the provider contract requires:
 	// each one is written as soon as the resource it names exists. The real

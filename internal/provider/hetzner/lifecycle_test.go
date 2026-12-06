@@ -407,3 +407,26 @@ func TestRevokeSSH_LastAllowanceEmptiesTheFirewall(t *testing.T) {
 		t.Errorf("firewall still has %d rules after revoking the last allowance", len(fw.Rules))
 	}
 }
+
+// TestUp_ResumeOfAMissingServerAsksForACreate covers resuming a box whose
+// server was deleted out of band. Resuming carries no cloud-init document, so
+// the provider must ask for a full create request rather than build a server
+// without one.
+func TestUp_ResumeOfAMissingServerAsksForACreate(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := existingBox(424242)
+
+	if err := p.Up(context.Background(), req); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Fatalf("Up error = %v, want ErrNeedsCreate", err)
+	}
+
+	if req.Box.ProviderData[KeyServerID] != "" {
+		t.Error("the stale server_id was kept")
+	}
+
+	if api.serverCount() != 0 || api.sshKeyCount() != 0 || api.firewallCount() != 0 {
+		t.Error("resources were created without a create request")
+	}
+}
