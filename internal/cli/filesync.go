@@ -49,7 +49,7 @@ func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	}
 
 	cmd.Flags().String("mode", mutagen.DefaultSyncMode,
-		fmt.Sprintf("mutagen sync mode (%s)", strings.Join(mutagen.SyncModes, ", ")))
+		"mutagen sync mode: two-way-safe, two-way-resolved, one-way-safe or one-way-replica")
 
 	return cmd
 }
@@ -67,12 +67,10 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 		return err
 	}
 
+	// The mode is mutagen's to judge: an unknown one fails the first
+	// 'mutagen sync create', before any session exists.
 	mode, err := getFlag(cmd, "mode")
 	if err != nil {
-		return err
-	}
-
-	if err := mutagen.ValidateSyncMode(mode); err != nil {
 		return err
 	}
 

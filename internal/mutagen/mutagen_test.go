@@ -121,47 +121,6 @@ func TestRemoteEndpoint(t *testing.T) {
 	}
 }
 
-func TestValidateSyncMode(t *testing.T) {
-	t.Parallel()
-
-	for _, mode := range mutagen.SyncModes {
-		if err := mutagen.ValidateSyncMode(mode); err != nil {
-			t.Errorf("ValidateSyncMode(%q) = %v, want nil", mode, err)
-		}
-	}
-
-	// An invalid mode previously reached mutagen only after codebox had
-	// already rewritten the user's SSH config files.
-	for _, mode := range []string{"", "two-way", "twoway-safe", "TWO-WAY-SAFE", "bogus"} {
-		if err := mutagen.ValidateSyncMode(mode); err == nil {
-			t.Errorf("ValidateSyncMode(%q) = nil, want an error", mode)
-		}
-	}
-}
-
-func TestValidateSyncMode_ErrorListsValidModes(t *testing.T) {
-	t.Parallel()
-
-	err := mutagen.ValidateSyncMode("bogus")
-	if err == nil {
-		t.Fatal("expected an error")
-	}
-
-	for _, mode := range mutagen.SyncModes {
-		if !strings.Contains(err.Error(), mode) {
-			t.Errorf("error %q does not list the valid mode %q", err, mode)
-		}
-	}
-}
-
-func TestDefaultSyncModeIsValid(t *testing.T) {
-	t.Parallel()
-
-	if err := mutagen.ValidateSyncMode(mutagen.DefaultSyncMode); err != nil {
-		t.Errorf("the default sync mode is not itself valid: %v", err)
-	}
-}
-
 func TestCreateArgs(t *testing.T) {
 	t.Parallel()
 

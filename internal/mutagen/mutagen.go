@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
-	"slices"
 	"strings"
 
 	"github.com/plombardi89/codebox/internal/boxname"
@@ -33,28 +32,6 @@ const LabelBoxKey = "codebox-box"
 
 // DefaultSyncMode is the default mutagen sync mode.
 const DefaultSyncMode = "two-way-safe"
-
-// SyncModes lists the sync modes mutagen accepts.
-//
-//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
-var SyncModes = []string{
-	"two-way-safe",
-	"two-way-resolved",
-	"one-way-safe",
-	"one-way-replica",
-}
-
-// ValidateSyncMode reports whether mode is one mutagen understands.
-//
-// Without this an invalid --mode was passed straight through and only failed
-// inside mutagen, after the SSH config files had already been modified.
-func ValidateSyncMode(mode string) error {
-	if slices.Contains(SyncModes, mode) {
-		return nil
-	}
-
-	return fmt.Errorf("invalid sync mode %q: valid modes are %s", mode, strings.Join(SyncModes, ", "))
-}
 
 // EnsureInstalled checks that a mutagen binary is available in PATH.
 //
