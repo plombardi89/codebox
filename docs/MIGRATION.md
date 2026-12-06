@@ -24,6 +24,11 @@ state, without touching the cloud: a box forgotten that way keeps running
 and billing, and codebox no longer knows it exists. It is meant for a box
 whose cloud resources are already gone or out of reach.
 
+The same goes for adopting a previous release's Azure box with
+`codebox sync`. Its resource group lacks the `codebox-key` tag that this
+version requires before acting on a group, so `rm`, `up` and `firewall`
+refuse it: delete it with the previous release first.
+
 ## Command changes
 
 | Before | Now |

@@ -160,6 +160,11 @@ Remote and local deletion happen together by default. Removing only the local st
 
 `--forget` is the escape hatch for a box whose state is unreadable, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state.
 
+codebox only touches cloud resources it can show belong to the box:
+
+- **Azure.** A box's resource group is tagged with a hash of the box's public key (`codebox-key`). Every command checks that tag before acting on the group. `rm` leaves a group carrying another box's key alone and succeeds, since this box has nothing there. Every other command refuses it, as does any command when the group has no key tag or the box's public key cannot be read; the error says what to do, which is usually `codebox rm <name> --forget` for a stale local record.
+- **Hetzner.** `rm` also removes a server, SSH key and firewall whose IDs were never recorded, as after a forced exit during creation, but only when their labels show they were made for this box. If none of the resources a box recorded can be found, `up`, `down` and `rm` stop rather than conclude the box was deleted: the usual cause is an `HCLOUD_TOKEN` for a different project, and acting on it would create a duplicate VM or forget a running one. Switch the token, or deliberately run `codebox up <name> --recreate` to create the box afresh, or `codebox rm <name> --forget` to drop the local record.
+
 ### `codebox ssh <name>`
 
 SSH into a codebox.
@@ -204,7 +209,10 @@ State is read from the local data directory, so it can be stale if a box was cha
 
 Inspect and adjust public SSH access. See [Networking model](#networking-model).
 
-`codebox firewall ls` lists the ranges codebox's own firewall rules allow ("codebox allows public SSH to mybox from: ..."), or says that codebox allows none. That is all it checks: rules made outside codebox, and anything else between the box and the internet, are not examined, so it is not a verdict on whether the box is reachable. It warns if no cloud firewall protects a box at all.
+`codebox firewall ls` lists the ranges codebox's own firewall rules allow ("codebox allows public SSH to mybox from: ..."), or says that codebox allows none. That is all it checks: rules made outside codebox, and anything else between the box and the internet, are not examined, so it is not a verdict on whether the box is reachable.
+
+- **Hetzner.** codebox's rule is the one described `codebox ssh`. Other rules, even ones for TCP port 2222, are left alone by `allow`, `revoke` and rebuilds, and are not listed. `ls` warns if no firewall is attached to the server, since every port is then open. `allow` attaches one.
+- **Azure.** Boxes use Standard public IPs, which admit no inbound traffic unless a network security group allows it, so a detached or missing group is listed as no public access. `allow` re-attaches the box's group.
 
 ### `codebox filesync`
 
@@ -234,6 +242,8 @@ codebox sync --provider azure
 ```
 
 Only providers that can enumerate a user's boxes support this. Azure does so via resource group tags and Key Vault; Hetzner has no equivalent. A box that already exists locally is skipped before anything is written, and an existing SSH key is never replaced. The command exits non-zero if any box could not be adopted.
+
+An adopted box keeps what it was created with: its network mode, profile, region, VM size and, for a box created with `--no-tailscale --ssh-allow-cidr`, that range, so a later `up --recreate` admits the same addresses.
 
 ### Global flags
 
@@ -294,6 +304,13 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 - **Upgrades:** a full `dnf upgrade` runs in the background once setup is done. It may restart `sshd` or `tailscaled` early in your first session, and a new kernel takes effect only after you reboot the box yourself
 
 The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
+
+A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages, the firewalld, SELinux, sshd and fail2ban setup, and the OpenCode install and service. If any of them fails, cloud-init finishes with an error and names it, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
+
+```sh
+cloud-init status --long     # "done", or "error" with the failing step
+cloud-init status --wait     # wait for setup to finish; non-zero if it failed
+```
 
 ## Data directory
 
