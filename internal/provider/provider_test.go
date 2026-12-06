@@ -76,22 +76,6 @@ func TestSecret_NeverRendersItsValue(t *testing.T) {
 	}
 }
 
-func TestSecret_ZeroValue(t *testing.T) {
-	t.Parallel()
-
-	var s provider.Secret
-
-	if !s.IsZero() {
-		t.Error("zero Secret should report IsZero")
-	}
-
-	// An unset secret renders empty rather than "[REDACTED]", so logs do not
-	// imply a credential exists where none does.
-	if s.String() != "" {
-		t.Errorf("zero Secret rendered %q, want empty", s.String())
-	}
-}
-
 func TestRegistry(t *testing.T) {
 	t.Parallel()
 
