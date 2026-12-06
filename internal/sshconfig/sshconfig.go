@@ -212,8 +212,15 @@ func readIfExists(path string) ([]byte, error) {
 }
 
 // formatEntry renders a single Host block for the SSH config.
+//
+// IdentitiesOnly matters: without it ssh offers every key in the agent before
+// IdentityFile, and with six or more loaded -- common with 1Password or
+// Secretive -- sshd's MaxAuthTries ends the connection with "Too many
+// authentication failures" before the box's key is tried, and fail2ban on the
+// box may then ban the address.
 func formatEntry(alias, ip string, port int, user, keyPath string) string {
-	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n",
+	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
+		"    IdentitiesOnly yes\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n",
 		alias, ip, port, user, keyPath)
 }
 

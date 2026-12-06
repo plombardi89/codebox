@@ -210,6 +210,7 @@ func tunnelArgs(keyPath string, sshPort, localPort int, host string) []string {
 	return []string{
 		"-i", keyPath,
 		"-p", strconv.Itoa(sshPort),
+		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		// Without this, ssh only warns when it cannot bind the local port and

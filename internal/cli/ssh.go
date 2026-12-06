@@ -81,6 +81,9 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		"ssh",
 		"-i", keyPath,
 		"-p", fmt.Sprintf("%d", st.SSHPort),
+		// Only the box's key: offering every agent key first can exhaust
+		// sshd's MaxAuthTries before this one is tried.
+		"-o", "IdentitiesOnly=yes",
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
 		fmt.Sprintf("%s@%s", state.DefaultUser, host),

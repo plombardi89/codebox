@@ -83,3 +83,21 @@ func TestOpenCode_ReportsWhyTheTunnelFailed(t *testing.T) {
 		t.Errorf("error = %q, want ssh's own explanation", err)
 	}
 }
+
+// TestConnections_OfferOnlyTheBoxKey covers users with many agent keys: ssh
+// offered each before the box's key and hit sshd's MaxAuthTries.
+func TestConnections_OfferOnlyTheBoxKey(t *testing.T) {
+	if args := tunnelArgs("/key", 2222, 51234, "host"); !slices.Contains(args, "IdentitiesOnly=yes") {
+		t.Errorf("tunnel arguments %v offer agent keys", args)
+	}
+
+	env := newTestEnvWithBox(t)
+
+	if err := env.run("ssh", "mybox", "--manual"); err != nil {
+		t.Fatalf("ssh --manual: %v", err)
+	}
+
+	if !strings.Contains(env.out.String(), "IdentitiesOnly=yes") {
+		t.Errorf("ssh command %q offers agent keys", env.out)
+	}
+}

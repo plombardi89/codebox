@@ -53,6 +53,7 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 		"Port 2222",
 		"User dev",
 		"IdentityFile",
+		"IdentitiesOnly yes",
 		"StrictHostKeyChecking no",
 		"UserKnownHostsFile /dev/null",
 	} {
