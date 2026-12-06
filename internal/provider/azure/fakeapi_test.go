@@ -1,0 +1,853 @@
+package azure
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	azfake "github.com/Azure/azure-sdk-for-go/sdk/azcore/fake"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
+	computefake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6/fake"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
+	keyvaultfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault/fake"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
+	networkfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6/fake"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
+	resourcesfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/fake"
+	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
+	secretsfake "github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets/fake"
+)
+
+const (
+	testSubscription = "00000000-0000-0000-0000-0000000000aa"
+	testObjectID     = "00000000-0000-0000-0000-0000000000bb"
+	testTenantID     = "00000000-0000-0000-0000-0000000000cc"
+)
+
+// fakeAzure is an in-memory model of the Azure resources codebox manages.
+//
+// It plugs into the SDK's own generated fake servers, so the real provider
+// code -- including pollers, pagers and error handling -- runs unchanged.
+// Requests are routed to the right module's fake by the API name the SDK
+// stores in each request's context.
+type fakeAzure struct {
+	t *testing.T
+
+	mu            sync.Mutex
+	rgs           map[string]*armresources.ResourceGroup
+	nsgs          map[string]*armnetwork.SecurityGroup
+	vnets         map[string]*armnetwork.VirtualNetwork
+	pips          map[string]*armnetwork.PublicIPAddress
+	nics          map[string]*armnetwork.Interface
+	vms           map[string]*fakeVM
+	disks         map[string]bool
+	vaults        map[string]string // vault name -> resource group
+	deletedVaults map[string]string // vault name -> original vault ARM ID
+	secrets       map[string]map[string]string
+	calls         []string
+	failures      map[string]int
+	blocks        map[string]bool
+}
+
+type fakeVM struct {
+	vm         armcompute.VirtualMachine
+	powerState string
+}
+
+type vaultHostKey struct{}
+
+func newFakeAzure(t *testing.T) *fakeAzure {
+	t.Helper()
+
+	return &fakeAzure{
+		t:             t,
+		rgs:           map[string]*armresources.ResourceGroup{},
+		nsgs:          map[string]*armnetwork.SecurityGroup{},
+		vnets:         map[string]*armnetwork.VirtualNetwork{},
+		pips:          map[string]*armnetwork.PublicIPAddress{},
+		nics:          map[string]*armnetwork.Interface{},
+		vms:           map[string]*fakeVM{},
+		disks:         map[string]bool{},
+		vaults:        map[string]string{},
+		deletedVaults: map[string]string{},
+		secrets:       map[string]map[string]string{},
+		failures:      map[string]int{},
+		blocks:        map[string]bool{},
+	}
+}
+
+// newTestProvider returns an Azure provider wired to a fresh fake.
+func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
+	t.Helper()
+
+	f := newFakeAzure(t)
+	tr := f.transport()
+
+	p := &azureProvider{
+		log:           slog.New(slog.DiscardHandler),
+		newCredential: func() (azcore.TokenCredential, error) { return jwtCredential{}, nil },
+		clientOptions: &arm.ClientOptions{ClientOptions: policy.ClientOptions{
+			Transport: tr,
+			Retry:     policy.RetryOptions{MaxRetries: -1},
+		}},
+		secretsOptions: &azsecrets.ClientOptions{ClientOptions: policy.ClientOptions{
+			Transport: tr,
+			Retry:     policy.RetryOptions{MaxRetries: -1},
+		}},
+		timing: timing{powerPoll: time.Millisecond, powerDeadline: time.Second},
+	}
+
+	return p, f
+}
+
+// jwtCredential returns an unsigned JWT carrying the claims codebox reads.
+type jwtCredential struct{}
+
+func (jwtCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	enc := base64.RawURLEncoding
+	claims, _ := json.Marshal(map[string]string{"oid": testObjectID, "tid": testTenantID})
+
+	return azcore.AccessToken{
+		Token:     enc.EncodeToString([]byte(`{"alg":"none"}`)) + "." + enc.EncodeToString(claims) + ".sig",
+		ExpiresOn: time.Now().Add(time.Hour),
+	}, nil
+}
+
+func key(parts ...string) string {
+	return strings.ToLower(strings.Join(parts, "/"))
+}
+
+func armID(rg, providerType, name string) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/%s/%s", testSubscription, rg, providerType, name)
+}
+
+// failOn makes the named SDK operation (e.g.
+// "VirtualMachinesClient.BeginCreateOrUpdate") fail with an HTTP error.
+func (f *fakeAzure) failOn(apiName string, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.failures[apiName] = status
+}
+
+// blockOn makes the named SDK operation hang until its context is done.
+func (f *fakeAzure) blockOn(apiName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.blocks[apiName] = true
+}
+
+// called reports whether an SDK operation was invoked.
+func (f *fakeAzure) called(apiName string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, c := range f.calls {
+		if c == apiName {
+			return true
+		}
+	}
+
+	return false
+}
+
+// routingTransport sends each request to the fake for its SDK module.
+type routingTransport struct {
+	f        *fakeAzure
+	byClient map[string]policy.Transporter
+}
+
+func (f *fakeAzure) transport() *routingTransport {
+	compute := computefake.NewServerFactoryTransport(&computefake.ServerFactory{
+		VirtualMachinesServer: f.vmServer(),
+		DisksServer:           f.diskServer(),
+	})
+	network := networkfake.NewServerFactoryTransport(&networkfake.ServerFactory{
+		SecurityGroupsServer:    f.nsgServer(),
+		VirtualNetworksServer:   f.vnetServer(),
+		PublicIPAddressesServer: f.pipServer(),
+		InterfacesServer:        f.nicServer(),
+	})
+	resources := resourcesfake.NewServerFactoryTransport(&resourcesfake.ServerFactory{
+		ResourceGroupsServer: f.rgServer(),
+	})
+	keyvault := keyvaultfake.NewServerFactoryTransport(&keyvaultfake.ServerFactory{
+		VaultsServer: f.vaultServer(),
+	})
+	secrets := secretsfake.NewServerTransport(f.secretsServer())
+
+	return &routingTransport{f: f, byClient: map[string]policy.Transporter{
+		"VirtualMachinesClient":   compute,
+		"DisksClient":             compute,
+		"SecurityGroupsClient":    network,
+		"VirtualNetworksClient":   network,
+		"PublicIPAddressesClient": network,
+		"InterfacesClient":        network,
+		"ResourceGroupsClient":    resources,
+		"VaultsClient":            keyvault,
+		"Client":                  secrets,
+	}}
+}
+
+func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
+	method, _ := req.Context().Value(runtime.CtxAPINameKey{}).(string)
+
+	clientName, _, ok := strings.Cut(method, ".")
+	if !ok {
+		return nil, fmt.Errorf("fake azure: request without an API name: %s", req.URL)
+	}
+
+	rt.f.mu.Lock()
+	rt.f.calls = append(rt.f.calls, method)
+	status, fail := rt.f.failures[method]
+	block := rt.f.blocks[method]
+	rt.f.mu.Unlock()
+
+	if block {
+		<-req.Context().Done()
+
+		return nil, req.Context().Err()
+	}
+
+	if fail {
+		body := fmt.Sprintf(`{"error":{"code":"InjectedFailure","message":"injected failure for %s"}}`, method)
+
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}
+
+	tr, ok := rt.byClient[clientName]
+	if !ok {
+		return nil, fmt.Errorf("fake azure: no fake registered for %s", method)
+	}
+
+	// Key Vault data-plane fakes do not see the vault's host name, so carry
+	// it in the context to keep secrets from different vaults apart.
+	ctx := context.WithValue(req.Context(), vaultHostKey{}, req.URL.Host)
+
+	return tr.Do(req.WithContext(ctx))
+}
+
+// --- resource groups -------------------------------------------------------
+
+func (f *fakeAzure) addResourceGroup(name string, tags map[string]*string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.rgs[key(name)] = &armresources.ResourceGroup{
+		ID:       to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", testSubscription, name)),
+		Name:     to.Ptr(name),
+		Location: to.Ptr(DefaultLocation),
+		Tags:     tags,
+	}
+}
+
+func (f *fakeAzure) hasResourceGroup(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	_, ok := f.rgs[key(name)]
+
+	return ok
+}
+
+func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
+	return resourcesfake.ResourceGroupsServer{
+		CreateOrUpdate: func(
+			_ context.Context, name string, params armresources.ResourceGroup, _ *armresources.ResourceGroupsClientCreateOrUpdateOptions,
+		) (resp azfake.Responder[armresources.ResourceGroupsClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			params.ID = to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", testSubscription, name))
+			params.Name = to.Ptr(name)
+			f.rgs[key(name)] = &params
+
+			resp.SetResponse(http.StatusOK, armresources.ResourceGroupsClientCreateOrUpdateResponse{ResourceGroup: params}, nil)
+
+			return resp, errResp
+		},
+		Get: func(
+			_ context.Context, name string, _ *armresources.ResourceGroupsClientGetOptions,
+		) (resp azfake.Responder[armresources.ResourceGroupsClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			rg, ok := f.rgs[key(name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceGroupNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armresources.ResourceGroupsClientGetResponse{ResourceGroup: *rg}, nil)
+
+			return resp, errResp
+		},
+		BeginDelete: func(
+			_ context.Context, name string, _ *armresources.ResourceGroupsClientBeginDeleteOptions,
+		) (resp azfake.PollerResponder[armresources.ResourceGroupsClientDeleteResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if _, ok := f.rgs[key(name)]; !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceGroupNotFound")
+				return resp, errResp
+			}
+
+			f.deleteResourceGroupLocked(name)
+			resp.SetTerminalResponse(http.StatusOK, armresources.ResourceGroupsClientDeleteResponse{}, nil)
+
+			return resp, errResp
+		},
+		NewListPager: func(
+			_ *armresources.ResourceGroupsClientListOptions,
+		) (resp azfake.PagerResponder[armresources.ResourceGroupsClientListResponse]) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			var page armresources.ResourceGroupsClientListResponse
+
+			for _, rg := range f.rgs {
+				c := *rg
+				page.Value = append(page.Value, &c)
+			}
+
+			resp.AddPage(http.StatusOK, page, nil)
+
+			return resp
+		},
+	}
+}
+
+// deleteResourceGroupLocked removes a group and everything in it. Vaults are
+// soft-deleted, as in Azure. f.mu must be held.
+func (f *fakeAzure) deleteResourceGroupLocked(name string) {
+	delete(f.rgs, key(name))
+
+	prefix := key(name) + "/"
+
+	for _, m := range []any{f.nsgs, f.vnets, f.pips, f.nics, f.vms, f.disks} {
+		switch m := m.(type) {
+		case map[string]*armnetwork.SecurityGroup:
+			deletePrefixed(m, prefix)
+		case map[string]*armnetwork.VirtualNetwork:
+			deletePrefixed(m, prefix)
+		case map[string]*armnetwork.PublicIPAddress:
+			deletePrefixed(m, prefix)
+		case map[string]*armnetwork.Interface:
+			deletePrefixed(m, prefix)
+		case map[string]*fakeVM:
+			deletePrefixed(m, prefix)
+		case map[string]bool:
+			deletePrefixed(m, prefix)
+		}
+	}
+
+	for vault, rg := range f.vaults {
+		if strings.EqualFold(rg, name) {
+			delete(f.vaults, vault)
+			f.deletedVaults[vault] = armID(rg, "Microsoft.KeyVault/vaults", vault)
+		}
+	}
+}
+
+func deletePrefixed[V any](m map[string]V, prefix string) {
+	for k := range m {
+		if strings.HasPrefix(k, prefix) {
+			delete(m, k)
+		}
+	}
+}
+
+// --- network ---------------------------------------------------------------
+
+func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	nsg, ok := f.nsgs[key(rg, nsgName)]
+
+	return nsg, ok
+}
+
+func (f *fakeAzure) nsgServer() networkfake.SecurityGroupsServer {
+	return networkfake.SecurityGroupsServer{
+		BeginCreateOrUpdate: func(
+			_ context.Context, rg, name string, params armnetwork.SecurityGroup, _ *armnetwork.SecurityGroupsClientBeginCreateOrUpdateOptions,
+		) (resp azfake.PollerResponder[armnetwork.SecurityGroupsClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			params.ID = to.Ptr(armID(rg, "Microsoft.Network/networkSecurityGroups", name))
+			params.Name = to.Ptr(name)
+			f.nsgs[key(rg, name)] = &params
+
+			resp.SetTerminalResponse(http.StatusOK, armnetwork.SecurityGroupsClientCreateOrUpdateResponse{SecurityGroup: params}, nil)
+
+			return resp, errResp
+		},
+		Get: func(
+			_ context.Context, rg, name string, _ *armnetwork.SecurityGroupsClientGetOptions,
+		) (resp azfake.Responder[armnetwork.SecurityGroupsClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			nsg, ok := f.nsgs[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armnetwork.SecurityGroupsClientGetResponse{SecurityGroup: *nsg}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
+	return networkfake.VirtualNetworksServer{
+		BeginCreateOrUpdate: func(
+			_ context.Context, rg, name string, params armnetwork.VirtualNetwork, _ *armnetwork.VirtualNetworksClientBeginCreateOrUpdateOptions,
+		) (resp azfake.PollerResponder[armnetwork.VirtualNetworksClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			params.ID = to.Ptr(armID(rg, "Microsoft.Network/virtualNetworks", name))
+			params.Name = to.Ptr(name)
+
+			if params.Properties != nil {
+				for _, sn := range params.Properties.Subnets {
+					if sn != nil && sn.Name != nil {
+						sn.ID = to.Ptr(*params.ID + "/subnets/" + *sn.Name)
+					}
+				}
+			}
+
+			f.vnets[key(rg, name)] = &params
+
+			resp.SetTerminalResponse(http.StatusOK, armnetwork.VirtualNetworksClientCreateOrUpdateResponse{VirtualNetwork: params}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+func (f *fakeAzure) pipServer() networkfake.PublicIPAddressesServer {
+	return networkfake.PublicIPAddressesServer{
+		BeginCreateOrUpdate: func(
+			_ context.Context, rg, name string, params armnetwork.PublicIPAddress, _ *armnetwork.PublicIPAddressesClientBeginCreateOrUpdateOptions,
+		) (resp azfake.PollerResponder[armnetwork.PublicIPAddressesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			params.ID = to.Ptr(armID(rg, "Microsoft.Network/publicIPAddresses", name))
+			params.Name = to.Ptr(name)
+
+			if params.Properties == nil {
+				params.Properties = &armnetwork.PublicIPAddressPropertiesFormat{}
+			}
+
+			params.Properties.IPAddress = to.Ptr("198.51.100.10")
+			f.pips[key(rg, name)] = &params
+
+			resp.SetTerminalResponse(http.StatusOK, armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{PublicIPAddress: params}, nil)
+
+			return resp, errResp
+		},
+		Get: func(
+			_ context.Context, rg, name string, _ *armnetwork.PublicIPAddressesClientGetOptions,
+		) (resp azfake.Responder[armnetwork.PublicIPAddressesClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			pip, ok := f.pips[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armnetwork.PublicIPAddressesClientGetResponse{PublicIPAddress: *pip}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
+	return networkfake.InterfacesServer{
+		BeginCreateOrUpdate: func(
+			_ context.Context, rg, name string, params armnetwork.Interface, _ *armnetwork.InterfacesClientBeginCreateOrUpdateOptions,
+		) (resp azfake.PollerResponder[armnetwork.InterfacesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			params.ID = to.Ptr(armID(rg, "Microsoft.Network/networkInterfaces", name))
+			params.Name = to.Ptr(name)
+			f.nics[key(rg, name)] = &params
+
+			resp.SetTerminalResponse(http.StatusOK, armnetwork.InterfacesClientCreateOrUpdateResponse{Interface: params}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+// --- compute ---------------------------------------------------------------
+
+// addVM seeds a VM in a power state.
+func (f *fakeAzure) addVM(rg, name, powerState string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.vms[key(rg, name)] = &fakeVM{
+		vm: armcompute.VirtualMachine{
+			ID:       to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name)),
+			Name:     to.Ptr(name),
+			Location: to.Ptr(DefaultLocation),
+			Properties: &armcompute.VirtualMachineProperties{
+				StorageProfile: &armcompute.StorageProfile{
+					OSDisk: &armcompute.OSDisk{Name: to.Ptr(name + "_OsDisk_1")},
+				},
+			},
+		},
+		powerState: powerState,
+	}
+	f.disks[key(rg, name+"_OsDisk_1")] = true
+}
+
+// vm reports whether a VM exists and its power state.
+func (f *fakeAzure) vm(rg, name string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	v, ok := f.vms[key(rg, name)]
+	if !ok {
+		return "", false
+	}
+
+	return v.powerState, true
+}
+
+func (f *fakeAzure) setPowerState(rg, name, powerState string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if v, ok := f.vms[key(rg, name)]; ok {
+		v.powerState = powerState
+	}
+}
+
+func instanceView(powerState string) *armcompute.VirtualMachineInstanceView {
+	return &armcompute.VirtualMachineInstanceView{
+		Statuses: []*armcompute.InstanceViewStatus{
+			{Code: to.Ptr("ProvisioningState/succeeded")},
+			{Code: to.Ptr("PowerState/" + powerState)},
+		},
+	}
+}
+
+func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
+	return computefake.VirtualMachinesServer{
+		BeginCreateOrUpdate: func(
+			_ context.Context, rg, name string, params armcompute.VirtualMachine, _ *armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions,
+		) (resp azfake.PollerResponder[armcompute.VirtualMachinesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			params.ID = to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name))
+			params.Name = to.Ptr(name)
+
+			if params.Properties != nil && params.Properties.StorageProfile != nil && params.Properties.StorageProfile.OSDisk != nil {
+				params.Properties.StorageProfile.OSDisk.Name = to.Ptr(name + "_OsDisk_1")
+				f.disks[key(rg, name+"_OsDisk_1")] = true
+			}
+
+			f.vms[key(rg, name)] = &fakeVM{vm: params, powerState: "running"}
+
+			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientCreateOrUpdateResponse{VirtualMachine: params}, nil)
+
+			return resp, errResp
+		},
+		Get: func(
+			_ context.Context, rg, name string, opts *armcompute.VirtualMachinesClientGetOptions,
+		) (resp azfake.Responder[armcompute.VirtualMachinesClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			v, ok := f.vms[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			vm := v.vm
+			if opts != nil && opts.Expand != nil && vm.Properties != nil {
+				props := *vm.Properties
+				props.InstanceView = instanceView(v.powerState)
+				vm.Properties = &props
+			}
+
+			resp.SetResponse(http.StatusOK, armcompute.VirtualMachinesClientGetResponse{VirtualMachine: vm}, nil)
+
+			return resp, errResp
+		},
+		InstanceView: func(
+			_ context.Context, rg, name string, _ *armcompute.VirtualMachinesClientInstanceViewOptions,
+		) (resp azfake.Responder[armcompute.VirtualMachinesClientInstanceViewResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			v, ok := f.vms[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armcompute.VirtualMachinesClientInstanceViewResponse{
+				VirtualMachineInstanceView: *instanceView(v.powerState),
+			}, nil)
+
+			return resp, errResp
+		},
+		BeginStart: func(
+			_ context.Context, rg, name string, _ *armcompute.VirtualMachinesClientBeginStartOptions,
+		) (resp azfake.PollerResponder[armcompute.VirtualMachinesClientStartResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			v, ok := f.vms[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			v.powerState = "running"
+
+			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientStartResponse{}, nil)
+
+			return resp, errResp
+		},
+		BeginDeallocate: func(
+			_ context.Context, rg, name string, _ *armcompute.VirtualMachinesClientBeginDeallocateOptions,
+		) (resp azfake.PollerResponder[armcompute.VirtualMachinesClientDeallocateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			v, ok := f.vms[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			v.powerState = "deallocated"
+
+			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientDeallocateResponse{}, nil)
+
+			return resp, errResp
+		},
+		BeginDelete: func(
+			_ context.Context, rg, name string, _ *armcompute.VirtualMachinesClientBeginDeleteOptions,
+		) (resp azfake.PollerResponder[armcompute.VirtualMachinesClientDeleteResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if _, ok := f.vms[key(rg, name)]; !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			delete(f.vms, key(rg, name))
+			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientDeleteResponse{}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+func (f *fakeAzure) hasDisk(rg, name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.disks[key(rg, name)]
+}
+
+func (f *fakeAzure) diskServer() computefake.DisksServer {
+	return computefake.DisksServer{
+		BeginDelete: func(
+			_ context.Context, rg, name string, _ *armcompute.DisksClientBeginDeleteOptions,
+		) (resp azfake.PollerResponder[armcompute.DisksClientDeleteResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if !f.disks[key(rg, name)] {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			delete(f.disks, key(rg, name))
+			resp.SetTerminalResponse(http.StatusOK, armcompute.DisksClientDeleteResponse{}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+// --- key vault -------------------------------------------------------------
+
+func (f *fakeAzure) hasVault(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	_, ok := f.vaults[name]
+
+	return ok
+}
+
+// addDeletedVault seeds a soft-deleted vault that belonged to vaultID.
+func (f *fakeAzure) addDeletedVault(name, vaultID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.deletedVaults[name] = vaultID
+}
+
+func (f *fakeAzure) vaultServer() keyvaultfake.VaultsServer {
+	return keyvaultfake.VaultsServer{
+		BeginCreateOrUpdate: func(
+			_ context.Context, rg, name string, params armkeyvault.VaultCreateOrUpdateParameters, _ *armkeyvault.VaultsClientBeginCreateOrUpdateOptions,
+		) (resp azfake.PollerResponder[armkeyvault.VaultsClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if _, deleted := f.deletedVaults[name]; deleted {
+				errResp.SetResponseError(http.StatusConflict, "ConflictError")
+				return resp, errResp
+			}
+
+			f.vaults[name] = rg
+			resp.SetTerminalResponse(http.StatusOK, armkeyvault.VaultsClientCreateOrUpdateResponse{Vault: armkeyvault.Vault{
+				ID:       to.Ptr(armID(rg, "Microsoft.KeyVault/vaults", name)),
+				Name:     to.Ptr(name),
+				Location: params.Location,
+			}}, nil)
+
+			return resp, errResp
+		},
+		GetDeleted: func(
+			_ context.Context, name, _ string, _ *armkeyvault.VaultsClientGetDeletedOptions,
+		) (resp azfake.Responder[armkeyvault.VaultsClientGetDeletedResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			vaultID, ok := f.deletedVaults[name]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armkeyvault.VaultsClientGetDeletedResponse{DeletedVault: armkeyvault.DeletedVault{
+				Name:       to.Ptr(name),
+				Properties: &armkeyvault.DeletedVaultProperties{VaultID: to.Ptr(vaultID)},
+			}}, nil)
+
+			return resp, errResp
+		},
+		BeginPurgeDeleted: func(
+			_ context.Context, name, _ string, _ *armkeyvault.VaultsClientBeginPurgeDeletedOptions,
+		) (resp azfake.PollerResponder[armkeyvault.VaultsClientPurgeDeletedResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			delete(f.deletedVaults, name)
+			resp.SetTerminalResponse(http.StatusOK, armkeyvault.VaultsClientPurgeDeletedResponse{}, nil)
+
+			return resp, errResp
+		},
+	}
+}
+
+// secret returns a stored secret from the vault with the given name.
+func (f *fakeAzure) secret(vault, name string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	v, ok := f.secrets[vault+".vault.azure.net"][name]
+
+	return v, ok
+}
+
+// setSecret seeds a secret in a vault.
+func (f *fakeAzure) setSecret(vault, name, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	host := vault + ".vault.azure.net"
+	if f.secrets[host] == nil {
+		f.secrets[host] = map[string]string{}
+	}
+
+	f.secrets[host][name] = value
+}
+
+func (f *fakeAzure) secretsServer() *secretsfake.Server {
+	return &secretsfake.Server{
+		SetSecret: func(
+			ctx context.Context, name string, params azsecrets.SetSecretParameters, _ *azsecrets.SetSecretOptions,
+		) (resp azfake.Responder[azsecrets.SetSecretResponse], errResp azfake.ErrorResponder) {
+			host, _ := ctx.Value(vaultHostKey{}).(string)
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if f.secrets[host] == nil {
+				f.secrets[host] = map[string]string{}
+			}
+
+			f.secrets[host][name] = *params.Value
+			resp.SetResponse(http.StatusOK, azsecrets.SetSecretResponse{Secret: azsecrets.Secret{Value: params.Value}}, nil)
+
+			return resp, errResp
+		},
+		GetSecret: func(
+			ctx context.Context, name, _ string, _ *azsecrets.GetSecretOptions,
+		) (resp azfake.Responder[azsecrets.GetSecretResponse], errResp azfake.ErrorResponder) {
+			host, _ := ctx.Value(vaultHostKey{}).(string)
+
+			// The SDK fake's path pattern captures the trailing slash the
+			// client sends when no version is given.
+			name = strings.TrimSuffix(name, "/")
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			v, ok := f.secrets[host][name]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "SecretNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, azsecrets.GetSecretResponse{Secret: azsecrets.Secret{Value: to.Ptr(v)}}, nil)
+
+			return resp, errResp
+		},
+	}
+}

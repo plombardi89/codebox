@@ -148,7 +148,7 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 		return err
 	}
 
-	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
+	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating NSG client: %w", err)
 	}
@@ -181,8 +181,8 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 }
 
 // fetchNSG reads the box's network security group.
-func fetchNSG(ctx context.Context, subID string, cred azcore.TokenCredential, rg string) (*armnetwork.SecurityGroup, error) {
-	client, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
+func (a *azureProvider) fetchNSG(ctx context.Context, subID string, cred azcore.TokenCredential, rg string) (*armnetwork.SecurityGroup, error) {
+	client, err := armnetwork.NewSecurityGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return nil, fmt.Errorf("creating NSG client: %w", err)
 	}
@@ -212,7 +212,7 @@ func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, rule
 		return err
 	}
 
-	nsg, err := fetchNSG(ctx, subID, cred, rg)
+	nsg, err := a.fetchNSG(ctx, subID, cred, rg)
 	if err != nil {
 		return err
 	}
@@ -243,7 +243,7 @@ func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cid
 		return err
 	}
 
-	nsg, err := fetchNSG(ctx, subID, cred, rg)
+	nsg, err := a.fetchNSG(ctx, subID, cred, rg)
 	if err != nil {
 		return err
 	}
@@ -271,7 +271,7 @@ func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) 
 		return nil, err
 	}
 
-	nsg, err := fetchNSG(ctx, subID, cred, rg)
+	nsg, err := a.fetchNSG(ctx, subID, cred, rg)
 	if err != nil {
 		return nil, err
 	}

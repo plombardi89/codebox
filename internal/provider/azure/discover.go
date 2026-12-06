@@ -44,7 +44,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config, dataD
 
 	a.log.Info("resolved user identity", "object_id", identity.ObjectID)
 
-	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, nil)
+	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return nil, fmt.Errorf("creating resource groups client: %w", err)
 	}
@@ -70,7 +70,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config, dataD
 
 			a.log.Info("discovered codebox", "name", name, "resource_group", *rg.Name)
 
-			box, err := syncBox(ctx, subID, cred, dataDir, name, *rg.Name, rg.Tags, a.log)
+			box, err := a.syncBox(ctx, subID, cred, dataDir, name, *rg.Name, rg.Tags)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", name, err))
 				continue
@@ -128,14 +128,15 @@ func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log 
 
 // syncBox performs the full sync for a single Azure codebox: downloads the SSH
 // key from Key Vault, queries VM state, and constructs a Box.
-func syncBox(
+func (a *azureProvider) syncBox(
 	ctx context.Context,
 	subID string,
 	cred azcore.TokenCredential,
 	dataDir, name, rgName string,
 	tags map[string]*string,
-	log *slog.Logger,
 ) (*state.Box, error) {
+	log := a.log
+
 	// 1. Ensure local directory structure exists.
 	if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
 		return nil, fmt.Errorf("creating box directory: %w", err)
@@ -144,7 +145,7 @@ func syncBox(
 	// 2. Retrieve SSH private key from Key Vault.
 	rgID := azureutil.ResourceGroupID(subID, rgName)
 
-	kvName, privKeyPEM, err := fetchSSHPrivateKey(ctx, cred, rgID, log)
+	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, cred, rgID)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +161,7 @@ func syncBox(
 	}
 
 	// 3. Query VM to get status, IP, and image.
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
+	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return nil, fmt.Errorf("creating VM client: %w", err)
 	}
@@ -210,7 +211,7 @@ func syncBox(
 	var ip string
 
 	if status == state.StatusUp {
-		pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, nil)
+		pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, a.clientOptions)
 		if err != nil {
 			return nil, fmt.Errorf("creating public IP client: %w", err)
 		}
@@ -263,12 +264,13 @@ func syncBox(
 // widened from 32 to 64 bits, so a vault created by an older codebox lives
 // under the legacy name. The current name is tried first and the legacy name
 // is used as a fallback, which keeps existing boxes recoverable.
-func fetchSSHPrivateKey(
+func (a *azureProvider) fetchSSHPrivateKey(
 	ctx context.Context,
 	cred azcore.TokenCredential,
 	rgID string,
-	log *slog.Logger,
 ) (kvName string, privKeyPEM []byte, err error) {
+	log := a.log
+
 	candidates := []struct {
 		name   string
 		legacy bool
@@ -282,7 +284,7 @@ func fetchSSHPrivateKey(
 	for _, c := range candidates {
 		log.Info("retrieving SSH key from Key Vault", "vault", c.name, "legacy_name", c.legacy)
 
-		secretClient, clientErr := azsecrets.NewClient(azureutil.KeyVaultURL(c.name), cred, nil)
+		secretClient, clientErr := azsecrets.NewClient(azureutil.KeyVaultURL(c.name), cred, a.secretsOptions)
 		if clientErr != nil {
 			return "", nil, fmt.Errorf("creating Key Vault secrets client: %w", clientErr)
 		}

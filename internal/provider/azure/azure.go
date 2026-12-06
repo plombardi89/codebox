@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
@@ -64,6 +65,30 @@ type azureProvider struct {
 	// field so tests can substitute a fake; production wiring leaves it nil
 	// and the default chain is used.
 	newCredential func() (azcore.TokenCredential, error)
+
+	// clientOptions and secretsOptions are passed to every SDK client. Tests
+	// set them to route requests to in-memory fakes; production leaves them
+	// nil, which selects the SDK defaults.
+	clientOptions  *arm.ClientOptions
+	secretsOptions *azsecrets.ClientOptions
+
+	// timing overrides polling intervals and deadlines. The zero value
+	// selects the production defaults.
+	timing timing
+}
+
+// timing holds the intervals and deadlines the provider polls with.
+type timing struct {
+	powerPoll     time.Duration
+	powerDeadline time.Duration
+}
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+
+	return def
 }
 
 func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
@@ -152,7 +177,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	}
 
 	// Re-fetch public IP to get assigned address.
-	ip, err := fetchPublicIP(ctx, subID, cred, rgName)
+	ip, err := a.fetchPublicIP(ctx, subID, cred, rgName)
 	if err != nil {
 		return fmt.Errorf("fetching public IP: %w", err)
 	}
@@ -201,7 +226,7 @@ func requireID(id *string, resource string) error {
 func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box, rg, vmName string) error {
 	a.log.Debug("existing VM found in state", "resource_group", rg, "vm_name", vmName)
 
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
+	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating VM client: %w", err)
 	}
@@ -221,7 +246,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 	case "running":
 		a.log.Debug("VM already running", "name", st.Name)
 
-		ip, err := fetchPublicIP(ctx, subID, cred, rg)
+		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
 			return fmt.Errorf("fetching public IP: %w", err)
 		}
@@ -242,7 +267,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 			return fmt.Errorf("waiting for VM start: %w", err)
 		}
 
-		ip, err := fetchPublicIP(ctx, subID, cred, rg)
+		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
 			return fmt.Errorf("fetching public IP: %w", err)
 		}
@@ -275,7 +300,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 			}
 		}
 
-		ip, err := fetchPublicIP(ctx, subID, cred, rg)
+		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
 			return fmt.Errorf("fetching public IP: %w", err)
 		}
@@ -294,10 +319,8 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 func (a *azureProvider) waitForStablePowerState(
 	ctx context.Context, vmClient *armcompute.VirtualMachinesClient, rg, vmName string,
 ) (string, error) {
-	const (
-		pollInterval = 5 * time.Second
-		maxWait      = 5 * time.Minute
-	)
+	pollInterval := orDefault(a.timing.powerPoll, 5*time.Second)
+	maxWait := orDefault(a.timing.powerDeadline, 5*time.Minute)
 
 	deadline := time.Now().Add(maxWait)
 
@@ -336,7 +359,7 @@ func (a *azureProvider) createNetworkPrereqs(
 ) (*azureutil.IdentityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
 	var nsgResp armnetwork.SecurityGroupsClientCreateOrUpdateResponse
 
-	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, nil)
+	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return nil, nsgResp, fmt.Errorf("creating resource groups client: %w", err)
 	}
@@ -362,7 +385,7 @@ func (a *azureProvider) createNetworkPrereqs(
 	// the CorpNetPublic service tag.
 	a.log.Info("creating NSG", "name", nsgName, "resource_group", rgName, "allowed_ssh", allowedSSH)
 
-	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, nil)
+	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return nil, nsgResp, fmt.Errorf("creating NSG client: %w", err)
 	}
@@ -389,7 +412,7 @@ func (a *azureProvider) createNetworkPrereqs(
 func (a *azureProvider) createVNet(ctx context.Context, subID string, cred azcore.TokenCredential, rgName, location string) (string, error) {
 	a.log.Info("creating VNet", "name", "codebox", "resource_group", rgName)
 
-	vnetClient, err := armnetwork.NewVirtualNetworksClient(subID, cred, nil)
+	vnetClient, err := armnetwork.NewVirtualNetworksClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return "", fmt.Errorf("creating VNet client: %w", err)
 	}
@@ -434,7 +457,7 @@ func (a *azureProvider) createVNet(ctx context.Context, subID string, cred azcor
 func (a *azureProvider) createPublicIP(ctx context.Context, subID string, cred azcore.TokenCredential, rgName, location string) (armnetwork.PublicIPAddressesClientCreateOrUpdateResponse, error) {
 	a.log.Info("creating public IP", "name", "codebox", "resource_group", rgName)
 
-	pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, nil)
+	pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{}, fmt.Errorf("creating public IP client: %w", err)
 	}
@@ -467,7 +490,7 @@ func (a *azureProvider) createNIC(
 ) (armnetwork.InterfacesClientCreateOrUpdateResponse, error) {
 	a.log.Info("creating NIC", "name", "codebox", "resource_group", rgName)
 
-	nicClient, err := armnetwork.NewInterfacesClient(subID, cred, nil)
+	nicClient, err := armnetwork.NewInterfacesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return armnetwork.InterfacesClientCreateOrUpdateResponse{}, fmt.Errorf("creating NIC client: %w", err)
 	}
@@ -507,7 +530,7 @@ func (a *azureProvider) createVM(
 ) error {
 	a.log.Info("creating VM", "name", "codebox", "resource_group", rgName, "vm_size", vmSize)
 
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
+	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating VM client: %w", err)
 	}
@@ -587,7 +610,7 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 		return "", fmt.Errorf("purging stale Key Vault: %w", err)
 	}
 
-	kvClient, err := armkeyvault.NewVaultsClient(subID, cred, nil)
+	kvClient, err := armkeyvault.NewVaultsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return "", fmt.Errorf("creating Key Vault client: %w", err)
 	}
@@ -627,7 +650,7 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 		a.log.Info("storing SSH private key in Key Vault", "vault", kvName)
 		kvURL := azureutil.KeyVaultURL(kvName)
 
-		secretClient, err := azsecrets.NewClient(kvURL, cred, nil)
+		secretClient, err := azsecrets.NewClient(kvURL, cred, a.secretsOptions)
 		if err != nil {
 			return "", fmt.Errorf("creating Key Vault secrets client: %w", err)
 		}
@@ -663,7 +686,7 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 
 	a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
 
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
+	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating VM client: %w", err)
 	}
@@ -714,7 +737,7 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 		return err
 	}
 
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
+	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating VM client: %w", err)
 	}
@@ -760,7 +783,7 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 	if osDiskName != "" {
 		a.log.Info("deleting OS disk", "resource_group", rg, "disk_name", osDiskName)
 
-		diskClient, err := armcompute.NewDisksClient(subID, cred, nil)
+		diskClient, err := armcompute.NewDisksClient(subID, cred, a.clientOptions)
 		if err != nil {
 			return fmt.Errorf("creating disks client: %w", err)
 		}
@@ -800,7 +823,7 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 
 	a.log.Info("deleting resource group", "name", rg)
 
-	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, nil)
+	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating resource groups client: %w", err)
 	}
@@ -847,7 +870,7 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 		return err
 	}
 
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
+	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating VM client: %w", err)
 	}
@@ -868,7 +891,7 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 	}
 
 	if st.Status == state.StatusUp {
-		ip, err := fetchPublicIP(ctx, subID, cred, rg)
+		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
 		if err != nil {
 			return fmt.Errorf("fetching public IP: %w", err)
 		}
@@ -883,8 +906,8 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 
 // fetchPublicIP retrieves the current IP address of the "codebox" public IP
 // resource in the given resource group.
-func fetchPublicIP(ctx context.Context, subID string, cred azcore.TokenCredential, rg string) (string, error) {
-	pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, nil)
+func (a *azureProvider) fetchPublicIP(ctx context.Context, subID string, cred azcore.TokenCredential, rg string) (string, error) {
+	pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return "", fmt.Errorf("creating public IP client: %w", err)
 	}
@@ -911,7 +934,7 @@ func fetchPublicIP(ctx context.Context, subID string, cred azcore.TokenCredentia
 func (a *azureProvider) ensureKeyVaultPurged(
 	ctx context.Context, subID string, cred azcore.TokenCredential, kvName, location, wantRGID string,
 ) error {
-	kvClient, err := armkeyvault.NewVaultsClient(subID, cred, nil)
+	kvClient, err := armkeyvault.NewVaultsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating Key Vault client: %w", err)
 	}
