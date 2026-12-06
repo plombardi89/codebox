@@ -47,6 +47,12 @@ type fakeProvider struct {
 	// err, as a provider does for each resource it manages to delete.
 	deleteClears []string
 
+	// destroyErr, when set, is returned by DestroyVM after it removes the
+	// ProviderData keys named in destroyClears, as a provider does for each
+	// resource it manages to delete before failing.
+	destroyErr    error
+	destroyClears []string
+
 	// rebuildErr is returned by CheckRebuild, and rebuildRequests records
 	// every request it was given.
 	rebuildErr      error
@@ -121,8 +127,16 @@ func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 	return f.err
 }
 
-func (f *fakeProvider) DestroyVM(context.Context, provider.Request) error {
+func (f *fakeProvider) DestroyVM(_ context.Context, req provider.Request) error {
 	f.destroyVMCalls++
+
+	for _, k := range f.destroyClears {
+		delete(req.Box.ProviderData, k)
+	}
+
+	if f.destroyErr != nil {
+		return f.destroyErr
+	}
 
 	return f.err
 }

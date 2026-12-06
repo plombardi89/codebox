@@ -318,6 +318,74 @@ func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 	}
 }
 
+// writeProfiles seeds empty profiles, which are valid.
+func writeProfiles(t *testing.T, env *testEnv, names ...string) {
+	t.Helper()
+
+	dir := filepath.Join(env.dataDir, "profiles")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating profiles directory: %v", err)
+	}
+
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name+".yaml"), nil, 0o600); err != nil {
+			t.Fatalf("writing profile: %v", err)
+		}
+	}
+}
+
+// TestUp_FailedRecreateKeepsTheSurvivingVMsSettings: when DestroyVM fails,
+// the old VM is still there and still reached as it was. Only what the
+// provider reports deleting is recorded; the settings the replacement was to
+// have are not.
+func TestUp_FailedRecreateKeepsTheSurvivingVMsSettings(t *testing.T) {
+	publicBox := tailnetBox(state.StatusUp)
+	publicBox.Network, publicBox.SSHAllowCIDR = state.NetworkPublic, "198.51.100.0/24"
+
+	tailnet := tailnetBox(state.StatusUp)
+	tailnet.TailscaleHost, tailnet.Profile = "codebox-mybox-1.tail.ts.net", "python"
+
+	for name, tt := range map[string]struct {
+		box   *state.Box
+		flags []string
+	}{
+		"public box rebuilt for the tailnet": {box: publicBox, flags: []string{"--no-tailscale=false"}},
+		"tailnet box rebuilt public": {
+			box: tailnet, flags: []string{"--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--profile", "go"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+			tt.box.ProviderData = map[string]string{"server_id": "1", "volume_id": "2"}
+			writeExistingBox(t, env, tt.box)
+			writeProfiles(t, env, "python", "go")
+
+			env.provider.destroyErr = errFakeProvider
+			env.provider.destroyClears = []string{"volume_id"}
+
+			args := append([]string{"up", "mybox", "--recreate", "--yes", "--wait", "0"}, tt.flags...)
+			if err := env.run(args...); !errors.Is(err, errFakeProvider) {
+				t.Fatalf("up --recreate error = %v, want the DestroyVM failure", err)
+			}
+
+			st := loadState(t, env, "mybox")
+
+			if st.Network != tt.box.Network || st.SSHAllowCIDR != tt.box.SSHAllowCIDR ||
+				st.TailscaleHost != tt.box.TailscaleHost || st.Profile != tt.box.Profile {
+				t.Errorf("state = network %q, cidr %q, host %q, profile %q; want the surviving VM's: %q, %q, %q, %q",
+					st.Network, st.SSHAllowCIDR, st.TailscaleHost, st.Profile,
+					tt.box.Network, tt.box.SSHAllowCIDR, tt.box.TailscaleHost, tt.box.Profile)
+			}
+
+			if _, ok := st.ProviderData["volume_id"]; ok || st.ProviderData["server_id"] != "1" {
+				t.Errorf("ProviderData = %v, want only what DestroyVM deleted cleared", st.ProviderData)
+			}
+		})
+	}
+}
+
 // TestUp_RecreateAsksTheProviderAboutTheNewVM: the provider sees the very
 // request the new VM will be created with.
 func TestUp_RecreateAsksTheProviderAboutTheNewVM(t *testing.T) {

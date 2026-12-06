@@ -487,7 +487,7 @@ func prepareRecreate(
 	}
 
 	// buildCreateRequest updates st for the new VM; logging out of the
-	// tailnet needs the box as it is now.
+	// tailnet, and a DestroyVM that fails, need the box as it is now.
 	prevState := *st
 
 	req, err := buildCreateRequest(cmd, p, st, dataDir, in, log)
@@ -526,6 +526,14 @@ func prepareRecreate(
 	log.Info("recreate: deleting VM", "name", st.Name)
 
 	destroyErr := p.DestroyVM(cmd.Context(), req)
+
+	// A failed DestroyVM leaves the old VM in place, reached as it was: of
+	// what this call changed, only the provider's record of what it deleted
+	// is kept, not the settings meant for the replacement.
+	if destroyErr != nil {
+		st.Network, st.Profile = prevState.Network, prevState.Profile
+		st.SSHAllowCIDR, st.TailscaleHost = prevState.SSHAllowCIDR, prevState.TailscaleHost
+	}
 
 	// DestroyVM clears the identifiers of what it deleted, even on failure.
 	if err := state.Save(stateFile, st, log); err != nil {
