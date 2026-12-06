@@ -132,7 +132,7 @@ If a box's VM has been deleted outside codebox, `up` creates a new one, and only
 | `--wait` | `5m` | Wait for SSH after the VM is ready (`0` to disable) |
 | `--hetzner-server-type` | `cx33` | Hetzner server type; on a rebuild, an explicit value changes it |
 | `--hetzner-location` | `hel1` | Hetzner datacenter location; on a rebuild, an explicit value moves the box |
-| `--hetzner-image` | `fedora-43` | Hetzner OS image |
+| `--hetzner-image` | `fedora-45` | Hetzner OS image |
 | `--azure-vm-size` | `standard_d2ads_v6` | Azure VM size; on `--recreate`, an explicit value resizes the box |
 | `--azure-location` | `canadacentral` | Azure region; fixed once a box exists |
 | `--azure-subscription-id` | | Overrides `AZURE_SUBSCRIPTION_ID` for new boxes; must match an existing box's subscription |
@@ -141,7 +141,7 @@ Provider flags are contributed by the providers themselves and are available on 
 
 ### `codebox down <name>`
 
-Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. The provider is always asked to stop the VM, even one recorded as stopped: the record can be stale (a box started from the cloud console), and an Azure VM shut down from inside the guest is stopped but still allocated and billed until it is deallocated. A provider that cannot be reached is an error, never "already stopped".
+Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. On Hetzner the VM is shut down gracefully, falling back to a power-off if it does not stop in time; on Azure it is deallocated, which ends compute billing. The provider is always asked to stop the VM, even one recorded as stopped: the record can be stale (a box started from the cloud console), and an Azure VM shut down from inside the guest is stopped but still allocated and billed until it is deallocated. A provider that cannot be reached is an error, never "already stopped".
 
 ### `codebox rm <name>`
 
@@ -278,7 +278,7 @@ The profile is recorded with the box and reused on `--recreate` unless a differe
 
 ## VM setup
 
-VMs are provisioned with cloud-init on Fedora:
+VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`) and are provisioned with cloud-init:
 
 - **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterwards
 - **Packages:** the baseline set is installed after the tailnet join. Profile packages are installed last, once SSH and OpenCode are set up, so a large profile delays neither; a profile package that is not available is skipped rather than failing the rest
@@ -317,7 +317,7 @@ Concurrent operations on a box are rejected with an advisory lock: a second comm
 
 The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. All config writes are atomic, follow symlinks (including dangling ones), and keep the file's owner. Paths into the data directory are written absolute and quoted, so a data directory with spaces works; one whose path contains a control character or something OpenSSH would expand in a config file (`%`, `${`, `*`, `?`, `[`, `"`, `\`) is refused.
 
-Do not run an older codebox against a data directory used by this one: older versions cannot read the current state format and may lose recorded resource IDs.
+Do not run an older codebox against a data directory used by this one: older versions cannot read the current state format and may lose recorded resource IDs. Nor does this version read the state the previous release wrote; delete boxes created by it with that release before upgrading (see [MIGRATION](docs/MIGRATION.md#before-you-upgrade-retire-existing-boxes)).
 
 ## Security notes
 
@@ -333,7 +333,7 @@ path it is not. Relatedly, codebox connects to whichever online machine on the
 tailnet reports a box's hostname, so a member of your tailnet could stand in
 for a box that is offline.
 
-**Known gap.** `TAILSCALE_AUTHKEY` travels in cloud-init user-data, which Hetzner's metadata service serves unauthenticated to any process on the box, and which both providers return via their read APIs. Use single-use keys, so a key read from user-data after the box has joined cannot add another machine to your tailnet.
+**Known gap.** `TAILSCALE_AUTHKEY` travels in cloud-init user-data. On both providers any process on the box can read it, unauthenticated, from the instance metadata service: Hetzner's metadata service, and Azure's IMDS, which serves the VM's `userData`. cloud-init also keeps a root-only copy under `/var/lib/cloud` on the box, and both providers return user-data through their APIs to anyone with access to the account. Use single-use keys, so a key read from user-data after the box has joined cannot add another machine to your tailnet.
 
 ## License
 
