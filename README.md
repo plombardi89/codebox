@@ -238,7 +238,7 @@ Only providers that can enumerate a user's boxes support this. Azure does so via
 | `-v, --verbose` | `false` | Enable debug logging |
 | `--version` | | Print build metadata |
 
-Ctrl-C, closing the terminal, and SIGTERM cancel cleanly, unwinding in-flight work and persisting state. A second signal exits immediately. Exit codes: `0` success, `1` failure, and `128` plus the signal number when interrupted (`130` for Ctrl-C, `129` for a closed terminal, `143` for SIGTERM). An error that happens after an interrupt — such as failing to revoke a temporary firewall rule — is still printed. Writing to a closed pipe (`codebox ... | head`) fails the command like any other error instead of killing it, so its cleanup still runs.
+Ctrl-C, closing the terminal, and SIGTERM cancel cleanly, unwinding in-flight work and persisting state. A second signal exits immediately. Exit codes: `0` success, `1` failure, and `128` plus the signal number when interrupted (`130` for Ctrl-C, `129` for a closed terminal, `143` for SIGTERM). That holds even when the interrupt is the expected way to end a command: Ctrl-C during a `firewall allow --ttl` wait revokes the rule and then exits `130`, with nothing printed if the revoke succeeded. An error that happens after an interrupt — such as failing to revoke a temporary firewall rule — is still printed. Writing to a closed pipe (`codebox ... | head`) fails the command like any other error instead of killing it, so its cleanup still runs.
 
 ### Shell completion
 

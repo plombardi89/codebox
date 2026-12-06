@@ -144,6 +144,48 @@ func (e *testEnv) runInBackground(args ...string) (context.CancelFunc, <-chan er
 	return cancel, done
 }
 
+// interruptedCleanly reports whether err, from a command stopped by Ctrl-C,
+// says only that it was interrupted -- which is not shown to the user.
+func interruptedCleanly(err error) bool {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(&interrupt.SignalError{Signal: os.Interrupt})
+
+	return err != nil && !interrupt.ShouldReport(ctx, err)
+}
+
+// TestFirewallAllow_TTLInterruptExitsAsInterrupted: Ctrl-C during the wait
+// revokes the grant and then exits as an interrupted command does, with 130
+// and no error printed, so a script can tell it from a grant that ran its
+// course.
+func TestFirewallAllow_TTLInterruptExitsAsInterrupted(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+
+	env.root.SetArgs([]string{"firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h", "--data-dir", env.dataDir})
+
+	done := make(chan error, 1)
+
+	go func() { done <- env.root.ExecuteContext(ctx) }()
+
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+	cancel(&interrupt.SignalError{Signal: os.Interrupt})
+
+	err := <-done
+
+	if code := interrupt.ExitCode(ctx, err); code != 130 {
+		t.Errorf("exit code = %d (error %v), want 130", code, err)
+	}
+
+	if interrupt.ShouldReport(ctx, err) {
+		t.Errorf("error %v would be printed after a clean revoke", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("the allowance was not revoked")
+	}
+}
+
 // waitFor polls cond until it holds or a second passes.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -281,7 +323,7 @@ func TestFirewallAllow_TTLReleasesTheLock(t *testing.T) {
 		t.Fatalf("unlock: %v", err)
 	}
 
-	if err := <-done; err != nil {
+	if err := <-done; !interruptedCleanly(err) {
 		t.Fatalf("allow --ttl: %v", err)
 	}
 
@@ -478,7 +520,7 @@ func TestFirewallAllow_TTLAcceptsAnAllowanceAlreadyRevoked(t *testing.T) {
 	fw.SetRules()
 	cancel()
 
-	if err := <-done; err != nil {
+	if err := <-done; !interruptedCleanly(err) {
 		t.Errorf("allow --ttl error = %v, want the grant reported as already closed", err)
 	}
 }
@@ -498,7 +540,7 @@ func TestFirewallAllow_TTLAfterTheBoxWasDeleted(t *testing.T) {
 	fw.SetListErr(provider.ErrNoFirewall)
 	cancel()
 
-	if err := <-done; err != nil {
+	if err := <-done; !interruptedCleanly(err) {
 		t.Errorf("allow --ttl error = %v, want nothing to revoke for a deleted box", err)
 	}
 }

@@ -343,6 +343,10 @@ const ttlTick = 15 * time.Second
 // command ends: at the deadline, on an interrupt, or when a write to stdout
 // fails because its reader has gone away. A failed write ends the wait early,
 // closing the grant rather than leaving it open with nothing set to close it.
+//
+// An interrupted wait returns the context's error even when the revoke
+// succeeds, so Ctrl-C exits with 130, as it does for any other command, and
+// a script can tell it from a grant that ran its course.
 func holdGrant(
 	cmd *cobra.Command, fw provider.Firewaller, req provider.Request,
 	dataDir, name, cidr string, ttl time.Duration, log *slog.Logger,
@@ -353,31 +357,38 @@ func holdGrant(
 	deadline := time.Now().Round(0).Add(ttl)
 
 	defer func() {
-		if err != nil {
-			log.Warn("revoking the allowance early", "box", name, "cidr", cidr, "error", err)
+		if revokeErr := revokeHeldGrant(cmd, fw, req.Config, dataDir, name, cidr, log); revokeErr != nil {
+			err = errors.Join(err, revokeErr)
 		}
-
-		err = errors.Join(err, revokeHeldGrant(cmd, fw, req.Config, dataDir, name, cidr, log))
 	}()
 
-	out := cmd.OutOrStdout()
+	if err := announceGrant(cmd.OutOrStdout(), name, cidr, req.Box.Network, deadline); err != nil {
+		log.Warn("could not write the output; revoking the allowance now", "box", name, "cidr", cidr, "error", err)
 
-	if err := reportAllowed(out, name, cidr, req.Box.Network); err != nil {
-		return err
-	}
-
-	if _, err := fmt.Fprintf(out, "Holding the allowance open until %s. Press Ctrl-C to revoke immediately.\n",
-		deadline.Format(time.Kitchen)); err != nil {
 		return err
 	}
 
 	if waitUntil(cmd.Context(), deadline, ttlTick) {
 		log.Info("time limit reached; revoking the allowance", "box", name, "cidr", cidr)
-	} else {
-		log.Warn("interrupted; revoking the allowance", "box", name, "cidr", cidr)
+
+		return nil
 	}
 
-	return nil
+	log.Warn("interrupted; revoking the allowance", "box", name, "cidr", cidr)
+
+	return cmd.Context().Err()
+}
+
+// announceGrant says that a --ttl grant is open, and until when.
+func announceGrant(out io.Writer, name, cidr, network string, deadline time.Time) error {
+	if err := reportAllowed(out, name, cidr, network); err != nil {
+		return err
+	}
+
+	_, err := fmt.Fprintf(out, "Holding the allowance open until %s. Press Ctrl-C to revoke immediately.\n",
+		deadline.Format(time.Kitchen))
+
+	return err
 }
 
 // revokeHeldGrant removes the allowance holdGrant held open, under the box
