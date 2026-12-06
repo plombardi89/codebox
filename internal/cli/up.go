@@ -206,6 +206,13 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return fmt.Errorf("bringing up box: %w", err)
 	}
 
+	// A VM just created has a firewall that admits only what it was created
+	// with, so no --ttl grant is open on it: a command still waiting on one
+	// must leave alone whatever is granted from now on.
+	if !req.UserData.IsZero() {
+		st.TTLGrants = nil
+	}
+
 	// Persist and release the lock before waiting for SSH, which can take
 	// minutes; finishUp re-takes it only to record what it learns.
 	if err := state.Save(stateFile, st, log); err != nil {

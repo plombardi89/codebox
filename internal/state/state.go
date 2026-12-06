@@ -7,6 +7,7 @@
 package state
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
@@ -104,8 +106,84 @@ type Box struct {
 	// name.
 	TailscaleHost string `json:"tailscale_host"`
 
+	// TTLGrants are the public SSH allowances that 'firewall allow --ttl'
+	// commands are holding open, to revoke when their time is up.
+	TTLGrants []TTLGrant `json:"ttl_grants"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// TTLGrant records a public SSH allowance that a 'firewall allow --ttl'
+// command holds open, and will revoke when its time is up.
+//
+// The command revokes the allowance only while its record is here. A command
+// that takes the range over -- 'firewall revoke', a permanent 'firewall
+// allow', a rebuilt VM whose firewall starts afresh -- removes the record, and
+// the timer then leaves the range alone, even if it has been granted again.
+type TTLGrant struct {
+	// ID identifies the grant, and so the command holding it.
+	ID string `json:"id"`
+
+	// CIDR is the range allowed, in normalised form.
+	CIDR string `json:"cidr"`
+
+	// Expires is when the holding command is due to revoke it. A record
+	// past its expiry belongs to a command that stopped without revoking.
+	Expires time.Time `json:"expires"`
+}
+
+// AddTTLGrant records a grant of cidr until expires, and returns its ID.
+func (s *Box) AddTTLGrant(cidr string, expires time.Time) string {
+	id := rand.Text()
+
+	s.TTLGrants = append(s.TTLGrants, TTLGrant{ID: id, CIDR: cidr, Expires: expires})
+
+	return id
+}
+
+// HasTTLGrant reports whether the grant with the given ID is still recorded.
+func (s *Box) HasTTLGrant(id string) bool {
+	return slices.ContainsFunc(s.TTLGrants, func(g TTLGrant) bool { return g.ID == id })
+}
+
+// RemoveTTLGrant removes the record of the grant with the given ID.
+func (s *Box) RemoveTTLGrant(id string) {
+	s.TTLGrants = slices.DeleteFunc(s.TTLGrants, func(g TTLGrant) bool { return g.ID == id })
+}
+
+// RemoveTTLGrantsFor removes the records of every grant of cidr, and returns
+// them.
+func (s *Box) RemoveTTLGrantsFor(cidr string) []TTLGrant {
+	var removed []TTLGrant
+
+	s.TTLGrants = slices.DeleteFunc(s.TTLGrants, func(g TTLGrant) bool {
+		if g.CIDR == cidr {
+			removed = append(removed, g)
+
+			return true
+		}
+
+		return false
+	})
+
+	return removed
+}
+
+// TTLGrantFor returns the recorded grant of cidr that runs longest.
+func (s *Box) TTLGrantFor(cidr string) (TTLGrant, bool) {
+	var (
+		found TTLGrant
+		ok    bool
+	)
+
+	for _, g := range s.TTLGrants {
+		if g.CIDR == cidr && (!ok || g.Expires.After(found.Expires)) {
+			found, ok = g, true
+		}
+	}
+
+	return found, ok
 }
 
 // Host returns the address to connect to.
@@ -164,10 +242,12 @@ func (s *Box) SetDown() {
 	s.UpdatedAt = time.Now()
 }
 
-// SetDeleted marks the box as having no cloud resources left.
+// SetDeleted marks the box as having no cloud resources left, and so no
+// firewall for a --ttl grant to be open on.
 func (s *Box) SetDeleted() {
 	s.Status = StatusDeleted
 	s.IP = ""
+	s.TTLGrants = nil
 	s.UpdatedAt = time.Now()
 }
 

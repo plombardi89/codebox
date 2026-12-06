@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -404,7 +405,10 @@ func TestRm_DeletesRemoteAndLocal(t *testing.T) {
 // deletes the cloud resources and marks the box deleted.
 func TestRm_KeepLocalRetainsState(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+
+	box := &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown}
+	box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
+	env.writeBox(t, box)
 
 	if err := env.run("rm", "mybox", "--yes", "--keep-local"); err != nil {
 		t.Fatalf("rm --keep-local: %v", err)
@@ -418,8 +422,9 @@ func TestRm_KeepLocalRetainsState(t *testing.T) {
 		t.Errorf("--keep-local removed the local directory: %v", err)
 	}
 
-	if st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox"))); err != nil || st.Status != state.StatusDeleted {
-		t.Errorf("state = (%+v, %v), want the box marked deleted", st, err)
+	if st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox"))); err != nil ||
+		st.Status != state.StatusDeleted || len(st.TTLGrants) != 0 {
+		t.Errorf("state = (%+v, %v), want the box marked deleted, with no TTL grants on its firewall", st, err)
 	}
 }
 

@@ -214,6 +214,218 @@ func TestFirewallAllow_TTLRevokesAtExpiry(t *testing.T) {
 	if len(fw.Rules()) != 0 {
 		t.Error("the allowance outlived its --ttl")
 	}
+
+	if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
+		t.Errorf("TTL grants = %+v after the revoke, want the record removed", grants)
+	}
+}
+
+// otherCommand returns an environment for a second codebox command on the
+// same data directory and providers, as from another terminal, so it can run
+// while the first one does.
+func (e *testEnv) otherCommand(t *testing.T, providers ...provider.Provider) *testEnv {
+	t.Helper()
+
+	other := newTestEnvWith(t, providers...)
+	other.dataDir = e.dataDir
+	other.provider = e.provider
+
+	return other
+}
+
+// startTTLGrant starts 'firewall allow --ttl 1h' in the background and waits
+// until its grant is open and recorded.
+func startTTLGrant(t *testing.T, env *testEnv, fw *fakeFirewaller, cidr string) (context.CancelFunc, <-chan error) {
+	t.Helper()
+
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", cidr, "--ttl", "1h")
+
+	waitFor(t, "the grant to be recorded", func() bool {
+		st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox")))
+
+		return len(fw.Rules()) > 0 && err == nil && len(st.TTLGrants) == 1
+	})
+
+	return cancel, done
+}
+
+// TestFirewallAllow_TTLLeavesAGrantTakenOver: an operator revokes the range
+// during the wait and grants it again, permanently. The timer must leave the
+// new grant alone: it revokes only the grant it still holds.
+func TestFirewallAllow_TTLLeavesAGrantTakenOver(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	cancel, done := startTTLGrant(t, env, fw, "203.0.113.7")
+
+	other := env.otherCommand(t, fw)
+
+	if err := other.run("firewall", "revoke", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall revoke: %v", err)
+	}
+
+	if err := other.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall allow: %v", err)
+	}
+
+	cancel()
+
+	if err := <-done; !interruptedCleanly(err) {
+		t.Fatalf("allow --ttl: %v", err)
+	}
+
+	if !slices.Equal(fw.Rules(), []string{"203.0.113.7/32"}) {
+		t.Errorf("rules = %v, want the permanent grant left in place", fw.Rules())
+	}
+
+	if !strings.Contains(env.out.String(), "left as it is") {
+		t.Errorf("output = %q, want it to say the allowance was left alone", env.out)
+	}
+}
+
+// TestFirewallAllow_PermanentAllowTakesOverATTLGrant: allowing a range that a
+// --ttl command is holding, without --ttl, makes it permanent, says so, and
+// the timer then leaves it in place.
+func TestFirewallAllow_PermanentAllowTakesOverATTLGrant(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	cancel, done := startTTLGrant(t, env, fw, "203.0.113.7")
+
+	other := env.otherCommand(t, fw)
+
+	if err := other.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall allow: %v", err)
+	}
+
+	if !strings.Contains(other.out.String(), "now permanent") {
+		t.Errorf("output = %q, want it to say the grant is now permanent", other.out)
+	}
+
+	if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
+		t.Errorf("TTL grants = %+v, want the taken-over grant's record removed", grants)
+	}
+
+	cancel()
+
+	if err := <-done; !interruptedCleanly(err) {
+		t.Fatalf("allow --ttl: %v", err)
+	}
+
+	if len(fw.Rules()) != 1 {
+		t.Error("the timer revoked a grant made permanent")
+	}
+}
+
+// TestFirewallAllow_WhenTheGrantCannotBeRecorded covers a state file that
+// cannot be written. A --ttl grant that is not on record would not be its
+// command's to revoke, and would stay open, so it is rolled back at once. A
+// permanent grant that cannot take over a --ttl one says the timer may still
+// revoke it.
+func TestFirewallAllow_WhenTheGrantCannotBeRecorded(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+
+	for name, tt := range map[string]struct {
+		args      []string
+		pending   bool
+		wantRules int
+		want      string
+	}{
+		"--ttl":                  {args: []string{"--ttl", "1h"}, want: "recording the --ttl grant"},
+		"permanent, taking over": {pending: true, wantRules: 1, want: "may still revoke it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, fw := newFirewallEnv(t)
+
+			if tt.pending {
+				box := loadState(t, env, "mybox")
+				box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
+				env.writeBox(t, box)
+			}
+
+			boxDir := filepath.Join(env.dataDir, "mybox")
+			if err := os.Chmod(boxDir, 0o500); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
+
+			t.Cleanup(func() { _ = os.Chmod(boxDir, 0o700) })
+
+			err := env.run(append([]string{"firewall", "allow", "mybox", "203.0.113.7"}, tt.args...)...)
+			if err == nil {
+				t.Fatal("allow succeeded although the box's state could not be saved")
+			}
+
+			if !strings.Contains(err.Error()+env.out.String(), tt.want) {
+				t.Errorf("error = %v, output = %q; want %q", err, env.out, tt.want)
+			}
+
+			if len(fw.Rules()) != tt.wantRules {
+				t.Errorf("rules = %v, want %d", fw.Rules(), tt.wantRules)
+			}
+		})
+	}
+}
+
+// TestFirewallRevoke_RemovesTTLGrantRecords: a range revoked by hand is no
+// longer a --ttl command's to revoke.
+func TestFirewallRevoke_RemovesTTLGrantRecords(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	box := loadState(t, env, "mybox")
+	box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
+	box.AddTTLGrant("198.51.100.0/24", time.Now().Add(time.Hour))
+	env.writeBox(t, box)
+	fw.SetRules("203.0.113.7/32", "198.51.100.0/24")
+
+	if err := env.run("firewall", "revoke", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall revoke: %v", err)
+	}
+
+	if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 1 || grants[0].CIDR != "198.51.100.0/24" {
+		t.Errorf("TTL grants = %+v, want only the other range's", grants)
+	}
+
+	if err := env.run("firewall", "revoke", "mybox", "--all"); err != nil {
+		t.Fatalf("firewall revoke --all: %v", err)
+	}
+
+	if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
+		t.Errorf("TTL grants = %+v after revoke --all, want none", grants)
+	}
+}
+
+// TestFirewallLs_ShowsTTLGrants: a range a --ttl command holds is shown with
+// its expiry, and one past its expiry -- the command holding it stopped
+// without revoking it -- is flagged with what to do.
+func TestFirewallLs_ShowsTTLGrants(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	box := loadState(t, env, "mybox")
+	box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
+	box.AddTTLGrant("198.51.100.0/24", time.Now().Add(-time.Hour))
+	env.writeBox(t, box)
+	fw.SetRules("203.0.113.7/32", "198.51.100.0/24", "192.0.2.0/24")
+
+	if err := env.run("firewall", "ls", "mybox"); err != nil {
+		t.Fatalf("firewall ls: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(env.out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("output = %q, want a line per range", env.out)
+	}
+
+	for i, want := range []string{"until", "codebox firewall revoke mybox 198.51.100.0/24", ""} {
+		if want == "" {
+			if lines[i] != "192.0.2.0/24" {
+				t.Errorf("line %q, want the range alone", lines[i])
+			}
+
+			continue
+		}
+
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("line %q, want it to mention %q", lines[i], want)
+		}
+	}
 }
 
 // brokenPipe is an output stream whose reader has gone away.

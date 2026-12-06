@@ -69,13 +69,15 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 }
 
 // saveFirewallState persists what a firewall change recorded in the box --
-// such as the ID of a firewall the provider had to create -- whether or not
-// the change succeeded, so later commands can list, revoke and close a --ttl
-// grant on that firewall.
-func saveFirewallState(dataDir string, st *state.Box, log *slog.Logger) {
+// such as the ID of a firewall the provider had to create, or the --ttl
+// grants open on it -- whether or not the change succeeded, so later commands
+// can list, revoke and close a --ttl grant on that firewall.
+func saveFirewallState(dataDir string, st *state.Box, log *slog.Logger) error {
 	if err := state.Save(state.Path(datadir.BoxDir(dataDir, st.Name)), st, log); err != nil {
-		log.Error("could not persist box state after a firewall change", "name", st.Name, "error", err)
+		return fmt.Errorf("saving the state of %s after a firewall change: %w", st.Name, err)
 	}
+
+	return nil
 }
 
 // nameAndCIDR is the number of arguments to 'firewall allow' or 'revoke'
@@ -140,7 +142,7 @@ func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 			}
 
 			for _, cidr := range rules {
-				if _, err := fmt.Fprintln(cmd.OutOrStdout(), cidr); err != nil {
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), describeRule(req.Box, cidr, time.Now())); err != nil {
 					return err
 				}
 			}
@@ -153,6 +155,33 @@ func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 
 	return cmd
 }
+
+// describeRule renders a listed range, with the expiry of a --ttl grant that
+// holds it. A grant past its expiry belongs to a command that stopped without
+// revoking it -- killed, or on a machine that went to sleep -- so it is
+// flagged with what to do.
+func describeRule(st *state.Box, cidr string, now time.Time) string {
+	normalised, err := provider.NormaliseCIDR(cidr)
+	if err != nil {
+		normalised = cidr
+	}
+
+	grant, ok := st.TTLGrantFor(normalised)
+
+	switch {
+	case !ok:
+		return cidr
+	case grant.Expires.After(now):
+		return fmt.Sprintf("%s  (--ttl grant, until %s)", cidr, grant.Expires.Local().Format(grantTimeLayout))
+	default:
+		return fmt.Sprintf("%s  (--ttl grant expired %s but was not revoked; the command holding it may have "+
+			"stopped: revoke it with 'codebox firewall revoke %s %s')",
+			cidr, grant.Expires.Local().Format(grantTimeLayout), st.Name, normalised)
+	}
+}
+
+// grantTimeLayout shows when a --ttl grant ends.
+const grantTimeLayout = "2006-01-02 15:04 MST"
 
 func newFirewallAllowCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
@@ -232,28 +261,37 @@ func runFirewallAllow(
 
 	added, allowErr := fw.AllowSSH(cmd.Context(), req, cidr)
 
-	saveFirewallState(dataDir, req.Box, log)
+	// Round(0) strips the monotonic reading, so comparisons against the
+	// deadline use wall-clock time: monotonic time stops while a laptop
+	// sleeps, and a one-hour grant could otherwise stay open overnight.
+	deadline := time.Now().Round(0).Add(ttl)
+
+	var (
+		grantID   string
+		takenOver []state.TTLGrant
+	)
+
+	// Recorded under the box lock, with whatever else the allow changed: a
+	// --ttl command revokes only a grant it still has on record, and a
+	// permanent grant of a range one is holding takes it over.
+	switch {
+	case allowErr != nil:
+	case ttl > 0 && added:
+		grantID = req.Box.AddTTLGrant(cidr, deadline)
+	case ttl == 0:
+		takenOver = req.Box.RemoveTTLGrantsFor(cidr)
+	}
+
+	saveErr := saveFirewallState(dataDir, req.Box, log)
 
 	out := cmd.OutOrStdout()
 
-	if ttl <= 0 {
+	if ttl == 0 {
 		if allowErr != nil {
-			return fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr)
+			return errors.Join(fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr), saveErr)
 		}
 
-		if !added {
-			_, err := fmt.Fprintf(out, "Public SSH to %s was already allowed from %s.\n", name, cidr)
-
-			return err
-		}
-
-		if err := reportAllowed(out, name, cidr, req.Box.Network); err != nil {
-			return err
-		}
-
-		_, err := fmt.Fprintf(out, "Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr)
-
-		return err
+		return errors.Join(reportPermanent(out, name, cidr, req.Box.Network, added, takenOver, saveErr), saveErr)
 	}
 
 	// With --ttl, codebox owns the revoke -- but only of an allowance this
@@ -265,7 +303,15 @@ func runFirewallAllow(
 			"Public SSH to %s was already allowed from %s; leaving that allowance in place, "+
 				"so --ttl will not revoke it.\n", name, cidr)
 
-		return err
+		return errors.Join(err, saveErr)
+	}
+
+	// Unrecorded, the grant would not be this command's to revoke at the
+	// end, and would stay open: it is rolled back now instead.
+	if allowErr == nil && saveErr != nil {
+		req.Box.RemoveTTLGrant(grantID)
+
+		allowErr = fmt.Errorf("recording the --ttl grant: %w", saveErr)
 	}
 
 	// A failed or interrupted allow may still have taken effect: the rule
@@ -299,9 +345,7 @@ func runFirewallAllow(
 
 		_, revokeErr := revokeGrant(ctx, fw, req, name, cidr, out)
 
-		saveFirewallState(dataDir, req.Box, log)
-
-		return errors.Join(allowErr, revokeErr)
+		return errors.Join(allowErr, revokeErr, saveFirewallState(dataDir, req.Box, log))
 	}
 
 	// Holding the lock for the whole TTL would lock the user out of every
@@ -309,7 +353,43 @@ func runFirewallAllow(
 	// suggests.
 	release()
 
-	return holdGrant(cmd, fw, req, dataDir, name, cidr, ttl, log)
+	return holdGrant(cmd, fw, req, dataDir, name, cidr, grantID, deadline, log)
+}
+
+// reportPermanent reports a permanent grant of cidr. takenOver are the --ttl
+// grants of the range it took over, which now leave it in place -- unless
+// recording that failed with saveErr.
+func reportPermanent(
+	out io.Writer, name, cidr, network string, added bool, takenOver []state.TTLGrant, saveErr error,
+) error {
+	if len(takenOver) > 0 {
+		if saveErr != nil {
+			_, err := fmt.Fprintf(out, "Public SSH to %s is allowed from %s, but a --ttl grant holding it may "+
+				"still revoke it at %s.\n", name, cidr, takenOver[0].Expires.Local().Format(grantTimeLayout))
+
+			return err
+		}
+
+		_, err := fmt.Fprintf(out, "Public SSH to %s from %s was held open by a --ttl grant until %s; it is now "+
+			"permanent, and that grant will leave it in place.\n",
+			name, cidr, takenOver[0].Expires.Local().Format(grantTimeLayout))
+
+		return err
+	}
+
+	if !added {
+		_, err := fmt.Fprintf(out, "Public SSH to %s was already allowed from %s.\n", name, cidr)
+
+		return err
+	}
+
+	if err := reportAllowed(out, name, cidr, network); err != nil {
+		return err
+	}
+
+	_, err := fmt.Fprintf(out, "Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr)
+
+	return err
 }
 
 // reportAllowed says that cidr may now reach a box, and how to connect to a
@@ -332,8 +412,8 @@ func reportAllowed(out io.Writer, name, cidr, network string) error {
 // machine wakes from sleep.
 const ttlTick = 15 * time.Second
 
-// holdGrant holds an allowance this command added open for ttl, and then
-// removes it.
+// holdGrant holds an allowance this command added, and recorded as grantID,
+// open until deadline, and then removes it.
 //
 // The revoke is deferred before anything is printed, so it runs however the
 // command ends: at the deadline, on an interrupt, or when a write to stdout
@@ -345,15 +425,10 @@ const ttlTick = 15 * time.Second
 // a script can tell it from a grant that ran its course.
 func holdGrant(
 	cmd *cobra.Command, fw provider.Firewaller, req provider.Request,
-	dataDir, name, cidr string, ttl time.Duration, log *slog.Logger,
+	dataDir, name, cidr, grantID string, deadline time.Time, log *slog.Logger,
 ) (err error) {
-	// Round(0) strips the monotonic reading, so comparisons against the
-	// deadline use wall-clock time: monotonic time stops while a laptop
-	// sleeps, and a one-hour grant could otherwise stay open overnight.
-	deadline := time.Now().Round(0).Add(ttl)
-
 	defer func() {
-		if revokeErr := revokeHeldGrant(cmd, fw, req, dataDir, name, cidr, log); revokeErr != nil {
+		if revokeErr := revokeHeldGrant(cmd, fw, req, dataDir, name, cidr, grantID, log); revokeErr != nil {
 			err = errors.Join(err, revokeErr)
 		}
 	}()
@@ -388,11 +463,12 @@ func announceGrant(out io.Writer, name, cidr, network string, deadline time.Time
 }
 
 // revokeHeldGrant removes the allowance holdGrant held open, under the box
-// lock, from the box as it is now. held is the request the grant was made
-// with, used if the box's local state has since been removed.
+// lock, from the box as it is now -- if the grant, grantID, is still on
+// record. held is the request the grant was made with, used if the box's
+// local state has since been removed.
 func revokeHeldGrant(
 	cmd *cobra.Command, fw provider.Firewaller, held provider.Request,
-	dataDir, name, cidr string, log *slog.Logger,
+	dataDir, name, cidr, grantID string, log *slog.Logger,
 ) error {
 	out := cmd.OutOrStdout()
 
@@ -425,17 +501,29 @@ func revokeHeldGrant(
 		return err
 	}
 
-	req := existingBoxRequest(dataDir, st, held.Config)
+	// Someone took the range over during the wait: revoked it, granted it
+	// permanently, or rebuilt the VM. Whatever allows it now is theirs.
+	if !st.HasTTLGrant(grantID) {
+		_, err := fmt.Fprintf(out, "The allowance from %s was taken over while it was open -- revoked, made "+
+			"permanent, or reset by a rebuild -- so it is left as it is.\n", cidr)
 
-	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
-
-	saveFirewallState(dataDir, st, log)
-
-	if err != nil || removed {
 		return err
 	}
 
-	return explainMissingGrant(ctx, fw, req, name, cidr, out)
+	req := existingBoxRequest(dataDir, st, held.Config)
+
+	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
+	if err == nil && !removed {
+		err = explainMissingGrant(ctx, fw, req, name, cidr, out)
+	}
+
+	// A grant that may still be open stays on record, for 'firewall ls' to
+	// flag.
+	if removed || err == nil {
+		st.RemoveTTLGrant(grantID)
+	}
+
+	return errors.Join(err, saveFirewallState(dataDir, st, log))
 }
 
 // revokeForgottenGrant revokes a --ttl grant on a box whose local state was
@@ -587,7 +675,7 @@ func newFirewallRevokeCmd(reg *provider.Registry, dataDir *string, log *slog.Log
 
 func runFirewallRevoke(
 	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
-) error {
+) (err error) {
 	name := args[0]
 
 	release, err := lockBox(dataDir, name, log)
@@ -633,8 +721,10 @@ func runFirewallRevoke(
 		}
 	}
 
-	defer saveFirewallState(dataDir, req.Box, log)
+	defer func() { err = errors.Join(err, saveFirewallState(dataDir, req.Box, log)) }()
 
+	// A revoked range is no longer a --ttl command's to revoke: if it is
+	// granted again, that grant is someone else's.
 	if all {
 		log.Info("revoking all public SSH", "box", name)
 
@@ -642,6 +732,8 @@ func runFirewallRevoke(
 		if err != nil {
 			return fmt.Errorf("revoking public SSH: %w", err)
 		}
+
+		req.Box.TTLGrants = nil
 
 		if len(removed) == 0 {
 			_, err := fmt.Fprintf(cmd.ErrOrStderr(), "No public SSH allowances to revoke for %s.\n", name)
@@ -664,6 +756,8 @@ func runFirewallRevoke(
 	if err != nil {
 		return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
 	}
+
+	req.Box.RemoveTTLGrantsFor(cidr)
 
 	// Saying "revoked" for a range that was never allowed would hide a typo
 	// while the intended range stays open.

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/sshkey"
@@ -227,6 +228,26 @@ func TestUp_RecreateWithYes(t *testing.T) {
 	// The new VM is a new tailnet machine; its name is resolved afresh.
 	if st := loadState(t, env, "mybox"); st.TailscaleHost != "" {
 		t.Errorf("TailscaleHost = %q, want the previous machine's name cleared", st.TailscaleHost)
+	}
+}
+
+// TestUp_RecreateClearsTTLGrants: a new VM's firewall admits only what it was
+// created with, so a --ttl command still waiting has nothing left to revoke --
+// and a range granted afresh later is not its to revoke either.
+func TestUp_RecreateClearsTTLGrants(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	box := tailnetBox(state.StatusUp)
+	box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
+	writeExistingBox(t, env, box)
+
+	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
+		t.Fatalf("up --recreate: %v", err)
+	}
+
+	if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
+		t.Errorf("TTL grants = %+v after the recreate, want none", grants)
 	}
 }
 

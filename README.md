@@ -79,6 +79,8 @@ codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
 
 Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires, when you press Ctrl-C, or when it can no longer write its output (a closed pipe), whichever comes first. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working. A box forgotten with `rm --forget` during the wait still has its rule revoked, from the record the grant was made with.
 
+Each `--ttl` grant is recorded with the box, and revoked only while that record is there. Anything that takes the range over removes it, and the waiting command then leaves the range alone, even if it has been granted again: `firewall revoke` of the range (or `--all`), a permanent `firewall allow` of the same range (which says the grant is now permanent), `up --recreate` and `rm --keep-local`. `firewall ls` shows when each `--ttl` grant expires, and flags one past its expiry, whose command stopped without revoking it.
+
 ### Tailscale keys
 
 Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: the key is only used when a box first joins.

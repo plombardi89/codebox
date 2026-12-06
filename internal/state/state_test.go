@@ -55,6 +55,9 @@ func TestLoad_ReadsEveryField(t *testing.T) {
   "network": "public",
   "ssh_allow_cidr": "198.51.100.0/24",
   "tailscale_host": "codebox-mybox-1.tail.ts.net",
+  "ttl_grants": [
+    {"id": "grant-1", "cidr": "203.0.113.7/32", "expires": "2025-06-15T12:00:00Z"}
+  ],
   "created_at": "2025-06-15T10:30:00Z",
   "updated_at": "2025-06-15T11:00:00Z"
 }`
@@ -82,8 +85,11 @@ func TestLoad_ReadsEveryField(t *testing.T) {
 		Network:       state.NetworkPublic,
 		SSHAllowCIDR:  "198.51.100.0/24",
 		TailscaleHost: "codebox-mybox-1.tail.ts.net",
-		CreatedAt:     time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC),
-		UpdatedAt:     time.Date(2025, 6, 15, 11, 0, 0, 0, time.UTC),
+		TTLGrants: []state.TTLGrant{
+			{ID: "grant-1", CIDR: "203.0.113.7/32", Expires: time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)},
+		},
+		CreatedAt: time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC),
+		UpdatedAt: time.Date(2025, 6, 15, 11, 0, 0, 0, time.UTC),
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -313,5 +319,52 @@ func TestLoad_NetworkMode(t *testing.T) {
 				t.Errorf("Network = %q, want %q", got.Network, tt.want)
 			}
 		})
+	}
+}
+
+// TestTTLGrants covers the records of --ttl grants: each has an ID of its own,
+// so a command holding one can tell whether it still does, and they can be
+// removed one at a time, by range, or all at once when the box's cloud
+// resources are deleted.
+func TestTTLGrants(t *testing.T) {
+	var box state.Box
+
+	expires := time.Now().Add(time.Hour)
+
+	a := box.AddTTLGrant("203.0.113.7/32", expires)
+	b := box.AddTTLGrant("198.51.100.0/24", expires)
+	c := box.AddTTLGrant("203.0.113.7/32", expires.Add(time.Hour))
+
+	if a == "" || a == b || a == c || b == c {
+		t.Fatalf("grant IDs %q, %q, %q are not distinct", a, b, c)
+	}
+
+	if !box.HasTTLGrant(a) || box.HasTTLGrant("no-such-grant") {
+		t.Error("HasTTLGrant does not report exactly the recorded grants")
+	}
+
+	if g, ok := box.TTLGrantFor("203.0.113.7/32"); !ok || g.ID != c {
+		t.Errorf("TTLGrantFor = (%+v, %v), want the grant that runs longest", g, ok)
+	}
+
+	if _, ok := box.TTLGrantFor("192.0.2.0/24"); ok {
+		t.Error("TTLGrantFor found a grant for a range that has none")
+	}
+
+	box.RemoveTTLGrant(b)
+
+	if box.HasTTLGrant(b) || !box.HasTTLGrant(a) {
+		t.Error("RemoveTTLGrant did not remove exactly the one grant")
+	}
+
+	if removed := box.RemoveTTLGrantsFor("203.0.113.7/32"); len(removed) != 2 || len(box.TTLGrants) != 0 {
+		t.Errorf("RemoveTTLGrantsFor removed %v, leaving %v; want both grants of the range", removed, box.TTLGrants)
+	}
+
+	box.AddTTLGrant("203.0.113.7/32", expires)
+	box.SetDeleted()
+
+	if len(box.TTLGrants) != 0 {
+		t.Error("a box whose cloud resources were deleted still records grants on them")
 	}
 }
