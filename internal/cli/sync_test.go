@@ -37,27 +37,10 @@ func (f *fakeDiscoverer) Discover(context.Context, provider.Config) ([]provider.
 func newSyncEnv(t *testing.T, d *fakeDiscoverer) *testEnv {
 	t.Helper()
 
-	t.Setenv("PATH", "")
-
 	hetzner := &fakeProvider{name: "hetzner"}
 
-	reg := provider.NewRegistry()
-	reg.MustRegister(hetzner)
-	reg.MustRegister(d)
-
-	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
-
-	env := &testEnv{
-		dataDir:  t.TempDir(),
-		root:     root,
-		out:      &bytes.Buffer{},
-		errOut:   &bytes.Buffer{},
-		provider: hetzner,
-	}
-
-	root.SetOut(env.out)
-	root.SetErr(env.errOut)
-	root.SetIn(strings.NewReader(""))
+	env := newTestEnvWith(t, hetzner, d)
+	env.provider = hetzner
 
 	return env
 }

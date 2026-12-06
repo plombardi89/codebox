@@ -27,9 +27,23 @@ type testEnv struct {
 	provider *fakeProvider
 }
 
-// newTestEnv builds a root command over an empty temporary data directory,
-// with output captured so assertions can be made on what the user would see.
+// newTestEnv builds a root command with one fake provider, named "hetzner",
+// over an empty temporary data directory.
 func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+
+	fake := &fakeProvider{name: "hetzner"}
+
+	env := newTestEnvWith(t, fake)
+	env.provider = fake
+
+	return env
+}
+
+// newTestEnvWith builds a root command with the given providers over an empty
+// temporary data directory, with output captured so assertions can be made on
+// what the user would see. The caller sets env.provider.
+func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	t.Helper()
 
 	// Keep tests hermetic: with an empty PATH, mutagen.EnsureInstalled fails
@@ -44,22 +58,18 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	t.Cleanup(func() { logoutTailnet = origLogout })
 
-	dataDir := t.TempDir()
-
-	fake := &fakeProvider{name: "hetzner"}
-
 	reg := provider.NewRegistry()
-	reg.MustRegister(fake)
+	for _, p := range providers {
+		reg.MustRegister(p)
+	}
 
-	levelVar := new(slog.LevelVar)
-	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), levelVar)
+	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
 
 	env := &testEnv{
-		dataDir:  dataDir,
-		root:     root,
-		out:      &bytes.Buffer{},
-		errOut:   &bytes.Buffer{},
-		provider: fake,
+		dataDir: t.TempDir(),
+		root:    root,
+		out:     &bytes.Buffer{},
+		errOut:  &bytes.Buffer{},
 	}
 
 	root.SetOut(env.out)

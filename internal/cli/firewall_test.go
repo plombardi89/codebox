@@ -17,31 +17,15 @@ import (
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-// newFirewallEnv builds a root command whose provider supports firewalls.
+// newFirewallEnv builds a root command whose provider supports firewalls,
+// with a running tailnet box.
 func newFirewallEnv(t *testing.T) (*testEnv, *fakeFirewaller) {
 	t.Helper()
 
-	t.Setenv("PATH", "")
-
-	dataDir := t.TempDir()
 	fw := &fakeFirewaller{fakeProvider: &fakeProvider{name: "hetzner"}}
 
-	reg := provider.NewRegistry()
-	reg.MustRegister(fw)
-
-	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
-
-	env := &testEnv{
-		dataDir:  dataDir,
-		root:     root,
-		out:      &bytes.Buffer{},
-		errOut:   &bytes.Buffer{},
-		provider: fw.fakeProvider,
-	}
-
-	root.SetOut(env.out)
-	root.SetErr(env.errOut)
-	root.SetIn(strings.NewReader(""))
+	env := newTestEnvWith(t, fw)
+	env.provider = fw.fakeProvider
 
 	env.writeBox(t, &state.Box{
 		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, Network: state.NetworkTailscale,
