@@ -202,6 +202,7 @@ func TestEnsureInclude_ToleratesFormattingVariants(t *testing.T) {
 		{"leading indent", "    Include " + includePath},
 		{"quoted", `Include "` + includePath + `"`},
 		{"equals sign", "Include=" + includePath},
+		{"among other files", `Include ~/.ssh/work "/etc/ssh/other files" ` + includePath},
 	}
 
 	for _, v := range variants {
@@ -221,6 +222,101 @@ func TestEnsureInclude_ToleratesFormattingVariants(t *testing.T) {
 
 			if n := strings.Count(string(data), includePath); n != 1 {
 				t.Errorf("Include path appears %d times, want 1:\n%s", n, data)
+			}
+		})
+	}
+}
+
+// TestEnsureInclude_RepairsALegacyUnquotedInclude covers an upgrade from a
+// version that wrote the Include bare. With a space in the data directory's
+// path, OpenSSH reads that line as two files, neither of them ssh_config, but
+// it was taken for the Include and never repaired. It is replaced where it
+// is, once, and nothing else in the file changes.
+func TestEnsureInclude_RepairsALegacyUnquotedInclude(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	dataDir := filepath.Join(t.TempDir(), "my data")
+	path := sshconfig.ConfigPath(dataDir)
+	configPath := filepath.Join(home, ".ssh", "config")
+
+	const user = "Host prod\n    HostName prod.example.com\n"
+
+	legacy := "Include " + path + "\n\n" + user
+
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(configPath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("seeding config: %v", err)
+	}
+
+	for range 2 {
+		if err := sshconfig.EnsureInclude(dataDir); err != nil {
+			t.Fatalf("EnsureInclude: %v", err)
+		}
+	}
+
+	if content, _ := os.ReadFile(configPath); string(content) != `Include "`+path+`"`+"\n\n"+user {
+		t.Errorf("config = %q, want the Include quoted and the rest as it was", content)
+	}
+
+	if backup, _ := os.ReadFile(configPath + ".codebox-backup"); string(backup) != legacy {
+		t.Errorf("backup = %q, want the config before the repair", backup)
+	}
+}
+
+// TestEnsureInclude_LeavesOtherIncludeLinesAlone covers Include lines of the
+// path that are not the legacy one. An unquoted one for a path without a
+// space works, and is left as it is. One the user wrote another way, or with
+// a quote left open, is not the Include to OpenSSH, so another is added, but
+// it is not rewritten.
+func TestEnsureInclude_LeavesOtherIncludeLinesAlone(t *testing.T) {
+	for name, tt := range map[string]struct {
+		dataDir string
+		line    string
+		want    func(path, original string) string
+	}{
+		"a path without a space": {
+			dataDir: "data",
+			line:    "Include %s",
+			want:    func(_, original string) string { return original },
+		},
+		"the user's own line": {
+			dataDir: "my data",
+			line:    "include   %s",
+			want:    func(path, original string) string { return `Include "` + path + `"` + "\n\n" + original },
+		},
+		"an unterminated quote, which OpenSSH refuses": {
+			dataDir: "data",
+			line:    `Include "%s`,
+			want:    func(path, original string) string { return `Include "` + path + `"` + "\n\n" + original },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+
+			dataDir := filepath.Join(t.TempDir(), tt.dataDir)
+			path := sshconfig.ConfigPath(dataDir)
+			configPath := filepath.Join(home, ".ssh", "config")
+			original := fmt.Sprintf(tt.line, path) + "\n\nHost prod\n    HostName prod.example.com\n"
+
+			if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+
+			if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
+				t.Fatalf("seeding config: %v", err)
+			}
+
+			if err := sshconfig.EnsureInclude(dataDir); err != nil {
+				t.Fatalf("EnsureInclude: %v", err)
+			}
+
+			if content, _ := os.ReadFile(configPath); string(content) != tt.want(path, original) {
+				t.Errorf("config = %q, want %q", content, tt.want(path, original))
 			}
 		})
 	}

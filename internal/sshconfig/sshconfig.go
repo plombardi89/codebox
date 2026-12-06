@@ -4,7 +4,6 @@
 package sshconfig
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -207,14 +207,17 @@ func EnsureInclude(dataDir string) (err error) {
 		return nil
 	}
 
-	if err := backupOnce(sshConfigPath, existing); err != nil {
-		return err
+	content, repaired := repairLegacyInclude(string(existing), configPath, includeLine)
+	if !repaired {
+		// Prepend the Include directive.
+		content = includeLine + "\n"
+		if len(existing) > 0 {
+			content = includeLine + "\n\n" + string(existing)
+		}
 	}
 
-	// Prepend the Include directive.
-	content := includeLine + "\n"
-	if len(existing) > 0 {
-		content = includeLine + "\n\n" + string(existing)
+	if err := backupOnce(sshConfigPath, existing); err != nil {
+		return err
 	}
 
 	if err := atomicfile.Write(sshConfigPath, []byte(content), configPerm); err != nil {
@@ -227,12 +230,11 @@ func EnsureInclude(dataDir string) (err error) {
 // includes reports whether content already has an Include directive for
 // path. OpenSSH keywords are case-insensitive, the separator may be
 // whitespace or an "=", and the path may be quoted -- as codebox writes it --
-// or not, as earlier versions did. A stricter comparison would append a
-// duplicate Include on every run.
+// or not, as earlier versions did, which works for a path without a space. A
+// stricter comparison would append a duplicate Include on every run.
 func includes(content, path string) bool {
-	scanner := bufio.NewScanner(strings.NewReader(content))
-	for scanner.Scan() {
-		if includeArgument(scanner.Text()) == path {
+	for line := range strings.Lines(content) {
+		if slices.Contains(includeArguments(line), path) {
 			return true
 		}
 	}
@@ -240,24 +242,77 @@ func includes(content, path string) bool {
 	return false
 }
 
-// includeArgument returns the argument of an Include line, unquoted, or ""
-// for any other line.
-func includeArgument(line string) string {
+// includeArguments returns the arguments of an Include line, unquoted, or
+// nil for any other line. An argument runs to the next space unless it is
+// quoted, as OpenSSH reads it: an unquoted path with a space is two
+// arguments, neither of them the path.
+func includeArguments(line string) []string {
 	line = strings.TrimSpace(line)
 
 	end := strings.IndexAny(line, " \t=")
 	if end < 0 || !strings.EqualFold(line[:end], "include") {
-		return ""
+		return nil
 	}
 
-	arg := strings.TrimSpace(line[end:])
-	arg = strings.TrimSpace(strings.TrimPrefix(arg, "="))
+	rest := strings.TrimSpace(line[end:])
+	rest = strings.TrimPrefix(rest, "=")
 
-	if len(arg) >= 2 && strings.HasPrefix(arg, `"`) && strings.HasSuffix(arg, `"`) {
-		arg = arg[1 : len(arg)-1]
+	var args []string
+
+	for {
+		rest = strings.TrimLeft(rest, " \t")
+		if rest == "" {
+			return args
+		}
+
+		if quoted, ok := strings.CutPrefix(rest, `"`); ok {
+			arg, after, closed := strings.Cut(quoted, `"`)
+			if !closed {
+				// OpenSSH refuses the line.
+				return nil
+			}
+
+			args, rest = append(args, arg), after
+
+			continue
+		}
+
+		end := strings.IndexAny(rest, " \t")
+		if end < 0 {
+			end = len(rest)
+		}
+
+		args, rest = append(args, rest[:end]), rest[end:]
+	}
+}
+
+// repairLegacyInclude replaces each line of content that is the Include of
+// path as earlier versions wrote it, unquoted, with include, and reports
+// whether there was one. For a path with a space, which OpenSSH reads as two
+// files, it is the only Include there is of path, but includes cannot
+// recognise it. Only that exact line is replaced: one written another way is
+// the user's own.
+func repairLegacyInclude(content, path, include string) (string, bool) {
+	legacy := "Include " + path
+
+	var (
+		b        strings.Builder
+		repaired bool
+	)
+
+	for line := range strings.Lines(content) {
+		if strings.TrimSpace(line) != legacy {
+			b.WriteString(line)
+			continue
+		}
+
+		// Keep the line's ending, if it has one.
+		b.WriteString(include + line[len(strings.TrimRight(line, "\r\n")):])
+
+		repaired = true
 	}
 
-	return arg
+	return b.String(), repaired
 }
 
 // QuotePath renders a path in the data directory as an argument for OpenSSH:
