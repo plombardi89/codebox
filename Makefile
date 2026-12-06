@@ -1,8 +1,5 @@
 GOCMD=go
-# Formatting is done by golangci-lint's own formatters (configured under
-# `formatters:` in .golangci.yaml) rather than a separate gofumpt binary.
-# A standalone gofumpt disagreed with the one golangci-lint bundles, so the
-# two checks contradicted each other; using one tool removes that skew.
+# Formatting uses golangci-lint's own formatters, configured in .golangci.yaml.
 GOFMTCMD=golangci-lint fmt -c .golangci.yaml
 GOBUILD=$(GOCMD) build
 GOTEST=$(GOCMD) test
@@ -30,7 +27,7 @@ LDFLAGS=-ldflags "-s -w \
 	-X $(VERSIONPKG).commit=$(COMMIT) \
 	-X $(VERSIONPKG).date=$(DATE)"
 
-.PHONY: lint-version default all codebox azure-token-inspect fmt fmt-check lint test test-race cover cover-html check tidy clean
+.PHONY: lint-version default all codebox azure-token-inspect fmt fmt-check lint test cover cover-html check tidy clean
 
 default: fmt lint codebox
 
@@ -71,9 +68,6 @@ lint: lint-version
 test:
 	$(GOTEST) ./...
 
-test-race:
-	$(GOTEST) -race ./...
-
 cover:
 	@mkdir -p tmp
 	$(GOTEST) -covermode=atomic -coverpkg=./... -coverprofile=$(COVERPROFILE) ./...
@@ -86,8 +80,10 @@ cover:
 cover-html: cover
 	$(GOCMD) tool cover -html=$(COVERPROFILE)
 
-# check is the gate: everything CI runs, minus the build.
-check: fmt-check lint test-race cover
+# check is the gate: everything CI runs, minus the build. The suite runs once,
+# under the race detector, for both the tests and the coverage floor.
+check: fmt-check lint
+	$(MAKE) cover GOTEST="$(GOTEST) -race"
 
 tidy:
 	$(GOCMD) mod tidy
