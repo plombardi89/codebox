@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"syscall"
 	"testing"
 	"time"
@@ -143,27 +144,63 @@ func TestExitCode(t *testing.T) {
 func TestShouldReport(t *testing.T) {
 	t.Parallel()
 
+	interrupted, cancel := context.WithCancelCause(context.Background())
+	cancel(&interrupt.SignalError{Signal: os.Interrupt})
+
 	revokeFailed := errors.New("could not revoke SSH access; the box is still exposed")
 
 	tests := []struct {
 		name string
+		ctx  context.Context
 		err  error
 		want bool
 	}{
-		{"nil", nil, false},
-		{"bare cancellation", context.Canceled, false},
-		{"wrapped cancellation", fmt.Errorf("bringing up box: %w", context.Canceled), false},
-		{"failure after an interrupt", revokeFailed, true},
-		{"timeout", context.DeadlineExceeded, true},
+		{"nil", interrupted, nil, false},
+		{"bare cancellation", interrupted, context.Canceled, false},
+		{"wrapped cancellation", interrupted, fmt.Errorf("bringing up box: %w", context.Canceled), false},
+		{"failure after an interrupt", interrupted, revokeFailed, true},
+		{"timeout", interrupted, context.DeadlineExceeded, true},
+		{
+			// An interrupted allow joined with a failed revoke: the revoke
+			// failure must not be hidden by the cancellation beside it.
+			"cancellation joined with a failure", interrupted,
+			errors.Join(fmt.Errorf("allowing SSH: %w", context.Canceled), revokeFailed), true,
+		},
+		{
+			"only cancellations joined", interrupted,
+			errors.Join(context.Canceled, fmt.Errorf("x: %w", context.Canceled)), false,
+		},
+		{
+			// With no signal, nothing explains a cancellation; say so.
+			"cancellation without a signal", context.Background(), context.Canceled, true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := interrupt.ShouldReport(tt.err); got != tt.want {
+			if got := interrupt.ShouldReport(tt.ctx, tt.err); got != tt.want {
 				t.Errorf("ShouldReport(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestWatchable_LeavesIgnoredSignalsAlone covers 'nohup codebox ...': nohup
+// ignores SIGHUP, and handling it anyway cancelled the command when the
+// terminal closed.
+func TestWatchable_LeavesIgnoredSignalsAlone(t *testing.T) {
+	signal.Ignore(syscall.SIGHUP)
+	t.Cleanup(func() { signal.Reset(syscall.SIGHUP) })
+
+	for _, s := range interrupt.Watchable() {
+		if s == syscall.SIGHUP {
+			t.Fatal("an ignored SIGHUP would be handled")
+		}
+	}
+
+	if len(interrupt.Watchable()) != len(interrupt.Signals)-1 {
+		t.Errorf("Watchable() = %v, want every other signal kept", interrupt.Watchable())
 	}
 }

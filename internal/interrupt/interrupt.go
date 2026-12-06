@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/signal"
 	"syscall"
 )
 
@@ -87,11 +88,71 @@ func ExitCode(ctx context.Context, err error) int {
 }
 
 // ShouldReport reports whether a command's error should be shown to the user.
+// ctx is the command's root context.
 //
-// A bare cancellation is noise after an interrupt the user caused. Anything
-// else is shown even then: work that runs after an interrupt on purpose --
-// revoking a temporary firewall grant, saving state -- reports its own
-// failures, and those must never be swallowed.
-func ShouldReport(err error) bool {
-	return err != nil && !errors.Is(err, context.Canceled)
+// A bare cancellation caused by a signal is noise: the interrupt has already
+// been announced. Anything else is shown, even after an interrupt -- work
+// that runs then on purpose, such as revoking a temporary firewall grant or
+// saving state, reports its own failures, and those must never be swallowed.
+// That holds for errors joined with a cancellation too: such an error is
+// hidden only if every error in it is a cancellation.
+func ShouldReport(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var sig *SignalError
+	if !errors.As(context.Cause(ctx), &sig) {
+		return true
+	}
+
+	return !onlyCancellation(err)
+}
+
+// onlyCancellation reports whether every error in err's tree bottoms out in
+// context.Canceled.
+func onlyCancellation(err error) bool {
+	if err == context.Canceled { //nolint:errorlint // Comparing the leaf itself; the tree is walked below.
+		return true
+	}
+
+	switch e := err.(type) { //nolint:errorlint // Walking the tree by hand to inspect every branch.
+	case interface{ Unwrap() []error }:
+		errs := e.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+
+		for _, inner := range errs {
+			if !onlyCancellation(inner) {
+				return false
+			}
+		}
+
+		return true
+
+	case interface{ Unwrap() error }:
+		inner := e.Unwrap()
+
+		return inner != nil && onlyCancellation(inner)
+
+	default:
+		return false
+	}
+}
+
+// Watchable returns the signals from Signals that this process should
+// handle. A signal the process was started with ignored -- as nohup ignores
+// SIGHUP -- stays ignored: handling it would cancel a command the user
+// deliberately detached from the terminal.
+func Watchable() []os.Signal {
+	var out []os.Signal
+
+	for _, s := range Signals {
+		if !signal.Ignored(s) {
+			out = append(out, s)
+		}
+	}
+
+	return out
 }

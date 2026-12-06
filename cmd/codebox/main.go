@@ -45,7 +45,7 @@ func run() int {
 	// Registered before any work starts, with room for two signals, so a
 	// second Ctrl-C pressed in quick succession is never dropped.
 	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, interrupt.Signals...)
+	signal.Notify(sigs, interrupt.Watchable()...)
 
 	defer signal.Stop(sigs)
 
@@ -64,7 +64,7 @@ func run() int {
 	// already been announced, but work that deliberately runs after it --
 	// revoking a temporary firewall grant, saving state -- must be able to
 	// report a failure; it used to be swallowed along with the cancellation.
-	if interrupt.ShouldReport(err) {
+	if interrupt.ShouldReport(ctx, err) {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 	}
 
