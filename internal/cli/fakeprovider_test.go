@@ -42,6 +42,10 @@ type fakeProvider struct {
 
 	// liveStatus, when set, is the status Status reports.
 	liveStatus string
+
+	// deleteClears names ProviderData keys Delete removes before returning
+	// err, as a provider does for each resource it manages to delete.
+	deleteClears []string
 }
 
 // fakeConfig is this provider's opaque configuration value.
@@ -102,8 +106,12 @@ func (f *fakeProvider) Down(_ context.Context, req provider.Request) error {
 	return nil
 }
 
-func (f *fakeProvider) Delete(context.Context, provider.Request) error {
+func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 	f.deleteCalls++
+
+	for _, k := range f.deleteClears {
+		delete(req.Box.ProviderData, k)
+	}
 
 	return f.err
 }

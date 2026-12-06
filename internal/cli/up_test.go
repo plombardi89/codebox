@@ -297,3 +297,36 @@ func TestUp_RejectsAMalformedAuthKey(t *testing.T) {
 		t.Errorf("error = %v, want an OAuth client secret refused", err)
 	}
 }
+
+// TestUp_CreatesADeletedBoxAgain covers 'up' after 'rm --keep-local': the box
+// is created afresh, keeping its key pair.
+func TestUp_CreatesADeletedBoxAgain(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	box := tailnetBox(state.StatusDeleted)
+	box.ProviderData = nil
+	writeExistingBox(t, env, box)
+
+	keyBefore, err := os.ReadFile(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox")))
+	if err != nil {
+		t.Fatalf("reading key: %v", err)
+	}
+
+	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	if env.provider.upCalls != 1 || env.provider.upRequests[0].UserData.IsZero() {
+		t.Error("up did not create the deleted box")
+	}
+
+	keyAfter, err := os.ReadFile(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox")))
+	if err != nil {
+		t.Fatalf("reading key: %v", err)
+	}
+
+	if string(keyBefore) != string(keyAfter) {
+		t.Error("the box's key pair was replaced")
+	}
+}

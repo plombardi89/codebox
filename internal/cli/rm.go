@@ -90,9 +90,55 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	req := provider.Request{Box: st, Config: cfg}
+	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 
-	leaveTailnet(cmd, st, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), log)
+	// A box deleted earlier with --keep-local has nothing left in the cloud.
+	if st.Status != state.StatusDeleted {
+		if err := deleteRemote(cmd, p, provider.Request{Box: st, Config: cfg}, dataDir, stateFile, log); err != nil {
+			return err
+		}
+	}
+
+	if err := sshconfig.RemoveBoxEntry(dataDir, name); err != nil {
+		log.Warn("could not remove SSH config entry", "error", err)
+	}
+
+	if keepLocal {
+		st.SetDeleted()
+
+		if err := state.Save(stateFile, st, log); err != nil {
+			return fmt.Errorf("saving state: %w", err)
+		}
+
+		_, err := fmt.Fprintf(cmd.OutOrStdout(),
+			"Deleted the cloud resources for %s. Local state and SSH keys were kept; "+
+				"'codebox up %s' creates it again.\n", name, name)
+
+		return err
+	}
+
+	log.Info("removing local storage", "name", name)
+
+	if err := datadir.RemoveBoxDir(dataDir, name); err != nil {
+		return fmt.Errorf("removing local storage: %w", err)
+	}
+
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted codebox %s.\n", name)
+
+	return err
+}
+
+// deleteRemote deletes a box's cloud resources.
+//
+// The box's state is saved whether or not Delete succeeds: a provider clears
+// the identifier of each resource it removes, so after a partial failure the
+// saved state names exactly what is left for a retry to clean up.
+func deleteRemote(
+	cmd *cobra.Command, p provider.Provider, req provider.Request, dataDir, stateFile string, log *slog.Logger,
+) error {
+	name := req.Box.Name
+
+	leaveTailnet(cmd, req.Box, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), log)
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
@@ -109,34 +155,15 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	if err := p.Delete(cmd.Context(), req); err != nil {
-		return fmt.Errorf("deleting remote resources: %w", err)
+	deleteErr := p.Delete(cmd.Context(), req)
+
+	if err := state.Save(stateFile, req.Box, log); err != nil {
+		log.Error("could not persist box state", "name", name, "error", err)
 	}
 
-	if err := sshconfig.RemoveBoxEntry(dataDir, name); err != nil {
-		log.Warn("could not remove SSH config entry", "error", err)
+	if deleteErr != nil {
+		return fmt.Errorf("deleting remote resources: %w", deleteErr)
 	}
 
-	if keepLocal {
-		st.SetDown()
-
-		if err := state.Save(state.Path(datadir.BoxDir(dataDir, name)), st, log); err != nil {
-			return fmt.Errorf("saving state: %w", err)
-		}
-
-		_, err := fmt.Fprintf(cmd.OutOrStdout(),
-			"Deleted the cloud resources for %s. Local state and SSH keys were kept.\n", name)
-
-		return err
-	}
-
-	log.Info("removing local storage", "name", name)
-
-	if err := datadir.RemoveBoxDir(dataDir, name); err != nil {
-		return fmt.Errorf("removing local storage: %w", err)
-	}
-
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Deleted codebox %s.\n", name)
-
-	return err
+	return nil
 }

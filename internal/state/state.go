@@ -158,6 +158,13 @@ func (s *Box) SetDown() {
 	s.UpdatedAt = time.Now()
 }
 
+// SetDeleted marks the box as having no cloud resources left.
+func (s *Box) SetDeleted() {
+	s.Status = StatusDeleted
+	s.IP = ""
+	s.UpdatedAt = time.Now()
+}
+
 // SetProvisioning marks the box as having cloud resources in flight.
 func (s *Box) SetProvisioning() {
 	s.Status = StatusProvisioning

@@ -619,6 +619,58 @@ func TestRm_KeepLocalRetainsState(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(env.dataDir, "mybox")); err != nil {
 		t.Errorf("--keep-local removed the local directory: %v", err)
 	}
+
+	// "down" claimed a box with no cloud resources was merely stopped.
+	if st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox"))); err != nil || st.Status != state.StatusDeleted {
+		t.Errorf("state = (%+v, %v), want the box marked deleted", st, err)
+	}
+}
+
+// TestRm_OfADeletedBoxSkipsTheCloud covers 'rm' after 'rm --keep-local':
+// there is nothing left in the cloud, and asking the provider to delete it
+// again failed for want of recorded IDs.
+func TestRm_OfADeletedBoxSkipsTheCloud(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
+
+	if err := env.run("rm", "mybox", "--yes"); err != nil {
+		t.Fatalf("rm: %v", err)
+	}
+
+	if env.provider.deleteCalls != 0 {
+		t.Error("the provider was asked to delete a box with no cloud resources")
+	}
+
+	if _, err := os.Stat(filepath.Join(env.dataDir, "mybox")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("local state was not removed (stat error %v)", err)
+	}
+}
+
+// TestRm_FailedDeleteSavesProgress ensures a retry starts from what is left:
+// IDs cleared for the resources that were deleted must reach the disk.
+func TestRm_FailedDeleteSavesProgress(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{
+		Name: "mybox", Provider: "hetzner", Status: state.StatusDown,
+		ProviderData: map[string]string{"server_id": "1", "firewall_id": "2"},
+	})
+
+	env.provider.err = errFakeProvider
+	env.provider.deleteClears = []string{"server_id"}
+
+	if err := env.run("rm", "mybox", "--yes"); err == nil {
+		t.Fatal("rm succeeded although the delete failed")
+	}
+
+	st := loadState(t, env, "mybox")
+
+	if _, ok := st.ProviderData["server_id"]; ok {
+		t.Error("the deleted server's ID was not saved as cleared")
+	}
+
+	if st.ProviderData["firewall_id"] != "2" {
+		t.Error("the remaining firewall's ID was lost")
+	}
 }
 
 // TestRm_ProviderFailureLeavesStateIntact ensures a failed cloud delete does
