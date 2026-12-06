@@ -87,13 +87,30 @@ func explainUnreachable(st *state.Box, err error) error {
 }
 
 // connectAddress returns the address to connect to a box at. With wait > 0 it
-// first waits for SSH to accept a connection.
-func connectAddress(cmd *cobra.Command, st *state.Box, keyPath string, wait time.Duration, log *slog.Logger) (string, error) {
+// first waits for SSH to accept a connection. With public, the box's public
+// IP is used whatever its network mode: the break-glass path for a tailnet box
+// whose firewall has been opened with 'codebox firewall allow'.
+func connectAddress(
+	cmd *cobra.Command, st *state.Box, keyPath string, wait time.Duration, public bool, log *slog.Logger,
+) (string, error) {
 	address := func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) }
+
+	if public {
+		if st.PublicHost() == "" {
+			return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
+		}
+
+		address = func(context.Context) (string, error) { return st.PublicHost(), nil }
+	}
 
 	if wait > 0 {
 		host, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, wait, log, address)
 		if err != nil {
+			if public {
+				return "", fmt.Errorf("%w; check that the firewall allows this machine with 'codebox firewall ls %s'",
+					err, st.Name)
+			}
+
 			return "", explainUnreachable(st, err)
 		}
 
@@ -106,4 +123,11 @@ func connectAddress(cmd *cobra.Command, st *state.Box, keyPath string, wait time
 	}
 
 	return host, nil
+}
+
+// addPublicFlag registers --public on a command that connects to a box.
+func addPublicFlag(cmd *cobra.Command) {
+	cmd.Flags().Bool("public", false,
+		"connect to the box's public IP instead of over the tailnet; open the firewall first "+
+			"with 'codebox firewall allow'")
 }

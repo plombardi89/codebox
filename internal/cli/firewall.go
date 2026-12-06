@@ -223,8 +223,17 @@ func runFirewallAllow(
 			return err
 		}
 
-		_, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n"+
-			"Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr, name, cidr)
+		if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+			return err
+		}
+
+		if req.Box.Network == state.NetworkTailscale {
+			if _, err := fmt.Fprintf(out, "Connect with 'codebox ssh %s --public'.\n", name); err != nil {
+				return err
+			}
+		}
+
+		_, err := fmt.Fprintf(out, "Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr)
 
 		return err
 	}
@@ -259,6 +268,12 @@ func runFirewallAllow(
 
 	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
 		return err
+	}
+
+	if req.Box.Network == state.NetworkTailscale {
+		if _, err := fmt.Fprintf(out, "Connect with 'codebox ssh %s --public'.\n", name); err != nil {
+			return err
+		}
 	}
 
 	// Holding the lock for the whole TTL locked the user out of every other

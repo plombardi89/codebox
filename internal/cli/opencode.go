@@ -34,6 +34,7 @@ func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd.Flags().Int("port", 4096, "local port to forward to the remote OpenCode server")
 	cmd.Flags().String("dir", "", "working directory for the OpenCode TUI on the remote box")
 	cmd.Flags().StringP("session", "s", "", "session ID to continue")
+	addPublicFlag(cmd)
 
 	addWaitFlag(cmd, "")
 
@@ -65,7 +66,12 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	host, err := connectAddress(cmd, st, keyPath, timeout, log)
+	public, err := getBoolFlag(cmd, "public")
+	if err != nil {
+		return err
+	}
+
+	host, err := connectAddress(cmd, st, keyPath, timeout, public, log)
 	if err != nil {
 		return err
 	}

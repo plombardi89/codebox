@@ -27,6 +27,7 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	}
 
 	cmd.Flags().Bool("manual", false, "print the ssh command instead of executing it")
+	addPublicFlag(cmd)
 
 	addWaitFlag(cmd, "")
 
@@ -54,16 +55,26 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		return err
 	}
 
+	public, err := getBoolFlag(cmd, "public")
+	if err != nil {
+		return err
+	}
+
 	var host string
 
-	if manual {
+	switch {
+	case manual && public:
+		host = st.PublicHost()
+	case manual:
 		// Printing a command must not fail just because the box cannot be
 		// looked up right now; the recorded address is the best answer.
 		if host, err = boxAddress(cmd.Context(), st, log); err != nil {
 			host = st.Host()
 		}
-	} else if host, err = connectAddress(cmd, st, keyPath, timeout, log); err != nil {
-		return err
+	default:
+		if host, err = connectAddress(cmd, st, keyPath, timeout, public, log); err != nil {
+			return err
+		}
 	}
 
 	sshArgs := []string{

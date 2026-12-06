@@ -329,3 +329,61 @@ func TestSSH_ManualFallsBackToTheRecordedAddress(t *testing.T) {
 		t.Errorf("output = %q, want the recorded tailnet name", env.out)
 	}
 }
+
+// TestSSH_PublicConnectsToTheIP covers the break-glass path: with the tailnet
+// unavailable and the firewall opened, codebox's own commands could not
+// connect, because they only ever dialled the tailnet name.
+func TestSSH_PublicConnectsToTheIP(t *testing.T) {
+	env := newTestEnvWithBox(t)
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		t.Error("--public looked the box up on the tailnet")
+
+		return tailnet.Peer{}, tailnet.ErrNotRunning
+	})
+
+	if err := env.run("ssh", "mybox", "--manual", "--public"); err != nil {
+		t.Fatalf("ssh --manual --public: %v", err)
+	}
+
+	if !strings.Contains(env.out.String(), "dev@192.0.2.1") {
+		t.Errorf("output = %q, want the public IP", env.out)
+	}
+}
+
+func TestSSH_PublicWaitsOnTheIP(t *testing.T) {
+	fastPolling(t)
+
+	env := newTestEnv(t)
+	box := newProbeBox(t, env)
+	box.IP = "127.0.0.1"
+	env.writeBox(t, box)
+
+	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, box.Name))
+	cmd := env.root
+	cmd.SetContext(context.Background())
+
+	host, err := connectAddress(cmd, box, keyPath, 5*time.Second, true, discardLog())
+	if err != nil {
+		t.Fatalf("connectAddress: %v", err)
+	}
+
+	if host != "127.0.0.1" {
+		t.Errorf("host = %q, want the public IP", host)
+	}
+}
+
+func TestFirewallAllow_SuggestsPublicSSH(t *testing.T) {
+	env, _ := newFirewallEnv(t)
+
+	box := tailnetBox(state.StatusUp)
+	env.writeBox(t, box)
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall allow: %v", err)
+	}
+
+	if !strings.Contains(env.out.String(), "codebox ssh mybox --public") {
+		t.Errorf("output = %q, want it to say how to connect", env.out)
+	}
+}
