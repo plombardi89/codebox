@@ -258,6 +258,10 @@ type createInputs struct {
 	allowedSSH []string
 	profile    string
 	packages   []string
+
+	// sshAllowCIDR is the range chosen with --ssh-allow-cidr, now or when
+	// the box was created, to be recorded with the box; "" if detected.
+	sshAllowCIDR string
 }
 
 // resolveCreateInputs determines and validates everything needed to create a
@@ -291,12 +295,16 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 		// Without a tailnet the box is only reachable over its public
 		// address, so the firewall is scoped to a single source rather than
 		// left open.
-		cidr, err := resolveBootstrapCIDR(cmd)
+		cidr, chosen, err := resolveBootstrapCIDR(cmd, prev)
 		if err != nil {
 			return in, err
 		}
 
 		in.allowedSSH = []string{cidr}
+
+		if chosen {
+			in.sshAllowCIDR = cidr
+		}
 
 		log.Warn("provisioning without Tailscale; SSH will be reachable from the public internet",
 			"allowed_from", cidr)
@@ -399,6 +407,7 @@ func buildCreateRequest(
 
 	st.Network = in.network
 	st.Profile = in.profile
+	st.SSHAllowCIDR = in.sshAllowCIDR
 
 	// A new VM is a new machine on the tailnet, which may be given a
 	// different name than its predecessor; it is resolved afresh.
@@ -564,9 +573,18 @@ func requireSameProvider(cmd *cobra.Command, st *state.Box, hint string) error {
 // provider that finds the VM gone asks for them with ErrNeedsCreate.
 func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (provider.Provider, provider.Request, error) {
 	for _, flag := range createOnlyFlags {
-		if cmd.Flags().Changed(flag) {
+		if !cmd.Flags().Changed(flag) {
+			continue
+		}
+
+		same, err := matchesCreateSetting(cmd, st, flag)
+		if err != nil {
+			return nil, provider.Request{}, err
+		}
+
+		if !same {
 			return nil, provider.Request{}, fmt.Errorf(
-				"--%s applies only when a box is created, and %q already exists; "+
+				"--%s applies only when a box is created, and %q already exists with a different setting; "+
 					"run 'codebox up %s --recreate --%s ...' to rebuild it with new settings",
 				flag, st.Name, st.Name, flag)
 		}
@@ -587,6 +605,44 @@ func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (p
 	}
 
 	return p, provider.Request{Box: st, Config: cfg}, nil
+}
+
+// matchesCreateSetting reports whether a create-only flag asks for what the
+// box was created with.
+//
+// Such a flag changes nothing on an existing box, and refusing it broke the
+// obvious retry: re-running the same 'up --no-tailscale' after a first create
+// that failed partway was refused, with a pointer to a destructive --recreate.
+func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool, error) {
+	switch flag {
+	case "no-tailscale":
+		noTailscale, err := getBoolFlag(cmd, flag)
+		if err != nil {
+			return false, err
+		}
+
+		return noTailscale == (st.Network == state.NetworkPublic), nil
+
+	case "ssh-allow-cidr":
+		v, err := getFlag(cmd, flag)
+		if err != nil {
+			return false, err
+		}
+
+		cidr, err := provider.NormaliseCIDR(v)
+		if err != nil {
+			return false, err
+		}
+
+		return st.Network == state.NetworkPublic && cidr == st.SSHAllowCIDR, nil
+
+	case "profile":
+		v, err := getFlag(cmd, flag)
+
+		return err == nil && v == st.Profile, err
+	}
+
+	return false, nil
 }
 
 // finishUp waits for SSH, records where the box was reached, refreshes the
@@ -823,20 +879,34 @@ func probeSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) error {
 
 // resolveBootstrapCIDR determines which source range may reach a box created
 // with --no-tailscale.
-func resolveBootstrapCIDR(cmd *cobra.Command) (string, error) {
+//
+// A range chosen with --ssh-allow-cidr, now or when the box was created, is
+// used as is, and reported as chosen so it is recorded; otherwise this
+// machine's address is detected. Rebuilding a box's VM used to detect it
+// afresh even when the box had been created for a wider range, silently
+// narrowing who could reach it.
+func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, chosen bool, err error) {
 	explicit, err := getFlag(cmd, "ssh-allow-cidr")
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	if explicit != "" {
-		return provider.NormaliseCIDR(explicit)
+		cidr, err = provider.NormaliseCIDR(explicit)
+
+		return cidr, err == nil, err
+	}
+
+	if prev != nil && prev.SSHAllowCIDR != "" {
+		return prev.SSHAllowCIDR, true, nil
 	}
 
 	addr, err := publicip.Detect(cmd.Context(), nil)
 	if err != nil {
-		return "", fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
+		return "", false, fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
 	}
 
-	return provider.NormaliseCIDR(addr.String())
+	cidr, err = provider.NormaliseCIDR(addr.String())
+
+	return cidr, false, err
 }

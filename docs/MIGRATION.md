@@ -58,8 +58,9 @@ The firewall is then scoped to your machine's detected public address rather
 than being open to the internet. Override with `--ssh-allow-cidr`.
 
 A box keeps the network mode it was created with. `--no-tailscale`,
-`--ssh-allow-cidr` and `--profile` are refused when starting an existing box;
-rebuild it with `codebox up <name> --recreate` to change them.
+`--ssh-allow-cidr` and `--profile` are refused when starting an existing box
+with different values; rebuild it with `codebox up <name> --recreate` to
+change them.
 
 If you need temporary public access to a tailnet box, use
 `codebox firewall allow <name>` and connect with `codebox ssh <name> --public`.

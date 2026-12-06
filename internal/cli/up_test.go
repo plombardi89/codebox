@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -351,5 +352,90 @@ func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
 
 	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
 		t.Errorf("state was not preserved: %+v", st)
+	}
+}
+
+// TestUp_RetryingAFailedCreateWithTheSameFlags covers the obvious retry after
+// a first create failed partway: re-running the same 'up --no-tailscale
+// --ssh-allow-cidr ...' was refused, with a pointer to a destructive
+// --recreate.
+func TestUp_RetryingAFailedCreateWithTheSameFlags(t *testing.T) {
+	env := newTestEnv(t)
+	args := []string{"up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--wait", "0"}
+
+	env.provider.err = errFakeProvider
+
+	if err := env.run(args...); err == nil {
+		t.Fatal("up succeeded despite the provider failing")
+	}
+
+	if got := loadState(t, env, "mybox").SSHAllowCIDR; got != "203.0.113.0/24" {
+		t.Errorf("recorded ssh_allow_cidr = %q, want the range chosen", got)
+	}
+
+	// The first attempt created no VM, so the retry has to create one.
+	env.provider.err = nil
+	env.provider.vmMissing = true
+
+	if err := env.run(args...); err != nil {
+		t.Fatalf("re-running the same up: %v", err)
+	}
+
+	last := env.provider.upRequests[len(env.provider.upRequests)-1]
+	if !slices.Equal(last.AllowedSSHCIDRs, []string{"203.0.113.0/24"}) {
+		t.Errorf("created with SSH allowed from %v, want the chosen range", last.AllowedSSHCIDRs)
+	}
+}
+
+func TestUp_AcceptsAMatchingProfile(t *testing.T) {
+	env := newTestEnv(t)
+
+	box := tailnetBox(state.StatusDown)
+	box.Profile = "python"
+	writeExistingBox(t, env, box)
+
+	if err := env.run("up", "mybox", "--profile", "python", "--wait", "0"); err != nil {
+		t.Fatalf("up with the box's own profile: %v", err)
+	}
+}
+
+// TestUp_RebuildReusesTheChosenAllowCIDR covers a public box whose VM was
+// deleted out of band: rebuilding it detected this machine's address afresh,
+// silently narrowing a box created for a whole range to one address.
+func TestUp_RebuildReusesTheChosenAllowCIDR(t *testing.T) {
+	env := newTestEnv(t)
+
+	box := tailnetBox(state.StatusUp)
+	box.Network = state.NetworkPublic
+	box.SSHAllowCIDR = "198.51.100.0/24"
+	writeExistingBox(t, env, box)
+
+	env.provider.vmMissing = true
+
+	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	last := env.provider.upRequests[len(env.provider.upRequests)-1]
+	if !slices.Equal(last.AllowedSSHCIDRs, []string{"198.51.100.0/24"}) {
+		t.Errorf("rebuilt with SSH allowed from %v, want the recorded range", last.AllowedSSHCIDRs)
+	}
+
+	if got := loadState(t, env, "mybox").SSHAllowCIDR; got != "198.51.100.0/24" {
+		t.Errorf("ssh_allow_cidr = %q after the rebuild, want it kept", got)
+	}
+}
+
+func TestUp_RefusesADifferentAllowCIDR(t *testing.T) {
+	env := newTestEnv(t)
+
+	box := tailnetBox(state.StatusDown)
+	box.Network = state.NetworkPublic
+	box.SSHAllowCIDR = "198.51.100.0/24"
+	writeExistingBox(t, env, box)
+
+	err := env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--wait", "0")
+	if err == nil || !strings.Contains(err.Error(), "--recreate") {
+		t.Errorf("error = %v, want a different range refused with a pointer to --recreate", err)
 	}
 }

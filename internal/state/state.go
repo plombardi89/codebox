@@ -92,6 +92,12 @@ type Box struct {
 	// Network is how the box is reached: NetworkTailscale or NetworkPublic.
 	Network string `json:"network"`
 
+	// SSHAllowCIDR is the source range a NetworkPublic box was created to
+	// admit, when one was chosen explicitly with --ssh-allow-cidr. It is
+	// reused when the box's VM is rebuilt. Empty means this machine's
+	// address, detected afresh each time.
+	SSHAllowCIDR string `json:"ssh_allow_cidr"`
+
 	// TailscaleHost is the box's MagicDNS name on the tailnet, as last
 	// resolved. It can differ from the name the box asked for: a recreated
 	// box joins as codebox-<name>-1 while its predecessor still holds the
@@ -199,14 +205,12 @@ func Load(stateFile string) (*Box, error) {
 			ErrSchemaUnsupported, stateFile)
 	}
 
-	// Boxes created before the network mode was recorded were on the tailnet
-	// exactly when a tailnet name was recorded for them.
+	// Boxes written before the network mode was recorded are assumed to be
+	// on the tailnet, the default then as now. Whether a tailnet name was
+	// recorded is no guide: it was cleared after a failed wait for SSH, and
+	// set when a box without Tailscale was resumed.
 	if s.Network == "" {
-		if s.TailscaleHost != "" {
-			s.Network = NetworkTailscale
-		} else {
-			s.Network = NetworkPublic
-		}
+		s.Network = NetworkTailscale
 	}
 
 	return &s, nil

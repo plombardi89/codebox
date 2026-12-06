@@ -426,14 +426,16 @@ func TestHost_FollowsTheNetworkMode(t *testing.T) {
 }
 
 // TestLoad_InfersTheNetworkMode covers state written before the mode was
-// recorded: such a box was on the tailnet exactly when it had a tailnet name.
+// recorded: such a box is assumed to be on the tailnet, the default. Its
+// tailnet name is no guide -- it was cleared after a failed wait, so a tailnet
+// box without one was taken for a public box and dialled on its firewalled IP.
 func TestLoad_InfersTheNetworkMode(t *testing.T) {
 	for _, tt := range []struct {
 		tailscaleHost string
 		want          string
 	}{
 		{"codebox-mybox", state.NetworkTailscale},
-		{"", state.NetworkPublic},
+		{"", state.NetworkTailscale},
 	} {
 		path := state.Path(t.TempDir())
 

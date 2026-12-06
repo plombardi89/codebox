@@ -134,7 +134,7 @@ func TestLs_EmptyPrintsGuidance(t *testing.T) {
 func TestLs_RendersTable(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{
-		Name: "mybox", Provider: "hetzner", Status: state.StatusUp,
+		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, Network: state.NetworkPublic,
 		IP: "192.0.2.1", SSHPort: 2222, Image: "fedora-43",
 	})
 
