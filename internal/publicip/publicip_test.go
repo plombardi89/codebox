@@ -48,8 +48,8 @@ func TestDetect_ReturnsTheAddress(t *testing.T) {
 }
 
 // TestDetect_FallsBackPastAHangingResolver covers the case the fallbacks
-// exist for. With one deadline for all attempts, a resolver that accepted
-// the connection and hung consumed the whole budget.
+// exist for: a resolver that accepts the connection and hangs must not use up
+// the whole budget.
 func TestDetect_FallsBackPastAHangingResolver(t *testing.T) {
 	t.Parallel()
 

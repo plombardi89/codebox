@@ -24,9 +24,8 @@ func fakeMutagen(t *testing.T) {
 	t.Setenv("PATH", bin)
 }
 
-// TestFileSync_ConfirmationsEndInANewline covers a regression: the messages
-// were written with an escaped "\\n", printing a literal backslash-n and no
-// line break.
+// TestFileSync_ConfirmationsEndInANewline: each session command confirms
+// what it did on a line of its own.
 func TestFileSync_ConfirmationsEndInANewline(t *testing.T) {
 	for sub, want := range map[string]string{
 		"stop":   "Stopped sync sessions for mybox\n",

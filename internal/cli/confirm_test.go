@@ -30,7 +30,7 @@ func TestAskYesNo(t *testing.T) {
 }
 
 // TestAskYesNo_InterruptEndsThePrompt covers Ctrl-C at a confirmation: the
-// read kept blocking after the interrupt, so the prompt could not be left.
+// prompt ends although the read is still blocked.
 func TestAskYesNo_InterruptEndsThePrompt(t *testing.T) {
 	never, _ := io.Pipe()
 

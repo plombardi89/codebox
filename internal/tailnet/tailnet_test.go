@@ -118,7 +118,7 @@ func TestResolve_ReportsAMissingCLI(t *testing.T) {
 }
 
 // TestResolve_RejectsAMachineWithNoAddress covers a peer entry with neither a
-// MagicDNS name nor a Tailscale IP, which produced the address "invalid IP".
+// MagicDNS name nor a Tailscale IP, which has no address to connect to.
 func TestResolve_RejectsAMachineWithNoAddress(t *testing.T) {
 	t.Parallel()
 

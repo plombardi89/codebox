@@ -103,11 +103,9 @@ func TestSync_AdoptsDiscoveredBoxes(t *testing.T) {
 	}
 }
 
-// TestSync_NeverReplacesALocalKey is the regression test for a permanent
-// lockout: discovery wrote the Azure box's key into the box directory before
-// the CLI checked for local state, so a local Hetzner box of the same name --
-// whose key exists nowhere else -- lost its private key while sync reported
-// it as "already local, skipped".
+// TestSync_NeverReplacesALocalKey guards against a permanent lockout: a
+// local Hetzner box with the name of a discovered Azure box keeps its private
+// key, which exists nowhere else, and its state.
 func TestSync_NeverReplacesALocalKey(t *testing.T) {
 	d := &fakeDiscoverer{fakeProvider: &fakeProvider{name: "azure"}}
 	env := newSyncEnv(t, d)
@@ -170,8 +168,8 @@ func TestSync_RefusesAKeyWithoutState(t *testing.T) {
 }
 
 // TestSync_PartialFailureIsReported ensures a box that could not be
-// discovered makes the command fail even when others succeeded. Discovery
-// used to log such failures and return success, so sync exited 0.
+// discovered makes the command fail even when others succeeded, so a script
+// can tell.
 func TestSync_PartialFailureIsReported(t *testing.T) {
 	d := &fakeDiscoverer{fakeProvider: &fakeProvider{name: "azure"}}
 	env := newSyncEnv(t, d)
