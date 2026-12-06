@@ -31,11 +31,7 @@ func newSyncCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 
 	cmd.Flags().String("provider", "", "provider to discover from (defaults to every provider that supports it)")
 
-	// Providers contribute their own flags, so this command needs no
-	// knowledge of any particular cloud.
-	for _, p := range reg.All() {
-		p.RegisterFlags(cmd.Flags())
-	}
+	registerProviderFlags(cmd, reg)
 
 	return cmd
 }
@@ -53,25 +49,20 @@ func runSync(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *sl
 		failures        []error
 	)
 
-	for _, p := range discoverers {
-		d, ok := p.(provider.Discoverer)
-		if !ok {
-			continue
-		}
-
-		cfg, err := p.ParseConfig(cmd.Flags())
+	for _, d := range discoverers {
+		cfg, err := d.ParseConfig(cmd.Flags())
 		if err != nil {
 			return err
 		}
 
-		if _, err := fmt.Fprintf(out, "Discovering %s codeboxes...\n", p.Name()); err != nil {
+		if _, err := fmt.Fprintf(out, "Discovering %s codeboxes...\n", d.Name()); err != nil {
 			return err
 		}
 
 		// Discovery may fail for some boxes and still return the others.
 		found, err := d.Discover(cmd.Context(), cfg)
 		if err != nil {
-			failures = append(failures, splitJoined(p.Name(), err)...)
+			failures = append(failures, splitJoined(d.Name(), err)...)
 		}
 
 		for _, f := range found {
@@ -196,27 +187,34 @@ func splitJoined(prefix string, err error) []error {
 	return out
 }
 
+// discoverer is a provider that can enumerate boxes.
+type discoverer struct {
+	provider.Provider
+	provider.Discoverer
+}
+
 // selectDiscoverers returns the providers to discover from, honouring an
 // explicit --provider selection.
-func selectDiscoverers(reg *provider.Registry, only string) ([]provider.Provider, error) {
+func selectDiscoverers(reg *provider.Registry, only string) ([]discoverer, error) {
 	if only != "" {
 		p, err := reg.Get(only)
 		if err != nil {
 			return nil, err
 		}
 
-		if _, ok := p.(provider.Discoverer); !ok {
+		d, ok := p.(provider.Discoverer)
+		if !ok {
 			return nil, fmt.Errorf("provider %q does not support discovery", only)
 		}
 
-		return []provider.Provider{p}, nil
+		return []discoverer{{p, d}}, nil
 	}
 
-	var out []provider.Provider
+	var out []discoverer
 
 	for _, p := range reg.All() {
-		if _, ok := p.(provider.Discoverer); ok {
-			out = append(out, p)
+		if d, ok := p.(provider.Discoverer); ok {
+			out = append(out, discoverer{p, d})
 		}
 	}
 

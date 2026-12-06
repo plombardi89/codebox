@@ -186,22 +186,31 @@ func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request,
 }
 
 // runningPerProvider reports whether the provider can be reached and says the
-// box is running. It checks a copy, leaving the box's record alone.
+// box is running.
 func runningPerProvider(ctx context.Context, p provider.Provider, req provider.Request, log *slog.Logger) bool {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	live := *req.Box
-	live.ProviderData = maps.Clone(req.Box.ProviderData)
-
-	if err := p.Status(ctx, provider.Request{Box: &live, Config: req.Config}); err != nil {
+	status, err := liveStatus(ctx, p, req)
+	if err != nil {
 		log.Warn("not logging the box out of the tailnet: its provider could not be reached",
-			"name", live.Name, "error", err)
+			"name", req.Box.Name, "error", err)
 
 		return false
 	}
 
-	return live.Status == state.StatusUp
+	return status == state.StatusUp
+}
+
+// liveStatus asks the provider for a box's status. It checks a copy, leaving
+// the box's record alone.
+func liveStatus(ctx context.Context, p provider.Provider, req provider.Request) (string, error) {
+	live := *req.Box
+	live.ProviderData = maps.Clone(req.Box.ProviderData)
+
+	err := p.Status(ctx, provider.Request{Box: &live, Config: req.Config})
+
+	return live.Status, err
 }
 
 // Timing of a tailnet logout. Variables for tests.
