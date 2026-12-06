@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,61 +34,60 @@ func newTestState() *state.Box {
 	}
 }
 
-func TestSaveAndLoad(t *testing.T) {
-	dir := t.TempDir()
-	stateFile := state.Path(dir)
+// TestLoad_ReadsEveryField decodes a state.json as codebox writes it today.
+// A Save and Load round trip cannot catch a renamed JSON tag, since both sides
+// change together; a literal file can. A lost tag orphans the persisted value,
+// and for ProviderData that means losing the IDs needed to delete a VM.
+func TestLoad_ReadsEveryField(t *testing.T) {
+	const golden = `{
+  "schema_version": 1,
+  "name": "mybox",
+  "provider": "hetzner",
+  "status": "up",
+  "ip": "192.0.2.1",
+  "ssh_port": 2222,
+  "image": "fedora-43",
+  "profile": "python",
+  "provider_data": {
+    "server_id": "12345",
+    "ssh_key_id": "678"
+  },
+  "network": "public",
+  "ssh_allow_cidr": "198.51.100.0/24",
+  "tailscale_host": "codebox-mybox-1.tail.ts.net",
+  "created_at": "2025-06-15T10:30:00Z",
+  "updated_at": "2025-06-15T11:00:00Z"
+}`
 
-	original := newTestState()
-
-	if err := state.Save(stateFile, original, discardLogger()); err != nil {
-		t.Fatalf("Save failed: %v", err)
+	path := state.Path(t.TempDir())
+	if err := os.WriteFile(path, []byte(golden), 0o600); err != nil {
+		t.Fatalf("writing state: %v", err)
 	}
 
-	loaded, err := state.Load(stateFile)
+	got, err := state.Load(path)
 	if err != nil {
-		t.Fatalf("Load failed: %v", err)
+		t.Fatalf("Load: %v", err)
 	}
 
-	if loaded.Name != original.Name {
-		t.Errorf("Name = %q, want %q", loaded.Name, original.Name)
+	want := &state.Box{
+		SchemaVersion: 1,
+		Name:          "mybox",
+		Provider:      "hetzner",
+		Status:        state.StatusUp,
+		IP:            "192.0.2.1",
+		SSHPort:       2222,
+		Image:         "fedora-43",
+		Profile:       "python",
+		ProviderData:  map[string]string{"server_id": "12345", "ssh_key_id": "678"},
+		Network:       state.NetworkPublic,
+		SSHAllowCIDR:  "198.51.100.0/24",
+		TailscaleHost: "codebox-mybox-1.tail.ts.net",
+		CreatedAt:     time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC),
+		UpdatedAt:     time.Date(2025, 6, 15, 11, 0, 0, 0, time.UTC),
 	}
 
-	if loaded.Provider != original.Provider {
-		t.Errorf("Provider = %q, want %q", loaded.Provider, original.Provider)
-	}
-
-	if loaded.Status != original.Status {
-		t.Errorf("Status = %q, want %q", loaded.Status, original.Status)
-	}
-
-	if loaded.IP != original.IP {
-		t.Errorf("IP = %q, want %q", loaded.IP, original.IP)
-	}
-
-	if loaded.SSHPort != original.SSHPort {
-		t.Errorf("SSHPort = %d, want %d", loaded.SSHPort, original.SSHPort)
-	}
-
-	if loaded.Image != original.Image {
-		t.Errorf("Image = %q, want %q", loaded.Image, original.Image)
-	}
-
-	if !loaded.CreatedAt.Equal(original.CreatedAt) {
-		t.Errorf("CreatedAt = %v, want %v", loaded.CreatedAt, original.CreatedAt)
-	}
-
-	if !loaded.UpdatedAt.Equal(original.UpdatedAt) {
-		t.Errorf("UpdatedAt = %v, want %v", loaded.UpdatedAt, original.UpdatedAt)
-	}
-
-	if len(loaded.ProviderData) != len(original.ProviderData) {
-		t.Fatalf("ProviderData length = %d, want %d", len(loaded.ProviderData), len(original.ProviderData))
-	}
-
-	for k, v := range original.ProviderData {
-		if loaded.ProviderData[k] != v {
-			t.Errorf("ProviderData[%q] = %q, want %q", k, loaded.ProviderData[k], v)
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Load decoded\n%+v\nwant\n%+v", got, want)
 	}
 }
 
@@ -254,61 +254,6 @@ func TestListAll_SkipsProfilesDirectory(t *testing.T) {
 	}
 }
 
-// TestSaveLoad_RoundTripsAllFields guards against a field being renamed
-// without its JSON tag, which would silently orphan the persisted value. For
-// ProviderData that means losing the IDs needed to delete a running VM.
-func TestSaveLoad_RoundTripsAllFields(t *testing.T) {
-	dir := t.TempDir()
-	path := state.Path(dir)
-
-	want := &state.Box{
-		Name:     "mybox",
-		Provider: "hetzner",
-		Status:   state.StatusUp,
-		IP:       "1.2.3.4",
-		SSHPort:  2222,
-		Image:    "fedora-43",
-		Profile:  "python",
-		ProviderData: map[string]string{
-			"server_id":  "12345",
-			"ssh_key_id": "678",
-		},
-		CreatedAt: time.Now().UTC().Truncate(time.Second),
-		UpdatedAt: time.Now().UTC().Truncate(time.Second),
-	}
-
-	if err := state.Save(path, want, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	got, err := state.Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	if got.Name != want.Name || got.Provider != want.Provider || got.Status != want.Status {
-		t.Errorf("identity fields did not round-trip: got %+v", got)
-	}
-
-	if got.IP != want.IP || got.SSHPort != want.SSHPort {
-		t.Errorf("network fields did not round-trip: got IP=%q port=%d", got.IP, got.SSHPort)
-	}
-
-	if got.Image != want.Image || got.Profile != want.Profile {
-		t.Errorf("image/profile did not round-trip: got image=%q profile=%q", got.Image, got.Profile)
-	}
-
-	for k, v := range want.ProviderData {
-		if got.ProviderData[k] != v {
-			t.Errorf("ProviderData[%q] = %q, want %q; cloud resource IDs were lost", k, got.ProviderData[k], v)
-		}
-	}
-
-	if got.SchemaVersion != state.SchemaVersion {
-		t.Errorf("SchemaVersion = %d, want %d", got.SchemaVersion, state.SchemaVersion)
-	}
-}
-
 func TestSave_FilePermissions(t *testing.T) {
 	dir := t.TempDir()
 	path := state.Path(dir)
@@ -425,50 +370,35 @@ func TestHost_FollowsTheNetworkMode(t *testing.T) {
 	}
 }
 
-// TestLoad_InfersTheNetworkMode covers state written before the mode was
-// recorded: such a box is assumed to be on the tailnet, the default. Its
-// tailnet name is no guide -- it was cleared after a failed wait, so a tailnet
-// box without one was taken for a public box and dialled on its firewalled IP.
-func TestLoad_InfersTheNetworkMode(t *testing.T) {
+// TestLoad_NetworkMode covers state written before the mode was recorded: such
+// a box is assumed to be on the tailnet, the default. Its tailnet name is no
+// guide -- it was cleared after a failed wait, so a tailnet box without one was
+// taken for a public box and dialled on its firewalled IP. A recorded mode is
+// kept; public is the case that differs from the default.
+func TestLoad_NetworkMode(t *testing.T) {
 	for _, tt := range []struct {
-		tailscaleHost string
-		want          string
+		name string
+		json string
+		want string
 	}{
-		{"codebox-mybox", state.NetworkTailscale},
-		{"", state.NetworkTailscale},
+		{"unrecorded, with a tailnet name", `{"schema_version":1,"name":"mybox","tailscale_host":"codebox-mybox"}`, state.NetworkTailscale},
+		{"unrecorded, without a tailnet name", `{"schema_version":1,"name":"mybox"}`, state.NetworkTailscale},
+		{"recorded public", `{"schema_version":1,"name":"mybox","network":"public"}`, state.NetworkPublic},
 	} {
-		path := state.Path(t.TempDir())
+		t.Run(tt.name, func(t *testing.T) {
+			path := state.Path(t.TempDir())
+			if err := os.WriteFile(path, []byte(tt.json), 0o600); err != nil {
+				t.Fatalf("writing state: %v", err)
+			}
 
-		box := &state.Box{Name: "mybox", TailscaleHost: tt.tailscaleHost}
-		if err := state.Save(path, box, discardLogger()); err != nil {
-			t.Fatalf("Save: %v", err)
-		}
+			got, err := state.Load(path)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
 
-		got, err := state.Load(path)
-		if err != nil {
-			t.Fatalf("Load: %v", err)
-		}
-
-		if got.Network != tt.want {
-			t.Errorf("TailscaleHost %q: Network = %q, want %q", tt.tailscaleHost, got.Network, tt.want)
-		}
-	}
-}
-
-func TestLoad_KeepsARecordedNetworkMode(t *testing.T) {
-	path := state.Path(t.TempDir())
-
-	box := &state.Box{Name: "mybox", Network: state.NetworkTailscale}
-	if err := state.Save(path, box, discardLogger()); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	got, err := state.Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	if got.Network != state.NetworkTailscale {
-		t.Errorf("Network = %q, want it preserved", got.Network)
+			if got.Network != tt.want {
+				t.Errorf("Network = %q, want %q", got.Network, tt.want)
+			}
+		})
 	}
 }
