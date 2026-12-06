@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"log/slog"
-	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -197,7 +196,7 @@ func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "stopping", nil)
+	id := api.addServer("mybox", "stopping", provider.OwnerLabels("mybox", testBoxKeyID))
 
 	var gets int
 
@@ -348,110 +347,6 @@ func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
 	}
 }
 
-// TestRecordedServerNotFound covers a box whose recorded server is not found.
-// A server deleted in the console leaves the box's firewall behind, and the
-// box carries on without the server. A token for another Hetzner project finds
-// nothing the box recorded; acting on "the server is gone" there would build a
-// duplicate VM, or forget one that is still running and billed, so Up, Down
-// and Delete refuse and say why.
-func TestRecordedServerNotFound(t *testing.T) {
-	t.Parallel()
-
-	ops := []struct {
-		name string
-		run  func(*hetznerProvider, provider.Request) error
-
-		// whenDeleted is what the operation returns when only the server
-		// was deleted.
-		whenDeleted error
-	}{
-		{"Up", func(p *hetznerProvider, req provider.Request) error {
-			return p.Up(context.Background(), req)
-		}, provider.ErrNeedsCreate},
-		{"Down", func(p *hetznerProvider, req provider.Request) error {
-			return p.Down(context.Background(), req)
-		}, nil},
-		{"Delete", func(p *hetznerProvider, req provider.Request) error {
-			return p.Delete(context.Background(), req)
-		}, nil},
-	}
-
-	recordedBox := func(serverID, keyID, firewallID int64) provider.Request {
-		return provider.Request{Box: &state.Box{
-			Name:   "mybox",
-			Status: state.StatusUp,
-			ProviderData: map[string]string{
-				KeyServerID:   strconv.FormatInt(serverID, 10),
-				KeySSHKeyID:   strconv.FormatInt(keyID, 10),
-				KeyFirewallID: strconv.FormatInt(firewallID, 10),
-			},
-		}, KeyID: testBoxKeyID}
-	}
-
-	for _, op := range ops {
-		t.Run(op.name+"/in another project", func(t *testing.T) {
-			t.Parallel()
-
-			p, api := newTestProvider(t)
-			req := recordedBox(424242, 424243, 424244)
-			recorded := maps.Clone(req.Box.ProviderData)
-
-			err := op.run(p, req)
-			if err == nil || errors.Is(err, provider.ErrNeedsCreate) || !strings.Contains(err.Error(), "HCLOUD_TOKEN") {
-				t.Fatalf("%s error = %v, want one naming HCLOUD_TOKEN", op.name, err)
-			}
-
-			for _, hint := range []string{"codebox up mybox --recreate", "codebox rm mybox --forget"} {
-				if !strings.Contains(err.Error(), hint) {
-					t.Errorf("%s error = %v, want it to suggest %q", op.name, err, hint)
-				}
-			}
-
-			if !maps.Equal(req.Box.ProviderData, recorded) || req.Box.Status != state.StatusUp {
-				t.Errorf("box = %+v, want it unchanged", req.Box)
-			}
-
-			if api.serverCount() != 0 || api.sshKeyCount() != 0 || api.firewallCount() != 0 {
-				t.Error("resources were created")
-			}
-		})
-
-		t.Run(op.name+"/deleted out of band", func(t *testing.T) {
-			t.Parallel()
-
-			p, api := newTestProvider(t)
-			fwID := api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", testBoxKeyID), nil)
-			req := recordedBox(424242, 424243, fwID)
-
-			if err := op.run(p, req); !errors.Is(err, op.whenDeleted) {
-				t.Fatalf("%s error = %v, want %v", op.name, err, op.whenDeleted)
-			}
-		})
-	}
-
-	// The error's advice: --recreate builds the box afresh in this project.
-	t.Run("recreate in another project", func(t *testing.T) {
-		t.Parallel()
-
-		p, api := newTestProvider(t)
-		req := createRequest(t, "mybox")
-		req.Box.ProviderData = recordedBox(424242, 424243, 424244).Box.ProviderData
-
-		if err := p.DestroyVM(context.Background(), req); err != nil {
-			t.Fatalf("DestroyVM: %v", err)
-		}
-
-		if err := p.Up(context.Background(), req); err != nil {
-			t.Fatalf("Up: %v", err)
-		}
-
-		if api.serverCount() != 1 || req.Box.ProviderData[KeyServerID] == "424242" {
-			t.Errorf("servers = %d, server_id = %s; want a new server recorded",
-				api.serverCount(), req.Box.ProviderData[KeyServerID])
-		}
-	})
-}
-
 // TestUp_RebuildKeepsTheServerTypeAndLocation covers rebuilding a box: it
 // keeps the server type and location it was created with unless others are
 // given explicitly, and records whichever it used for the next rebuild.
@@ -531,7 +426,7 @@ func TestDown_ShutsTheGuestDown(t *testing.T) {
 				p.timing.shutdownDeadline = 10 * time.Millisecond
 			}
 
-			id := api.addServer("mybox", "running", nil)
+			id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
 			req := existingBox(id)
 
 			if err := p.Down(context.Background(), req); err != nil {
@@ -565,7 +460,7 @@ func TestDown_LeavesAStoppedServerAlone(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "off", nil)
+	id := api.addServer("mybox", "off", provider.OwnerLabels("mybox", testBoxKeyID))
 	req := existingBox(id)
 	req.Box.Status = state.StatusUp
 
@@ -586,7 +481,7 @@ func TestDown_SurfacesAPIErrors(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
+	id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
 	req := existingBox(id)
 
 	api.failOn("POST /servers/{id}/actions/{action}", http.StatusLocked, "locked")

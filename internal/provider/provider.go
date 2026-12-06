@@ -23,6 +23,30 @@ import (
 // again.
 var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created")
 
+// ErrNotOwned is returned when a cloud resource the box's state records
+// exists but is not marked as the box's (see OwnedBy): it belongs to another
+// box, such as one of the same name on another machine that took its name
+// after the box's own was deleted, or carries no marks at all.
+//
+// No operation acts on such a resource, whatever it would do: stopping,
+// starting or deleting it, or changing its firewall, would do so to whoever
+// owns it.
+var ErrNotOwned = errors.New("a cloud resource recorded for the box is not marked as the box's")
+
+// ErrNothingFound is returned when none of the cloud resources the box's
+// state records exist.
+//
+// That is what a box looks like when the provider's credentials are for
+// another account -- a Hetzner project or Azure subscription that is not the
+// box's -- as much as when its resources were deleted out of band, and the
+// two cannot be told apart. Taking it as "the box is gone" would have 'up'
+// create a duplicate VM and 'rm' forget one that is still running, so no
+// operation does: it is for the caller to decide, and for the user.
+//
+// A request that creates the box's VM is the exception: it creates whatever
+// of the box is missing, which is how a box is deliberately created afresh.
+var ErrNothingFound = errors.New("none of the box's recorded cloud resources exist")
+
 // Secret wraps a credential so it cannot be logged by accident.
 //
 // Secret implements fmt.Formatter, fmt.Stringer and slog.LogValuer so that
@@ -126,6 +150,13 @@ type Request struct {
 }
 
 // Provider manages the lifecycle of a box on one cloud backend.
+//
+// Every operation on a box's resources first checks them, before it acts on
+// any: that the request identifies the box (ErrNoKeyID), that each resource
+// the box's state records is marked as the box's (ErrNotOwned), and that not
+// all of them are gone (ErrNothingFound). It also finds what a forced exit
+// during a create left unrecorded, by the marks that show it is the box's,
+// and records it.
 type Provider interface {
 	// Name returns the identifier this provider is registered under.
 	Name() string
@@ -145,11 +176,12 @@ type Provider interface {
 
 	// Down stops the box, leaving its resources in place. It is idempotent:
 	// the CLI calls it whatever the box's recorded status, so stopping a box
-	// that is already stopped must succeed, and must still release anything
-	// a stopped VM keeps billing for.
+	// that is already stopped, or has no VM, must succeed, and must still
+	// release anything a stopped VM keeps billing for.
 	Down(ctx context.Context, req Request) error
 
-	// Delete removes all remote resources belonging to the box.
+	// Delete removes all remote resources belonging to the box, and clears
+	// the record of each one it removes.
 	Delete(ctx context.Context, req Request) error
 
 	// DestroyVM deletes only the VM and its boot disk, leaving networks,
@@ -158,6 +190,7 @@ type Provider interface {
 	DestroyVM(ctx context.Context, req Request) error
 
 	// Status refreshes the box's status and network details from the cloud.
+	// For a box with no VM it returns an error wrapping ErrNeedsCreate.
 	Status(ctx context.Context, req Request) error
 }
 

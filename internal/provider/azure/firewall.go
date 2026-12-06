@@ -136,44 +136,28 @@ type boxFirewall struct {
 	nsg *armnetwork.SecurityGroup
 }
 
-// boxNSG reads the box's network security group, once its resource group is
-// known to be the box's. write says whether the caller will change it.
-func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request, write bool) (*boxFirewall, error) {
-	if _, err := provider.RequireKeyID(req); err != nil {
-		return nil, err
-	}
-
-	c, err := a.clientsFor(req)
+// boxNSG reads the box's network security group, once resolve has found the
+// box's resources. A box without a VM has nothing for a firewall to protect.
+func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*boxFirewall, error) {
+	b, err := a.resolve(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
-	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
-	if err != nil {
-		return nil, err
+	if b.vm == nil {
+		return nil, fmt.Errorf("box %q has no VM for a firewall to protect: %w", req.Box.Name, provider.ErrNeedsCreate)
 	}
 
-	// Opening another box's firewall exposes it, and closing it can lock its
-	// owner out. A group that is gone is left to the NSG read to report.
-	action := "read the firewall in it"
-	if write {
-		action = "change the firewall in it"
-	}
-
-	if _, err := a.checkRecordedGroup(ctx, c, req, rg, action); err != nil {
-		return nil, err
-	}
-
-	resp, err := c.nsgs.Get(ctx, rg, resourceName, nil)
+	resp, err := b.c.nsgs.Get(ctx, b.name, resourceName, nil)
 	if err != nil {
 		if isNotFound(err) {
-			return nil, fmt.Errorf("network security group %s/%s: %w", rg, resourceName, provider.ErrNoFirewall)
+			return nil, fmt.Errorf("network security group %s/%s: %w", b.name, resourceName, provider.ErrNoFirewall)
 		}
 
 		return nil, fmt.Errorf("getting network security group: %w", err)
 	}
 
-	return &boxFirewall{c: c, rg: rg, nsg: &resp.SecurityGroup}, nil
+	return &boxFirewall{c: b.c, rg: b.name, nsg: &resp.SecurityGroup}, nil
 }
 
 // setSSHRules rewrites the box's NSG so that inbound SSH is permitted only
@@ -191,7 +175,7 @@ func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, cidr
 		return false, err
 	}
 
-	fw, err := a.boxNSG(ctx, req, true)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return false, err
 	}
@@ -250,7 +234,7 @@ func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cid
 		return false, err
 	}
 
-	fw, err := a.boxNSG(ctx, req, true)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return false, err
 	}
@@ -278,7 +262,7 @@ func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cid
 // are -- including forms such as "*" or a service tag, which RevokeSSH cannot
 // name because they are not CIDRs.
 func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) ([]string, error) {
-	fw, err := a.boxNSG(ctx, req, true)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +287,7 @@ func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) 
 // either, rather than no firewall -- which would tell the user every port was
 // reachable when none is.
 func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
-	fw, err := a.boxNSG(ctx, req, false)
+	fw, err := a.boxNSG(ctx, req)
 	if errors.Is(err, provider.ErrNoFirewall) {
 		a.log.Warn("the box's network security group does not exist, so its public IP admits no inbound traffic; "+
 			"'codebox up --recreate' creates it again", "name", req.Box.Name)

@@ -95,7 +95,7 @@ func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
+	id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
 	req := existingBox(id)
 	req.SSHPublicKey = testPublicKey(t)
 
@@ -125,7 +125,7 @@ func TestAllowSSH_RecordsANewFirewallBeforeWaiting(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
+	id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
 	req := existingBox(id)
 
 	api.createActionStatus = "error"

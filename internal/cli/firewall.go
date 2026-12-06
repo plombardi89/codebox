@@ -128,7 +128,7 @@ func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 			}
 
 			if err != nil {
-				return fmt.Errorf("listing firewall rules: %w", err)
+				return fmt.Errorf("listing firewall rules: %w", explainRefusal(args[0], err))
 			}
 
 			// What is listed is what codebox's own rules allow. Rules made
@@ -292,7 +292,7 @@ func runFirewallAllow(
 
 	if ttl == 0 {
 		if allowErr != nil {
-			return errors.Join(fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr), saveErr)
+			return errors.Join(fmt.Errorf("allowing SSH from %s: %w", cidr, explainRefusal(name, allowErr)), saveErr)
 		}
 
 		return errors.Join(reportPermanent(out, name, cidr, req.Box.Network, added, takenOver, saveErr), saveErr)
@@ -325,7 +325,7 @@ func runFirewallAllow(
 	// Anything else would risk removing a grant someone else made, such as
 	// the only way into a --no-tailscale box.
 	if allowErr != nil {
-		allowErr = fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr)
+		allowErr = fmt.Errorf("allowing SSH from %s: %w", cidr, explainRefusal(name, allowErr))
 
 		if !added && (listErr != nil || containsCIDR(before, cidr)) {
 			// It was allowed before, and still is.
@@ -537,15 +537,15 @@ func revokeHeldGrant(
 // removed while the grant was open, using the record the grant was made with.
 //
 // 'rm' deleted the box's cloud resources, and the grant with them, so the
-// revoke finds nothing. 'rm --forget' left them running, grant included, and
-// nothing but this command knows to close it.
+// revoke finds none of them. 'rm --forget' left them running, grant
+// included, and nothing but this command knows to close it.
 func revokeForgottenGrant(
 	ctx context.Context, fw provider.Firewaller, held provider.Request, name, cidr string, out io.Writer,
 ) error {
 	removed, err := fw.RevokeSSH(ctx, held, cidr)
 
 	switch {
-	case err != nil && !errors.Is(err, provider.ErrNoFirewall):
+	case err != nil && !errors.Is(err, provider.ErrNoFirewall) && !errors.Is(err, provider.ErrNothingFound):
 		return fmt.Errorf("the local state of %s was removed while the allowance from %s was open, and revoking "+
 			"it failed; if the box's cloud resources still exist ('rm --forget' leaves them), remove the rule "+
 			"in the provider's console: %w", name, cidr, err)
@@ -737,7 +737,7 @@ func runFirewallRevoke(
 
 		removed, err := fw.RevokeAllSSH(cmd.Context(), req)
 		if err != nil {
-			return fmt.Errorf("revoking public SSH: %w", err)
+			return fmt.Errorf("revoking public SSH: %w", explainRefusal(name, err))
 		}
 
 		req.Box.TTLGrants = nil
@@ -761,7 +761,7 @@ func runFirewallRevoke(
 
 	removed, err := fw.RevokeSSH(cmd.Context(), req, cidr)
 	if err != nil {
-		return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
+		return fmt.Errorf("revoking SSH from %s: %w", cidr, explainRefusal(name, err))
 	}
 
 	req.Box.RemoveTTLGrantsFor(cidr)

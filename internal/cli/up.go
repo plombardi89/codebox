@@ -214,7 +214,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	}
 
 	if err != nil {
-		return fmt.Errorf("bringing up box: %w", err)
+		return fmt.Errorf("bringing up box: %w", explainRefusal(name, err))
 	}
 
 	// A VM just created has a firewall that admits only what it was created
@@ -557,6 +557,16 @@ func prepareRecreate(
 
 	destroyErr := p.DestroyVM(cmd.Context(), req)
 
+	// None of the box's recorded resources exist, so there is no VM to
+	// destroy. The user was told so by every other command, with --recreate
+	// as the deliberate way to create the box afresh.
+	if errors.Is(destroyErr, provider.ErrNothingFound) {
+		log.Warn("none of the box's recorded cloud resources exist; creating the box afresh",
+			"name", st.Name, "error", destroyErr)
+
+		destroyErr = nil
+	}
+
 	// A failed DestroyVM leaves the old VM in place, reached as it was: of
 	// what this call changed, only the provider's record of what it deleted
 	// is kept, not the settings meant for the replacement.
@@ -571,7 +581,7 @@ func prepareRecreate(
 	}
 
 	if destroyErr != nil {
-		return nil, provider.Request{}, fmt.Errorf("recreate: deleting VM: %w", destroyErr)
+		return nil, provider.Request{}, fmt.Errorf("recreate: deleting VM: %w", explainRefusal(st.Name, destroyErr))
 	}
 
 	return p, req, nil

@@ -148,6 +148,25 @@ func existingBoxRequest(dataDir string, st *state.Box, cfg provider.Config) (pro
 	return provider.Request{Box: st, Config: cfg, SSHPublicKey: pub, KeyID: keyID}, nil
 }
 
+// explainRefusal adds to a provider's refusal to act on a box's cloud
+// resources why it refused and what the user can do about it. Every command
+// that acts on a box's resources reports one this way.
+func explainRefusal(name string, err error) error {
+	switch {
+	case errors.Is(err, provider.ErrNotOwned):
+		return fmt.Errorf("%w; codebox acts only on cloud resources marked as the box's own, so it has left them "+
+			"alone. If this box's resources were deleted and their names taken since, "+
+			"'codebox rm %s --forget' drops its stale local record", err, name)
+
+	case errors.Is(err, provider.ErrNothingFound):
+		return fmt.Errorf("%w; the provider's credentials may be for another account than the box's, and if so, "+
+			"use the box's. If its resources really are gone, 'codebox up %s --recreate' creates the box afresh, "+
+			"or 'codebox rm %s --forget' drops its local record", err, name, name)
+	}
+
+	return err
+}
+
 // boxProvider returns a box's provider, and its configuration as given by the
 // command's flags.
 func boxProvider(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (provider.Provider, provider.Config, error) {

@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/providertest"
 	"github.com/plombardi89/codebox/internal/state"
@@ -90,4 +92,29 @@ func (c *cloud) FailFirewallAttach(t *testing.T) {
 	t.Helper()
 
 	c.f.failOn("InterfacesClient.BeginCreateOrUpdate", http.StatusConflict)
+}
+
+func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
+	t.Helper()
+
+	tags := map[string]*string{tagUserID: to.Ptr(testObjectID)}
+
+	if keyID != "" {
+		for k, v := range provider.OwnerLabels(box.Name, keyID) {
+			tags[k] = to.Ptr(v)
+		}
+	}
+
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+
+	if rg, ok := c.f.rgs[key(group(box))]; ok {
+		rg.Tags = tags
+	}
+}
+
+func (c *cloud) DeleteEverything(t *testing.T, box *state.Box) {
+	t.Helper()
+
+	c.f.deleteResourceGroup(group(box))
 }

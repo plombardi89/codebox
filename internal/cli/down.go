@@ -81,7 +81,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	}()
 
 	if err := p.Down(cmd.Context(), req); err != nil {
-		return fmt.Errorf("stopping box: %w", err)
+		return fmt.Errorf("stopping box: %w", explainRefusal(name, err))
 	}
 
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "codebox %s stopped\n", name)

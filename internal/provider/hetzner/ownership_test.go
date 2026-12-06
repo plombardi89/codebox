@@ -38,60 +38,6 @@ func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
 	}
 }
 
-// TestUp_AdoptsItsOwnServer covers a create cut short after the server was
-// made, by a forced exit that saved none of the IDs: the retry must pick up
-// the server rather than fail on the duplicate name, and record its SSH key
-// and firewall too, or 'rm' would leave them behind.
-func TestUp_AdoptsItsOwnServer(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
-	labels := ownLabels(t, req)
-	id := api.addServer("mybox", "running", labels)
-	sshKey := api.addSSHKey("codebox-mybox", req.SSHPublicKey, labels)
-	fwID := api.addFirewall("codebox-mybox", labels, nil)
-	api.attach(fwID, id)
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	want := map[string]int64{KeyServerID: id, KeySSHKeyID: sshKey.ID, KeyFirewallID: fwID}
-	for k, wantID := range want {
-		if got := req.Box.ProviderData[k]; got != strconv.FormatInt(wantID, 10) {
-			t.Errorf("%s = %q, want the existing %d", k, got, wantID)
-		}
-	}
-
-	if n := len(api.requestsFor("POST /servers")); n != 0 {
-		t.Errorf("created %d servers, want the existing one adopted", n)
-	}
-}
-
-// TestUp_RefusesAForeignServer covers two machines with a box of the same
-// name in one project: the second must not take over the first's server.
-func TestUp_RefusesAForeignServer(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	api.addServer("mybox", "running", provider.OwnerLabels("mybox", "someone-elses-key"))
-
-	req := createRequest(t, "mybox")
-
-	if err := p.Up(context.Background(), req); err == nil {
-		t.Fatal("Up adopted a server created for a different key pair")
-	}
-
-	if req.Box.ProviderData[KeyServerID] != "" {
-		t.Error("the foreign server was recorded as this box's")
-	}
-
-	if api.sshKeyCount() != 0 || api.firewallCount() != 0 {
-		t.Error("resources were created despite the name conflict")
-	}
-}
-
 func TestUp_ReusesItsOwnSSHKeyByFingerprint(t *testing.T) {
 	t.Parallel()
 
@@ -199,9 +145,9 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"198.51.100.0/24"},
 		Description: hcloud.Ptr(sshRuleDescription),
 	}
-	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "other"), []schema.FirewallRule{rule})
+	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "0123456789abcdef"), []schema.FirewallRule{rule})
 
-	req := provider.Request{Box: &state.Box{Name: "mybox", ProviderData: map[string]string{}}, KeyID: testBoxKeyID}
+	req := existingBox(api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID)))
 
 	// The box has no firewall of its own, and must not report another's.
 	rules, err := p.ListSSHRules(context.Background(), req)
@@ -223,27 +169,6 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 	}
 }
 
-// TestFirewallOps_RefuseARecordedFirewallOfAnotherBox covers a recorded
-// firewall ID that now names a firewall labelled for a different box.
-func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	fwID := api.addFirewall("codebox-other", provider.OwnerLabels("other", "0123456789abcdef"), nil)
-	req := provider.Request{Box: &state.Box{
-		Name:         "mybox",
-		ProviderData: map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)},
-	}, KeyID: testBoxKeyID}
-
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err == nil {
-		t.Fatal("AllowSSH used a firewall labelled for another box")
-	}
-
-	if n := len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 0 {
-		t.Error("AllowSSH rewrote another box's firewall")
-	}
-}
-
 // TestDelete_FindsAnUnrecordedKeyAndFirewall covers a create cut short before
 // the server was made. An SSH key holding the box's public key is the box's
 // even if it was uploaded by hand without labels.
@@ -262,31 +187,5 @@ func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
 
 	if api.sshKeyCount() != 0 || api.firewallCount() != 0 {
 		t.Errorf("keys=%d firewalls=%d after Delete, want 0", api.sshKeyCount(), api.firewallCount())
-	}
-}
-
-// TestDelete_LeavesAnotherBoxsServer ensures the lookup by name never takes a
-// same-named server or firewall created for another key pair, nor an SSH key
-// labelled for another box.
-func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
-	other := api.addServer("mybox", "running", provider.OwnerLabels("mybox", "another-key"))
-	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "another-key"), nil)
-	api.addSSHKey("codebox-other", req.SSHPublicKey, provider.OwnerLabels("other", "another-key"))
-
-	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey, KeyID: req.KeyID}); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-
-	if api.server(other).ID == 0 {
-		t.Error("another box's server was deleted")
-	}
-
-	if api.firewallCount() != 1 || api.sshKeyCount() != 1 {
-		t.Errorf("firewalls=%d keys=%d after Delete, want another box's left alone",
-			api.firewallCount(), api.sshKeyCount())
 	}
 }

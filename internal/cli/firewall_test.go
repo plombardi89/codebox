@@ -860,7 +860,7 @@ func TestFirewallAllow_TTLAfterTheStateWasRemoved(t *testing.T) {
 		"rm --forget":                  {want: "Revoked public SSH from 203.0.113.7/32"},
 		"rm":                           {cloudDeleted: true, want: "nothing was left to revoke"},
 		"rm --forget, revoke fails":    {revokeErr: errFakeProvider, want: "provider's console"},
-		"rm, firewall reported absent": {cloudDeleted: true, revokeErr: provider.ErrNoFirewall, want: "nothing was left"},
+		"rm, firewall reported absent": {cloudDeleted: true, revokeErr: provider.ErrNothingFound, want: "nothing was left"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, fw := newFirewallEnv(t)
@@ -884,7 +884,7 @@ func TestFirewallAllow_TTLAfterTheStateWasRemoved(t *testing.T) {
 
 			err := <-done
 
-			if tt.revokeErr != nil && !errors.Is(tt.revokeErr, provider.ErrNoFirewall) {
+			if tt.revokeErr != nil && !errors.Is(tt.revokeErr, provider.ErrNothingFound) {
 				if err == nil || !strings.Contains(err.Error(), tt.want) {
 					t.Errorf("error = %v, want it to mention %q", err, tt.want)
 				}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -75,19 +74,13 @@ type timing struct {
 }
 
 // getServer fetches the server identified by the "server_id" entry in
-// st.ProviderData.
+// st.ProviderData, once resolve has found it.
 //
-// A box with no recorded server is reported as errServerNotFound, the same as
-// one whose server has been deleted: in both cases there is no server to act
-// on, and cleanup of the box's other resources must still proceed.
+// A server that has gone since is reported as errServerNotFound.
 func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
 	id, err := recordedID(st, KeyServerID)
 	if err != nil {
 		return nil, err
-	}
-
-	if id == 0 {
-		return nil, fmt.Errorf("box %q has no server recorded: %w", st.Name, errServerNotFound)
 	}
 
 	server, _, err := client.Server.GetByID(ctx, id)
@@ -100,87 +93,6 @@ func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hclo
 	}
 
 	return server, nil
-}
-
-// findServer fetches the box's server like getServer, but does not report a
-// recorded server as deleted when checkProject finds the box in no project
-// this token can see.
-func findServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
-	server, err := getServer(ctx, client, st)
-	if !errors.Is(err, errServerNotFound) {
-		return server, err
-	}
-
-	if projectErr := checkProject(ctx, client, st); projectErr != nil {
-		return nil, projectErr
-	}
-
-	return nil, err
-}
-
-// checkProject is called when the box's recorded server is not found, and
-// returns an error if none of the box's other recorded resources is found
-// either.
-//
-// Hetzner tokens are scoped to one project, and in any other project every
-// lookup by ID finds nothing. A server deleted in the console leaves the
-// box's SSH key and firewall behind; a token for the wrong project finds none
-// of them. Treating that as "the server is gone" would create a duplicate VM,
-// or have 'rm' forget one that is still running and billed, so the error says
-// how to proceed deliberately. A box with only its server recorded has
-// nothing to tell the two cases apart by, and is taken at its word.
-func checkProject(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	serverID := recordedServerID(st)
-	if serverID == 0 {
-		return nil
-	}
-
-	recorded := []string{fmt.Sprintf("server %d", serverID)}
-
-	for _, r := range []struct {
-		key, what string
-		exists    func(id int64) (bool, error)
-	}{
-		{KeySSHKeyID, "SSH key", func(id int64) (bool, error) {
-			key, _, err := client.SSHKey.GetByID(ctx, id)
-			return key != nil, err
-		}},
-		{KeyFirewallID, "firewall", func(id int64) (bool, error) {
-			fw, _, err := client.Firewall.GetByID(ctx, id)
-			return fw != nil, err
-		}},
-	} {
-		id, err := recordedID(st, r.key)
-		if err != nil {
-			return err
-		}
-
-		if id == 0 {
-			continue
-		}
-
-		found, err := r.exists(id)
-		if err != nil {
-			return fmt.Errorf("looking up %s %d: %w", r.what, id, err)
-		}
-
-		if found {
-			return nil
-		}
-
-		recorded = append(recorded, fmt.Sprintf("%s %d", r.what, id))
-	}
-
-	if len(recorded) == 1 {
-		return nil
-	}
-
-	return fmt.Errorf(
-		"none of the resources recorded for box %q (%s) exist in this Hetzner project, so HCLOUD_TOKEN "+
-			"may be a token for a different project; if so, set it to a token for the box's project. "+
-			"If the resources really are gone, run 'codebox up %s --recreate' to create the box afresh, "+
-			"or 'codebox rm %s --forget' to drop its local state",
-		st.Name, strings.Join(recorded, ", "), st.Name, st.Name)
 }
 
 // publicIPv4 returns a server's public IPv4 address, or the empty string when
@@ -197,16 +109,11 @@ func publicIPv4(server *hcloud.Server) string {
 	return server.PublicNet.IPv4.IP.String()
 }
 
-// resumeServer brings an existing server to a running state.
-//
-// It returns errServerNotFound if the server has disappeared, so the caller
-// can fall through and recreate it -- unless the rest of the box cannot be
-// found either, which findServer reports instead.
-func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	server, err := findServer(ctx, client, st)
-	if err != nil {
-		return err
-	}
+// resumeServer brings the box's server to a running state.
+func (h *hetznerProvider) resumeServer(
+	ctx context.Context, client *hcloud.Client, st *state.Box, server *hcloud.Server,
+) error {
+	var err error
 
 	switch server.Status {
 	case hcloud.ServerStatusInitializing, hcloud.ServerStatusStarting,
@@ -335,70 +242,82 @@ func settingsFor(cfg *Config, st *state.Box) (serverType, location, image string
 
 func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
-
-	key, err := provider.RequireKeyID(req)
-	if err != nil {
-		return err
-	}
+	create := !req.UserData.IsZero()
 
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	// If a server already exists, handle idempotently.
-	if _, ok := st.ProviderData[KeyServerID]; ok {
-		h.log.Debug("server ID found in state", "server_id", st.ProviderData[KeyServerID])
+	res, err := h.resolve(ctx, client, req)
+	if create && errors.Is(err, provider.ErrNothingFound) {
+		// A create request is how a box none of whose resources exist is
+		// created afresh: the records of what is gone are dropped, and the
+		// box is looked for again as one that recorded nothing.
+		h.log.Warn("none of the box's recorded resources exist; creating it afresh", "name", st.Name)
 
-		err := h.resumeServer(ctx, client, st)
-		if err == nil {
-			return nil
+		for _, k := range resourceKeys {
+			delete(st.ProviderData, k)
 		}
 
-		// A server deleted outside codebox (console, or a previous Delete
-		// that left the ID behind) must not wedge the box permanently.
-		// Fall through and build a new one.
-		if !errors.Is(err, errServerNotFound) {
-			return fmt.Errorf("fetching existing server: %w", err)
-		}
+		res, err = h.resolve(ctx, client, req)
+	}
 
-		h.log.Warn("recorded server no longer exists; creating a replacement",
-			"name", st.Name, "server_id", st.ProviderData[KeyServerID])
+	if err != nil {
+		return err
+	}
+
+	if res.server != nil {
+		h.log.Debug("resuming the box's server", "server_id", res.server.ID)
+
+		return h.resumeServer(ctx, client, st, res.server)
+	}
+
+	// A server deleted outside codebox must not wedge the box: its record
+	// is dropped, and a new one is built.
+	if id := st.ProviderData[KeyServerID]; id != "" {
+		h.log.Warn("recorded server no longer exists", "name", st.Name, "server_id", id)
 
 		delete(st.ProviderData, KeyServerID)
 	}
 
-	// No existing server -- create from scratch, which needs the full create
-	// request the caller only builds when told to.
-	if req.UserData.IsZero() {
+	// No server -- create from scratch, which needs the full create request
+	// the caller only builds when told to.
+	if !create {
 		return provider.ErrNeedsCreate
 	}
+
+	return h.create(ctx, client, req, res)
+}
+
+// create creates the box's server, and whatever else of the box res lacks.
+func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req provider.Request, res *boxResources) error {
+	st, key := req.Box, req.KeyID
 
 	cfg, ok := req.Config.(*Config)
 	if !ok {
 		return fmt.Errorf("hetzner: unexpected config type %T", req.Config)
 	}
 
+	// Names are unique per project, so another box's server or firewall of
+	// the box's name would make the create fail partway. It may be that of
+	// another machine's box of the same name, and is not touched.
+	if res.foreignServer {
+		return fmt.Errorf(
+			"a server named %q already exists in this Hetzner project but was not created for this box; "+
+				"it may belong to another machine's box of the same name. Choose a different box name", st.Name)
+	}
+
+	if res.foreignFirewall {
+		return fmt.Errorf(
+			"a firewall named %q already exists in this Hetzner project but was not created for this box; "+
+				"it may belong to another machine's box of the same name. Delete it in the Hetzner console "+
+				"if it is unused, or choose a different box name", boxname.HostPrefix+st.Name)
+	}
+
 	serverType, location, image := settingsFor(cfg, st)
 
 	st.EnsureProviderData()
-
-	// A server with this name may already exist if an earlier create was
-	// interrupted after the server was made but before its ID was saved.
-	adopted, err := h.adoptServer(ctx, client, st, key)
-	if err != nil {
-		return err
-	}
-
-	if adopted {
-		// Whatever kept the server's ID from being saved kept its SSH key's
-		// and firewall's too.
-		if err := h.findUnrecorded(ctx, client, req); err != nil {
-			return err
-		}
-
-		return h.resumeServer(ctx, client, st)
-	}
 
 	sshKey, err := h.ensureSSHKey(ctx, client, st, req.SSHPublicKey, key)
 	if err != nil {
@@ -415,12 +334,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	// req.AllowedSSHCIDRs is empty by default, which produces a firewall with
 	// no inbound rules: Hetzner then denies all inbound traffic and the box is
 	// reached over Tailscale.
-	fw, err := h.findFirewall(ctx, client, st, key)
-	if err != nil {
-		return err
-	}
-
-	fw, err = h.ensureFirewall(ctx, client, st, fw, req.AllowedSSHCIDRs, key)
+	fw, err := h.ensureFirewall(ctx, client, st, res.firewall, req.AllowedSSHCIDRs, key)
 	if err != nil {
 		return err
 	}
@@ -471,41 +385,6 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	h.log.Debug("server created", "server_id", result.Server.ID, "ip", st.IP)
 
 	return nil
-}
-
-// adoptServer looks for an existing server named after the box and records
-// it if its labels show it was created for this box's key pair.
-//
-// Server names are unique per project, so creating one while a server of the
-// same name exists fails. Adopting our own covers an interrupted create; a
-// server of the same name that is not ours is reported rather than touched.
-func (h *hetznerProvider) adoptServer(ctx context.Context, client *hcloud.Client, st *state.Box, key string) (bool, error) {
-	server, owned, err := serverByName(ctx, client, st, key)
-	if err != nil || server == nil {
-		return false, err
-	}
-
-	if !owned {
-		return false, fmt.Errorf(
-			"a server named %q already exists in this Hetzner project but was not created for this box; "+
-				"it may belong to another machine's box of the same name. Choose a different box name", st.Name)
-	}
-
-	h.log.Warn("adopting an existing server created for this box", "name", st.Name, "server_id", server.ID)
-	st.ProviderData[KeyServerID] = strconv.FormatInt(server.ID, 10)
-
-	return true, nil
-}
-
-// serverByName returns the server named after the box, if any, and whether
-// its labels show it was created for the box's key pair.
-func serverByName(ctx context.Context, client *hcloud.Client, st *state.Box, key string) (*hcloud.Server, bool, error) {
-	server, _, err := client.Server.GetByName(ctx, st.Name)
-	if err != nil {
-		return nil, false, fmt.Errorf("looking up a server named %q: %w", st.Name, err)
-	}
-
-	return server, server != nil && provider.OwnedBy(server.Labels, st.Name, key), nil
 }
 
 // sshKeyByFingerprint returns the project SSH key holding publicKey, if any.
@@ -574,25 +453,22 @@ func (h *hetznerProvider) ensureSSHKey(
 func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	if _, err := provider.RequireKeyID(req); err != nil {
-		return err
-	}
-
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	server, err := findServer(ctx, client, st)
+	res, err := h.resolve(ctx, client, req)
 	if err != nil {
-		if errors.Is(err, errServerNotFound) {
-			h.log.Info("server already gone, skipping shutdown", "name", st.Name)
-			st.SetDown()
+		return err
+	}
 
-			return nil
-		}
+	server := res.server
+	if server == nil {
+		h.log.Info("the box has no server, so there is nothing to stop", "name", st.Name)
+		st.SetDown()
 
-		return fmt.Errorf("fetching server for shutdown: %w", err)
+		return nil
 	}
 
 	// 'codebox down' is safe to repeat, so a server that is already off is
@@ -656,39 +532,38 @@ func (h *hetznerProvider) shutDown(ctx context.Context, client *hcloud.Client, s
 }
 
 func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {
-	if _, err := provider.RequireKeyID(req); err != nil {
-		return err
-	}
-
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	// No checkProject: 'up --recreate' is how a box is deliberately built
-	// afresh when none of its recorded resources can be found.
-	return h.deleteServer(ctx, client, req.Box, getServer)
+	res, err := h.resolve(ctx, client, req)
+	if err != nil {
+		return err
+	}
+
+	return h.deleteServer(ctx, client, req.Box, res.server)
 }
 
 func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	if _, err := provider.RequireKeyID(req); err != nil {
-		return err
-	}
-
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	if err := h.findUnrecorded(ctx, client, req); err != nil {
+	res, err := h.resolve(ctx, client, req)
+	if err != nil {
 		return err
 	}
 
-	serverID := recordedServerID(st)
+	var serverID int64
+	if res.server != nil {
+		serverID = res.server.ID
+	}
 
-	if err := h.deleteServer(ctx, client, st, findServer); err != nil {
+	if err := h.deleteServer(ctx, client, st, res.server); err != nil {
 		return err
 	}
 
@@ -697,11 +572,11 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	// only record of what is left to clean up -- and a retry can finish.
 	var errs []error
 
-	if err := h.deleteSSHKey(ctx, client, st); err != nil {
+	if err := h.deleteSSHKey(ctx, client, st, res.sshKey); err != nil {
 		errs = append(errs, err)
 	}
 
-	if err := h.deleteFirewall(ctx, client, st, serverID, req.KeyID); err != nil {
+	if err := h.deleteFirewall(ctx, client, st, res.firewall, serverID); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -712,40 +587,34 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	return nil
 }
 
-// deleteServer deletes the box's server, looked up with find, waits until it
-// is gone, and clears its recorded ID so a later Up creates a new one. A
-// server that no longer exists is not an error.
+// deleteServer deletes the box's server, if it has one, waits until it is
+// gone, and clears its recorded ID so a later Up creates a new one.
 func (h *hetznerProvider) deleteServer(
-	ctx context.Context, client *hcloud.Client, st *state.Box,
-	find func(context.Context, *hcloud.Client, *state.Box) (*hcloud.Server, error),
+	ctx context.Context, client *hcloud.Client, st *state.Box, server *hcloud.Server,
 ) error {
-	server, err := find(ctx, client, st)
-
-	switch {
-	case errors.Is(err, errServerNotFound):
+	if server == nil {
 		h.log.Info("no server to delete", "name", st.Name)
+		delete(st.ProviderData, KeyServerID)
 
-	case err != nil:
-		return fmt.Errorf("fetching server for deletion: %w", err)
+		return nil
+	}
 
-	default:
-		h.log.Info("deleting server", "name", st.Name)
+	h.log.Info("deleting server", "name", st.Name)
 
-		result, _, err := client.Server.DeleteWithResult(ctx, server)
-		if err != nil {
-			return fmt.Errorf("deleting server: %w", err)
-		}
+	result, _, err := client.Server.DeleteWithResult(ctx, server)
+	if err != nil {
+		return fmt.Errorf("deleting server: %w", err)
+	}
 
-		if err := client.Action.WaitFor(ctx, result.Action); err != nil {
-			return fmt.Errorf("waiting for server deletion: %w", err)
-		}
+	if err := client.Action.WaitFor(ctx, result.Action); err != nil {
+		return fmt.Errorf("waiting for server deletion: %w", err)
+	}
 
-		// The delete action completing does not mean the name is free yet.
-		// Up runs straight after DestroyVM on --recreate and creates a server
-		// with the same name, which fails while the old one is still listed.
-		if err := h.waitForServerGone(ctx, client, server.ID); err != nil {
-			return err
-		}
+	// The delete action completing does not mean the name is free yet.
+	// Up runs straight after DestroyVM on --recreate and creates a server
+	// with the same name, which fails while the old one is still listed.
+	if err := h.waitForServerGone(ctx, client, server.ID); err != nil {
+		return err
 	}
 
 	delete(st.ProviderData, KeyServerID)
@@ -753,92 +622,16 @@ func (h *hetznerProvider) deleteServer(
 	return nil
 }
 
-// findUnrecorded records the box's server, SSH key and firewall when their
-// IDs were never saved, as after a create cut short by a forced exit, which
-// saves no state at all. Without it, Delete would leave them in place -- the
-// VM running, the key and firewall blocking a later create under the box's
-// name -- and a box whose server Up adopted would have no firewall to change.
-//
-// Each is taken only if it is shown to be the box's: the server and firewall,
-// found by name, by labels carrying the box's key, as Up does; the SSH key by
-// holding the box's public key, and by its labels if it has any.
-func (h *hetznerProvider) findUnrecorded(ctx context.Context, client *hcloud.Client, req provider.Request) error {
-	st, key := req.Box, req.KeyID
-
-	st.EnsureProviderData()
-
-	for _, r := range []struct {
-		key string
-
-		// find returns the ID of the box's resource, or 0 if it has none.
-		find func() (int64, error)
-	}{
-		{KeyServerID, func() (int64, error) {
-			server, owned, err := serverByName(ctx, client, st, key)
-			if err != nil || !owned {
-				return 0, err
-			}
-
-			return server.ID, nil
-		}},
-		{KeySSHKeyID, func() (int64, error) {
-			sshKey, err := sshKeyByFingerprint(ctx, client, req.SSHPublicKey)
-			if err != nil || sshKey == nil || !ownedByFingerprint(sshKey.Labels, st.Name, key) {
-				return 0, err
-			}
-
-			return sshKey.ID, nil
-		}},
-		{KeyFirewallID, func() (int64, error) {
-			name := boxname.HostPrefix + st.Name
-
-			fw, _, err := client.Firewall.GetByName(ctx, name)
-			if err != nil {
-				return 0, fmt.Errorf("looking up firewall %s: %w", name, err)
-			}
-
-			if fw == nil || !provider.OwnedBy(fw.Labels, st.Name, key) {
-				return 0, nil
-			}
-
-			return fw.ID, nil
-		}},
-	} {
-		if st.ProviderData[r.key] != "" {
-			continue
-		}
-
-		id, err := r.find()
-		if err != nil {
-			return err
-		}
-
-		if id != 0 {
-			h.log.Warn("found the box's unrecorded resource", "name", st.Name, r.key, id)
-			st.ProviderData[r.key] = strconv.FormatInt(id, 10)
-		}
-	}
-
-	return nil
-}
-
-// deleteSSHKey removes the box's SSH key and clears its recorded ID.
-func (h *hetznerProvider) deleteSSHKey(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	id, err := recordedID(st, KeySSHKeyID)
-	if err != nil || id == 0 {
-		return err
-	}
-
-	sshKey, _, err := client.SSHKey.GetByID(ctx, id)
-	if err != nil {
-		return fmt.Errorf("fetching SSH key %d: %w", id, err)
-	}
-
+// deleteSSHKey removes the box's SSH key, if it has one, and clears its
+// recorded ID.
+func (h *hetznerProvider) deleteSSHKey(
+	ctx context.Context, client *hcloud.Client, st *state.Box, sshKey *hcloud.SSHKey,
+) error {
 	if sshKey != nil {
-		h.log.Info("deleting SSH key", "ssh_key_id", id)
+		h.log.Info("deleting SSH key", "ssh_key_id", sshKey.ID)
 
 		if _, err := client.SSHKey.Delete(ctx, sshKey); err != nil {
-			return fmt.Errorf("deleting SSH key %d: %w", id, err)
+			return fmt.Errorf("deleting SSH key %d: %w", sshKey.ID, err)
 		}
 	}
 
@@ -879,18 +672,19 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	if _, err := provider.RequireKeyID(req); err != nil {
-		return err
-	}
-
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	server, err := getServer(ctx, client, st)
+	res, err := h.resolve(ctx, client, req)
 	if err != nil {
-		return fmt.Errorf("fetching server status: %w", err)
+		return err
+	}
+
+	server := res.server
+	if server == nil {
+		return fmt.Errorf("box %q has no server: %w", st.Name, provider.ErrNeedsCreate)
 	}
 
 	switch server.Status {

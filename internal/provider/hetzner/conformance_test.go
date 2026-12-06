@@ -137,3 +137,38 @@ func (c *cloud) FailFirewallAttach(t *testing.T) {
 
 	c.api.failOn("POST /firewalls/{id}/actions/apply_to_resources", http.StatusConflict, "conflict")
 }
+
+func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
+	t.Helper()
+
+	var labels map[string]string
+	if keyID != "" {
+		labels = provider.OwnerLabels(box.Name, keyID)
+	}
+
+	c.api.mu.Lock()
+	defer c.api.mu.Unlock()
+
+	if s, ok := c.api.servers[recorded(t, box, KeyServerID)]; ok {
+		s.Labels = labels
+	}
+
+	if k, ok := c.api.sshKeys[recorded(t, box, KeySSHKeyID)]; ok {
+		k.Labels = labels
+	}
+
+	if fw, ok := c.api.firewalls[recorded(t, box, KeyFirewallID)]; ok {
+		fw.Labels = labels
+	}
+}
+
+func (c *cloud) DeleteEverything(t *testing.T, _ *state.Box) {
+	t.Helper()
+
+	c.api.mu.Lock()
+	defer c.api.mu.Unlock()
+
+	clear(c.api.servers)
+	clear(c.api.sshKeys)
+	clear(c.api.firewalls)
+}

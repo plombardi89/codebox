@@ -170,7 +170,7 @@ func deleteRemote(
 	}
 
 	if deleteErr != nil {
-		return fmt.Errorf("deleting remote resources: %w", deleteErr)
+		return fmt.Errorf("deleting remote resources: %w", explainRefusal(name, deleteErr))
 	}
 
 	return nil

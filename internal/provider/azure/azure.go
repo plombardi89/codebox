@@ -33,9 +33,9 @@ func isNotFound(err error) bool {
 	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound
 }
 
-// errVMNotFound is returned by resumeExistingVM when the VM recorded in state
-// no longer exists in Azure (e.g. manually deleted). The caller falls through
-// to the full create path.
+// errVMNotFound is returned by resumeVM when the box's VM no longer exists
+// in Azure (e.g. manually deleted). The caller falls through to the full
+// create path.
 var errVMNotFound = errors.New("VM not found")
 
 // Provider data keys persisted in Box.ProviderData.
@@ -161,18 +161,9 @@ func orDefault(d, def time.Duration) time.Duration {
 
 func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
-
-	keyID, err := provider.RequireKeyID(req)
-	if err != nil {
-		return err
-	}
+	create := !req.UserData.IsZero()
 
 	cfg, err := configFrom(req)
-	if err != nil {
-		return err
-	}
-
-	c, err := a.clientsFor(req)
 	if err != nil {
 		return err
 	}
@@ -182,46 +173,59 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	rgName := rgPrefix + st.Name
+	b, err := a.resolve(ctx, req)
+	if create && errors.Is(err, provider.ErrNothingFound) {
+		// A create request is how a box none of whose resources exist is
+		// created afresh: the records of what is gone are dropped, and the
+		// box is looked for again as one that recorded nothing.
+		a.log.Warn("none of the box's recorded resources exist; creating it afresh", "name", st.Name)
+		forgetResources(st.ProviderData)
 
-	// Idempotency: if we already have a VM, check its state.
-	if rg, ok := st.ProviderData[KeyResourceGroup]; ok {
-		if vmName, ok2 := st.ProviderData[KeyVMName]; ok2 {
-			err := a.resumeExistingVM(ctx, c, req, rg, vmName)
-			if err == nil {
-				return nil
-			}
-
-			if !errors.Is(err, errVMNotFound) {
-				return err
-			}
-
-			// VM was deleted externally; fall through to recreate it.
-			// All Azure create calls use BeginCreateOrUpdate, so existing
-			// resources (RG, VNet, NSG, PIP, NIC, Key Vault) are no-ops.
-			a.log.Info("VM recorded in state no longer exists; recreating it in its resource group",
-				"resource_group", rg, "vm_name", vmName)
-		}
+		b, err = a.resolve(ctx, req)
 	}
 
-	// No existing VM -- create from scratch, which needs the full create
-	// request the caller only builds when told to.
-	if req.UserData.IsZero() {
-		return provider.ErrNeedsCreate
-	}
-
-	groupLocation, err := a.claimResourceGroup(ctx, c, st, rgName, keyID)
 	if err != nil {
 		return err
 	}
 
+	if b.vm != nil {
+		err := a.resumeVM(ctx, b, st)
+		if !errors.Is(err, errVMNotFound) {
+			return err
+		}
+	}
+
+	// No VM -- create from scratch, which needs the full create request the
+	// caller only builds when told to. Every create call is a create-or-
+	// update, so the resources of the box that do exist are kept.
+	if !create {
+		return provider.ErrNeedsCreate
+	}
+
+	if st.ProviderData[KeyVMName] != "" {
+		a.log.Info("the box's VM no longer exists; recreating it in its resource group",
+			"resource_group", b.name, "vm_name", b.vmName)
+	}
+
+	// The group's name comes from the box's name alone, so another
+	// machine's box of the same name may have it. Creating into it would
+	// overwrite that box's tags, firewall rule and escrowed key, and record
+	// its group as this box's, so that 'codebox rm' here would delete it.
+	if b.foreign {
+		return fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
+			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
+			"or choose another name", b.name, st.Name)
+	}
+
+	c, rgName, keyID := b.c, b.name, req.KeyID
+
 	// An existing group's region is the one its resources must use.
-	if groupLocation != "" && !strings.EqualFold(groupLocation, location) {
+	if b.group != nil && b.group.Location != nil && !strings.EqualFold(*b.group.Location, location) {
 		if cfg.LocationSet {
-			return errCannotMove(st.Name, groupLocation, cfg.Location)
+			return errCannotMove(st.Name, *b.group.Location, cfg.Location)
 		}
 
-		location = groupLocation
+		location = *b.group.Location
 	}
 
 	st.EnsureProviderData()
@@ -351,24 +355,6 @@ func errCannotMove(name, region, requested string) error {
 		"to change region", name, region, requested)
 }
 
-// requireProviderData reads a required entry from Box.ProviderData.
-//
-// The ARM SDK rejects empty resource names with messages like "parameter
-// resourceGroupName cannot be empty", which tells the user nothing. A box can
-// legitimately have no recorded resources if creation failed before they were
-// persisted, so say that instead.
-func requireProviderData(st *state.Box, key, description string) (string, error) {
-	v := st.ProviderData[key]
-	if v == "" {
-		return "", fmt.Errorf(
-			"box %q has no %s recorded in its local state; "+
-				"its cloud resources may never have finished being created", st.Name, description,
-		)
-	}
-
-	return v, nil
-}
-
 // requireID returns the ID Azure returned for a resource it reported as
 // created. The ARM SDK models every field as a pointer, so a partial response
 // would otherwise surface as a nil-pointer panic deep in a later call.
@@ -380,21 +366,12 @@ func requireID(id *string, resource string) (string, error) {
 	return *id, nil
 }
 
-// resumeExistingVM handles the idempotent Up() path when a VM already exists.
-// It returns errVMNotFound if the VM -- or the whole group -- is gone.
-func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, req provider.Request, rg, vmName string) error {
-	st := req.Box
+// resumeVM brings the box's VM to a running state. It returns errVMNotFound
+// if the VM is gone by the time it is started.
+func (a *azureProvider) resumeVM(ctx context.Context, b *boxGroup, st *state.Box) error {
+	c, rg, vmName := b.c, b.name, b.vmName
 
-	a.log.Debug("existing VM found in state", "resource_group", rg, "vm_name", vmName)
-
-	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "start the VM in it")
-	if err != nil {
-		return err
-	}
-
-	if !exists {
-		return errVMNotFound
-	}
+	a.log.Debug("resuming the box's VM", "resource_group", rg, "vm_name", vmName)
 
 	powerState, err := a.waitForStablePowerState(ctx, c, rg, vmName)
 	if err != nil {
@@ -541,40 +518,6 @@ func (a *azureProvider) waitForStablePowerState(
 		case <-time.After(pollInterval):
 		}
 	}
-}
-
-// claimResourceGroup checks that a box may create its resources in rgName,
-// and returns the group's region if the group already exists.
-//
-// The group's name comes from the box's name alone, and box names are only
-// unique per data directory: another machine may own a box of the same name
-// in the subscription. Creating into its group would overwrite that box's
-// tags, firewall rule and escrowed key, and record the group as this box's,
-// so that 'codebox rm' here would delete the other box outright.
-//
-// An existing group is therefore used only if its tags carry this box's key,
-// which every group codebox creates does, and a rebuild keeps. That this box
-// recorded the group is not enough: its create may have failed before the
-// group existed, or the group been deleted since, and the name then taken.
-func (a *azureProvider) claimResourceGroup(
-	ctx context.Context, c *clients, st *state.Box, rgName, keyID string,
-) (string, error) {
-	owner, group, err := a.ownerOf(ctx, c, rgName, st.Name, keyID)
-
-	switch {
-	case err != nil:
-		return "", err
-	case owner == groupGone:
-		return "", nil
-	case owner != groupBoxs:
-		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
-			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
-			"or choose another name", rgName, st.Name)
-	case group.Location == nil:
-		return "", nil
-	}
-
-	return *group.Location, nil
 }
 
 // tagValue returns the string value of an Azure resource tag, or "" if the tag
@@ -883,54 +826,21 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 	return kvName, nil
 }
 
-// recordedVM returns the clients for a request, and the resource group and
-// name its box's state records for the VM.
-func (a *azureProvider) recordedVM(req provider.Request) (c *clients, rg, vmName string, err error) {
-	if _, err = provider.RequireKeyID(req); err != nil {
-		return nil, "", "", err
-	}
-
-	if c, err = a.clientsFor(req); err != nil {
-		return nil, "", "", err
-	}
-
-	if rg, err = requireProviderData(req.Box, KeyResourceGroup, "resource group"); err != nil {
-		return nil, "", "", err
-	}
-
-	if vmName, err = requireProviderData(req.Box, KeyVMName, "VM name"); err != nil {
-		return nil, "", "", err
-	}
-
-	return c, rg, vmName, nil
-}
-
 func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
-	c, rg, vmName, err := a.recordedVM(req)
+	b, err := a.resolve(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "stop the VM in it")
-	if err != nil {
-		return err
-	}
+	if b.vm != nil {
+		a.log.Info("deallocating VM", "resource_group", b.name, "vm_name", b.vmName)
 
-	if exists {
-		a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
-
-		poller, err := c.vms.BeginDeallocate(ctx, rg, vmName, nil)
-		if _, err := await(ctx, a, "deallocating VM", poller, err); err != nil {
-			if !isNotFound(err) {
-				return err
-			}
-
-			exists = false
+		poller, err := b.c.vms.BeginDeallocate(ctx, b.name, b.vmName, nil)
+		if _, err := await(ctx, a, "deallocating VM", poller, err); err != nil && !isNotFound(err) {
+			return err
 		}
-	}
-
-	if !exists {
-		a.log.Info("VM already gone, skipping deallocation", "resource_group", rg, "vm_name", vmName)
+	} else {
+		a.log.Info("the box has no VM, so there is nothing to stop", "name", req.Box.Name)
 	}
 
 	req.Box.SetDown()
@@ -939,37 +849,23 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 }
 
 func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) error {
-	c, rg, vmName, err := a.recordedVM(req)
+	b, err := a.resolve(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "delete the VM in it")
-	if err != nil {
-		return err
-	}
+	c, rg, vmName := b.c, b.name, b.vmName
 
-	if !exists {
-		a.log.Info("VM already gone, skipping deletion", "resource_group", rg, "vm_name", vmName)
+	if b.vm == nil {
+		a.log.Info("the box has no VM to delete", "name", req.Box.Name)
 		return nil
 	}
 
-	// Fetch the VM to find the OS disk name before deleting it.
 	var osDiskName string
 
-	vmResp, err := c.vms.Get(ctx, rg, vmName, nil)
-	if err != nil {
-		if isNotFound(err) {
-			a.log.Info("VM already gone, skipping deletion", "resource_group", rg, "vm_name", vmName)
-			return nil
-		}
-
-		return fmt.Errorf("getting VM: %w", err)
-	}
-
-	if vmResp.Properties != nil && vmResp.Properties.StorageProfile != nil &&
-		vmResp.Properties.StorageProfile.OSDisk != nil && vmResp.Properties.StorageProfile.OSDisk.Name != nil {
-		osDiskName = *vmResp.Properties.StorageProfile.OSDisk.Name
+	if p := b.vm.Properties; p != nil && p.StorageProfile != nil && p.StorageProfile.OSDisk != nil &&
+		p.StorageProfile.OSDisk.Name != nil {
+		osDiskName = *p.StorageProfile.OSDisk.Name
 	}
 
 	// Delete the VM.
@@ -1011,42 +907,29 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	if _, err := provider.RequireKeyID(req); err != nil {
-		return err
-	}
-
-	c, err := a.clientsFor(req)
+	b, err := a.resolve(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	// A group whose name was never saved -- the process was killed outright
-	// during creation -- may still exist under the name codebox would have
-	// used.
-	rg, recorded := st.ProviderData[KeyResourceGroup], true
-	if rg == "" {
-		rg, recorded = rgPrefix+st.Name, false
-	}
-
-	isBoxs, err := a.groupIsBoxs(ctx, c, req, rg, recorded)
-	if err != nil || !isBoxs {
-		return err
-	}
-
-	a.log.Info("deleting resource group", "name", rg)
-
-	poller, err := c.groups.BeginDelete(ctx, rg, nil)
-	if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil {
-		if !isNotFound(err) {
-			return err
-		}
-
-		a.log.Info("resource group already gone, skipping deletion", "name", rg)
+	// A group of the box's name that is not the box's is no reason to fail:
+	// the box has nothing in it.
+	if b.group == nil {
+		a.log.Info("the box has no resource group to delete", "name", st.Name, "resource_group", b.name)
+		forgetResources(st.ProviderData)
 
 		return nil
 	}
 
-	a.log.Info("resource group deleted", "name", rg)
+	a.log.Info("deleting resource group", "name", b.name)
+
+	poller, err := b.c.groups.BeginDelete(ctx, b.name, nil)
+	if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil && !isNotFound(err) {
+		return err
+	}
+
+	a.log.Info("resource group deleted", "name", b.name)
+	forgetResources(st.ProviderData)
 
 	return nil
 }
@@ -1054,22 +937,20 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	c, rg, vmName, err := a.recordedVM(req)
+	b, err := a.resolve(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	// A group that is gone is left to the instance view to report.
-	if _, err := a.checkRecordedGroup(ctx, c, req, rg, "read the status of the VM in it"); err != nil {
-		return err
+	if b.vm == nil {
+		return fmt.Errorf("box %q has no VM: %w", st.Name, provider.ErrNeedsCreate)
 	}
 
-	resp, err := c.vms.InstanceView(ctx, rg, vmName, nil)
-	if err != nil {
-		return fmt.Errorf("getting VM instance view: %w", err)
+	powerState := "unknown"
+	if p := b.vm.Properties; p != nil && p.InstanceView != nil {
+		powerState = extractPowerState(p.InstanceView.Statuses)
 	}
 
-	powerState := extractPowerState(resp.Statuses)
 	if powerState == "stopped" {
 		a.log.Warn("VM is stopped but still allocated, so it is still billed; "+
 			"'codebox down' deallocates it", "name", st.Name)
@@ -1078,7 +959,7 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 	st.Status = statusOf(powerState)
 
 	if st.Status == state.StatusUp {
-		ip, err := a.fetchPublicIP(ctx, c, rg)
+		ip, err := a.fetchPublicIP(ctx, b.c, b.name)
 		if err != nil {
 			return fmt.Errorf("fetching public IP: %w", err)
 		}

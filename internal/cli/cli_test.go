@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"os"
@@ -862,5 +863,91 @@ func TestCommands_RefuseAStateNamingAnotherBox(t *testing.T) {
 
 	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
 		t.Errorf("the original box's state = %+v, want it untouched", st)
+	}
+}
+
+// TestCommands_ExplainARefusal: a provider refuses to act on a box whose
+// recorded resources are another box's, or of which none exist. Every
+// command that acts on them reports it the same way, with what can be done
+// about it, and changes nothing locally.
+func TestCommands_ExplainARefusal(t *testing.T) {
+	for name, tt := range map[string]struct {
+		err  error
+		want []string
+	}{
+		"not owned": {
+			err:  fmt.Errorf("server 1: %w", provider.ErrNotOwned),
+			want: []string{"marked as the box's own", "codebox rm mybox --forget"},
+		},
+		"nothing found": {
+			err:  fmt.Errorf("server 1, firewall 2: %w", provider.ErrNothingFound),
+			want: []string{"credentials", "codebox up mybox --recreate", "codebox rm mybox --forget"},
+		},
+	} {
+		for _, args := range [][]string{
+			{"up", "mybox", "--wait", "0"},
+			{"down", "mybox"},
+			{"rm", "mybox", "--yes"},
+			{"firewall", "ls", "mybox"},
+			{"firewall", "allow", "mybox", "203.0.113.7"},
+			{"firewall", "revoke", "mybox", "203.0.113.7"},
+			{"firewall", "revoke", "mybox", "--all"},
+		} {
+			t.Run(name+"/"+strings.Join(args, " "), func(t *testing.T) {
+				env, fw := newFirewallEnv(t)
+				fw.err = tt.err
+
+				before := loadState(t, env, "mybox")
+
+				err := env.run(args...)
+				if !errors.Is(err, tt.err) {
+					t.Fatalf("%v: error = %v, want the provider's refusal", args, err)
+				}
+
+				for _, want := range tt.want {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("%v: error = %v, want it to mention %q", args, err, want)
+					}
+				}
+
+				if after := loadState(t, env, "mybox"); after.Status != before.Status {
+					t.Errorf("%v: status = %q, want %q kept", args, after.Status, before.Status)
+				}
+			})
+		}
+	}
+}
+
+// TestUp_RecreateWhenNothingIsFound: '--recreate' is how a box none of whose
+// recorded resources exist is created afresh, so DestroyVM finding nothing
+// is no reason to stop. A VM that is another box's is, and it is said why.
+func TestUp_RecreateWhenNothingIsFound(t *testing.T) {
+	for name, tt := range map[string]struct {
+		destroyErr  error
+		wantCreated bool
+	}{
+		"nothing found": {destroyErr: fmt.Errorf("server 1: %w", provider.ErrNothingFound), wantCreated: true},
+		"not owned":     {destroyErr: fmt.Errorf("server 1: %w", provider.ErrNotOwned)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnvWithBox(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+			env.provider.destroyErr = tt.destroyErr
+
+			err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0")
+
+			if created := env.provider.upCalls == 1; created != tt.wantCreated {
+				t.Fatalf("up --recreate: error = %v, VM created = %v, want %v", err, created, tt.wantCreated)
+			}
+
+			if !tt.wantCreated && (err == nil || !strings.Contains(err.Error(), "codebox rm mybox --forget")) {
+				t.Errorf("error = %v, want the refusal explained", err)
+			}
+
+			if tt.wantCreated && err != nil {
+				t.Errorf("up --recreate: %v", err)
+			}
+		})
 	}
 }

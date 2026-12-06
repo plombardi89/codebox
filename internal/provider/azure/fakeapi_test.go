@@ -184,14 +184,6 @@ func (f *fakeAzure) callCount() int {
 	return len(f.calls)
 }
 
-// callsSince returns the SDK operations invoked after the first n.
-func (f *fakeAzure) callsSince(n int) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.calls[n:])
-}
-
 // routingTransport sends each request to the fake for its SDK module.
 type routingTransport struct {
 	f        *fakeAzure

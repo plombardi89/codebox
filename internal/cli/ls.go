@@ -128,8 +128,9 @@ const statusBusy = "busy"
 // learns, such as a box deleted from the cloud console or a changed public
 // IP.
 //
-// A provider error is reported and the box marked unknown rather than failing
-// the whole listing, since one unreachable cloud should not hide the rest.
+// A provider error, including a refusal to act on the box's resources, is
+// reported and the box marked unknown rather than failing the whole listing,
+// since one unreachable cloud should not hide the rest.
 func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, boxes []*state.Box, log *slog.Logger) error {
 	for i, box := range boxes {
 		if err := cmd.Context().Err(); err != nil {
@@ -146,7 +147,8 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 		case errors.Is(err, state.ErrLocked):
 			box.Status = statusBusy
 		case err != nil:
-			log.Warn("cannot refresh box", "name", box.Name, "error", err)
+			log.Warn("cannot refresh box; its status is unknown", "name", box.Name,
+				"error", explainRefusal(box.Name, err))
 			box.Status = state.StatusUnknown
 		default:
 			boxes[i] = refreshed

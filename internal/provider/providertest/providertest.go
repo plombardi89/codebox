@@ -16,6 +16,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,16 @@ type Cloud interface {
 	// FailFirewallAttach makes every later attempt to attach a firewall
 	// fail.
 	FailFirewallAttach(t *testing.T)
+
+	// GiveToAnotherBox marks every resource the box's state records as the
+	// resources of the box of the same name with the key pair keyID, or,
+	// with keyID "", strips their marks, as if the box's resources had been
+	// deleted and their names taken by another box's.
+	GiveToAnotherBox(t *testing.T, box *state.Box, keyID string)
+
+	// DeleteEverything deletes all of the box's resources, as if the box
+	// were looked for with credentials for another account.
+	DeleteEverything(t *testing.T, box *state.Box)
 }
 
 // Run runs the suite against the provider h builds.
@@ -119,22 +130,12 @@ var scenarios = []scenario{
 	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach},
 
 	{name: "a request without the box's key identity is refused", run: testKeyIdentityRequired},
-	{
-		name:    "resources recorded for the box that another box owns are refused",
-		pending: "step C: every operation verifies the box's recorded resources before acting",
-	},
-	{
-		name:    "none of the box's recorded resources found is refused",
-		pending: "step C: every operation verifies the box's recorded resources before acting",
-	},
-	{
-		name:    "down, destroy and up find unrecorded resources",
-		pending: "step C: every operation recovers resources a forced exit left unrecorded",
-	},
-	{
-		name:    "status of a box without a VM asks for a create",
-		pending: "step C: every operation verifies the box's recorded resources before acting",
-	},
+	{name: "resources recorded for the box that another box owns are refused", run: testNotOwnedRefused},
+	{name: "none of the box's recorded resources found is refused", run: testNothingFoundRefused},
+	{name: "every operation finds unrecorded resources", run: testUnrecordedFound},
+	{name: "a box without a VM", run: testBoxWithoutVM},
+	{name: "a box whose create made nothing", run: testNothingCreated},
+	{name: "a box of the same name on another machine is left alone", run: testSameNameElsewhere},
 	{
 		name:    "firewall state is reported the same way by every provider",
 		pending: "step D: one firewall layer over a store each provider implements",
@@ -355,10 +356,10 @@ var operations = []operation{
 	}},
 }
 
-// expectRefused runs every operation on the box with req and checks that
-// each fails with an error matching want, having changed nothing: in the
-// cloud, or in the box's record.
-func (e *env) expectRefused(b *box, req provider.Request, want error) {
+// expectRefused runs every operation on the box with req, but those named in
+// except, and checks that each fails with an error matching want, having
+// changed nothing: in the cloud, or in the box's record.
+func (e *env) expectRefused(b *box, req provider.Request, want error, except ...string) {
 	e.t.Helper()
 
 	writes := e.c.Writes()
@@ -366,6 +367,10 @@ func (e *env) expectRefused(b *box, req provider.Request, want error) {
 	before.ProviderData = maps.Clone(b.st.ProviderData)
 
 	for _, op := range operations {
+		if slices.Contains(except, op.name) {
+			continue
+		}
+
 		if err := op.run(e, req); !errors.Is(err, want) {
 			e.t.Errorf("%s: error = %v, want %v", op.name, err, want)
 		}
@@ -518,6 +523,205 @@ func testKeyIdentityRequired(e *env) {
 	}
 
 	e.expectVM(b, VMRunning)
+}
+
+// otherKeyID is the key ID of a box of the same name on another machine.
+const otherKeyID = "0123456789abcdef"
+
+// testNotOwnedRefused covers resources the box recorded that are no longer
+// marked as its own: the box's resources were deleted and their names taken
+// by a box of the same name on another machine, or their marks were
+// removed. Acting on them would act on that other box -- start or stop its
+// VM, delete it, open or close its firewall -- so every operation refuses,
+// having changed nothing.
+func testNotOwnedRefused(e *env) {
+	for _, keyID := range []string{otherKeyID, ""} {
+		b := e.newBox("mybox-" + strconv.Itoa(len(keyID)))
+		e.mustUp(b.create(e))
+		e.mustAllow(b, rangeA, true)
+
+		e.c.GiveToAnotherBox(e.t, b.st, keyID)
+
+		e.expectRefused(b, b.existing(e), provider.ErrNotOwned)
+
+		if keyID != "" && !e.c.HasResources(e.t, b.st.Name, keyID) {
+			e.t.Error("another box's resources were deleted")
+		}
+
+		if e.c.VM(e.t, b.st) != VMRunning {
+			e.t.Error("another box's VM was stopped or deleted")
+		}
+	}
+}
+
+// testNothingFoundRefused covers a box none of whose recorded resources
+// exist, as when the provider's credentials are for another account. Taking
+// that as the box being gone would create a duplicate VM, or forget one that
+// is still running, so every operation refuses, having changed nothing --
+// except a create, which is how the box is deliberately created afresh.
+func testNothingFoundRefused(e *env) {
+	b := e.createdBox()
+	e.c.DeleteEverything(e.t, b.st)
+
+	e.expectRefused(b, b.existing(e), provider.ErrNothingFound, "creating Up")
+
+	e.mustUp(b.create(e))
+	e.expectVM(b, VMRunning)
+
+	if !e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("the box was not created afresh")
+	}
+
+	e.mustDelete(b.existing(e))
+
+	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("the box created afresh was not recorded: Delete left some of it")
+	}
+}
+
+// testUnrecordedFound covers a create cut short by a forced exit, which
+// saves none of what it made. Every operation finds the box's resources by
+// what marks them as the box's and records them: otherwise 'down' would
+// report a running VM stopped, '--recreate' would leave the old VM in place,
+// and 'up' could not find what it made.
+func testUnrecordedFound(e *env) {
+	forget := func(b *box) {
+		b.st.ProviderData = nil
+		b.st.Status = state.StatusProvisioning
+	}
+
+	resumed := e.newBox("resumed")
+	e.mustUp(resumed.create(e))
+	forget(resumed)
+
+	writes := e.c.Writes()
+
+	e.mustUp(resumed.existing(e))
+	e.expectVM(resumed, VMRunning)
+
+	if e.c.Writes() != writes {
+		e.t.Error("resuming the running VM changed something in the cloud")
+	}
+
+	stopped := e.newBox("stopped")
+	e.mustUp(stopped.create(e))
+	forget(stopped)
+
+	e.mustDown(stopped.existing(e))
+	e.expectVM(stopped, VMStopped)
+
+	destroyed := e.newBox("destroyed")
+	e.mustUp(destroyed.create(e))
+	forget(destroyed)
+
+	e.mustDestroyVM(destroyed.existing(e))
+	e.expectVM(destroyed, VMAbsent)
+
+	e.mustUp(destroyed.create(e))
+	e.expectVM(destroyed, VMRunning)
+
+	listed := e.newBox("listed")
+	e.mustUp(listed.create(e))
+	e.mustAllow(listed, rangeA, true)
+	forget(listed)
+
+	e.expectStatus(listed, state.StatusUp)
+	e.mustList(listed, rangeA)
+
+	for _, b := range []*box{resumed, stopped, destroyed, listed} {
+		if len(b.st.ProviderData) == 0 {
+			e.t.Errorf("%s's resources were not recorded again", b.st.Name)
+		}
+
+		e.mustDelete(b.existing(e))
+
+		if e.c.HasResources(e.t, b.st.Name, b.keyID) {
+			e.t.Errorf("Delete left some of %s's resources", b.st.Name)
+		}
+	}
+}
+
+// testBoxWithoutVM covers a box whose VM was deleted out of band. Its status
+// and its firewall are those of a VM it does not have, so each asks for the
+// VM to be created.
+func testBoxWithoutVM(e *env) {
+	b := e.createdBox()
+	e.mustAllow(b, rangeA, true)
+	e.c.DeleteVM(e.t, b.st)
+
+	writes := e.c.Writes()
+	asksForACreate := []string{"resuming Up", "Status", "AllowSSH", "RevokeSSH", "RevokeAllSSH", "ListSSHRules"}
+
+	for _, op := range operations {
+		if !slices.Contains(asksForACreate, op.name) {
+			continue
+		}
+
+		if err := op.run(e, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+			e.t.Errorf("%s = %v, want ErrNeedsCreate", op.name, err)
+		}
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("operations on a box without a VM changed something in the cloud")
+	}
+}
+
+// testNothingCreated covers a box whose create failed before it made
+// anything: there is nothing to stop, destroy or delete, which is not an
+// error, and resuming it asks for a create.
+func testNothingCreated(e *env) {
+	b := e.newBox("mybox")
+
+	e.mustDown(b.existing(e))
+	e.mustDestroyVM(b.existing(e))
+
+	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
+	}
+
+	if err := e.p.Status(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Errorf("Status = %v, want ErrNeedsCreate", err)
+	}
+
+	e.mustDelete(b.existing(e))
+
+	if e.c.Writes() != 0 {
+		e.t.Error("operations on a box with no resources changed something in the cloud")
+	}
+}
+
+// testSameNameElsewhere covers a box with the name of another machine's box,
+// whose resources have the names this box's would. They are not this box's,
+// so this box has none: its create is refused rather than take them over,
+// and the rest leave them alone, above all its VM.
+func testSameNameElsewhere(e *env) {
+	other := e.createdBox()
+	b := e.newBox(other.st.Name)
+
+	writes := e.c.Writes()
+
+	if err := e.p.Up(e.ctx, b.create(e)); err == nil {
+		e.t.Error("Up created the box among another box's resources")
+	}
+
+	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
+	}
+
+	e.mustDown(b.existing(e))
+	e.mustDestroyVM(b.existing(e))
+	e.mustDelete(b.existing(e))
+
+	if e.c.Writes() != writes {
+		e.t.Error("operations on the box changed another box's resources")
+	}
+
+	e.expectVM(other, VMRunning)
+
+	if !e.c.HasResources(e.t, other.st.Name, other.keyID) {
+		e.t.Error("another box's resources were deleted")
+	}
 }
 
 // Source ranges the firewall scenarios allow.

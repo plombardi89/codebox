@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 
 	"github.com/plombardi89/codebox/internal/provider"
@@ -61,102 +63,149 @@ func (a *azureProvider) ownerOf(
 	}
 }
 
-// checkRecordedGroup checks that the resource group the box's state records
-// is still the box's before action -- "delete the VM in it", say -- acts on
-// what is in it. See ownerOf.
-//
-// A group carrying another box's key, or none, is refused, whatever the
-// action: what is in it may be another box's.
-//
-// It reports whether the group exists. One that does not has nothing in it to
-// be anyone's, so the caller goes on to do what it does for a box whose
-// resources are gone.
-func (a *azureProvider) checkRecordedGroup(
-	ctx context.Context, c *clients, req provider.Request, rg, action string,
-) (bool, error) {
-	name := req.Box.Name
+// boxGroup is a box's resource group, and the VM in it, as resolve found
+// them.
+type boxGroup struct {
+	c *clients
 
-	owner, _, err := a.ownerOf(ctx, c, rg, name, req.KeyID)
+	// name is the group's name: the one the box's state records, or the one
+	// codebox gives a box's group if it records none.
+	name string
+
+	// group is the box's group, or nil if it has none.
+	group *armresources.ResourceGroup
+
+	// foreign reports that a group of the box's name exists but is not the
+	// box's, such as that of a box of the same name on another machine. It
+	// blocks creating the box's own.
+	foreign bool
+
+	// vm is the box's VM, with its instance view, or nil if it has none;
+	// vmName is its name.
+	vm     *armcompute.VirtualMachine
+	vmName string
+}
+
+// resolve finds the box's resource group and the VM in it. Every operation
+// calls it before it acts on anything in the group. See ownerOf.
+//
+// A group the box's state records must be marked as the box's, or nothing in
+// it is touched (provider.ErrNotOwned), and must exist (provider.ErrNothingFound):
+// every resource of a box is in its group, so a group that is gone leaves
+// nothing of the box, and taking that as the box being deleted, when the
+// subscription is not the box's or the credential cannot see the group, would
+// have 'rm' forget a box that is still running.
+//
+// A box whose state records no group, as after a forced exit during its
+// create, is looked for under the name codebox would have given its group,
+// which is recorded if it is marked as the box's and was created by the
+// caller.
+func (a *azureProvider) resolve(ctx context.Context, req provider.Request) (*boxGroup, error) {
+	keyID, err := provider.RequireKeyID(req)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
-	switch owner {
-	case groupBoxs:
-		return true, nil
-	case groupAnotherBoxs:
-		return true, errAnotherBoxsGroup(name, rg, action)
-	case groupUnmarked:
-		return true, errUnmarkedGroup(name, rg, action, req.KeyID)
-	}
-
-	return false, nil
-}
-
-// groupIsBoxs reports whether the resource group rg exists and is the box's,
-// to be deleted with it. recorded says whether the box's state records the
-// group, or rg is only the name codebox would have given it. See ownerOf.
-//
-// A group found by its name alone must also have been created by the caller.
-//
-// A group that provably is not the box's is left alone, and is no reason to
-// fail: the box has nothing in it. That is one carrying another box's key, or
-// any group if the box recorded none, since a group's name is recorded before
-// anything is created in it. Where ownership cannot be told -- for a recorded
-// group carrying no key -- that is an error.
-func (a *azureProvider) groupIsBoxs(
-	ctx context.Context, c *clients, req provider.Request, rg string, recorded bool,
-) (bool, error) {
-	const action = "delete it"
-
-	st, keyID := req.Box, req.KeyID
-
-	owner, group, err := a.ownerOf(ctx, c, rg, st.Name, keyID)
+	c, err := a.clientsFor(req)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
-	switch owner {
-	case groupGone:
-		a.log.Info("the box has no resource group to delete", "name", st.Name, "resource_group", rg)
-		return false, nil
-	case groupUnmarked:
-		if recorded {
-			return false, errUnmarkedGroup(st.Name, rg, action, keyID)
-		}
-	case groupBoxs:
-		if recorded {
-			return true, nil
-		}
+	st := req.Box
 
-		identity, err := identityFromCredential(ctx, c.cred)
-		if err != nil {
-			return false, fmt.Errorf("resolving Azure identity: %w", err)
-		}
+	b := &boxGroup{c: c, name: st.ProviderData[KeyResourceGroup], vmName: st.ProviderData[KeyVMName]}
 
-		if tagValue(group.Tags, tagUserID) == identity.ObjectID {
-			return true, nil
-		}
-	case groupAnotherBoxs:
+	recorded := b.name != ""
+	if !recorded {
+		b.name = rgPrefix + st.Name
 	}
 
-	a.log.Warn("leaving a resource group that was not created for this box", "name", st.Name, "resource_group", rg)
+	if b.vmName == "" {
+		b.vmName = resourceName
+	}
 
-	return false, nil
+	owner, group, err := a.ownerOf(ctx, c, b.name, st.Name, keyID)
+	if err != nil {
+		return nil, err
+	}
+
+	switch {
+	case owner == groupGone && recorded:
+		return nil, fmt.Errorf("resource group %s, recorded for box %q, does not exist in subscription %s: %w",
+			b.name, st.Name, c.subID, provider.ErrNothingFound)
+
+	case owner == groupGone:
+		return b, nil
+
+	case owner == groupAnotherBoxs && recorded:
+		return nil, fmt.Errorf("resource group %s, recorded for box %q, is tagged as another box's: the box's own "+
+			"group was deleted, or never created, and its name taken since: %w", b.name, st.Name, provider.ErrNotOwned)
+
+	case owner == groupUnmarked && recorded:
+		return nil, fmt.Errorf("resource group %s, recorded for box %q, is not tagged as the box's, so codebox "+
+			"cannot tell whether it is (if it is, tag it %s=true, %s=%s and %s=%s in Azure): %w",
+			b.name, st.Name, provider.LabelManaged, provider.LabelBox, st.Name, provider.LabelKey, keyID,
+			provider.ErrNotOwned)
+
+	case owner != groupBoxs:
+		b.foreign = true
+
+		return b, nil
+
+	case !recorded:
+		mine, err := createdByCaller(ctx, c, group)
+		if err != nil || !mine {
+			b.foreign = true
+
+			return b, err
+		}
+
+		a.log.Warn("found the box's unrecorded resource group", "name", st.Name, "resource_group", b.name)
+
+		st.EnsureProviderData()
+		st.ProviderData[KeyResourceGroup] = b.name
+		st.ProviderData[KeySubscriptionID] = c.subID
+	}
+
+	b.group = group
+
+	vm, err := c.vms.Get(ctx, b.name, b.vmName, &armcompute.VirtualMachinesClientGetOptions{
+		Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView),
+	})
+
+	switch {
+	case isNotFound(err):
+		return b, nil
+	case err != nil:
+		return nil, fmt.Errorf("getting VM: %w", err)
+	}
+
+	b.vm = &vm.VirtualMachine
+
+	if st.ProviderData[KeyVMName] == "" {
+		st.ProviderData[KeyVMName] = b.vmName
+	}
+
+	return b, nil
 }
 
-// errAnotherBoxsGroup refuses to act on a recorded group that carries another
-// box's key.
-func errAnotherBoxsGroup(name, rg, action string) error {
-	return fmt.Errorf("resource group %s now belongs to another box: its tags carry another box's key, so box %q's "+
-		"own group was deleted, or never created, and its name taken since; refusing to %s. "+
-		"Remove this box's stale local record with 'codebox rm --forget %s'", rg, name, action, name)
+// createdByCaller reports whether a resource group was created by the
+// identity codebox runs as. A group the box's state does not record is
+// recovered only if it was: its name alone proves nothing, and its tags are
+// as easily copied.
+func createdByCaller(ctx context.Context, c *clients, group *armresources.ResourceGroup) (bool, error) {
+	identity, err := identityFromCredential(ctx, c.cred)
+	if err != nil {
+		return false, fmt.Errorf("resolving Azure identity: %w", err)
+	}
+
+	return tagValue(group.Tags, tagUserID) == identity.ObjectID, nil
 }
 
-// errUnmarkedGroup refuses to act on a recorded group that carries no key.
-func errUnmarkedGroup(name, rg, action, keyID string) error {
-	return fmt.Errorf("resource group %s is recorded as box %q's, but its tags do not mark it as the box's, so "+
-		"codebox cannot tell whether it is; refusing to %s. If it is this box's, tag it %s=true, %s=%s and "+
-		"%s=%s in Azure; if not, remove this box's stale local record with 'codebox rm --forget %s'",
-		rg, name, action, provider.LabelManaged, provider.LabelBox, name, provider.LabelKey, keyID, name)
+// forgetResources drops the records of the box's resources, keeping the
+// settings it was created with.
+func forgetResources(pd map[string]string) {
+	for _, k := range []string{KeyResourceGroup, KeyVMName, KeyKeyVaultName} {
+		delete(pd, k)
+	}
 }

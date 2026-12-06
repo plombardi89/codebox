@@ -48,65 +48,6 @@ func recordedServerID(st *state.Box) int64 {
 	return id
 }
 
-// boxFirewall returns the firewall recorded for the box, or nil when none is
-// recorded or the recorded one no longer exists.
-//
-// Only the recorded ID is trusted. Looking the firewall up by name would find
-// another machine's firewall for a box of the same name, and the operations
-// built on this -- changing rules, deleting -- must never touch that.
-func (h *hetznerProvider) boxFirewall(
-	ctx context.Context, client *hcloud.Client, st *state.Box, key string,
-) (*hcloud.Firewall, error) {
-	id, err := recordedID(st, KeyFirewallID)
-	if err != nil || id == 0 {
-		return nil, err
-	}
-
-	fw, _, err := client.Firewall.GetByID(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("looking up firewall %d: %w", id, err)
-	}
-
-	if fw == nil {
-		return nil, nil
-	}
-
-	if !ownedByID(fw.Labels, st.Name, key) {
-		return nil, fmt.Errorf("firewall %d recorded for box %q is labelled for a different box; refusing to use it", id, st.Name)
-	}
-
-	return fw, nil
-}
-
-// findFirewall locates the box's firewall on the create path: through its
-// recorded ID, or failing that by name -- which covers an interrupted create
-// that made the firewall but never saved its ID. A firewall found by name is
-// adopted only if its labels show it was made for this box's key pair.
-func (h *hetznerProvider) findFirewall(
-	ctx context.Context, client *hcloud.Client, st *state.Box, key string,
-) (*hcloud.Firewall, error) {
-	fw, err := h.boxFirewall(ctx, client, st, key)
-	if err != nil || fw != nil {
-		return fw, err
-	}
-
-	name := boxname.HostPrefix + st.Name
-
-	fw, _, err = client.Firewall.GetByName(ctx, name)
-	if err != nil {
-		return nil, fmt.Errorf("looking up firewall %s: %w", name, err)
-	}
-
-	if fw != nil && !provider.OwnedBy(fw.Labels, st.Name, key) {
-		return nil, fmt.Errorf(
-			"a firewall named %q already exists in this Hetzner project but was not created for this box; "+
-				"it may belong to another machine's box of the same name. Delete it in the Hetzner console "+
-				"if it is unused, or choose a different box name", name)
-	}
-
-	return fw, nil
-}
-
 // ensureFirewall creates fw if it is nil, or updates its rules, so that
 // inbound SSH is permitted only from allowed. Rules codebox does not own are
 // preserved.
@@ -199,21 +140,28 @@ func (h *hetznerProvider) attachFirewall(
 	return nil
 }
 
-// deleteFirewall removes the box's firewall and clears its recorded ID.
+// deleteFirewall removes the box's firewall, if it has one, and clears its
+// recorded ID.
 //
 // serverID is the box's server, which has just been deleted; a stale
 // attachment to it is removed first, since an attached firewall cannot be
-// deleted. An attachment to any other server means the firewall is not this
+// deleted. An attachment to anything else means the firewall is not this
 // box's alone, and it is left in place.
 //
 // The ID is cleared only once the firewall is actually gone, so a failed
 // cleanup can be retried.
 func (h *hetznerProvider) deleteFirewall(
-	ctx context.Context, client *hcloud.Client, st *state.Box, serverID int64, key string,
+	ctx context.Context, client *hcloud.Client, st *state.Box, fw *hcloud.Firewall, serverID int64,
 ) error {
-	fw, err := h.boxFirewall(ctx, client, st, key)
+	if fw == nil {
+		delete(st.ProviderData, KeyFirewallID)
+		return nil
+	}
+
+	// Read again: deleting the server detached the firewall from it.
+	fw, _, err := client.Firewall.GetByID(ctx, fw.ID)
 	if err != nil {
-		return err
+		return fmt.Errorf("looking up firewall %s: %w", fw.Name, err)
 	}
 
 	if fw == nil {
@@ -341,6 +289,27 @@ func mergeSSHRules(fw *hcloud.Firewall, allowed []string) []hcloud.FirewallRule 
 	return append(merged, sshRules(allowed)...)
 }
 
+// boxWithServer resolves the box's resources for a firewall operation. A
+// box without a server has nothing for a firewall to protect.
+func (h *hetznerProvider) boxWithServer(ctx context.Context, req provider.Request) (*hcloud.Client, *boxResources, error) {
+	client, err := h.newClient()
+	if err != nil {
+		return nil, nil, fmt.Errorf("creating hcloud client: %w", err)
+	}
+
+	res, err := h.resolve(ctx, client, req)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if res.server == nil {
+		return nil, nil, fmt.Errorf("box %q has no server for a firewall to protect: %w",
+			req.Box.Name, provider.ErrNeedsCreate)
+	}
+
+	return client, res, nil
+}
+
 // AllowSSH implements provider.Firewaller.
 func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
 	cidr, err := provider.NormaliseCIDR(cidr)
@@ -348,28 +317,19 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 		return false, err
 	}
 
-	key, err := provider.RequireKeyID(req)
+	client, res, err := h.boxWithServer(ctx, req)
 	if err != nil {
 		return false, err
 	}
 
-	client, err := h.newClient()
-	if err != nil {
-		return false, fmt.Errorf("creating hcloud client: %w", err)
-	}
-
-	fw, err := h.boxFirewall(ctx, client, req.Box, key)
-	if err != nil {
-		return false, err
-	}
-
+	fw := res.firewall
 	allowed := currentSSHCIDRs(fw)
 
 	added := !slices.Contains(allowed, cidr)
 	if added {
 		// Labelled with the box's key, so that 'up --recreate' can
 		// recognise a firewall created here as the box's own by name.
-		fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), key)
+		fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), req.KeyID)
 		if err != nil {
 			return false, err
 		}
@@ -410,23 +370,14 @@ func (h *hetznerProvider) RevokeAllSSH(ctx context.Context, req provider.Request
 // revoke removes the SSH allowances matched by drop, reporting whether any
 // were removed.
 func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop func(string) bool) (bool, error) {
-	key, err := provider.RequireKeyID(req)
-	if err != nil {
-		return false, err
-	}
-
-	client, err := h.newClient()
-	if err != nil {
-		return false, fmt.Errorf("creating hcloud client: %w", err)
-	}
-
-	fw, err := h.boxFirewall(ctx, client, req.Box, key)
+	client, res, err := h.boxWithServer(ctx, req)
 	if err != nil {
 		return false, err
 	}
 
 	// Without a firewall there is nothing to revoke, and creating one here
 	// would start denying traffic the caller did not ask to change.
+	fw := res.firewall
 	if fw == nil {
 		return false, nil
 	}
@@ -444,7 +395,7 @@ func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop
 		return false, nil
 	}
 
-	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, remaining, key)
+	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, remaining, req.KeyID)
 	if err != nil {
 		return false, err
 	}
@@ -458,17 +409,7 @@ func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop
 
 // ListSSHRules implements provider.Firewaller.
 func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
-	key, err := provider.RequireKeyID(req)
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := h.newClient()
-	if err != nil {
-		return nil, fmt.Errorf("creating hcloud client: %w", err)
-	}
-
-	fw, err := h.boxFirewall(ctx, client, req.Box, key)
+	_, res, err := h.boxWithServer(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -476,11 +417,12 @@ func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request
 	// An absent or detached firewall is not "no allowances": the CLI would
 	// render that as "reachable over Tailscale only" for a box whose every
 	// port is open.
+	fw := res.firewall
 	if fw == nil {
 		return nil, provider.ErrNoFirewall
 	}
 
-	if serverID := recordedServerID(req.Box); serverID != 0 && !appliedTo(fw, serverID) {
+	if !appliedTo(fw, res.server.ID) {
 		return nil, fmt.Errorf("firewall %s is not attached to the box's server: %w", fw.Name, provider.ErrNoFirewall)
 	}
 

@@ -19,18 +19,6 @@ func md5Fingerprint(publicKey string) (string, error) {
 	return ssh.FingerprintLegacyMD5(pub), nil
 }
 
-// ownedByID reports whether a resource found through a recorded ID still
-// belongs to the box. The ID came from this box's own state, so a matching
-// box label is enough; the key label is compared only when the resource has
-// one.
-func ownedByID(labels map[string]string, box, key string) bool {
-	if labels[provider.LabelBox] != box {
-		return false
-	}
-
-	return labels[provider.LabelKey] == "" || labels[provider.LabelKey] == key
-}
-
 // ownedByFingerprint reports whether an SSH key found by the fingerprint of
 // the box's public key belongs to the box. Holding the box's public key
 // proves it for a key uploaded by hand, without labels; a labelled key must
