@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -999,5 +1000,81 @@ func TestFirewallAllow_TTLAfterTheVMWasDeleted(t *testing.T) {
 
 	if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
 		t.Errorf("TTL grants = %+v, want the grant's record removed", grants)
+	}
+}
+
+// watchGrantChecks makes a --ttl command check its grant every few
+// milliseconds for the duration of a test, and returns a function reporting
+// whether it has found the grant no longer recorded.
+func watchGrantChecks(t *testing.T) func() bool {
+	t.Helper()
+
+	var seenGone atomic.Bool
+
+	origTick, origRecorded := ttlTick, grantRecorded
+	ttlTick = 5 * time.Millisecond
+	grantRecorded = func(dataDir, name, grantID string) (bool, bool) {
+		recorded, ok := origRecorded(dataDir, name, grantID)
+		if ok && !recorded {
+			seenGone.Store(true)
+		}
+
+		return recorded, ok
+	}
+
+	t.Cleanup(func() { ttlTick, grantRecorded = origTick, origRecorded })
+
+	return seenGone.Load
+}
+
+// TestFirewallAllow_TTLOnAForgottenBoxRevokesOnlyAGrantItHeld covers a box
+// forgotten with 'rm --forget' during the wait. Its cloud resources, and the
+// rule, are still there, and the command, which can no longer read the box's
+// state, revokes the rule if its grant was still recorded when it last
+// looked -- not if the grant had been taken over before: made permanent,
+// say, which no later grant can undo.
+func TestFirewallAllow_TTLOnAForgottenBoxRevokesOnlyAGrantItHeld(t *testing.T) {
+	for name, tt := range map[string]struct {
+		permanent bool
+		wantRules []string
+		want      string
+	}{
+		"forgotten while held":           {want: "Revoked public SSH from 203.0.113.7/32"},
+		"made permanent, then forgotten": {permanent: true, wantRules: []string{"203.0.113.7/32"}, want: "left as it is"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			seenGone := watchGrantChecks(t)
+
+			env, fw := newFirewallEnv(t)
+			cancel, done := startTTLGrant(t, env, fw)
+
+			other := env.otherCommand(t, fw)
+
+			if tt.permanent {
+				if err := other.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
+					t.Fatalf("firewall allow: %v", err)
+				}
+
+				waitFor(t, "the command to see its grant taken over", seenGone)
+			}
+
+			if err := other.run("rm", "mybox", "--yes", "--forget"); err != nil {
+				t.Fatalf("rm --forget: %v", err)
+			}
+
+			cancel()
+
+			if err := <-done; !interruptedCleanly(err) {
+				t.Fatalf("allow --ttl: %v", err)
+			}
+
+			if !slices.Equal(fw.Rules(), tt.wantRules) {
+				t.Errorf("rules = %v, want %v", fw.Rules(), tt.wantRules)
+			}
+
+			if !strings.Contains(env.out.String(), tt.want) {
+				t.Errorf("output = %q, want %q", env.out, tt.want)
+			}
+		})
 	}
 }

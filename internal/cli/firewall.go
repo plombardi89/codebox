@@ -428,8 +428,22 @@ func reportAllowed(out io.Writer, name, cidr, network string) error {
 }
 
 // ttlTick bounds how long a --ttl grant can outlive its deadline after the
-// machine wakes from sleep.
-const ttlTick = 15 * time.Second
+// machine wakes from sleep, and is how often its command checks that it still
+// holds the grant. A variable for tests.
+var ttlTick = 15 * time.Second
+
+// grantRecorded reads a box's state, without its lock -- state is written
+// atomically -- and reports whether the --ttl grant grantID is recorded in
+// it, and with ok whether the state could be read at all. A variable for
+// tests.
+var grantRecorded = func(dataDir, name, grantID string) (recorded, ok bool) {
+	st, err := state.LoadBox(dataDir, name)
+	if err != nil {
+		return false, false
+	}
+
+	return st.HasTTLGrant(grantID), true
+}
 
 // holdGrant holds an allowance this command added, and recorded as grantID,
 // open until deadline, and then removes it.
@@ -442,12 +456,26 @@ const ttlTick = 15 * time.Second
 // An interrupted wait returns the context's error even when the revoke
 // succeeds, so Ctrl-C exits with 130, as it does for any other command, and
 // a script can tell it from a grant that ran its course.
+//
+// While it waits, the command checks on every tick whether the grant is
+// still recorded with the box, and remembers the answer: if the box's state
+// is gone by the end -- forgotten with 'rm --forget' -- that is all there is
+// to tell whether the grant is still the command's to revoke.
 func holdGrant(
 	cmd *cobra.Command, p provider.Provider, req provider.Request,
 	dataDir, name, cidr, grantID string, deadline time.Time, log *slog.Logger,
 ) (err error) {
+	// The grant was recorded just now.
+	recorded := true
+
+	checkGrant := func() {
+		if r, ok := grantRecorded(dataDir, name, grantID); ok {
+			recorded = r
+		}
+	}
+
 	defer func() {
-		if revokeErr := revokeHeldGrant(cmd, p, req, dataDir, name, cidr, grantID, log); revokeErr != nil {
+		if revokeErr := revokeHeldGrant(cmd, p, req, dataDir, name, cidr, grantID, recorded, log); revokeErr != nil {
 			err = errors.Join(err, revokeErr)
 		}
 	}()
@@ -458,7 +486,7 @@ func holdGrant(
 		return err
 	}
 
-	if waitUntil(cmd.Context(), deadline, ttlTick) {
+	if waitUntil(cmd.Context(), deadline, ttlTick, checkGrant) {
 		log.Info("time limit reached; revoking the allowance", "box", name, "cidr", cidr)
 
 		return nil
@@ -484,10 +512,11 @@ func announceGrant(out io.Writer, name, cidr, network string, deadline time.Time
 // revokeHeldGrant removes the allowance holdGrant held open, under the box
 // lock, from the box as it is now -- if the grant, grantID, is still on
 // record. held is the request the grant was made with, used if the box's
-// local state has since been removed.
+// local state has since been removed, and recorded whether the grant was on
+// record when the state was last read.
 func revokeHeldGrant(
 	cmd *cobra.Command, p provider.Provider, held provider.Request,
-	dataDir, name, cidr, grantID string, log *slog.Logger,
+	dataDir, name, cidr, grantID string, recorded bool, log *slog.Logger,
 ) error {
 	out := cmd.OutOrStdout()
 
@@ -507,6 +536,13 @@ func revokeHeldGrant(
 	st, err := loadBoxByName(dataDir, name)
 
 	switch {
+	// Taken over before the box was forgotten: whatever allows the range
+	// now is someone else's, as below.
+	case errors.Is(err, errNoSuchBox) && !recorded:
+		_, err := fmt.Fprintf(out, "codebox no longer tracks %s, and the allowance from %s had been taken over "+
+			"before that -- revoked, made permanent, or reset by a rebuild -- so it is left as it is.\n", name, cidr)
+
+		return err
 	case errors.Is(err, errNoSuchBox):
 		return revokeForgottenGrant(ctx, p, held, name, cidr, out)
 	case err != nil:
@@ -614,8 +650,9 @@ func stillExposed(name, cidr string, err error) error {
 
 // waitUntil blocks until the wall-clock deadline passes, reporting true, or
 // until ctx is done, reporting false. deadline should carry no monotonic
-// reading (see time.Time.Round), and the clock is re-read at least every tick.
-func waitUntil(ctx context.Context, deadline time.Time, tick time.Duration) bool {
+// reading (see time.Time.Round), and the clock is re-read at least every tick,
+// when onTick is called too.
+func waitUntil(ctx context.Context, deadline time.Time, tick time.Duration, onTick func()) bool {
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -630,6 +667,7 @@ func waitUntil(ctx context.Context, deadline time.Time, tick time.Duration) bool
 
 			return false
 		case <-timer.C:
+			onTick()
 		}
 	}
 }
