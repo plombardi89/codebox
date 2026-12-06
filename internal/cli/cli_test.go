@@ -25,6 +25,7 @@ import (
 // testEnv is a temporary data directory plus a root command wired to it.
 type testEnv struct {
 	dataDir  string
+	home     string
 	root     *cobra.Command
 	out      *bytes.Buffer
 	errOut   *bytes.Buffer
@@ -55,6 +56,11 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	// suite never starts a mutagen daemon on the developer's machine.
 	t.Setenv("PATH", "")
 
+	// 'up' adds an Include to ~/.ssh/config: it must be the test's own, not
+	// the developer's.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
 	// Never reach for a real box over the network: tests that care about
 	// leaving the tailnet stub this themselves.
 	origLogout := logoutTailnet
@@ -71,6 +77,7 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 
 	env := &testEnv{
 		dataDir: t.TempDir(),
+		home:    home,
 		root:    root,
 		out:     &bytes.Buffer{},
 		errOut:  &bytes.Buffer{},

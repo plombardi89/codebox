@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 	"github.com/plombardi89/codebox/internal/tailnet"
@@ -287,6 +289,12 @@ func TestUp_RecordsWhereTheBoxWasReached(t *testing.T) {
 
 	if !lockFree.Load() {
 		t.Error("the box lock was held while waiting for SSH")
+	}
+
+	// The alias is made reachable from ~/.ssh/config -- the test's own.
+	userConfig, err := os.ReadFile(filepath.Join(env.home, ".ssh", "config"))
+	if err != nil || !strings.Contains(string(userConfig), sshconfig.ConfigPath(env.dataDir)) {
+		t.Errorf("~/.ssh/config = (%q, %v), want it to include the data directory's ssh_config", userConfig, err)
 	}
 }
 
