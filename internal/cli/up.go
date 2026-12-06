@@ -140,13 +140,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// A resume leaves the status alone: a failed start must not make a
 	// running box look mid-provision, which 'ssh' then refuses.
 	if creating {
-		st.SetProvisioning()
-
-		if err := state.Save(stateFile, st, log); err != nil {
-			return fmt.Errorf("recording provisioning state: %w", err)
-		}
-
-		if err := resetHostKey(dataDir, name); err != nil {
+		if err := startCreate(dataDir, stateFile, st, log); err != nil {
 			return err
 		}
 	}
@@ -199,13 +193,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 		req = createReq
 
-		st.SetProvisioning()
-
-		if err := state.Save(stateFile, st, log); err != nil {
-			return fmt.Errorf("recording provisioning state: %w", err)
-		}
-
-		if err := resetHostKey(dataDir, name); err != nil {
+		if err := startCreate(dataDir, stateFile, st, log); err != nil {
 			return err
 		}
 
@@ -214,13 +202,6 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	if err != nil {
 		return fmt.Errorf("bringing up box: %w", explainRefusal(name, err))
-	}
-
-	// A VM just created has a firewall that admits only what it was created
-	// with, so no --ttl grant is open on it: a command still waiting on one
-	// must leave alone whatever is granted from now on.
-	if !req.UserData.IsZero() {
-		st.TTLGrants = nil
 	}
 
 	// Persist and release the lock before waiting for SSH, which can take
@@ -234,6 +215,27 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	release()
 
 	return finishUp(cmd, st, dataDir, name, wait, log)
+}
+
+// startCreate records that a box's VM is about to be created, before the
+// provider is asked to: the box is marked provisioning, so one whose create
+// fails partway is visibly not ready, and the host key pinned for its last
+// VM is forgotten.
+//
+// The box's --ttl grants are cleared too. Creating the VM rewrites codebox's
+// SSH rule to admit only what the VM is created with, which takes over every
+// range a grant holds -- as soon as the create starts, whether or not it
+// then succeeds. A grant's record left behind would have its command revoke
+// what the create made permanent.
+func startCreate(dataDir, stateFile string, st *state.Box, log *slog.Logger) error {
+	st.SetProvisioning()
+	st.TTLGrants = nil
+
+	if err := state.Save(stateFile, st, log); err != nil {
+		return fmt.Errorf("recording provisioning state: %w", err)
+	}
+
+	return resetHostKey(dataDir, st.Name)
 }
 
 // loadExistingBox returns a box's state, or nil if it has none. A state file

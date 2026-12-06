@@ -41,6 +41,10 @@ type fakeProvider struct {
 	// provider.ErrNeedsCreate unless the request can create one.
 	vmMissing bool
 
+	// createErr, when set, is returned by Up for a request that creates
+	// the VM.
+	createErr error
+
 	// upRequests records every request passed to Up, and the others every
 	// request passed to the method they are named for.
 	upRequests      []provider.Request
@@ -119,6 +123,10 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 
 	if f.err != nil {
 		return f.err
+	}
+
+	if f.createErr != nil && !req.UserData.IsZero() {
+		return f.createErr
 	}
 
 	// A create makes a new VM, with an identity of its own.

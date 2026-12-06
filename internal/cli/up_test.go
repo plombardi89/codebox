@@ -248,6 +248,45 @@ func TestUp_RecreateClearsTTLGrants(t *testing.T) {
 	}
 }
 
+// TestUp_FailedCreateClearsTTLGrants: a create rewrites codebox's SSH rule to
+// what the new VM is created with, so it takes over every range a --ttl
+// command holds, whether or not the create then succeeds. Were a grant's
+// record left, its command would later revoke a range the failed rebuild
+// had made permanent -- the only way into a --no-tailscale box, say.
+func TestUp_FailedCreateClearsTTLGrants(t *testing.T) {
+	for name, tt := range map[string]struct {
+		args      []string
+		vmMissing bool
+	}{
+		"up --recreate":                {args: []string{"--recreate", "--yes"}},
+		"up of a box whose VM is gone": {vmMissing: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+			box := tailnetBox(state.StatusUp)
+			box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
+			writeExistingBox(t, env, box)
+
+			env.provider.vmMissing = tt.vmMissing
+			env.provider.createErr = errFakeProvider
+
+			if err := env.run(append([]string{"up", "mybox", "--wait", "0"}, tt.args...)...); !errors.Is(err, errFakeProvider) {
+				t.Fatalf("up: error = %v, want the failed create", err)
+			}
+
+			if last := env.provider.upRequests[len(env.provider.upRequests)-1]; last.UserData.IsZero() {
+				t.Fatal("the provider was not asked to create the VM")
+			}
+
+			if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
+				t.Errorf("TTL grants = %+v after a failed create, want none", grants)
+			}
+		})
+	}
+}
+
 // TestUp_RecreateValidatesBeforeDestroying guards the disk: anything that
 // would fail the rebuild fails before the VM is destroyed, and before the box
 // leaves the tailnet.
