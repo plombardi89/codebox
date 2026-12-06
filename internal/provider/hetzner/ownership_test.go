@@ -212,6 +212,27 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 	}
 }
 
+// TestFirewallOps_RefuseARecordedFirewallOfAnotherBox covers a recorded
+// firewall ID that now names a firewall labelled for a different box.
+func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	fwID := api.addFirewall("codebox-other", boxLabels("other", ""), nil)
+	req := provider.Request{Box: &state.Box{
+		Name:         "mybox",
+		ProviderData: map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)},
+	}}
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err == nil {
+		t.Fatal("AllowSSH used a firewall labelled for another box")
+	}
+
+	if n := len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 0 {
+		t.Error("AllowSSH rewrote another box's firewall")
+	}
+}
+
 // TestDelete_FindsAnUnrecordedServer covers a create whose response was lost,
 // leaving the server's ID unrecorded: Delete left the VM running, then
 // refused to delete the box's firewall as attached to someone else's server.
