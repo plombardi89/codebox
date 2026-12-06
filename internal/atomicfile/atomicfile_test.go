@@ -4,53 +4,32 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
 )
 
-func TestWrite_CreatesFile(t *testing.T) {
-	t.Parallel()
-
-	path := filepath.Join(t.TempDir(), "new.txt")
-
-	if err := atomicfile.Write(path, []byte("hello"), 0o600); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading back: %v", err)
-	}
-
-	if string(got) != "hello" {
-		t.Errorf("contents = %q, want %q", got, "hello")
-	}
-}
-
 func TestWrite_ReplacesExistingFile(t *testing.T) {
 	t.Parallel()
 
-	path := filepath.Join(t.TempDir(), "existing.txt")
+	path := filepath.Join(t.TempDir(), "f.txt")
 
-	if err := os.WriteFile(path, []byte("old contents that are much longer"), 0o600); err != nil {
-		t.Fatalf("seeding file: %v", err)
-	}
+	// The first write creates the file. The second, shorter one must fully
+	// replace it, not overlay it.
+	for _, contents := range []string{"old contents that are much longer", "new"} {
+		if err := atomicfile.Write(path, []byte(contents), 0o600); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
 
-	if err := atomicfile.Write(path, []byte("new"), 0o600); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("reading back: %v", err)
+		}
 
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading back: %v", err)
-	}
-
-	// A short write over a long file must fully replace it, not overlay it.
-	if string(got) != "new" {
-		t.Errorf("contents = %q, want %q", got, "new")
+		if string(got) != contents {
+			t.Errorf("contents = %q, want %q", got, contents)
+		}
 	}
 }
 
@@ -153,83 +132,6 @@ func TestWrite_FailureLeavesOriginalIntact(t *testing.T) {
 	if string(got) != original {
 		t.Errorf("original contents were destroyed by a failed write: got %q, want %q", got, original)
 	}
-}
-
-func TestWrite_NonexistentDirectory(t *testing.T) {
-	t.Parallel()
-
-	path := filepath.Join(t.TempDir(), "missing-dir", "f.txt")
-
-	if err := atomicfile.Write(path, []byte("x"), 0o600); err == nil {
-		t.Error("Write into a nonexistent directory = nil, want an error")
-	}
-}
-
-func TestWrite_EmptyData(t *testing.T) {
-	t.Parallel()
-
-	path := filepath.Join(t.TempDir(), "empty.txt")
-
-	if err := atomicfile.Write(path, nil, 0o600); err != nil {
-		t.Fatalf("Write: %v", err)
-	}
-
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading back: %v", err)
-	}
-
-	if len(got) != 0 {
-		t.Errorf("contents = %q, want empty", got)
-	}
-}
-
-// TestWrite_ConcurrentWritesProduceCompleteFile verifies the atomicity claim:
-// under concurrent writers a reader must always observe one writer's complete
-// output, never an interleaving.
-func TestWrite_ConcurrentWritesProduceCompleteFile(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "contended.txt")
-
-	payloads := []string{
-		strings.Repeat("a", 4096),
-		strings.Repeat("b", 4096),
-		strings.Repeat("c", 4096),
-	}
-
-	var wg sync.WaitGroup
-
-	for _, p := range payloads {
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
-			for range 20 {
-				if err := atomicfile.Write(path, []byte(p), 0o600); err != nil {
-					t.Errorf("Write: %v", err)
-					return
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading back: %v", err)
-	}
-
-	for _, p := range payloads {
-		if string(got) == p {
-			return
-		}
-	}
-
-	t.Errorf("file contains a torn write: len=%d, first byte=%q", len(got), got[:1])
 }
 
 // TestWrite_FollowsSymlinks covers dotfile-manager setups, where

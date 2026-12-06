@@ -68,12 +68,8 @@ func Write(path string, data []byte, perm os.FileMode) error {
 const maxSymlinks = 40
 
 // resolveTarget follows symlinks from path to the file they lead to, which
-// need not exist yet.
-//
-// filepath.EvalSymlinks fails on a dangling link, and falling back to the
-// link's own path made the rename replace the link with a regular file -- a
-// dotfile-managed ~/.ssh/config whose target had not been created yet was
-// silently detached from its repository.
+// need not exist yet: unlike filepath.EvalSymlinks, it resolves a dangling
+// link rather than failing on it.
 func resolveTarget(path string) (string, error) {
 	for range maxSymlinks {
 		info, err := os.Lstat(path)
