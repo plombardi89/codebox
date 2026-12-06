@@ -95,6 +95,17 @@ type Request struct {
 	// SSHPublicKey is installed into the VM's authorized_keys.
 	SSHPublicKey string
 
+	// KeyID identifies the box's key pair (see KeyID), and is how a
+	// provider tells the box's cloud resources from any others: every
+	// resource it creates is marked with it, and it checks the mark before
+	// acting on one. Box names are unique only per data directory, so a box
+	// on another machine can share the name, and its resources the names
+	// derived from it.
+	//
+	// The caller sets it for every request, and a provider refuses one
+	// without a valid ID (see RequireKeyID) rather than guess.
+	KeyID string
+
 	// SSHPrivateKey is supplied only by providers that escrow it, such as
 	// Azure storing it in Key Vault for cross-machine discovery.
 	SSHPrivateKey Secret

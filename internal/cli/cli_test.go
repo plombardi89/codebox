@@ -121,7 +121,8 @@ func (e *testEnv) runComplete(args ...string) error {
 	return e.root.ExecuteContext(context.Background())
 }
 
-// writeBox seeds a box's state file.
+// writeBox seeds a box's state file, and the key pair every box has, unless
+// it has one already.
 func (e *testEnv) writeBox(t *testing.T, box *state.Box) {
 	t.Helper()
 
@@ -132,6 +133,10 @@ func (e *testEnv) writeBox(t *testing.T, box *state.Box) {
 
 	if err := state.Save(state.Path(boxDir), box, slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatalf("saving box: %v", err)
+	}
+
+	if err := sshkey.Generate(datadir.SSHDir(e.dataDir, box.Name), slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("generating keys: %v", err)
 	}
 }
 
@@ -655,8 +660,8 @@ func TestDown_RefusesADeletedBox(t *testing.T) {
 
 // TestProviderRequestsCarryThePublicKey: a provider checks an existing box's
 // resources against the box's key before acting on them, and refuses to
-// change or expose them without it. Every request for an existing box
-// carries the key, whichever command builds it.
+// touch them without it. Every request for an existing box carries the key
+// and its ID, whichever command builds it.
 func TestProviderRequestsCarryThePublicKey(t *testing.T) {
 	for name, tt := range map[string]struct {
 		args     []string
@@ -705,12 +710,118 @@ func TestProviderRequestsCarryThePublicKey(t *testing.T) {
 				t.Fatalf("%v made no provider request", tt.args)
 			}
 
+			keyID, err := provider.KeyID(pub)
+			if err != nil {
+				t.Fatalf("KeyID: %v", err)
+			}
+
 			for i, req := range reqs {
-				if req.SSHPublicKey != pub {
-					t.Errorf("request %d carries public key %q, want the box's", i, req.SSHPublicKey)
+				if req.SSHPublicKey != pub || req.KeyID != keyID {
+					t.Errorf("request %d carries public key %q, key ID %q, want the box's: %q, %q",
+						i, req.SSHPublicKey, req.KeyID, pub, keyID)
 				}
 			}
 		})
+	}
+}
+
+// TestProviderRequests_DeriveAMissingPublicKey: a box is identified by its
+// key pair, and a public key file that is missing or does not parse is no
+// reason to lose track of it. The key is derived from the private key.
+func TestProviderRequests_DeriveAMissingPublicKey(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"missing":    os.Remove,
+		"unreadable": func(path string) error { return os.WriteFile(path, []byte("not a key"), 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnvWithBox(t)
+			sshDir := datadir.SSHDir(env.dataDir, "mybox")
+
+			pub, err := sshkey.ReadPublicKey(sshDir)
+			if err != nil {
+				t.Fatalf("reading public key: %v", err)
+			}
+
+			keyID, err := provider.KeyID(pub)
+			if err != nil {
+				t.Fatalf("KeyID: %v", err)
+			}
+
+			if err := damage(sshkey.PublicKeyPath(sshDir)); err != nil {
+				t.Fatalf("damaging the public key: %v", err)
+			}
+
+			if err := env.run("down", "mybox"); err != nil {
+				t.Fatalf("down: %v", err)
+			}
+
+			if req := env.provider.downRequests[0]; req.SSHPublicKey != pub || req.KeyID != keyID {
+				t.Errorf("request carries public key %q, key ID %q, want the box's: %q, %q",
+					req.SSHPublicKey, req.KeyID, pub, keyID)
+			}
+		})
+	}
+}
+
+// TestCommands_RefuseABoxWithoutAUsableKeyPair: without its key pair,
+// codebox cannot tell the box's cloud resources from those of a box of the
+// same name on another machine, so no command acts on them. The error says
+// so, and how to drop the local record; 'ls --refresh' shows the box's status
+// as unknown instead.
+func TestCommands_RefuseABoxWithoutAUsableKeyPair(t *testing.T) {
+	for _, args := range [][]string{
+		{"up", "mybox", "--wait", "0"},
+		{"down", "mybox"},
+		{"rm", "mybox", "--yes"},
+		{"firewall", "ls", "mybox"},
+		{"firewall", "allow", "mybox", "203.0.113.7"},
+		{"firewall", "revoke", "mybox", "--all"},
+	} {
+		t.Run(strings.Join(args[:len(args)-1], " "), func(t *testing.T) {
+			fw := &fakeFirewaller{fakeProvider: &fakeProvider{name: "hetzner"}}
+			env := newTestEnvWith(t, fw)
+			env.provider = fw.fakeProvider
+
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			removeKeyPair(t, env, "mybox")
+
+			err := env.run(args...)
+			if err == nil || !strings.Contains(err.Error(), "no usable key pair") ||
+				!strings.Contains(err.Error(), "codebox rm mybox --forget") {
+				t.Fatalf("%v: error = %v, want the box refused for want of its key pair", args, err)
+			}
+
+			if f := env.provider; f.upCalls+f.downCalls+f.deleteCalls+f.statusCalls+len(fw.Requests()) != 0 {
+				t.Errorf("%v called the provider", args)
+			}
+		})
+	}
+
+	t.Run("ls --refresh", func(t *testing.T) {
+		env := newTestEnvWithBox(t)
+		removeKeyPair(t, env, "mybox")
+
+		if err := env.run("ls", "--refresh"); err != nil {
+			t.Fatalf("ls --refresh: %v", err)
+		}
+
+		if env.provider.statusCalls != 0 || !strings.Contains(env.out.String(), state.StatusUnknown) {
+			t.Errorf("status calls = %d, listing:\n%s\nwant the box shown unknown without asking the provider",
+				env.provider.statusCalls, env.out)
+		}
+	})
+}
+
+// removeKeyPair deletes a box's key pair.
+func removeKeyPair(t *testing.T, env *testEnv, name string) {
+	t.Helper()
+
+	sshDir := datadir.SSHDir(env.dataDir, name)
+
+	for _, path := range []string{sshkey.PrivateKeyPath(sshDir), sshkey.PublicKeyPath(sshDir)} {
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("removing %s: %v", path, err)
+		}
 	}
 }
 

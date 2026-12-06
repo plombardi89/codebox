@@ -3,11 +3,14 @@ package provider_test
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 func newPublicKey(t *testing.T) string {
@@ -51,5 +54,32 @@ func TestKeyID(t *testing.T) {
 
 	if _, err := provider.KeyID("not a key"); err == nil {
 		t.Error("KeyID accepted a malformed key")
+	}
+}
+
+func TestRequireKeyID(t *testing.T) {
+	t.Parallel()
+
+	id, err := provider.KeyID(newPublicKey(t))
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+
+	box := &state.Box{Name: "mybox"}
+
+	if got, err := provider.RequireKeyID(provider.Request{Box: box, KeyID: id}); err != nil || got != id {
+		t.Errorf("RequireKeyID(%q) = (%q, %v), want it accepted", id, got, err)
+	}
+
+	// Anything KeyID could not have derived is refused: a request without
+	// one, and one carrying something else, such as the public key itself.
+	for _, bad := range []string{"", "not-a-key-id", id[:len(id)-2], id + "00", strings.ToUpper(id), newPublicKey(t)} {
+		if _, err := provider.RequireKeyID(provider.Request{Box: box, KeyID: bad}); !errors.Is(err, provider.ErrNoKeyID) {
+			t.Errorf("RequireKeyID(%q) = %v, want ErrNoKeyID", bad, err)
+		}
+	}
+
+	if _, err := provider.RequireKeyID(provider.Request{}); !errors.Is(err, provider.ErrNoKeyID) {
+		t.Errorf("RequireKeyID of an empty request = %v, want ErrNoKeyID", err)
 	}
 }

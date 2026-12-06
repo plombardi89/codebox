@@ -209,9 +209,9 @@ func (h *hetznerProvider) attachFirewall(
 // The ID is cleared only once the firewall is actually gone, so a failed
 // cleanup can be retried.
 func (h *hetznerProvider) deleteFirewall(
-	ctx context.Context, client *hcloud.Client, st *state.Box, serverID int64,
+	ctx context.Context, client *hcloud.Client, st *state.Box, serverID int64, key string,
 ) error {
-	fw, err := h.boxFirewall(ctx, client, st, "")
+	fw, err := h.boxFirewall(ctx, client, st, key)
 	if err != nil {
 		return err
 	}
@@ -348,12 +348,17 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 		return false, err
 	}
 
+	key, err := provider.RequireKeyID(req)
+	if err != nil {
+		return false, err
+	}
+
 	client, err := h.newClient()
 	if err != nil {
 		return false, fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	fw, err := h.boxFirewall(ctx, client, req.Box, "")
+	fw, err := h.boxFirewall(ctx, client, req.Box, key)
 	if err != nil {
 		return false, err
 	}
@@ -362,15 +367,8 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 
 	added := !slices.Contains(allowed, cidr)
 	if added {
-		// Label a firewall created here with the box's key when it is
-		// known, so that 'up --recreate' can recognise it as the box's own
-		// by name. An unreadable key file is no reason to refuse the allow:
-		// the firewall just goes unlabelled.
-		key, err := provider.KeyID(req.SSHPublicKey)
-		if err != nil {
-			key = ""
-		}
-
+		// Labelled with the box's key, so that 'up --recreate' can
+		// recognise a firewall created here as the box's own by name.
 		fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), key)
 		if err != nil {
 			return false, err
@@ -412,12 +410,17 @@ func (h *hetznerProvider) RevokeAllSSH(ctx context.Context, req provider.Request
 // revoke removes the SSH allowances matched by drop, reporting whether any
 // were removed.
 func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop func(string) bool) (bool, error) {
+	key, err := provider.RequireKeyID(req)
+	if err != nil {
+		return false, err
+	}
+
 	client, err := h.newClient()
 	if err != nil {
 		return false, fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	fw, err := h.boxFirewall(ctx, client, req.Box, "")
+	fw, err := h.boxFirewall(ctx, client, req.Box, key)
 	if err != nil {
 		return false, err
 	}
@@ -441,7 +444,7 @@ func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop
 		return false, nil
 	}
 
-	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, remaining, "")
+	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, remaining, key)
 	if err != nil {
 		return false, err
 	}
@@ -455,12 +458,17 @@ func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop
 
 // ListSSHRules implements provider.Firewaller.
 func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
+	key, err := provider.RequireKeyID(req)
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := h.newClient()
 	if err != nil {
 		return nil, fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	fw, err := h.boxFirewall(ctx, client, req.Box, "")
+	fw, err := h.boxFirewall(ctx, client, req.Box, key)
 	if err != nil {
 		return nil, err
 	}

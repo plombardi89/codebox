@@ -25,6 +25,16 @@ const (
 	otherPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJe6ccdGS8X7lFVtPId4+CblBuxSGMdHqMyKg3grtevT other"
 )
 
+// testKeyID is the key ID of testPublicKey.
+var testKeyID = func() string {
+	id, err := provider.KeyID(testPublicKey)
+	if err != nil {
+		panic(err)
+	}
+
+	return id
+}()
+
 // keyIDOf returns provider.KeyID for a known-good key.
 func keyIDOf(t *testing.T, publicKey string) string {
 	t.Helper()
@@ -54,6 +64,7 @@ func createRequest(name string) provider.Request {
 		Box:           &state.Box{Name: name, Provider: Name},
 		Config:        &Config{VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription},
 		SSHPublicKey:  testPublicKey,
+		KeyID:         testKeyID,
 		SSHPrivateKey: provider.NewSecret(testPrivateKey),
 		UserData:      provider.NewSecret("#cloud-config\n"),
 	}
@@ -514,39 +525,33 @@ func TestUp_RecordsVMOnceAccepted(t *testing.T) {
 // TestDelete_RefusesAnUnownedGroup ensures the fallback never deletes a group
 // merely because its name matches. A group that is provably not the box's
 // is left alone without failing: a box that recorded no group created
-// nothing. Only a group whose ownership cannot be told is an error.
+// nothing.
 func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 	t.Parallel()
 
 	anotherOwner := groupTags(t, testPublicKey)
 	anotherOwner[tagUserID] = to.Ptr("someone-else")
 
-	for name, tc := range map[string]struct {
-		tags      map[string]*string
-		publicKey string
-		wantErr   bool
-	}{
-		"another owner": {anotherOwner, testPublicKey, false},
+	for name, tags := range map[string]map[string]*string{
+		"another owner": anotherOwner,
 		// The same user's box of the same name, on another machine.
-		"another box's key": {groupTags(t, otherPublicKey), testPublicKey, false},
-		"no key to compare": {groupTags(t, testPublicKey), "", true},
-		"unparseable key":   {groupTags(t, testPublicKey), "not a key", true},
+		"another box's key": groupTags(t, otherPublicKey),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			p, f := newTestProvider(t)
 			rg := rgPrefix + "mybox"
-			f.addResourceGroup(rg, tc.tags)
+			f.addResourceGroup(rg, tags)
 
 			req := provider.Request{
-				Box:          &state.Box{Name: "mybox", Provider: Name},
-				Config:       &Config{SubscriptionID: testSubscription},
-				SSHPublicKey: tc.publicKey,
+				Box:    &state.Box{Name: "mybox", Provider: Name},
+				Config: &Config{SubscriptionID: testSubscription},
+				KeyID:  testKeyID,
 			}
 
-			if err := p.Delete(context.Background(), req); (err != nil) != tc.wantErr {
-				t.Errorf("Delete error = %v, want error %v", err, tc.wantErr)
+			if err := p.Delete(context.Background(), req); err != nil {
+				t.Errorf("Delete: %v", err)
 			}
 
 			if !f.hasResourceGroup(rg) {
@@ -571,19 +576,15 @@ func TestDelete_ChecksTheRecordedGroupIsTheBoxs(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		tags        map[string]*string // nil: no group exists
-		publicKey   string
 		unreadable  bool
 		wantDeleted bool
 		wantErr     bool
 	}{
-		"the box's own":               {tags: groupTags(t, testPublicKey), publicKey: testPublicKey, wantDeleted: true},
-		"another box's":               {tags: groupTags(t, otherPublicKey), publicKey: testPublicKey},
-		"already gone":                {publicKey: testPublicKey},
-		"already gone, without a key": {},
-		"carrying no key":             {tags: noKey, publicKey: testPublicKey, wantErr: true},
-		"no key to compare":           {tags: groupTags(t, testPublicKey), wantErr: true},
-		"an unparseable key":          {tags: groupTags(t, testPublicKey), publicKey: "not a key", wantErr: true},
-		"unreadable":                  {tags: groupTags(t, testPublicKey), publicKey: testPublicKey, unreadable: true, wantErr: true},
+		"the box's own":   {tags: groupTags(t, testPublicKey), wantDeleted: true},
+		"another box's":   {tags: groupTags(t, otherPublicKey)},
+		"already gone":    {},
+		"carrying no key": {tags: noKey, wantErr: true},
+		"unreadable":      {tags: groupTags(t, testPublicKey), unreadable: true, wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -604,8 +605,8 @@ func TestDelete_ChecksTheRecordedGroupIsTheBoxs(t *testing.T) {
 					KeyResourceGroup:  rg,
 					KeySubscriptionID: testSubscription,
 				}},
-				Config:       &Config{},
-				SSHPublicKey: tc.publicKey,
+				Config: &Config{},
+				KeyID:  testKeyID,
 			}
 
 			if err := p.Delete(context.Background(), req); (err != nil) != tc.wantErr {
@@ -631,6 +632,7 @@ func TestDelete_NothingRecordedAndNothingThere(t *testing.T) {
 	req := provider.Request{
 		Box:    &state.Box{Name: "mybox", Provider: Name},
 		Config: &Config{SubscriptionID: testSubscription},
+		KeyID:  testKeyID,
 	}
 
 	if err := p.Delete(context.Background(), req); err != nil {
@@ -922,7 +924,7 @@ func TestUp_ReportsAFailedProvisioning(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err := p.Up(ctx, provider.Request{Box: req.Box, Config: req.Config})
+	err := p.Up(ctx, provider.Request{Box: req.Box, Config: req.Config, KeyID: req.KeyID})
 	if err == nil || !strings.Contains(err.Error(), "failed to provision") ||
 		!strings.Contains(err.Error(), "Allocation failed") {
 		t.Fatalf("Up error = %v, want the provisioning failure and its cause", err)
@@ -943,7 +945,7 @@ func TestUp_RetriesAStartThatFailedBefore(t *testing.T) {
 	f.setPowerState(rg, "deallocated")
 	f.setStartFailed(rg)
 
-	if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config}); err != nil {
+	if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config, KeyID: req.KeyID}); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
@@ -1000,7 +1002,7 @@ func TestUp_WaitsForATransientPowerState(t *testing.T) {
 
 	f.setTransientPowerState(rg, "deallocating", "deallocated", 2)
 
-	if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config}); err != nil {
+	if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config, KeyID: req.KeyID}); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
@@ -1018,7 +1020,7 @@ func TestUp_GivesUpOnAPowerStateThatNeverSettles(t *testing.T) {
 	req := upBox(t, p)
 	f.setPowerState(req.Box.ProviderData[KeyResourceGroup], "starting")
 
-	err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config})
+	err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config, KeyID: req.KeyID})
 	if err == nil || !strings.Contains(err.Error(), "did not reach a stable power state") {
 		t.Errorf("Up error = %v, want a timeout waiting for the power state", err)
 	}

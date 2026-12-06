@@ -38,14 +38,29 @@ func testPublicKey(t *testing.T) string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 }
 
+// testKeyID returns the key ID of a public key.
+func testKeyID(t *testing.T, publicKey string) string {
+	t.Helper()
+
+	id, err := provider.KeyID(publicKey)
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+
+	return id
+}
+
 // createRequest builds a request for creating a new box.
 func createRequest(t *testing.T, name string) provider.Request {
 	t.Helper()
 
+	pub := testPublicKey(t)
+
 	return provider.Request{
 		Box:          &state.Box{Name: name, Provider: Name},
 		Config:       &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage},
-		SSHPublicKey: testPublicKey(t),
+		SSHPublicKey: pub,
+		KeyID:        testKeyID(t, pub),
 		UserData:     provider.NewSecret("#cloud-config\n"),
 	}
 }
@@ -99,6 +114,9 @@ func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 	}
 }
 
+// testBoxKeyID is the key ID of the box "mybox" that existingBox returns.
+const testBoxKeyID = "fedcba9876543210"
+
 // existingBox returns a request for the box "mybox", whose server already
 // exists.
 func existingBox(serverID int64) provider.Request {
@@ -108,6 +126,7 @@ func existingBox(serverID int64) provider.Request {
 			Provider:     Name,
 			ProviderData: map[string]string{KeyServerID: strconv.FormatInt(serverID, 10)},
 		},
+		KeyID: testBoxKeyID,
 	}
 }
 
@@ -226,7 +245,7 @@ func TestDelete_CleansUpWithoutAServer(t *testing.T) {
 			KeySSHKeyID:   strconv.FormatInt(key.ID, 10),
 			KeyFirewallID: strconv.FormatInt(fwID, 10),
 		},
-	}}
+	}, KeyID: testBoxKeyID}
 
 	if err := p.Delete(context.Background(), req); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -366,7 +385,7 @@ func TestRecordedServerNotFound(t *testing.T) {
 				KeySSHKeyID:   strconv.FormatInt(keyID, 10),
 				KeyFirewallID: strconv.FormatInt(firewallID, 10),
 			},
-		}}
+		}, KeyID: testBoxKeyID}
 	}
 
 	for _, op := range ops {

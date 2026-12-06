@@ -17,12 +17,7 @@ import (
 func ownLabels(t *testing.T, req provider.Request) map[string]string {
 	t.Helper()
 
-	key, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		t.Fatalf("KeyID: %v", err)
-	}
-
-	return boxLabels(req.Box.Name, key)
+	return boxLabels(req.Box.Name, req.KeyID)
 }
 
 func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
@@ -179,7 +174,7 @@ func TestDelete_LeavesAFirewallSharedWithAnotherServer(t *testing.T) {
 	req := provider.Request{Box: &state.Box{
 		Name:         "mybox",
 		ProviderData: map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)},
-	}}
+	}, KeyID: testBoxKeyID}
 
 	if err := p.Delete(context.Background(), req); err == nil {
 		t.Fatal("Delete succeeded while the firewall protects another server")
@@ -206,7 +201,7 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 	}
 	api.addFirewall("codebox-mybox", boxLabels("mybox", "other"), []schema.FirewallRule{rule})
 
-	req := provider.Request{Box: &state.Box{Name: "mybox", ProviderData: map[string]string{}}}
+	req := provider.Request{Box: &state.Box{Name: "mybox", ProviderData: map[string]string{}}, KeyID: testBoxKeyID}
 
 	// The box has no firewall of its own, and must not report another's.
 	rules, err := p.ListSSHRules(context.Background(), req)
@@ -238,7 +233,7 @@ func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
 	req := provider.Request{Box: &state.Box{
 		Name:         "mybox",
 		ProviderData: map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)},
-	}}
+	}, KeyID: testBoxKeyID}
 
 	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err == nil {
 		t.Fatal("AllowSSH used a firewall labelled for another box")
@@ -261,7 +256,7 @@ func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
 	api.addSSHKey("uploaded-by-hand", req.SSHPublicKey, nil)
 	api.addFirewall("codebox-mybox", ownLabels(t, req), nil)
 
-	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
+	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey, KeyID: req.KeyID}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
@@ -282,7 +277,7 @@ func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 	api.addFirewall("codebox-mybox", boxLabels("mybox", "another-key"), nil)
 	api.addSSHKey("codebox-other", req.SSHPublicKey, boxLabels("other", "another-key"))
 
-	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
+	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey, KeyID: req.KeyID}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
@@ -293,35 +288,5 @@ func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 	if api.firewallCount() != 1 || api.sshKeyCount() != 1 {
 		t.Errorf("firewalls=%d keys=%d after Delete, want another box's left alone",
 			api.firewallCount(), api.sshKeyCount())
-	}
-}
-
-// TestUnreadableKeyBlocksNothing covers a corrupt .pub file: it must fail
-// neither an allow nor 'rm'. An unknown key just means nothing is labelled or
-// adopted by name.
-func TestUnreadableKeyBlocksNothing(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
-	req := existingBox(id)
-	req.SSHPublicKey = "not a key"
-
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
-		t.Fatalf("AllowSSH: %v", err)
-	}
-
-	unrecorded := provider.Request{
-		Box:          &state.Box{Name: "other", ProviderData: map[string]string{}},
-		SSHPublicKey: "not a key",
-	}
-	otherID := api.addServer("other", "running", boxLabels("other", "some-key"))
-
-	if err := p.Delete(context.Background(), unrecorded); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-
-	if api.server(otherID).ID == 0 {
-		t.Error("a server was adopted and deleted without a key to prove it the box's")
 	}
 }

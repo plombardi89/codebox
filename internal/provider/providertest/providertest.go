@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -117,10 +118,7 @@ var scenarios = []scenario{
 	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach},
 	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach},
 
-	{
-		name:    "a request without the box's key identity is refused",
-		pending: "step A: the CLI passes every request the box's key ID; providers require it",
-	},
+	{name: "a request without the box's key identity is refused", run: testKeyIdentityRequired},
 	{
 		name:    "resources recorded for the box that another box owns are refused",
 		pending: "step C: every operation verifies the box's recorded resources before acting",
@@ -224,7 +222,7 @@ func (e *env) createdBox() *box {
 
 // existing returns the request for acting on the box as it exists.
 func (b *box) existing(e *env) provider.Request {
-	return provider.Request{Box: b.st, Config: e.c.Config(), SSHPublicKey: b.pub}
+	return provider.Request{Box: b.st, Config: e.c.Config(), SSHPublicKey: b.pub, KeyID: b.keyID}
 }
 
 // create returns the request for creating the box's VM.
@@ -313,6 +311,72 @@ func testCreate(e *env) {
 
 	if len(b.st.ProviderData) == 0 {
 		e.t.Error("nothing was recorded about the box's resources")
+	}
+}
+
+// operation is something a provider does to a box's resources, called as
+// the CLI calls it with req, the request for the box as it exists.
+type operation struct {
+	name string
+	run  func(e *env, req provider.Request) error
+}
+
+// operations are every operation that acts on a box's resources.
+var operations = []operation{
+	{"resuming Up", func(e *env, req provider.Request) error { return e.p.Up(e.ctx, req) }},
+	{"creating Up", func(e *env, req provider.Request) error {
+		req.UserData = provider.NewSecret("#cloud-config\n")
+
+		return e.p.Up(e.ctx, req)
+	}},
+	{"Down", func(e *env, req provider.Request) error { return e.p.Down(e.ctx, req) }},
+	{"DestroyVM", func(e *env, req provider.Request) error { return e.p.DestroyVM(e.ctx, req) }},
+	{"Delete", func(e *env, req provider.Request) error { return e.p.Delete(e.ctx, req) }},
+	{"Status", func(e *env, req provider.Request) error { return e.p.Status(e.ctx, req) }},
+	{"AllowSSH", func(e *env, req provider.Request) error {
+		_, err := e.firewaller().AllowSSH(e.ctx, req, "192.0.2.1")
+
+		return err
+	}},
+	{"RevokeSSH", func(e *env, req provider.Request) error {
+		_, err := e.firewaller().RevokeSSH(e.ctx, req, rangeA)
+
+		return err
+	}},
+	{"RevokeAllSSH", func(e *env, req provider.Request) error {
+		_, err := e.firewaller().RevokeAllSSH(e.ctx, req)
+
+		return err
+	}},
+	{"ListSSHRules", func(e *env, req provider.Request) error {
+		_, err := e.firewaller().ListSSHRules(e.ctx, req)
+
+		return err
+	}},
+}
+
+// expectRefused runs every operation on the box with req and checks that
+// each fails with an error matching want, having changed nothing: in the
+// cloud, or in the box's record.
+func (e *env) expectRefused(b *box, req provider.Request, want error) {
+	e.t.Helper()
+
+	writes := e.c.Writes()
+	before := *b.st
+	before.ProviderData = maps.Clone(b.st.ProviderData)
+
+	for _, op := range operations {
+		if err := op.run(e, req); !errors.Is(err, want) {
+			e.t.Errorf("%s: error = %v, want %v", op.name, err, want)
+		}
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Errorf("refused operations changed something in the cloud")
+	}
+
+	if b.st.Status != before.Status || b.st.IP != before.IP || !maps.Equal(b.st.ProviderData, before.ProviderData) {
+		e.t.Errorf("refused operations changed the box's record to %+v, from %+v", b.st, &before)
 	}
 }
 
@@ -436,6 +500,24 @@ func testDeleteFindsUnrecorded(e *env) {
 	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
 		e.t.Error("Delete left the box's unrecorded resources")
 	}
+}
+
+// testKeyIdentityRequired covers a request that does not say which key pair
+// the box has. The key is what tells the box's resources from those of a box
+// of the same name on another machine; without it, any operation could act
+// on that box's. Every operation refuses, before it changes anything.
+func testKeyIdentityRequired(e *env) {
+	b := e.createdBox()
+	e.mustAllow(b, rangeA, true)
+
+	for _, keyID := range []string{"", "not-a-key-id"} {
+		req := b.existing(e)
+		req.KeyID = keyID
+
+		e.expectRefused(b, req, provider.ErrNoKeyID)
+	}
+
+	e.expectVM(b, VMRunning)
 }
 
 // Source ranges the firewall scenarios allow.

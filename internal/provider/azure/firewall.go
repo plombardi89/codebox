@@ -139,6 +139,10 @@ type boxFirewall struct {
 // boxNSG reads the box's network security group, once its resource group is
 // known to be the box's. write says whether the caller will change it.
 func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request, write bool) (*boxFirewall, error) {
+	if _, err := provider.RequireKeyID(req); err != nil {
+		return nil, err
+	}
+
 	c, err := a.clientsFor(req)
 	if err != nil {
 		return nil, err
@@ -151,12 +155,12 @@ func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request, write 
 
 	// Opening another box's firewall exposes it, and closing it can lock its
 	// owner out. A group that is gone is left to the NSG read to report.
-	action, policy := "read the firewall in it", warnWithoutKey
+	action := "read the firewall in it"
 	if write {
-		action, policy = "change the firewall in it", requireKey
+		action = "change the firewall in it"
 	}
 
-	if _, err := a.checkRecordedGroup(ctx, c, req, rg, action, policy); err != nil {
+	if _, err := a.checkRecordedGroup(ctx, c, req, rg, action); err != nil {
 		return nil, err
 	}
 

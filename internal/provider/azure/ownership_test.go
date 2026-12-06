@@ -12,13 +12,7 @@ import (
 
 // groupOp is an operation that acts on what is in a box's recorded resource
 // group.
-type groupOp struct {
-	// destructive operations delete or expose something, so they must know
-	// the group is the box's, and refuse without the box's key to tell.
-	destructive bool
-
-	run func(p *azureProvider, req provider.Request) error
-}
+type groupOp func(p *azureProvider, req provider.Request) error
 
 // sshRange is the range the box under test allows SSH from.
 const sshRange = "203.0.113.7/32"
@@ -29,35 +23,35 @@ func groupOps() map[string]groupOp {
 	ctx := context.Background()
 
 	return map[string]groupOp{
-		"DestroyVM": {true, func(p *azureProvider, req provider.Request) error {
+		"DestroyVM": func(p *azureProvider, req provider.Request) error {
 			return p.DestroyVM(ctx, req)
-		}},
-		"AllowSSH": {true, func(p *azureProvider, req provider.Request) error {
+		},
+		"AllowSSH": func(p *azureProvider, req provider.Request) error {
 			_, err := p.AllowSSH(ctx, req, "192.0.2.1")
 			return err
-		}},
-		"RevokeSSH": {true, func(p *azureProvider, req provider.Request) error {
+		},
+		"RevokeSSH": func(p *azureProvider, req provider.Request) error {
 			_, err := p.RevokeSSH(ctx, req, sshRange)
 			return err
-		}},
-		"RevokeAllSSH": {true, func(p *azureProvider, req provider.Request) error {
+		},
+		"RevokeAllSSH": func(p *azureProvider, req provider.Request) error {
 			_, err := p.RevokeAllSSH(ctx, req)
 			return err
-		}},
-		"ListSSHRules": {false, func(p *azureProvider, req provider.Request) error {
+		},
+		"ListSSHRules": func(p *azureProvider, req provider.Request) error {
 			_, err := p.ListSSHRules(ctx, req)
 			return err
-		}},
+		},
 		// Without a create request, as 'up' resumes a box.
-		"Up": {false, func(p *azureProvider, req provider.Request) error {
-			return p.Up(ctx, provider.Request{Box: req.Box, Config: req.Config, SSHPublicKey: req.SSHPublicKey})
-		}},
-		"Down": {false, func(p *azureProvider, req provider.Request) error {
+		"Up": func(p *azureProvider, req provider.Request) error {
+			return p.Up(ctx, provider.Request{Box: req.Box, Config: req.Config, KeyID: req.KeyID})
+		},
+		"Down": func(p *azureProvider, req provider.Request) error {
 			return p.Down(ctx, req)
-		}},
-		"Status": {false, func(p *azureProvider, req provider.Request) error {
+		},
+		"Status": func(p *azureProvider, req provider.Request) error {
 			return p.Status(ctx, req)
-		}},
+		},
 	}
 }
 
@@ -106,7 +100,7 @@ func TestRecordedGroup_RefusedOnceAnotherBoxs(t *testing.T) {
 			before := *req.Box
 			calls := f.callCount()
 
-			err := op.run(p, req)
+			err := op(p, req)
 			if err == nil || !strings.Contains(err.Error(), rg) || !strings.Contains(err.Error(), "another box") ||
 				!strings.Contains(err.Error(), "codebox rm --forget") {
 				t.Fatalf("error = %v, want a refusal saying %s is another box's, pointing at 'codebox rm --forget'",
@@ -124,55 +118,36 @@ func TestRecordedGroup_RefusedOnceAnotherBoxs(t *testing.T) {
 }
 
 // TestRecordedGroup_WhoseOwnerCannotBeTold covers a recorded group whose
-// owner cannot be told: the group carries no key, or the box's own public key
-// is missing. Every operation refuses the former. Only those that delete or
-// expose something refuse the latter: the rest go ahead as they would without
-// the check, with a warning, because the CLI does not yet pass the key to
-// every request.
+// owner cannot be told, because it carries no key. Every operation refuses
+// it.
 func TestRecordedGroup_WhoseOwnerCannotBeTold(t *testing.T) {
 	t.Parallel()
 
 	for name, op := range groupOps() {
-		for _, tc := range []struct {
-			name     string
-			unmarked bool
-			wantErr  bool
-		}{
-			{name: "unmarked group", unmarked: true, wantErr: true},
-			{name: "no public key", wantErr: op.destructive},
-		} {
-			t.Run(name+"/"+tc.name, func(t *testing.T) {
-				t.Parallel()
+		t.Run(name+"/unmarked group", func(t *testing.T) {
+			t.Parallel()
 
-				p, f := newTestProvider(t)
-				req, rg := stoppedBox(t, p, f)
+			p, f := newTestProvider(t)
+			req, rg := stoppedBox(t, p, f)
 
-				if tc.unmarked {
-					tags := groupTags(t, testPublicKey)
-					delete(tags, tagKey)
-					f.addResourceGroup(rg, tags)
-				} else {
-					req.SSHPublicKey = ""
-				}
+			tags := groupTags(t, testPublicKey)
+			delete(tags, tagKey)
+			f.addResourceGroup(rg, tags)
 
-				calls := f.callCount()
+			calls := f.callCount()
 
-				err := op.run(p, req)
-				if (err != nil) != tc.wantErr {
-					t.Fatalf("error = %v, want error %v", err, tc.wantErr)
-				}
+			if err := op(p, req); err == nil {
+				t.Fatal("no error, want the group refused")
+			}
 
-				if tc.wantErr {
-					assertOnlyReadTheGroup(t, f, calls)
-				}
-			})
-		}
+			assertOnlyReadTheGroup(t, f, calls)
+		})
 	}
 }
 
 // TestRecordedGroup_Gone covers a recorded group deleted out of band, its
-// name not taken since. There is no owner to tell, so no key is needed, and
-// each operation does what it does for a box whose resources are gone.
+// name not taken since. Each operation does what it does for a box whose
+// resources are gone.
 func TestRecordedGroup_Gone(t *testing.T) {
 	t.Parallel()
 
@@ -203,9 +178,7 @@ func TestRecordedGroup_Gone(t *testing.T) {
 
 			f.deleteResourceGroup(rg)
 
-			req.SSHPublicKey = ""
-
-			switch err := op.run(p, req); {
+			switch err := op(p, req); {
 			case wantErr == nil && err != nil:
 				t.Errorf("error = %v, want none", err)
 			case errors.Is(wantErr, errSome) && err == nil:

@@ -31,6 +31,7 @@ func TestDown_MissingProviderDataIsActionable(t *testing.T) {
 	err := p.Down(context.Background(), provider.Request{
 		Box:    &state.Box{Name: "mybox"},
 		Config: &Config{SubscriptionID: testSubscription},
+		KeyID:  testKeyID,
 	})
 	if err == nil || !strings.Contains(err.Error(), "no resource group recorded") {
 		t.Fatalf("Down() with no provider data = %v, want an error naming what is missing", err)

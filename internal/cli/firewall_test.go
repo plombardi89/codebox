@@ -485,9 +485,14 @@ func TestFirewallAllow_TTLRequestsCarryThePublicKey(t *testing.T) {
 		t.Fatalf("got %d firewall requests, want 4", len(reqs))
 	}
 
+	keyID, err := provider.KeyID(pub)
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+
 	for i, req := range reqs {
-		if req.SSHPublicKey != pub {
-			t.Errorf("request %d carries public key %q, want the box's", i, req.SSHPublicKey)
+		if req.SSHPublicKey != pub || req.KeyID != keyID {
+			t.Errorf("request %d carries public key %q, key ID %q, want the box's", i, req.SSHPublicKey, req.KeyID)
 		}
 	}
 }

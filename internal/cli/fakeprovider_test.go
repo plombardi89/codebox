@@ -82,9 +82,21 @@ func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
 	return &fakeConfig{size: size}, nil
 }
 
+// checkKeyID refuses a request without the box's key ID, as every provider
+// does.
+func checkKeyID(req provider.Request) error {
+	_, err := provider.RequireKeyID(req)
+
+	return err
+}
+
 func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 	f.upCalls++
 	f.upRequests = append(f.upRequests, req)
+
+	if err := checkKeyID(req); err != nil {
+		return err
+	}
 
 	if f.vmMissing && req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
@@ -114,6 +126,10 @@ func (f *fakeProvider) Down(_ context.Context, req provider.Request) error {
 	f.downCalls++
 	f.downRequests = append(f.downRequests, req)
 
+	if err := checkKeyID(req); err != nil {
+		return err
+	}
+
 	if f.err != nil {
 		return f.err
 	}
@@ -127,6 +143,10 @@ func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 	f.deleteCalls++
 	f.deleteRequests = append(f.deleteRequests, req)
 
+	if err := checkKeyID(req); err != nil {
+		return err
+	}
+
 	for _, k := range f.deleteClears {
 		delete(req.Box.ProviderData, k)
 	}
@@ -137,6 +157,10 @@ func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 func (f *fakeProvider) DestroyVM(_ context.Context, req provider.Request) error {
 	f.destroyVMCalls++
 	f.destroyRequests = append(f.destroyRequests, req)
+
+	if err := checkKeyID(req); err != nil {
+		return err
+	}
 
 	for _, k := range f.destroyClears {
 		delete(req.Box.ProviderData, k)
@@ -152,6 +176,10 @@ func (f *fakeProvider) DestroyVM(_ context.Context, req provider.Request) error 
 func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
 	f.statusCalls++
 	f.statusRequests = append(f.statusRequests, req)
+
+	if err := checkKeyID(req); err != nil {
+		return err
+	}
 
 	if f.liveStatus != "" {
 		req.Box.Status = f.liveStatus
@@ -202,12 +230,15 @@ type fakeFirewaller struct {
 	requests []provider.Request
 }
 
-// record notes a request passed to a Firewaller method.
-func (f *fakeFirewaller) record(req provider.Request) {
+// record notes a request passed to a Firewaller method, and refuses one
+// without the box's key ID.
+func (f *fakeFirewaller) record(req provider.Request) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.requests = append(f.requests, req)
+
+	return checkKeyID(req)
 }
 
 // Requests returns a copy of the requests passed to Firewaller methods.
@@ -235,7 +266,9 @@ func (f *fakeFirewaller) SetRules(rules ...string) {
 }
 
 func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
-	f.record(req)
+	if err := f.record(req); err != nil {
+		return false, err
+	}
 
 	if f.err != nil {
 		return false, f.err
@@ -269,7 +302,9 @@ func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr 
 }
 
 func (f *fakeFirewaller) RevokeSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
-	f.record(req)
+	if err := f.record(req); err != nil {
+		return false, err
+	}
 
 	if f.err != nil {
 		return false, f.err
@@ -285,7 +320,9 @@ func (f *fakeFirewaller) RevokeSSH(_ context.Context, req provider.Request, cidr
 }
 
 func (f *fakeFirewaller) RevokeAllSSH(_ context.Context, req provider.Request) ([]string, error) {
-	f.record(req)
+	if err := f.record(req); err != nil {
+		return nil, err
+	}
 
 	if f.err != nil {
 		return nil, f.err
@@ -301,7 +338,9 @@ func (f *fakeFirewaller) RevokeAllSSH(_ context.Context, req provider.Request) (
 }
 
 func (f *fakeFirewaller) ListSSHRules(_ context.Context, req provider.Request) ([]string, error) {
-	f.record(req)
+	if err := f.record(req); err != nil {
+		return nil, err
+	}
 
 	if f.err != nil {
 		return nil, f.err

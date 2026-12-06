@@ -119,7 +119,7 @@ func TestOpenSSH_PinsOnFirstUseAndRefusesAChange(t *testing.T) {
 		"ssh_config entry": func(t *testing.T, dataDir string, port int) ([]string, error) {
 			t.Helper()
 
-			keyID, err := boxKeyID(dataDir, "mybox")
+			_, keyID, err := boxKey(dataDir, "mybox")
 			if err != nil {
 				t.Fatalf("reading key ID: %v", err)
 			}

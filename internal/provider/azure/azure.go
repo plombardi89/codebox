@@ -151,6 +151,11 @@ func orDefault(d, def time.Duration) time.Duration {
 func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
+	keyID, err := provider.RequireKeyID(req)
+	if err != nil {
+		return err
+	}
+
 	cfg, err := configFrom(req)
 	if err != nil {
 		return err
@@ -192,11 +197,6 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// request the caller only builds when told to.
 	if req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
-	}
-
-	keyID, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		return err
 	}
 
 	groupLocation, err := a.claimResourceGroup(ctx, c, st, rgName, keyID)
@@ -376,7 +376,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, req pr
 
 	a.log.Debug("existing VM found in state", "resource_group", rg, "vm_name", vmName)
 
-	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "start the VM in it", warnWithoutKey)
+	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "start the VM in it")
 	if err != nil {
 		return err
 	}
@@ -873,6 +873,10 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 // recordedVM returns the clients for a request, and the resource group and
 // name its box's state records for the VM.
 func (a *azureProvider) recordedVM(req provider.Request) (c *clients, rg, vmName string, err error) {
+	if _, err = provider.RequireKeyID(req); err != nil {
+		return nil, "", "", err
+	}
+
 	if c, err = a.clientsFor(req); err != nil {
 		return nil, "", "", err
 	}
@@ -894,7 +898,7 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "stop the VM in it", warnWithoutKey)
+	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "stop the VM in it")
 	if err != nil {
 		return err
 	}
@@ -927,7 +931,7 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 		return err
 	}
 
-	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "delete the VM in it", requireKey)
+	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "delete the VM in it")
 	if err != nil {
 		return err
 	}
@@ -994,6 +998,10 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
+	if _, err := provider.RequireKeyID(req); err != nil {
+		return err
+	}
+
 	c, err := a.clientsFor(req)
 	if err != nil {
 		return err
@@ -1039,7 +1047,7 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 	}
 
 	// A group that is gone is left to the instance view to report.
-	if _, err := a.checkRecordedGroup(ctx, c, req, rg, "read the status of the VM in it", warnWithoutKey); err != nil {
+	if _, err := a.checkRecordedGroup(ctx, c, req, rg, "read the status of the VM in it"); err != nil {
 		return err
 	}
 

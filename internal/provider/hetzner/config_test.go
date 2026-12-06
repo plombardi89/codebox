@@ -51,7 +51,9 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 func TestUp_RequiresAnHCLOUDToken(t *testing.T) {
 	t.Setenv("HCLOUD_TOKEN", "")
 
-	err := New(slog.New(slog.DiscardHandler)).Up(context.Background(), provider.Request{Box: &state.Box{Name: "mybox"}})
+	err := New(slog.New(slog.DiscardHandler)).Up(context.Background(), provider.Request{
+		Box: &state.Box{Name: "mybox"}, KeyID: testBoxKeyID,
+	})
 	if err == nil || !strings.Contains(err.Error(), "HCLOUD_TOKEN") {
 		t.Errorf("Up error = %v, want one naming HCLOUD_TOKEN", err)
 	}

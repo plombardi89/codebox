@@ -8,11 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/mutagen"
-	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -75,22 +72,12 @@ func stopSyncSessions(cmd *cobra.Command, dataDir, name string, log *slog.Logger
 // of its key pair, which tells it apart from a box of the same name in
 // another data directory -- the mutagen daemon is shared by all of them.
 func syncBox(dataDir, name string) (mutagen.Box, error) {
-	keyID, err := boxKeyID(dataDir, name)
+	_, keyID, err := boxKey(dataDir, name)
 	if err != nil {
 		return mutagen.Box{}, err
 	}
 
 	return mutagen.Box{Name: name, KeyID: keyID}, nil
-}
-
-// boxKeyID returns the ID of a box's key pair.
-func boxKeyID(dataDir, name string) (string, error) {
-	pub, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, name))
-	if err != nil {
-		return "", err
-	}
-
-	return provider.KeyID(pub)
 }
 
 func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {

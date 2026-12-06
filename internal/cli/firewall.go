@@ -65,7 +65,11 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 		return nil, req, fmt.Errorf("provider %q does not support firewall management", st.Provider)
 	}
 
-	return fw, existingBoxRequest(dataDir, st, cfg), nil
+	if req, err = existingBoxRequest(dataDir, st, cfg); err != nil {
+		return nil, req, err
+	}
+
+	return fw, req, nil
 }
 
 // saveFirewallState persists what a firewall change recorded in the box --
@@ -510,7 +514,10 @@ func revokeHeldGrant(
 		return err
 	}
 
-	req := existingBoxRequest(dataDir, st, held.Config)
+	// The box as it is now, identified by the key pair the grant was made
+	// on: a box created afresh under the name has no record of the grant.
+	req := held
+	req.Box = st
 
 	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
 	if err == nil && !removed {

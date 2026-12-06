@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
@@ -93,23 +95,57 @@ func releaser(unlock state.Unlock, log *slog.Logger) func() {
 	})
 }
 
+// boxKey returns the public key of a box's key pair, and the key ID that
+// marks the box's cloud resources as the box's (see provider.KeyID).
+//
+// The key is read from the box's public key file or, if that is missing or
+// unreadable, derived from its private key: a box is identified by its key
+// pair, not by the file that happens to hold half of it.
+func boxKey(dataDir, name string) (pub, keyID string, err error) {
+	sshDir := datadir.SSHDir(dataDir, name)
+
+	pub, pubErr := sshkey.ReadPublicKey(sshDir)
+	if pubErr == nil {
+		if keyID, pubErr = provider.KeyID(pub); pubErr == nil {
+			return pub, keyID, nil
+		}
+	}
+
+	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+	if err == nil {
+		var derived []byte
+
+		if derived, err = sshkey.DerivePublicKey(privPEM); err == nil {
+			pub = strings.TrimSpace(string(derived))
+			keyID, err = provider.KeyID(pub)
+		}
+	}
+
+	if err != nil {
+		return "", "", fmt.Errorf("box %q has no usable key pair in %s (public key: %w; private key: %w)",
+			name, sshDir, pubErr, err)
+	}
+
+	return pub, keyID, nil
+}
+
 // existingBoxRequest builds the request for a provider call on a box that
-// already exists: the box, the provider's configuration, and the box's public
-// key.
+// already exists: the box, the provider's configuration, and the box's key.
 //
 // A provider checks the box's cloud resources against the key before acting
 // on them -- box names are unique only per data directory, so another
-// machine's box can share the name -- and refuses to change or expose them
-// without it. The key is read best effort: a box whose key file is missing
-// still gets a request, and the provider decides what it can do without it.
-func existingBoxRequest(dataDir string, st *state.Box, cfg provider.Config) provider.Request {
-	req := provider.Request{Box: st, Config: cfg}
-
-	if pub, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, st.Name)); err == nil {
-		req.SSHPublicKey = pub
+// machine's box can share the name -- and refuses to touch them without it.
+// So a box whose key pair cannot be read is refused here, before anything is
+// asked of the provider.
+func existingBoxRequest(dataDir string, st *state.Box, cfg provider.Config) (provider.Request, error) {
+	pub, keyID, err := boxKey(dataDir, st.Name)
+	if err != nil {
+		return provider.Request{}, fmt.Errorf("%w; codebox tells the box's cloud resources from any others by its "+
+			"key pair, and will not act on them without it. If the key pair is lost, 'codebox rm %s --forget' "+
+			"drops the box's local record, and its cloud resources must be removed by hand", err, st.Name)
 	}
 
-	return req
+	return provider.Request{Box: st, Config: cfg, SSHPublicKey: pub, KeyID: keyID}, nil
 }
 
 // boxProvider returns a box's provider, and its configuration as given by the

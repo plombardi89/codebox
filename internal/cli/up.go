@@ -375,9 +375,9 @@ func buildCreateRequest(
 ) (provider.Request, error) {
 	sshDir := datadir.SSHDir(dataDir, st.Name)
 
-	pubKey, err := sshkey.ReadPublicKey(sshDir)
+	pubKey, keyID, err := boxKey(dataDir, st.Name)
 	if err != nil {
-		return provider.Request{}, fmt.Errorf("reading public key: %w", err)
+		return provider.Request{}, err
 	}
 
 	userData, err := cloudinit.Generate(cloudinit.Config{
@@ -399,6 +399,7 @@ func buildCreateRequest(
 		Box:             st,
 		Config:          cfg,
 		SSHPublicKey:    pubKey,
+		KeyID:           keyID,
 		UserData:        provider.NewSecret(userData),
 		AllowedSSHCIDRs: in.allowedSSH,
 	}
@@ -547,7 +548,10 @@ func prepareRecreate(
 		return nil, provider.Request{}, errAborted
 	}
 
-	leaveTailnet(cmd, p, existingBoxRequest(dataDir, &prevState, req.Config), datadir.SSHDir(dataDir, st.Name), log)
+	current := req
+	current.Box = &prevState
+
+	leaveTailnet(cmd, p, current, datadir.SSHDir(dataDir, st.Name), log)
 
 	log.Info("recreate: deleting VM", "name", st.Name)
 
@@ -650,7 +654,12 @@ func prepareResume(
 		return nil, provider.Request{}, err
 	}
 
-	return p, existingBoxRequest(dataDir, st, cfg), nil
+	req, err := existingBoxRequest(dataDir, st, cfg)
+	if err != nil {
+		return nil, provider.Request{}, err
+	}
+
+	return p, req, nil
 }
 
 // matchesCreateSetting reports whether a create-only flag asks for what the
@@ -797,7 +806,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 	}
 
 	// Without the key, the entry has only the friendly alias.
-	keyID, err := boxKeyID(dataDir, name)
+	_, keyID, err := boxKey(dataDir, name)
 	if err != nil {
 		log.Warn("could not read the box's key; its SSH config entry has no alias for file sync",
 			"name", name, "error", err)

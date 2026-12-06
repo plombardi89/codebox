@@ -336,6 +336,11 @@ func settingsFor(cfg *Config, st *state.Box) (serverType, location, image string
 func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
+	key, err := provider.RequireKeyID(req)
+	if err != nil {
+		return err
+	}
+
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
@@ -377,11 +382,6 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	serverType, location, image := settingsFor(cfg, st)
 
 	st.EnsureProviderData()
-
-	key, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		return err
-	}
 
 	// A server with this name may already exist if an earlier create was
 	// interrupted after the server was made but before its ID was saved.
@@ -574,6 +574,10 @@ func (h *hetznerProvider) ensureSSHKey(
 func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
+	if _, err := provider.RequireKeyID(req); err != nil {
+		return err
+	}
+
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
@@ -652,6 +656,10 @@ func (h *hetznerProvider) shutDown(ctx context.Context, client *hcloud.Client, s
 }
 
 func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {
+	if _, err := provider.RequireKeyID(req); err != nil {
+		return err
+	}
+
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
@@ -664,6 +672,10 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 
 func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
 	st := req.Box
+
+	if _, err := provider.RequireKeyID(req); err != nil {
+		return err
+	}
 
 	client, err := h.newClient()
 	if err != nil {
@@ -689,7 +701,7 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		errs = append(errs, err)
 	}
 
-	if err := h.deleteFirewall(ctx, client, st, serverID); err != nil {
+	if err := h.deleteFirewall(ctx, client, st, serverID, req.KeyID); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -749,16 +761,9 @@ func (h *hetznerProvider) deleteServer(
 //
 // Each is taken only if it is shown to be the box's: the server and firewall,
 // found by name, by labels carrying the box's key, as Up does; the SSH key by
-// holding the box's public key, and by its labels if it has any. Without a
-// readable public key nothing can be shown to be the box's, so nothing is
-// taken -- and that is no reason to stop a delete.
+// holding the box's public key, and by its labels if it has any.
 func (h *hetznerProvider) findUnrecorded(ctx context.Context, client *hcloud.Client, req provider.Request) error {
-	st := req.Box
-
-	key, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		return nil
-	}
+	st, key := req.Box, req.KeyID
 
 	st.EnsureProviderData()
 
@@ -873,6 +878,10 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 
 func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
+
+	if _, err := provider.RequireKeyID(req); err != nil {
+		return err
+	}
 
 	client, err := h.newClient()
 	if err != nil {

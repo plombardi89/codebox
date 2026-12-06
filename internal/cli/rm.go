@@ -31,9 +31,9 @@ func newRmCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 			"only the local state would leave a running, billed VM with no record of it,\n" +
 			"which is unrecoverable on providers that cannot enumerate boxes.\n\n" +
 			"--forget is the escape hatch for a box codebox can no longer manage -- its\n" +
-			"state is unreadable, its provider is gone, or its cloud account no longer\n" +
-			"exists. It removes only the local state, after listing what codebox had\n" +
-			"recorded so any cloud resources can be found and removed by hand.",
+			"state is unreadable, its key pair is lost, its provider is gone, or its cloud\n" +
+			"account no longer exists. It removes only the local state, after listing what\n" +
+			"codebox had recorded so any cloud resources can be found and removed by hand.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -78,6 +78,17 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
+	// A box deleted earlier with --keep-local has nothing left in the cloud.
+	remote := st.Status != state.StatusDeleted
+
+	var req provider.Request
+
+	if remote {
+		if req, err = existingBoxRequest(dataDir, st, cfg); err != nil {
+			return err
+		}
+	}
+
 	prompt := fmt.Sprintf(
 		"Delete codebox %q and all of its %s resources? This cannot be undone.", name, st.Provider,
 	)
@@ -88,10 +99,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 
-	// A box deleted earlier with --keep-local has nothing left in the cloud.
-	if st.Status != state.StatusDeleted {
-		req := existingBoxRequest(dataDir, st, cfg)
-
+	if remote {
 		if err := deleteRemote(cmd, p, req, dataDir, stateFile, log); err != nil {
 			return err
 		}

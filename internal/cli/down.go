@@ -54,6 +54,11 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		return err
 	}
 
+	req, err := existingBoxRequest(dataDir, st, cfg)
+	if err != nil {
+		return err
+	}
+
 	// The provider is asked even for a box recorded as stopped: the record
 	// can be stale -- a box started from the cloud console -- and a status of
 	// "stopped" does not say whether the VM is still billed, as an Azure VM
@@ -75,7 +80,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		}
 	}()
 
-	if err := p.Down(cmd.Context(), existingBoxRequest(dataDir, st, cfg)); err != nil {
+	if err := p.Down(cmd.Context(), req); err != nil {
 		return fmt.Errorf("stopping box: %w", err)
 	}
 

@@ -2,7 +2,7 @@ package cli
 
 import (
 	"errors"
-	"log/slog"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -22,10 +23,6 @@ func writeExistingBox(t *testing.T, env *testEnv, box *state.Box) {
 	t.Helper()
 
 	env.writeBox(t, box)
-
-	if err := sshkey.Generate(datadir.SSHDir(env.dataDir, box.Name), slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatalf("generating keys: %v", err)
-	}
 }
 
 func tailnetBox(status string) *state.Box {
@@ -343,15 +340,22 @@ func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 func writeProfiles(t *testing.T, env *testEnv, names ...string) {
 	t.Helper()
 
+	for _, name := range names {
+		writeProfile(t, env, name, "")
+	}
+}
+
+// writeProfile seeds a profile.
+func writeProfile(t *testing.T, env *testEnv, name, content string) {
+	t.Helper()
+
 	dir := filepath.Join(env.dataDir, "profiles")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatalf("creating profiles directory: %v", err)
 	}
 
-	for _, name := range names {
-		if err := os.WriteFile(filepath.Join(dir, name+".yaml"), nil, 0o600); err != nil {
-			t.Fatalf("writing profile: %v", err)
-		}
+	if err := os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(content), 0o600); err != nil {
+		t.Fatalf("writing profile: %v", err)
 	}
 }
 
@@ -566,16 +570,26 @@ func TestUp_CreatesADeletedBoxAgain(t *testing.T) {
 func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+	box := tailnetBox(state.StatusUp)
+	box.Profile = "huge"
+	writeExistingBox(t, env, box)
 	env.provider.vmMissing = true
 
-	// Without the public key, the create request cannot be built.
-	if err := os.Remove(sshkey.PublicKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
-		t.Fatalf("removing public key: %v", err)
+	// A profile whose packages do not fit the provider's user-data limit,
+	// so the create request cannot be built.
+	var profile strings.Builder
+
+	profile.WriteString("packages:\n")
+
+	for i := range cloudinit.MaxUserDataBytes / 16 {
+		fmt.Fprintf(&profile, "  - package-%06d\n", i)
 	}
 
-	if err := env.run("up", "mybox", "--wait", "0"); err == nil {
-		t.Fatal("up succeeded without a public key to create the VM with")
+	writeProfile(t, env, "huge", profile.String())
+
+	if err := env.run("up", "mybox", "--wait", "0"); err == nil || !strings.Contains(err.Error(), "cloud-init") {
+		t.Fatalf("up error = %v, want the cloud-init document refused as too large", err)
 	}
 
 	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
