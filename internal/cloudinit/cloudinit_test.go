@@ -558,6 +558,29 @@ func TestGenerate_WithoutBoxName(t *testing.T) {
 	}
 }
 
+// TestGenerate_HasNoComments keeps explanations in the Go source: a comment
+// in the template ships in every box's user-data and counts against
+// MaxUserDataBytes.
+func TestGenerate_HasNoComments(t *testing.T) {
+	cfg := cloudinit.Config{
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+		TailScaleAuth: "tskey-auth-example",
+		BoxName:       "mybox",
+		ExtraPackages: []string{"python3"},
+	}
+
+	out, err := cloudinit.Generate(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	for i, line := range strings.Split(out, "\n")[1:] {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			t.Errorf("line %d is a comment: %q", i+2, line)
+		}
+	}
+}
+
 // TestGenerate_RejectsOversizedUserData covers a late-failure mode: an
 // oversized document is rejected by the cloud API, and on Azure that happens
 // only after the resource group, VNet, NIC and public IP already exist and are
