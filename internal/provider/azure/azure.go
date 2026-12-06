@@ -115,6 +115,23 @@ func (a *azureProvider) pollOptions() *runtime.PollUntilDoneOptions {
 	return &runtime.PollUntilDoneOptions{Frequency: a.timing.lroPoll}
 }
 
+// await waits for the long-running operation a Begin call started. err is
+// the Begin call's error; a failure to start or to finish is described by
+// what.
+func await[T any](ctx context.Context, a *azureProvider, what string, poller *runtime.Poller[T], err error) (T, error) {
+	var resp T
+
+	if err == nil {
+		resp, err = poller.PollUntilDone(ctx, a.pollOptions())
+	}
+
+	if err != nil {
+		return resp, fmt.Errorf("%s: %w", what, err)
+	}
+
+	return resp, nil
+}
+
 func orDefault(d, def time.Duration) time.Duration {
 	if d > 0 {
 		return d
@@ -376,12 +393,8 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, st *st
 		a.log.Info("starting VM", "name", st.Name, "power_state", powerState)
 
 		poller, err := c.vms.BeginStart(ctx, rg, vmName, nil)
-		if err != nil {
-			return fmt.Errorf("starting VM: %w", err)
-		}
-
-		if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-			return fmt.Errorf("waiting for VM start: %w", err)
+		if _, err := await(ctx, a, "starting VM", poller, err); err != nil {
+			return err
 		}
 
 	default:
@@ -605,13 +618,10 @@ func (a *azureProvider) createNetworkPrereqs(
 			SecurityRules: mergeSSHRules(existing, allowedSSH),
 		},
 	}, nil)
-	if err != nil {
-		return nil, nsgResp, fmt.Errorf("creating NSG: %w", err)
-	}
 
-	nsgResp, err = nsgPoller.PollUntilDone(ctx, a.pollOptions())
+	nsgResp, err = await(ctx, a, "creating NSG", nsgPoller, err)
 	if err != nil {
-		return nil, nsgResp, fmt.Errorf("waiting for NSG creation: %w", err)
+		return nil, nsgResp, err
 	}
 
 	return identity, nsgResp, nil
@@ -637,13 +647,10 @@ func (a *azureProvider) createVNet(ctx context.Context, c *clients, rgName, loca
 			},
 		},
 	}, nil)
-	if err != nil {
-		return "", fmt.Errorf("creating VNet: %w", err)
-	}
 
-	vnetResp, err := vnetPoller.PollUntilDone(ctx, a.pollOptions())
+	vnetResp, err := await(ctx, a, "creating VNet", vnetPoller, err)
 	if err != nil {
-		return "", fmt.Errorf("waiting for VNet creation: %w", err)
+		return "", err
 	}
 
 	// The length check alone is not enough: Subnets[0].ID is itself a pointer
@@ -670,16 +677,8 @@ func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, 
 			PublicIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodStatic),
 		},
 	}, nil)
-	if err != nil {
-		return armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{}, fmt.Errorf("creating public IP: %w", err)
-	}
 
-	resp, err := pipPoller.PollUntilDone(ctx, a.pollOptions())
-	if err != nil {
-		return armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{}, fmt.Errorf("waiting for public IP creation: %w", err)
-	}
-
-	return resp, nil
+	return await(ctx, a, "creating public IP", pipPoller, err)
 }
 
 // createNIC creates a network interface attached to the given subnet, public IP, and NSG.
@@ -705,16 +704,8 @@ func (a *azureProvider) createNIC(
 			},
 		},
 	}, nil)
-	if err != nil {
-		return armnetwork.InterfacesClientCreateOrUpdateResponse{}, fmt.Errorf("creating NIC: %w", err)
-	}
 
-	resp, err := nicPoller.PollUntilDone(ctx, a.pollOptions())
-	if err != nil {
-		return armnetwork.InterfacesClientCreateOrUpdateResponse{}, fmt.Errorf("waiting for NIC creation: %w", err)
-	}
-
-	return resp, nil
+	return await(ctx, a, "creating NIC", nicPoller, err)
 }
 
 // createVM creates the virtual machine with the given configuration.
@@ -831,12 +822,8 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 			},
 		},
 	}, nil)
-	if err != nil {
-		return "", fmt.Errorf("creating Key Vault: %w", err)
-	}
-
-	if _, err := kvPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		return "", fmt.Errorf("waiting for Key Vault creation: %w", err)
+	if _, err := await(ctx, a, "creating Key Vault", kvPoller, err); err != nil {
+		return "", err
 	}
 
 	if sshPrivKey != "" {
@@ -880,26 +867,12 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 	a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
 
 	poller, err := c.vms.BeginDeallocate(ctx, rg, vmName, nil)
-	if err != nil {
-		if isNotFound(err) {
-			a.log.Info("VM already gone, skipping deallocation", "resource_group", rg, "vm_name", vmName)
-			st.SetDown()
-
-			return nil
+	if _, err := await(ctx, a, "deallocating VM", poller, err); err != nil {
+		if !isNotFound(err) {
+			return err
 		}
 
-		return fmt.Errorf("deallocating VM: %w", err)
-	}
-
-	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		if isNotFound(err) {
-			a.log.Info("VM disappeared during deallocation", "resource_group", rg, "vm_name", vmName)
-			st.SetDown()
-
-			return nil
-		}
-
-		return fmt.Errorf("waiting for VM deallocation: %w", err)
+		a.log.Info("VM already gone, skipping deallocation", "resource_group", rg, "vm_name", vmName)
 	}
 
 	st.SetDown()
@@ -947,17 +920,13 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 	a.log.Info("deleting VM", "resource_group", rg, "vm_name", vmName)
 
 	vmPoller, err := c.vms.BeginDelete(ctx, rg, vmName, nil)
-	if err != nil {
-		if isNotFound(err) {
-			a.log.Info("VM disappeared before deletion", "resource_group", rg, "vm_name", vmName)
-			return nil
-		}
-
-		return fmt.Errorf("deleting VM: %w", err)
+	if isNotFound(err) {
+		a.log.Info("VM disappeared before deletion", "resource_group", rg, "vm_name", vmName)
+		return nil
 	}
 
-	if _, err := vmPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		return fmt.Errorf("waiting for VM deletion: %w", err)
+	if _, err := await(ctx, a, "deleting VM", vmPoller, err); err != nil {
+		return err
 	}
 
 	a.log.Info("VM deleted", "resource_group", rg, "vm_name", vmName)
@@ -968,17 +937,13 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 		a.log.Info("deleting OS disk", "resource_group", rg, "disk_name", osDiskName)
 
 		diskPoller, err := c.disks.BeginDelete(ctx, rg, osDiskName, nil)
-		if err != nil {
-			if isNotFound(err) {
-				a.log.Info("OS disk already gone", "resource_group", rg, "disk_name", osDiskName)
-				return nil
-			}
-
-			return fmt.Errorf("deleting OS disk: %w", err)
+		if isNotFound(err) {
+			a.log.Info("OS disk already gone", "resource_group", rg, "disk_name", osDiskName)
+			return nil
 		}
 
-		if _, err := diskPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-			return fmt.Errorf("waiting for OS disk deletion: %w", err)
+		if _, err := await(ctx, a, "deleting OS disk", diskPoller, err); err != nil {
+			return err
 		}
 
 		a.log.Info("OS disk deleted", "resource_group", rg, "disk_name", osDiskName)
@@ -1009,22 +974,14 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 	a.log.Info("deleting resource group", "name", rg)
 
 	poller, err := c.groups.BeginDelete(ctx, rg, nil)
-	if err != nil {
-		if isNotFound(err) {
-			a.log.Info("resource group already gone, skipping deletion", "name", rg)
-			return nil
+	if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil {
+		if !isNotFound(err) {
+			return err
 		}
 
-		return fmt.Errorf("deleting resource group: %w", err)
-	}
+		a.log.Info("resource group already gone, skipping deletion", "name", rg)
 
-	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		if isNotFound(err) {
-			a.log.Info("resource group disappeared during deletion", "name", rg)
-			return nil
-		}
-
-		return fmt.Errorf("waiting for resource group deletion: %w", err)
+		return nil
 	}
 
 	a.log.Info("resource group deleted", "name", rg)
@@ -1178,15 +1135,9 @@ func (a *azureProvider) ensureKeyVaultPurged(
 	a.log.Info("purging soft-deleted Key Vault", "name", kvName)
 
 	poller, err := c.vaults.BeginPurgeDeleted(ctx, kvName, location, nil)
-	if err != nil {
-		return fmt.Errorf("purging Key Vault: %w", err)
-	}
+	_, err = await(ctx, a, "purging Key Vault", poller, err)
 
-	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		return fmt.Errorf("waiting for Key Vault purge: %w", err)
-	}
-
-	return nil
+	return err
 }
 
 // verifyVaultOwnership reports whether a soft-deleted vault originally lived in

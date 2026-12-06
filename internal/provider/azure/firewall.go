@@ -148,15 +148,9 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 			SecurityRules: mergeSSHRules(&existing.SecurityGroup, allowed),
 		},
 	}, nil)
-	if err != nil {
-		return fmt.Errorf("updating network security group: %w", err)
-	}
+	_, err = await(ctx, a, "updating network security group", poller, err)
 
-	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		return fmt.Errorf("waiting for network security group update: %w", err)
-	}
-
-	return nil
+	return err
 }
 
 // fetchNSG reads the box's network security group.
@@ -240,15 +234,9 @@ func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) err
 	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", rg)
 
 	poller, err := c.nics.BeginCreateOrUpdate(ctx, rg, nicName, nic.Interface, nil)
-	if err != nil {
-		return fmt.Errorf("attaching the network security group: %w", err)
-	}
+	_, err = await(ctx, a, "attaching the network security group", poller, err)
 
-	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-		return fmt.Errorf("waiting for the network security group to attach: %w", err)
-	}
-
-	return nil
+	return err
 }
 
 // nsgAttached reports whether a security group protects anything.
