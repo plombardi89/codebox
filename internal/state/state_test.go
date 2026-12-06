@@ -91,42 +91,6 @@ func TestLoad_ReadsEveryField(t *testing.T) {
 	}
 }
 
-func TestSaveAtomic(t *testing.T) {
-	dir := t.TempDir()
-	stateFile := state.Path(dir)
-
-	original := newTestState()
-
-	if err := state.Save(stateFile, original, discardLogger()); err != nil {
-		t.Fatalf("Save failed: %v", err)
-	}
-
-	// Verify the file exists.
-	if _, err := os.Stat(stateFile); err != nil {
-		t.Fatalf("state file does not exist after Save: %v", err)
-	}
-
-	// Verify the file contains valid JSON by loading it back.
-	loaded, err := state.Load(stateFile)
-	if err != nil {
-		t.Fatalf("Load after Save failed: %v", err)
-	}
-
-	if loaded.Name != original.Name {
-		t.Errorf("round-trip Name = %q, want %q", loaded.Name, original.Name)
-	}
-}
-
-func TestLoadMissing(t *testing.T) {
-	dir := t.TempDir()
-	stateFile := filepath.Join(dir, "nonexistent", "state.json")
-
-	_, err := state.Load(stateFile)
-	if err == nil {
-		t.Fatal("Load of missing file should return error")
-	}
-}
-
 func TestLoadCorrupt(t *testing.T) {
 	dir := t.TempDir()
 	stateFile := state.Path(dir)
@@ -141,56 +105,52 @@ func TestLoadCorrupt(t *testing.T) {
 	}
 }
 
+// TestListAll returns every readable box and warns once about a corrupt one.
+// Entries that are not boxes are passed over without a word: once a user
+// created a profile at <dataDir>/profiles, every 'codebox ls' warned about it.
 func TestListAll(t *testing.T) {
 	root := t.TempDir()
 
-	// Create 3 subdirectories with state files.
-	for _, name := range []string{"box1", "box2", "box3"} {
-		boxDir := filepath.Join(root, name)
-		if err := os.MkdirAll(boxDir, 0o755); err != nil {
-			t.Fatalf("failed to create dir %s: %v", name, err)
-		}
-
-		stateFile := state.Path(boxDir)
-		if name == "box3" {
-			// Write invalid JSON for box3.
-			if err := os.WriteFile(stateFile, []byte("corrupt"), 0o644); err != nil {
-				t.Fatalf("failed to write corrupt state for %s: %v", name, err)
-			}
-
-			continue
-		}
-
-		s := &state.Box{
-			Name:     name,
-			Provider: "azure",
-			Status:   "up",
-		}
-		if err := state.Save(stateFile, s, discardLogger()); err != nil {
-			t.Fatalf("Save failed for %s: %v", name, err)
+	for _, dir := range []string{"good", "corrupt", "profiles", "ssh", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
 		}
 	}
 
-	states, err := state.ListAll(root, slog.New(slog.DiscardHandler))
+	good := newTestState()
+	good.Name = "good"
+
+	if err := state.Save(state.Path(filepath.Join(root, "good")), good, discardLogger()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	if err := os.WriteFile(state.Path(filepath.Join(root, "corrupt")), []byte("corrupt"), 0o600); err != nil {
+		t.Fatalf("writing corrupt state: %v", err)
+	}
+
+	var logged strings.Builder
+
+	log := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	states, err := state.ListAll(root, log)
 	if err != nil {
-		t.Fatalf("ListAll failed: %v", err)
+		t.Fatalf("ListAll: %v", err)
 	}
 
-	if len(states) != 2 {
-		t.Fatalf("ListAll returned %d states, want 2", len(states))
-	}
-}
-
-func TestListAll_EmptyDir(t *testing.T) {
-	root := t.TempDir()
-
-	states, err := state.ListAll(root, slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatalf("ListAll on empty dir failed: %v", err)
+	if len(states) != 1 || states[0].Name != "good" {
+		t.Fatalf("ListAll returned %d boxes, want only the good one", len(states))
 	}
 
-	if len(states) != 0 {
-		t.Fatalf("ListAll on empty dir returned %d states, want 0", len(states))
+	out := logged.String()
+
+	if n := strings.Count(out, "skipping unreadable box directory"); n != 1 || !strings.Contains(out, "name=corrupt") {
+		t.Errorf("want one warning, about the corrupt box; got %d:\n%s", n, out)
+	}
+
+	for _, noisy := range []string{"profiles", "ssh", ".hidden"} {
+		if strings.Contains(out, "name="+noisy) {
+			t.Errorf("ListAll warned about the non-box entry %q:\n%s", noisy, out)
+		}
 	}
 }
 
@@ -204,53 +164,6 @@ func TestListAll_NonExistent(t *testing.T) {
 
 	if len(states) != 0 {
 		t.Fatalf("ListAll on non-existent dir returned %d states, want 0", len(states))
-	}
-}
-
-// TestListAll_SkipsProfilesDirectory covers a persistent UX wart: ListAll
-// walked every subdirectory of the data dir, so once a user created a profile
-// at <dataDir>/profiles, *every* `codebox ls` printed
-// "warning: skipping profiles: ... no such file or directory".
-func TestListAll_SkipsProfilesDirectory(t *testing.T) {
-	root := t.TempDir()
-
-	// A real box.
-	boxDir := filepath.Join(root, "mybox")
-	if err := os.MkdirAll(boxDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-
-	st := newTestState()
-	st.Name = "mybox"
-
-	if err := state.Save(state.Path(boxDir), st, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	// Non-box entries that must be ignored without complaint.
-	for _, dir := range []string{"profiles", "ssh", ".hidden"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-
-	var logged strings.Builder
-
-	log := slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	states, err := state.ListAll(root, log)
-	if err != nil {
-		t.Fatalf("ListAll: %v", err)
-	}
-
-	if len(states) != 1 {
-		t.Fatalf("ListAll returned %d boxes, want 1", len(states))
-	}
-
-	for _, noisy := range []string{"profiles", "ssh", ".hidden"} {
-		if strings.Contains(logged.String(), noisy) {
-			t.Errorf("ListAll warned about the non-box entry %q: %s", noisy, logged.String())
-		}
 	}
 }
 

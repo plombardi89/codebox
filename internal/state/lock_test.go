@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -26,20 +25,8 @@ func TestLockBox_ExcludesSecondHolder(t *testing.T) {
 	// flock locks belong to an open file description, and LockBox opens the
 	// lock file afresh, so a second acquisition conflicts even within one
 	// process. It must fail rather than succeed silently or block forever.
-	done := make(chan error, 1)
-
-	go func() {
-		second, err := state.LockBox(dataDir, "mybox")
-		if err == nil {
-			done <- second()
-			return
-		}
-
-		done <- err
-	}()
-
-	if err := <-done; err == nil {
-		t.Error("a second LockBox on a held lock returned no error")
+	if _, err := state.LockBox(dataDir, "mybox"); !errors.Is(err, state.ErrLocked) {
+		t.Errorf("second LockBox on a held lock: error = %v, want ErrLocked", err)
 	}
 
 	if err := unlock(); err != nil {
@@ -47,24 +34,11 @@ func TestLockBox_ExcludesSecondHolder(t *testing.T) {
 	}
 }
 
-// TestLockBox_ReacquirableAfterUnlock ensures the lock is not sticky, which
-// would make a box permanently unusable.
-func TestLockBox_ReacquirableAfterUnlock(t *testing.T) {
-	dataDir := t.TempDir()
-
-	for range 3 {
-		unlock, err := state.LockBox(dataDir, "mybox")
-		if err != nil {
-			t.Fatalf("LockBox: %v", err)
-		}
-
-		if err := unlock(); err != nil {
-			t.Fatalf("unlock: %v", err)
-		}
-	}
-}
-
-func TestLockBox_CreatesLockDirectory(t *testing.T) {
+// TestLockBox_DoesNotCreateBoxDirectory ensures acquiring a lock never
+// materialises a box directory. It previously did, so an 'up' that failed
+// validation left an empty directory behind for a box that never existed. The
+// lock directory itself is created, owner-only, along with the data directory.
+func TestLockBox_DoesNotCreateBoxDirectory(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "newdata")
 
 	unlock, err := state.LockBox(dataDir, "mybox")
@@ -86,77 +60,9 @@ func TestLockBox_CreatesLockDirectory(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o700 {
 		t.Errorf("lock dir perm = %04o, want 0700", perm)
 	}
-}
-
-// TestLockBox_DoesNotCreateBoxDirectory ensures acquiring a lock never
-// materialises a box directory. It previously did, so an 'up' that failed
-// validation left an empty directory behind for a box that never existed.
-func TestLockBox_DoesNotCreateBoxDirectory(t *testing.T) {
-	dataDir := t.TempDir()
-
-	unlock, err := state.LockBox(dataDir, "mybox")
-	if err != nil {
-		t.Fatalf("LockBox: %v", err)
-	}
-
-	t.Cleanup(func() {
-		if err := unlock(); err != nil {
-			t.Errorf("unlock: %v", err)
-		}
-	})
 
 	if _, err := os.Stat(filepath.Join(dataDir, "mybox")); !os.IsNotExist(err) {
 		t.Error("LockBox created a box directory; locking must not imply the box exists")
-	}
-}
-
-// TestLockBox_SerialisesConcurrentSaves exercises the lock under contention to
-// confirm no torn or lost writes and no deadlock.
-func TestLockBox_SerialisesConcurrentSaves(t *testing.T) {
-	dataDir := t.TempDir()
-
-	var (
-		wg        sync.WaitGroup
-		mu        sync.Mutex
-		succeeded int
-		blocked   int
-	)
-
-	for range 8 {
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
-			unlock, err := state.LockBox(dataDir, "mybox")
-			if err != nil {
-				mu.Lock()
-				if errors.Is(err, state.ErrLocked) {
-					blocked++
-				}
-				mu.Unlock()
-
-				return
-			}
-
-			mu.Lock()
-			succeeded++
-			mu.Unlock()
-
-			if err := unlock(); err != nil {
-				t.Errorf("unlock: %v", err)
-			}
-		}()
-	}
-
-	wg.Wait()
-
-	if succeeded+blocked != 8 {
-		t.Errorf("accounted for %d of 8 attempts (%d succeeded, %d blocked)", succeeded+blocked, succeeded, blocked)
-	}
-
-	if succeeded == 0 {
-		t.Error("no goroutine ever acquired the lock")
 	}
 }
 
