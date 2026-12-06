@@ -18,7 +18,12 @@ import (
 // would succeed against whatever held it -- another box's tunnel or a local
 // 'opencode serve'.
 func TestTunnelArgs_FailOnABusyPort(t *testing.T) {
-	args := tunnelArgs("/key", 2222, 51234, "codebox-mybox.ts.net")
+	base, err := sshBaseArgs(t.TempDir(), "mybox", 2222)
+	if err != nil {
+		t.Fatalf("sshBaseArgs: %v", err)
+	}
+
+	args := tunnelArgs(base, 51234, "codebox-mybox.ts.net")
 
 	if !slices.Contains(args, "ExitOnForwardFailure=yes") {
 		t.Errorf("tunnel arguments %v do not make a failed forward fatal", args)
@@ -29,6 +34,11 @@ func TestTunnelArgs_FailOnABusyPort(t *testing.T) {
 	// exposing OpenCode to their network.
 	if !slices.Contains(args, "127.0.0.1:51234:127.0.0.1:4096") {
 		t.Errorf("tunnel arguments %v do not forward the chosen loopback port", args)
+	}
+
+	// The tunnel checks the box's host key as 'codebox ssh' does.
+	if !slices.Equal(args[:len(base)], base) {
+		t.Errorf("tunnel arguments %v do not start with the box's ssh options %v", args, base)
 	}
 }
 

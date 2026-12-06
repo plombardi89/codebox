@@ -19,6 +19,7 @@ import (
 	"github.com/plombardi89/codebox/internal/atomicfile"
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -71,7 +72,14 @@ func lock(dataDir string) (state.Unlock, error) {
 // codebox SSH config file at <dataDir>/ssh_config. The entry is for both of
 // the box's aliases; with an empty keyID, only for HostAlias.
 func WriteBoxEntry(dataDir, name, keyID, ip string, port int) (err error) {
-	_, keyPath, err := configPathArg(sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)))
+	sshDir := datadir.SSHDir(dataDir, name)
+
+	_, keyPath, err := configPathArg(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		return err
+	}
+
+	_, knownHosts, err := configPathArg(hostkey.Path(sshDir))
 	if err != nil {
 		return err
 	}
@@ -91,7 +99,7 @@ func WriteBoxEntry(dataDir, name, keyID, ip string, port int) (err error) {
 		patterns += " " + InternalAlias(name, keyID)
 	}
 
-	entry := formatEntry(patterns, ip, port, keyPath)
+	entry := formatEntry(patterns, ip, port, keyPath, knownHosts, hostkey.Alias(name))
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -234,6 +242,16 @@ func includeArgument(line string) string {
 	return arg
 }
 
+// QuotePath renders a path in the data directory as an argument for OpenSSH:
+// absolute and quoted, as in a config file, or as the value of an 'ssh -o'
+// option, which ssh parses as a line of its config file. A path that cannot
+// be carried is refused; see configPathArg.
+func QuotePath(path string) (string, error) {
+	_, quoted, err := configPathArg(path)
+
+	return quoted, err
+}
+
 // configPathArg renders a path in the data directory as an argument in an
 // OpenSSH config file: absolute, since OpenSSH resolves a relative Include
 // against ~/.ssh, and quoted, since an unquoted space splits it in two. It
@@ -306,18 +324,23 @@ func readIfExists(path string) ([]byte, error) {
 	return data, nil
 }
 
-// formatEntry renders a single Host block for the SSH config. keyPath is
-// already rendered as a config argument.
+// formatEntry renders a single Host block for the SSH config. keyPath and
+// knownHosts are already rendered as config arguments.
 //
 // IdentitiesOnly matters: without it ssh offers every key in the agent before
 // IdentityFile, and with six or more loaded -- common with 1Password or
 // Secretive -- sshd's MaxAuthTries ends the connection with "Too many
 // authentication failures" before the box's key is tried, and fail2ban on the
 // box may then ban the address.
-func formatEntry(patterns, ip string, port int, keyPath string) string {
+//
+// The host key is checked against the box's own known_hosts file, under
+// hostKeyAlias rather than the address, which changes. ssh pins the key there
+// if none is pinned yet, and refuses a different one.
+func formatEntry(patterns, ip string, port int, keyPath, knownHosts, hostKeyAlias string) string {
 	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
-		"    IdentitiesOnly yes\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n",
-		patterns, ip, port, state.DefaultUser, keyPath)
+		"    IdentitiesOnly yes\n    UserKnownHostsFile %s\n    HostKeyAlias %s\n"+
+		"    StrictHostKeyChecking accept-new\n",
+		patterns, ip, port, state.DefaultUser, keyPath, knownHosts, hostKeyAlias)
 }
 
 // hostBlockPattern matches a "Host <alias>" line.

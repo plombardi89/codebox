@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -12,6 +13,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
+	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -43,12 +46,18 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		return err
 	}
 
-	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
 	manual := boolFlag(cmd, "manual")
 	public := boolFlag(cmd, "public")
 
 	// --wait: poll until SSH is reachable before connecting.
 	timeout, err := waitTimeout(cmd)
+	if err != nil {
+		return err
+	}
+
+	// Built first, so a data directory ssh cannot be pointed into fails
+	// before any wait.
+	baseArgs, err := sshBaseArgs(dataDir, name, st.SSHPort)
 	if err != nil {
 		return err
 	}
@@ -70,13 +79,13 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		}
 	}
 
-	sshArgs := append([]string{"ssh"}, sshBaseArgs(keyPath, st.SSHPort)...)
+	sshArgs := append([]string{"ssh"}, baseArgs...)
 	sshArgs = append(sshArgs, fmt.Sprintf("%s@%s", state.DefaultUser, host))
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
 	if manual {
-		_, err := fmt.Fprintln(cmd.OutOrStdout(), strings.Join(sshArgs, " "))
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), shellJoin(sshArgs))
 
 		return err
 	}
@@ -91,17 +100,52 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	return syscall.Exec(sshPath, sshArgs, os.Environ()) //nolint:gosec // See note above.
 }
 
-// sshBaseArgs are the ssh options for connecting to a box with its key.
+// sshBaseArgs are the ssh options for connecting to the box name, in
+// dataDir, with its key.
 //
 // Only the box's key is offered: offering every agent key first can exhaust
-// sshd's MaxAuthTries before this one is tried. ssh does not yet check the
-// box's host key against the one codebox pins.
-func sshBaseArgs(keyPath string, port int) []string {
+// sshd's MaxAuthTries before this one is tried.
+//
+// The box's host key is checked against the one pinned in its own
+// known_hosts file, under its alias rather than the address it is reached
+// at, which changes -- the same file and alias codebox's own connections
+// use. ssh pins the key there if none is pinned yet, and refuses a different
+// one.
+func sshBaseArgs(dataDir, name string, port int) ([]string, error) {
+	sshDir := datadir.SSHDir(dataDir, name)
+
+	// ssh parses the value of -o as it does a line of its config file, so
+	// the path is quoted as it is there.
+	knownHosts, err := sshconfig.QuotePath(hostkey.Path(sshDir))
+	if err != nil {
+		return nil, err
+	}
+
 	return []string{
-		"-i", keyPath,
+		"-i", sshkey.PrivateKeyPath(sshDir),
 		"-p", strconv.Itoa(port),
 		"-o", "IdentitiesOnly=yes",
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "UserKnownHostsFile=" + knownHosts,
+		"-o", "HostKeyAlias=" + hostkey.Alias(name),
+		"-o", "StrictHostKeyChecking=accept-new",
+	}, nil
+}
+
+// shellSafe matches an argument a POSIX shell takes as it is.
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9@%+=:,./_-]+$`)
+
+// shellJoin renders args as a POSIX shell command line, quoting the
+// arguments that need it, so that a command printed for the user runs as
+// printed.
+func shellJoin(args []string) string {
+	quoted := make([]string, len(args))
+
+	for i, arg := range args {
+		quoted[i] = arg
+		if !shellSafe.MatchString(arg) {
+			quoted[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
 	}
+
+	return strings.Join(quoted, " ")
 }

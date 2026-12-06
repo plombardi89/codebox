@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +19,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -56,8 +55,6 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
-
 	localPort := mustFlag(cmd.Flags().GetInt("port"))
 
 	// A fixed default port could be held by another 'codebox opencode' or a
@@ -79,12 +76,19 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
+	// Built first, so a data directory ssh cannot be pointed into fails
+	// before any wait.
+	baseArgs, err := sshBaseArgs(dataDir, name, st.SSHPort)
+	if err != nil {
+		return err
+	}
+
 	host, err := connectAddress(cmd, dataDir, st, timeout, boolFlag(cmd, "public"), log)
 	if err != nil {
 		return err
 	}
 
-	sshArgs := tunnelArgs(keyPath, st.SSHPort, localPort, host)
+	sshArgs := tunnelArgs(baseArgs, localPort, host)
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))
 
@@ -189,10 +193,10 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 }
 
 // tunnelArgs builds the arguments for the SSH tunnel to a box's OpenCode
-// server. The server is managed by a systemd user service on the VM, so only
-// port forwarding (-N) is needed.
-func tunnelArgs(keyPath string, sshPort, localPort int, host string) []string {
-	return append(sshBaseArgs(keyPath, sshPort),
+// server, given the box's sshBaseArgs. The server is managed by a systemd
+// user service on the VM, so only port forwarding (-N) is needed.
+func tunnelArgs(baseArgs []string, localPort int, host string) []string {
+	return append(slices.Clone(baseArgs),
 		// Without this, ssh only warns when it cannot bind the local port and
 		// keeps running; the health check then succeeds against whatever
 		// already listens there, and the TUI attaches to the wrong server.

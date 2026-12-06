@@ -484,7 +484,16 @@ func TestSSH_Manual(t *testing.T) {
 				t.Fatalf("%v: %v", args, err)
 			}
 
-			for _, want := range []string{tt.want, "IdentitiesOnly=yes"} {
+			knownHosts := hostkey.Path(datadir.SSHDir(env.dataDir, "mybox"))
+
+			for _, want := range []string{
+				tt.want, "IdentitiesOnly=yes",
+				// The box's own pinned key, under its alias, whatever the
+				// address: quoted for ssh, which parses -o as a config
+				// line, and again for the shell the command is pasted into.
+				`-o 'UserKnownHostsFile="` + knownHosts + `"'`,
+				"-o HostKeyAlias=codebox-mybox", "-o StrictHostKeyChecking=accept-new",
+			} {
 				if !strings.Contains(env.out.String(), want) {
 					t.Errorf("output = %q, want %q", env.out, want)
 				}

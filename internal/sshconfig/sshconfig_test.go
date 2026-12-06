@@ -36,11 +36,20 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 		"User dev",
 		`IdentityFile "` + filepath.Join(dataDir, "mybox", "ssh", "id_ed25519") + `"`,
 		"IdentitiesOnly yes",
-		"StrictHostKeyChecking no",
-		"UserKnownHostsFile /dev/null",
+		// The box's pinned key, under its alias rather than the address,
+		// which changes; ssh pins one if none is, and refuses a change.
+		`UserKnownHostsFile "` + filepath.Join(dataDir, "mybox", "ssh", "known_hosts") + `"`,
+		"HostKeyAlias codebox-mybox\n",
+		"StrictHostKeyChecking accept-new",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("config should contain %q, got:\n%s", want, s)
+		}
+	}
+
+	for _, unwanted := range []string{"StrictHostKeyChecking no", "/dev/null"} {
+		if strings.Contains(s, unwanted) {
+			t.Errorf("config should not contain %q, got:\n%s", unwanted, s)
 		}
 	}
 }
@@ -375,6 +384,10 @@ func TestPathsAreQuotedAndAbsolute(t *testing.T) {
 				t.Errorf("ssh_config = %q, want it to contain %q", entry, want)
 			}
 
+			if want := `UserKnownHostsFile "` + filepath.Join(abs, "mybox", "ssh", "known_hosts") + `"`; !strings.Contains(string(entry), want) {
+				t.Errorf("ssh_config = %q, want it to contain %q", entry, want)
+			}
+
 			user, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
 			if err != nil {
 				t.Fatalf("reading ~/.ssh/config: %v", err)
@@ -416,6 +429,22 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 func TestInternalAlias(t *testing.T) {
 	if got := sshconfig.InternalAlias("mybox", testKeyID); got != "codebox-mybox-0123456789abcdef" {
 		t.Errorf("InternalAlias = %q", got)
+	}
+}
+
+// TestQuotePath renders a path as ssh's config parser, which also parses
+// 'ssh -o', reads it: absolute and quoted, or refused.
+func TestQuotePath(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+
+	if got, err := sshconfig.QuotePath("my data/known_hosts"); err != nil ||
+		got != `"`+filepath.Join(base, "my data", "known_hosts")+`"` {
+		t.Errorf("QuotePath = (%s, %v), want the absolute path, quoted", got, err)
+	}
+
+	if got, err := sshconfig.QuotePath("pct%d/known_hosts"); err == nil {
+		t.Errorf("QuotePath = %s, want a path with %% refused", got)
 	}
 }
 
