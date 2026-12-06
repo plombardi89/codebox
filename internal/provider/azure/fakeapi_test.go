@@ -74,7 +74,10 @@ type fakeVM struct {
 	powerState string
 
 	// provisioning is the VM's provisioning state; "" means succeeded.
-	provisioning string
+	// keepPowerState reports the power state alongside a failed one, as
+	// after a failed operation on a VM that was provisioned.
+	provisioning   string
+	keepPowerState bool
 }
 
 type vaultHostKey struct{}
@@ -628,15 +631,31 @@ func (f *fakeAzure) setProvisioningFailed(rg string) {
 	}
 }
 
+// setStartFailed records a failed start of the box's VM: the provisioning
+// state reports the failure, but the VM keeps its power state.
+func (f *fakeAzure) setStartFailed(rg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+		v.provisioning = "failed/AllocationFailed"
+		v.keepPowerState = true
+	}
+}
+
 func (v *fakeVM) instanceView() *armcompute.VirtualMachineInstanceView {
 	if v.provisioning != "" {
-		return &armcompute.VirtualMachineInstanceView{
-			Statuses: []*armcompute.InstanceViewStatus{{
-				Code:          to.Ptr("ProvisioningState/" + v.provisioning),
-				DisplayStatus: to.Ptr("Provisioning failed"),
-				Message:       to.Ptr("Allocation failed."),
-			}},
+		statuses := []*armcompute.InstanceViewStatus{{
+			Code:          to.Ptr("ProvisioningState/" + v.provisioning),
+			DisplayStatus: to.Ptr("Provisioning failed"),
+			Message:       to.Ptr("Allocation failed."),
+		}}
+
+		if v.keepPowerState {
+			statuses = append(statuses, &armcompute.InstanceViewStatus{Code: to.Ptr("PowerState/" + v.powerState)})
 		}
+
+		return &armcompute.VirtualMachineInstanceView{Statuses: statuses}
 	}
 
 	return &armcompute.VirtualMachineInstanceView{
@@ -732,6 +751,7 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			}
 
 			v.powerState = "running"
+			v.provisioning, v.keepPowerState = "", false
 
 			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientStartResponse{}, nil)
 

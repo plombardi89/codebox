@@ -893,3 +893,26 @@ func TestDiscover_RecordsRegionAndSize(t *testing.T) {
 		t.Errorf("location = %q, size = %q, want westeurope and %s", pd[KeyLocation], pd[KeyVMSize], DefaultVMSize)
 	}
 }
+
+// TestUp_RetriesAStartThatFailedBefore covers a failed start of a deallocated
+// VM, which leaves a failed provisioning state beside a good power state:
+// that VM must be started again, not reported as needing --recreate, which
+// would destroy its disk.
+func TestUp_RetriesAStartThatFailedBefore(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	f.setPowerState(rg, "deallocated")
+	f.setStartFailed(rg)
+
+	if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if power, _ := f.vm(rg); power != "running" {
+		t.Errorf("power state = %q, want the VM started", power)
+	}
+}

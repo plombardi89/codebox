@@ -404,13 +404,22 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 }
 
 // provisioningFailure returns an error if a VM's instance view reports that
-// provisioning failed.
+// it was never provisioned.
 //
 // A VM whose create Azure accepted but could not complete -- an allocation
 // failure, say -- has no power state, which reads as "unknown", a state a VM
 // still being provisioned also reports. Waiting for it to settle cost the
 // full timeout on every 'up' and then hid the cause.
+//
+// Only a VM with no power state counts. The provisioning state records the
+// last operation, so a failed start of a deallocated VM -- a region short of
+// capacity -- leaves "failed" beside a perfectly good "deallocated", and that
+// VM needs a retry, not a --recreate that destroys its disk.
 func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatus) error {
+	if azureutil.ExtractPowerState(statuses) != "unknown" {
+		return nil
+	}
+
 	for _, s := range statuses {
 		if s == nil || s.Code == nil ||
 			!strings.HasPrefix(strings.ToLower(*s.Code), "provisioningstate/failed") {
