@@ -37,7 +37,6 @@ type fakeAPI struct {
 	servers   map[int64]*schema.Server
 	sshKeys   map[int64]*schema.SSHKey
 	firewalls map[int64]*schema.Firewall
-	actions   map[int64]*schema.Action
 	requests  []fakeRequest
 
 	// hooks intercept requests by mux pattern, e.g. "POST /servers". A hook
@@ -48,8 +47,9 @@ type fakeAPI struct {
 	// create. Empty means success.
 	nextActionStatus string
 
-	// pendingActions makes new actions start out running, so clients have to
-	// poll for them; they complete on the first poll.
+	// pendingActions makes new successful actions start out running, so
+	// clients poll GET /actions for them. The fake does not answer those
+	// polls: a test using this hooks that route.
 	pendingActions bool
 
 	// createActionStatus, when set, gives firewall creates an action with
@@ -65,8 +65,6 @@ type fakeAPI struct {
 // fakeRequest is one request the fake received.
 type fakeRequest struct {
 	Pattern string
-	Method  string
-	Path    string
 	Body    []byte
 }
 
@@ -80,7 +78,6 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		servers:   map[int64]*schema.Server{},
 		sshKeys:   map[int64]*schema.SSHKey{},
 		firewalls: map[int64]*schema.Firewall{},
-		actions:   map[int64]*schema.Action{},
 		hooks:     map[string]func(http.ResponseWriter, *http.Request) bool{},
 		lingering: map[int64]int{},
 	}
@@ -177,7 +174,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	f.mu.Lock()
-	f.requests = append(f.requests, fakeRequest{Pattern: pattern, Method: r.Method, Path: r.URL.Path, Body: body})
+	f.requests = append(f.requests, fakeRequest{Pattern: pattern, Body: body})
 	hook := f.hooks[pattern]
 	f.mu.Unlock()
 
@@ -189,7 +186,9 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeAPI) routes() {
-	f.mux.HandleFunc("GET /actions", f.listActions)
+	f.mux.HandleFunc("GET /actions", func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotImplemented, "not_implemented", "action polling is not faked")
+	})
 
 	f.mux.HandleFunc("GET /ssh_keys", f.listSSHKeys)
 	f.mux.HandleFunc("POST /ssh_keys", f.createSSHKey)
@@ -241,7 +240,7 @@ func (f *fakeAPI) newIDLocked() int64 {
 	return f.nextID
 }
 
-// newActionLocked records a completed action. f.mu must be held.
+// newActionLocked returns a completed action. f.mu must be held.
 func (f *fakeAPI) newActionLocked(command, status string) schema.Action {
 	if status == "" {
 		status = "success"
@@ -261,8 +260,6 @@ func (f *fakeAPI) newActionLocked(command, status string) schema.Action {
 		a.Error = &schema.ActionError{Code: "action_failed", Message: "injected action failure"}
 	}
 
-	f.actions[a.ID] = &a
-
 	if f.pendingActions && status == "success" {
 		running := a
 		running.Status = "running"
@@ -273,26 +270,6 @@ func (f *fakeAPI) newActionLocked(command, status string) schema.Action {
 	}
 
 	return a
-}
-
-func (f *fakeAPI) listActions(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	var out []schema.Action
-
-	for _, raw := range r.URL.Query()["id"] {
-		id, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			continue
-		}
-
-		if a, ok := f.actions[id]; ok {
-			out = append(out, *a)
-		}
-	}
-
-	writeJSON(w, http.StatusOK, schema.ActionListResponse{Actions: out})
 }
 
 // --- SSH keys --------------------------------------------------------------
@@ -663,10 +640,6 @@ func (f *fakeAPI) attachLocked(fw *schema.Firewall, serverID int64) {
 		Type:   "server",
 		Server: &schema.FirewallResourceServer{ID: serverID},
 	})
-
-	if s, ok := f.servers[serverID]; ok {
-		s.PublicNet.Firewalls = append(s.PublicNet.Firewalls, schema.ServerFirewall{ID: fw.ID, Status: "applied"})
-	}
 }
 
 // detachLocked removes a firewall from a server. f.mu must be held.
@@ -674,12 +647,6 @@ func (f *fakeAPI) detachLocked(fw *schema.Firewall, serverID int64) {
 	fw.AppliedTo = slices.DeleteFunc(fw.AppliedTo, func(a schema.FirewallResource) bool {
 		return a.Server != nil && a.Server.ID == serverID
 	})
-
-	if s, ok := f.servers[serverID]; ok {
-		s.PublicNet.Firewalls = slices.DeleteFunc(s.PublicNet.Firewalls, func(sf schema.ServerFirewall) bool {
-			return sf.ID == fw.ID
-		})
-	}
 }
 
 // --- servers ---------------------------------------------------------------
