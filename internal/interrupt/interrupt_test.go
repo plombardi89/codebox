@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -200,7 +202,42 @@ func TestWatchable_LeavesIgnoredSignalsAlone(t *testing.T) {
 		}
 	}
 
-	if len(interrupt.Watchable()) != len(interrupt.Signals)-1 {
-		t.Errorf("Watchable() = %v, want every other signal kept", interrupt.Watchable())
+	// Every other signal is kept, unless the test process itself was
+	// started with it ignored, as a background job in a script may be.
+	for _, s := range interrupt.Signals {
+		if s != syscall.SIGHUP && !signal.Ignored(s) && !slices.Contains(interrupt.Watchable(), s) {
+			t.Errorf("Watchable() = %v, want %v kept", interrupt.Watchable(), s)
+		}
+	}
+}
+
+// TestWatchable_InheritedIgnore is the real nohup case: SIGHUP ignored when
+// the process starts, rather than by the process itself.
+func TestWatchable_InheritedIgnore(t *testing.T) {
+	if os.Getenv("CODEBOX_WATCHABLE_CHILD") == "1" {
+		for _, s := range interrupt.Watchable() {
+			if s == syscall.SIGHUP {
+				fmt.Print("SIGHUP watched")
+				os.Exit(1)
+			}
+		}
+
+		fmt.Print("SIGHUP left alone")
+		os.Exit(0)
+	}
+
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh to start the child with SIGHUP ignored")
+	}
+
+	// trap '' sets the disposition to ignored, which exec preserves.
+	cmd := exec.CommandContext(t.Context(), sh, "-c", `trap '' HUP; exec "$0" -test.run='^TestWatchable_InheritedIgnore$'`, os.Args[0])
+
+	cmd.Env = append(os.Environ(), "CODEBOX_WATCHABLE_CHILD=1")
+
+	out, err := cmd.Output()
+	if err != nil || string(out) != "SIGHUP left alone" {
+		t.Errorf("child: %q, %v; want SIGHUP left alone when inherited as ignored", out, err)
 	}
 }
