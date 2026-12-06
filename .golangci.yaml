@@ -1,11 +1,4 @@
 version: "2"
-run:
-  # Lint code behind all build tags used as well.
-  build-tags:
-    - int
-    - integrationtest
-  # With default 1m timeout CI sometimes fails.
-  timeout: 5m
 linters:
   enable:
     # Catches unclosed HTTP response bodies.
@@ -20,8 +13,7 @@ linters:
     - gosec
     # Catches unused function parameters and always-same return values.
     - unparam
-    # Whitespace/cuddling rules. Enabled here, not only via `make fmt -E`, so
-    # that it is actually enforced rather than silently auto-fixed locally.
+    # Whitespace/cuddling rules.
     - wsl_v5
   disable:
     # Unlikely to ever Enable
@@ -73,7 +65,6 @@ linters:
           - dupl
           - gosec
     paths:
-      - examples$
       - hack/scratch
 
 issues:
@@ -86,17 +77,9 @@ formatters:
     - gofumpt
     - goimports
   settings:
-    gci:
-      # Configure name of internal metrics which should be imported as a 3rd group, which is a common pattern.
-      sections:
-        - standard
-        - default
     gofumpt:
       extra:
         # Group function arguments that share a type; the more consistency the better.
         group-params: true
   exclusions:
     generated: lax
-    paths:
-      - examples$
-
