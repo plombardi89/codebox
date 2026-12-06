@@ -57,8 +57,10 @@ type fakeProvider struct {
 	liveStatus string
 
 	// deleteClears names ProviderData keys Delete removes before returning
-	// err, as a provider does for each resource it manages to delete.
+	// deleteErr or err, as a provider does for each resource it manages to
+	// delete.
 	deleteClears []string
+	deleteErr    error
 
 	// destroyErr, when set, is returned by DestroyVM after it removes the
 	// ProviderData keys named in destroyClears, as a provider does for each
@@ -166,6 +168,10 @@ func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 
 	for _, k := range f.deleteClears {
 		delete(req.Box.ProviderData, k)
+	}
+
+	if f.deleteErr != nil {
+		return f.deleteErr
 	}
 
 	return f.err

@@ -97,7 +97,7 @@ Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: th
 
 codebox passes the key to `tailscale up` unchanged, without checking its form. A key that is wrong in any way, including an OAuth client secret (`tskey-client-...`), which needs tags codebox does not pass, is only discovered when the box fails to join the tailnet: `codebox up` then reports it unreachable.
 
-When a running box is deleted or recreated, codebox logs it out of the tailnet first. A logged-out machine created with a non-ephemeral key stays listed in the [admin console](https://login.tailscale.com/admin/machines) and keeps its name until you remove it there; codebox finds the replacement regardless.
+A deleted or recreated box's old machine stays in the [admin console](https://login.tailscale.com/admin/machines), keeping its name, until you remove it there; codebox finds the replacement regardless.
 
 ## Commands
 
@@ -348,7 +348,7 @@ Do not run an older codebox against a data directory used by this one: older ver
 - SSH private keys are per-box, ed25519, mode 0600, and never leave the machine except to Azure Key Vault, which exists so a box can be adopted from another machine.
 - Cloud firewalls deny inbound SSH by default on both providers, and `codebox firewall` merges rather than replaces, so rules codebox did not create are left alone.
 - codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent.
-- A box's SSH host key is pinned the first time it is reached, by codebox or by ssh, in the box's own `known_hosts` file, under the alias `codebox-<name>` rather than an address: tailnet names and IPs change, and `--public` connects to the public IP. From then on every connection checks it — the readiness probe in `up`, the probes of `ssh --wait` and `opencode --wait`, the tailnet logout before a box is deleted or rebuilt, and ssh as `codebox ssh`, the OpenCode tunnel, file sync and `ssh codebox-<name>` run it — and a box presenting a different key is refused.
+- A box's SSH host key is pinned the first time it is reached, by codebox or by ssh, in the box's own `known_hosts` file, under the alias `codebox-<name>` rather than an address: tailnet names and IPs change, and `--public` connects to the public IP. From then on every connection checks it — the readiness probe in `up`, the probes of `ssh --wait` and `opencode --wait`, and ssh as `codebox ssh`, the OpenCode tunnel, file sync and `ssh codebox-<name>` run it — and a box presenting a different key is refused.
 
 **Host keys are trusted on first use.** The first connection to a box is not verified: whatever answers then is pinned. For a tailnet box, that first connection relies on the tailnet. codebox connects to whichever online machine on the tailnet reports the box's hostname, so until a key is pinned, a member of your tailnet could stand in for a box that is offline; once one is, it cannot. For a box created with `--no-tailscale`, the first connection crosses the internet. `codebox up` reaches a new box as soon as it is ready, which keeps the window short; with `--wait 0` the key is pinned by the first `codebox ssh`, `codebox opencode` or file sync instead.
 

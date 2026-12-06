@@ -150,8 +150,6 @@ func deleteRemote(
 ) error {
 	name := req.Box.Name
 
-	leaveTailnet(cmd, p, req, datadir.SSHDir(dataDir, name), log)
-
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
 	stopSyncSessions(cmd, dataDir, name, log)

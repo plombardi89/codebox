@@ -33,14 +33,6 @@ import (
 type testSSHServer struct {
 	port int
 
-	// hostKey is the host key the server presents.
-	hostKey ssh.PublicKey
-
-	// exitStatus is reported for every command; hang makes the server never
-	// reply, as when the command cuts off the connection it runs over.
-	exitStatus uint32
-	hang       bool
-
 	mu       sync.Mutex
 	commands []string
 }
@@ -118,7 +110,7 @@ func startSSHServerWithHostKey(t *testing.T, sshDir string, hostKey ssh.Signer) 
 		t.Fatalf("unexpected listener address %v", ln.Addr())
 	}
 
-	srv := &testSSHServer{port: tcpAddr.Port, hostKey: hostKey.PublicKey()}
+	srv := &testSSHServer{port: tcpAddr.Port}
 
 	go func() {
 		for {
@@ -169,16 +161,11 @@ func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 
 				s.mu.Lock()
 				s.commands = append(s.commands, payload.Command)
-				hang, status := s.hang, s.exitStatus
 				s.mu.Unlock()
 
 				_ = req.Reply(true, nil)
 
-				if hang {
-					continue
-				}
-
-				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 				_ = ch.Close()
 			}
 		}()
@@ -536,146 +523,45 @@ func TestSSH_PublicWaitsOnTheIP(t *testing.T) {
 	}
 }
 
-// stubLogout records calls to logoutTailnet for the duration of a test.
-func stubLogout(t *testing.T, err error, onCall func()) *atomic.Int32 {
-	t.Helper()
-
-	var calls atomic.Int32
-
-	orig := logoutTailnet
-	logoutTailnet = func(context.Context, *state.Box, string, *slog.Logger) error {
-		calls.Add(1)
-
-		if onCall != nil {
-			onCall()
-		}
-
-		return err
-	}
-
-	t.Cleanup(func() { logoutTailnet = orig })
-
-	return &calls
-}
-
-// TestRm_LeavesTheTailnetOnlyWhenItCan: a box is logged out of the tailnet
-// only if it is a running tailnet box that its provider can reach -- logging
-// out a box that then cannot be deleted leaves it running and unreachable --
-// and a failed logout never blocks the deletion.
-func TestRm_LeavesTheTailnetOnlyWhenItCan(t *testing.T) {
-	publicBox := tailnetBox(state.StatusUp)
-	publicBox.Network = state.NetworkPublic
-
+// TestDestroyingABox_RunsNothingOnIt: 'rm' and 'up --recreate' leave a
+// running tailnet box on the tailnet until its VM is destroyed. Logged out
+// first, a box whose destroy then failed -- a credential that may read but
+// not delete, a resource lock -- would be left running with no way in: off
+// the tailnet, behind a firewall that denies public SSH.
+func TestDestroyingABox_RunsNothingOnIt(t *testing.T) {
 	for name, tt := range map[string]struct {
-		box         *state.Box
-		live        string
-		providerErr error
-		logoutErr   error
-		wantLogout  bool
+		args  []string
+		setup func(f *fakeProvider)
 	}{
-		"stopped box":          {box: tailnetBox(state.StatusDown)},
-		"public box":           {box: publicBox},
-		"stopped out of band":  {box: tailnetBox(state.StatusUp), live: state.StatusDown},
-		"provider unreachable": {box: tailnetBox(state.StatusUp), providerErr: errFakeProvider},
-		"logout fails": {
-			box: tailnetBox(state.StatusUp), logoutErr: errors.New("connection refused"), wantLogout: true,
+		"rm": {
+			args:  []string{"rm", "mybox", "--yes"},
+			setup: func(f *fakeProvider) { f.deleteErr = errFakeProvider },
+		},
+		"up --recreate": {
+			args:  []string{"up", "mybox", "--recreate", "--yes", "--wait", "0"},
+			setup: func(f *fakeProvider) { f.destroyErr = errFakeProvider },
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			reachAt127(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
 			env := newTestEnv(t)
-			writeExistingBox(t, env, tt.box)
-			env.provider.liveStatus = tt.live
-			env.provider.err = tt.providerErr
+			box := tailnetBox(state.StatusUp)
+			writeExistingBox(t, env, box)
 
-			logouts := stubLogout(t, tt.logoutErr, nil)
+			srv := startSSHServer(t, datadir.SSHDir(env.dataDir, box.Name))
+			box.SSHPort = srv.port
+			env.writeBox(t, box)
 
-			err := env.run("rm", "mybox", "--yes")
+			tt.setup(env.provider)
 
-			switch {
-			case tt.providerErr == nil && err != nil:
-				t.Errorf("rm: %v", err)
-			case tt.providerErr != nil && err == nil:
-				t.Error("rm succeeded although the provider failed")
+			if err := env.run(tt.args...); !errors.Is(err, errFakeProvider) {
+				t.Fatalf("%v: error = %v, want the failed destroy", tt.args, err)
 			}
 
-			if loggedOut := logouts.Load() == 1; loggedOut != tt.wantLogout {
-				t.Errorf("logged out = %v, want %v", loggedOut, tt.wantLogout)
-			}
-
-			if env.provider.deleteCalls != 1 {
-				t.Error("the box was not deleted")
-			}
-		})
-	}
-}
-
-// fastLogout shortens the logout timing for the duration of a test.
-func fastLogout(t *testing.T) {
-	t.Helper()
-
-	reply, wait, poll := logoutReplyWait, logoutConfirmWait, logoutConfirmPoll
-	logoutReplyWait, logoutConfirmWait, logoutConfirmPoll = 50*time.Millisecond, time.Second, 10*time.Millisecond
-
-	t.Cleanup(func() { logoutReplyWait, logoutConfirmWait, logoutConfirmPoll = reply, wait, poll })
-}
-
-// logoutBox seeds a running tailnet box with an SSH server and returns the
-// box, its ssh directory and the server.
-func logoutBox(t *testing.T) (*state.Box, string, *testSSHServer) {
-	t.Helper()
-
-	env := newTestEnvWithBox(t)
-	st := loadState(t, env, "mybox")
-	sshDir := datadir.SSHDir(env.dataDir, "mybox")
-	srv := startSSHServer(t, sshDir)
-	st.SSHPort = srv.port
-
-	return st, sshDir, srv
-}
-
-// TestLogoutTailnetOverSSH runs 'tailscale logout' on the box. Logging out
-// usually removes the tailnet address the session runs over, so no exit
-// status arrives; the logout is then confirmed by the box leaving the
-// tailnet.
-func TestLogoutTailnetOverSSH(t *testing.T) {
-	for name, tt := range map[string]struct {
-		hang       bool
-		exitStatus uint32
-		leaves     bool
-		wantErr    string
-	}{
-		"exit status arrives":        {},
-		"connection cut, box leaves": {hang: true, leaves: true},
-		"command fails":              {exitStatus: 1, wantErr: "'tailscale logout' failed"},
-		"box still online":           {hang: true, wantErr: "still online"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			fastLogout(t)
-
-			st, sshDir, srv := logoutBox(t)
-			srv.hang, srv.exitStatus = tt.hang, tt.exitStatus
-
-			var lookups atomic.Int32
-
-			stubTailnet(t, func(context.Context, string) (string, error) {
-				if lookups.Add(1) > 1 && tt.leaves {
-					return "", tailnet.ErrPeerNotOnline
-				}
-
-				return "127.0.0.1", nil
-			})
-
-			err := logoutTailnetOverSSH(context.Background(), st, sshDir, discardLog())
-
-			switch {
-			case tt.wantErr == "" && err != nil:
-				t.Errorf("logoutTailnetOverSSH: %v", err)
-			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
-				t.Errorf("error = %v, want %q", err, tt.wantErr)
-			}
-
-			if got := srv.Commands(); len(got) != 1 || got[0] != "sudo tailscale logout" {
-				t.Errorf("commands run = %v, want a single 'sudo tailscale logout'", got)
+			if got := srv.Commands(); len(got) != 0 {
+				t.Errorf("%v ran %q on the box", tt.args, got)
 			}
 		})
 	}

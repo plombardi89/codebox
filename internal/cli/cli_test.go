@@ -62,13 +62,6 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	// Never reach for a real box over the network: tests that care about
-	// leaving the tailnet stub this themselves.
-	origLogout := logoutTailnet
-	logoutTailnet = func(context.Context, *state.Box, string, *slog.Logger) error { return nil }
-
-	t.Cleanup(func() { logoutTailnet = origLogout })
-
 	reg := provider.NewRegistry()
 	for _, p := range providers {
 		reg.MustRegister(p)
@@ -385,24 +378,12 @@ func TestParsePathPairs(t *testing.T) {
 	}
 }
 
-// TestRm_DeletesRemoteAndLocal covers the whole irreversible path. A tailnet
-// box leaves the tailnet first: left on it, the deleted box would hold its
-// name, and a new box of the same name would join as codebox-<name>-1.
+// TestRm_DeletesRemoteAndLocal covers the whole irreversible path.
 func TestRm_DeletesRemoteAndLocal(t *testing.T) {
 	env := newTestEnvWithBox(t)
 
-	logouts := stubLogout(t, nil, func() {
-		if env.provider.deleteCalls != 0 {
-			t.Error("the box was deleted before it left the tailnet")
-		}
-	})
-
 	if err := env.run("rm", "mybox", "--yes"); err != nil {
 		t.Fatalf("rm: %v", err)
-	}
-
-	if logouts.Load() != 1 {
-		t.Errorf("logout called %d times, want once", logouts.Load())
 	}
 
 	if env.provider.deleteCalls != 1 {
@@ -683,14 +664,12 @@ func TestProviderRequestsCarryThePublicKey(t *testing.T) {
 		"up --recreate": {
 			args: []string{"up", "mybox", "--recreate", "--yes", "--wait", "0"},
 			requests: func(f *fakeProvider) []provider.Request {
-				return slices.Concat(f.statusRequests, f.destroyRequests, f.upRequests)
+				return slices.Concat(f.destroyRequests, f.upRequests)
 			},
 		},
 		"rm": {
-			args: []string{"rm", "mybox", "--yes"},
-			requests: func(f *fakeProvider) []provider.Request {
-				return slices.Concat(f.statusRequests, f.deleteRequests)
-			},
+			args:     []string{"rm", "mybox", "--yes"},
+			requests: func(f *fakeProvider) []provider.Request { return f.deleteRequests },
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

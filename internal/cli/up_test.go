@@ -189,9 +189,7 @@ func TestUp_RecreateRequiresConfirmation(t *testing.T) {
 	}
 }
 
-// TestUp_RecreateWithYes builds a new VM with fresh cloud-init, once the old
-// one has left the tailnet: left on it, the old machine would keep the name
-// the new one asks for.
+// TestUp_RecreateWithYes builds a new VM with fresh cloud-init.
 func TestUp_RecreateWithYes(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
@@ -200,18 +198,8 @@ func TestUp_RecreateWithYes(t *testing.T) {
 	box.TailscaleHost = "codebox-mybox.tail.ts.net"
 	writeExistingBox(t, env, box)
 
-	logouts := stubLogout(t, nil, func() {
-		if env.provider.destroyVMCalls != 0 {
-			t.Error("the VM was destroyed before it left the tailnet")
-		}
-	})
-
 	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
 		t.Fatalf("up --recreate --yes: %v", err)
-	}
-
-	if logouts.Load() != 1 {
-		t.Errorf("logout called %d times, want once", logouts.Load())
 	}
 
 	if env.provider.destroyVMCalls != 1 || env.provider.upCalls != 1 {
@@ -288,8 +276,7 @@ func TestUp_FailedCreateClearsTTLGrants(t *testing.T) {
 }
 
 // TestUp_RecreateValidatesBeforeDestroying guards the disk: anything that
-// would fail the rebuild fails before the VM is destroyed, and before the box
-// leaves the tailnet.
+// would fail the rebuild fails before the VM is destroyed.
 func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 	writePublicKey := func(t *testing.T, env *testEnv, key string) {
 		t.Helper()
@@ -356,7 +343,6 @@ func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 			writeExistingBox(t, env, tailnetBox(state.StatusUp))
 
-			logouts := stubLogout(t, nil, nil)
 			extra := tt.setup(t, env)
 
 			err := env.run(append([]string{"up", "mybox", "--recreate", "--yes", "--wait", "0"}, extra...)...)
@@ -366,10 +352,6 @@ func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 
 			if env.provider.destroyVMCalls != 0 || env.provider.upCalls != 0 {
 				t.Error("the VM was destroyed before the inputs were validated")
-			}
-
-			if logouts.Load() != 0 {
-				t.Error("the box left the tailnet before the inputs were validated")
 			}
 		})
 	}

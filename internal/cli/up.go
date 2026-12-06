@@ -515,8 +515,8 @@ func prepareRecreate(
 		return nil, provider.Request{}, err
 	}
 
-	// buildCreateRequest updates st for the new VM; logging out of the
-	// tailnet, and a DestroyVM that fails, need the box as it is now.
+	// buildCreateRequest updates st for the new VM; a DestroyVM that fails
+	// puts the box's settings back as they are now.
 	prevState := *st
 
 	req, err := buildCreateRequest(cmd, p, st, dataDir, in, log)
@@ -546,11 +546,6 @@ func prepareRecreate(
 	if !ok {
 		return nil, provider.Request{}, errAborted
 	}
-
-	current := req
-	current.Box = &prevState
-
-	leaveTailnet(cmd, p, current, datadir.SSHDir(dataDir, st.Name), log)
 
 	log.Info("recreate: deleting VM", "name", st.Name)
 
