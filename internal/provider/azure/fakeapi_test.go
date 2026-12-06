@@ -181,6 +181,14 @@ func (f *fakeAzure) callCount() int {
 	return len(f.calls)
 }
 
+// callsSince returns the SDK operations invoked after the first n.
+func (f *fakeAzure) callsSince(n int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.calls[n:])
+}
+
 // routingTransport sends each request to the fake for its SDK module.
 type routingTransport struct {
 	f        *fakeAzure
@@ -287,6 +295,15 @@ func (f *fakeAzure) hasResourceGroup(name string) bool {
 	_, ok := f.rgs[key(name)]
 
 	return ok
+}
+
+// deleteResourceGroup removes a group and everything in it, as if deleted
+// out of band.
+func (f *fakeAzure) deleteResourceGroup(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.deleteResourceGroupLocked(name)
 }
 
 func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {

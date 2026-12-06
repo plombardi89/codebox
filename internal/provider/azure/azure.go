@@ -171,7 +171,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// Idempotency: if we already have a VM, check its state.
 	if rg, ok := st.ProviderData[KeyResourceGroup]; ok {
 		if vmName, ok2 := st.ProviderData[KeyVMName]; ok2 {
-			err := a.resumeExistingVM(ctx, c, st, rg, vmName)
+			err := a.resumeExistingVM(ctx, c, req, rg, vmName)
 			if err == nil {
 				return nil
 			}
@@ -370,8 +370,20 @@ func requireID(id *string, resource string) (string, error) {
 }
 
 // resumeExistingVM handles the idempotent Up() path when a VM already exists.
-func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, st *state.Box, rg, vmName string) error {
+// It returns errVMNotFound if the VM -- or the whole group -- is gone.
+func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, req provider.Request, rg, vmName string) error {
+	st := req.Box
+
 	a.log.Debug("existing VM found in state", "resource_group", rg, "vm_name", vmName)
+
+	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "start the VM in it", warnWithoutKey)
+	if err != nil {
+		return err
+	}
+
+	if !exists {
+		return errVMNotFound
+	}
 
 	powerState, err := a.waitForStablePowerState(ctx, c, rg, vmName)
 	if err != nil {
@@ -536,26 +548,22 @@ func (a *azureProvider) waitForStablePowerState(
 func (a *azureProvider) claimResourceGroup(
 	ctx context.Context, c *clients, st *state.Box, rgName, keyID string,
 ) (string, error) {
-	resp, err := c.groups.Get(ctx, rgName, nil)
+	owner, group, err := a.ownerOf(ctx, c, rgName, keyID)
 
 	switch {
-	case isNotFound(err):
-		return "", nil
 	case err != nil:
-		return "", fmt.Errorf("looking up resource group %s: %w", rgName, err)
-	}
-
-	if !taggedWithKey(resp.Tags, keyID) {
+		return "", err
+	case owner == groupGone:
+		return "", nil
+	case owner != groupBoxs:
 		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
 			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
 			"or choose another name", rgName, st.Name)
-	}
-
-	if resp.Location == nil {
+	case group.Location == nil:
 		return "", nil
 	}
 
-	return *resp.Location, nil
+	return *group.Location, nil
 }
 
 // tagValue returns the string value of an Azure resource tag, or "" if the tag
@@ -566,14 +574,6 @@ func tagValue(tags map[string]*string, key string) string {
 	}
 
 	return ""
-}
-
-// taggedWithKey reports whether a resource group's tags mark it as created by
-// codebox for the box whose key has the given ID.
-func taggedWithKey(tags map[string]*string, keyID string) bool {
-	return keyID != "" &&
-		tagValue(tags, tagManaged) == "true" &&
-		tagValue(tags, tagKey) == keyID
 }
 
 // createNetworkPrereqs creates the resource group, resolves the user identity,
@@ -894,14 +894,25 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
+	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "stop the VM in it", warnWithoutKey)
+	if err != nil {
+		return err
+	}
 
-	poller, err := c.vms.BeginDeallocate(ctx, rg, vmName, nil)
-	if _, err := await(ctx, a, "deallocating VM", poller, err); err != nil {
-		if !isNotFound(err) {
-			return err
+	if exists {
+		a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
+
+		poller, err := c.vms.BeginDeallocate(ctx, rg, vmName, nil)
+		if _, err := await(ctx, a, "deallocating VM", poller, err); err != nil {
+			if !isNotFound(err) {
+				return err
+			}
+
+			exists = false
 		}
+	}
 
+	if !exists {
 		a.log.Info("VM already gone, skipping deallocation", "resource_group", rg, "vm_name", vmName)
 	}
 
@@ -914,6 +925,16 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 	c, rg, vmName, err := a.recordedVM(req)
 	if err != nil {
 		return err
+	}
+
+	exists, err := a.checkRecordedGroup(ctx, c, req, rg, "delete the VM in it", requireKey)
+	if err != nil {
+		return err
+	}
+
+	if !exists {
+		a.log.Info("VM already gone, skipping deletion", "resource_group", rg, "vm_name", vmName)
+		return nil
 	}
 
 	// Fetch the VM to find the OS disk name before deleting it.
@@ -1009,76 +1030,16 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 	return nil
 }
 
-// groupIsBoxs reports whether the resource group rg exists and is the box's,
-// to be deleted with it. recorded says whether the box's state records the
-// group, or rg is only the name codebox would have given it.
-//
-// Neither the name nor the record proves the group is the box's. Box names
-// are only unique per data directory, so another machine may own a box of
-// the same name in the subscription; and a recorded group may never have
-// been created -- the create failed -- or have been deleted out of band, and
-// its name then taken by that other box. Deleting a group deletes everything
-// in it, so it must carry the box's key. A group found by its name alone must
-// also have been created by the caller.
-//
-// A group that provably is not the box's is left alone, and is no reason to
-// fail: the box has nothing in it. That is one carrying another box's key, or
-// any group if the box recorded none, since a group's name is recorded before
-// anything is created in it. Where ownership cannot be told -- without the
-// box's key, or for a recorded group carrying no key -- that is an error.
-func (a *azureProvider) groupIsBoxs(
-	ctx context.Context, c *clients, req provider.Request, rg string, recorded bool,
-) (bool, error) {
-	st := req.Box
-
-	resp, err := c.groups.Get(ctx, rg, nil)
-	if err != nil {
-		if isNotFound(err) {
-			a.log.Info("the box has no resource group to delete", "name", st.Name, "resource_group", rg)
-			return false, nil
-		}
-
-		return false, fmt.Errorf("looking up resource group %s: %w", rg, err)
-	}
-
-	keyID, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		return false, fmt.Errorf(
-			"without box %q's public key codebox cannot tell whether resource group %s is this box's; "+
-				"refusing to delete it. If the group is not this box's, remove the box's local state "+
-				"with 'codebox rm --forget'", st.Name, rg)
-	}
-
-	isBoxs := taggedWithKey(resp.Tags, keyID)
-
-	if recorded {
-		if owner := tagValue(resp.Tags, tagKey); !isBoxs && (owner == "" || owner == keyID) {
-			return false, fmt.Errorf(
-				"resource group %s is recorded as box %q's, but its tags do not mark it as the box's, so "+
-					"codebox cannot tell whether it is this box's; refusing to delete it. If it is, delete it "+
-					"in Azure; then remove the box's local state with 'codebox rm --forget'", rg, st.Name)
-		}
-	} else if isBoxs {
-		identity, err := identityFromCredential(ctx, c.cred)
-		if err != nil {
-			return false, fmt.Errorf("resolving Azure identity: %w", err)
-		}
-
-		isBoxs = tagValue(resp.Tags, tagUserID) == identity.ObjectID
-	}
-
-	if !isBoxs {
-		a.log.Warn("leaving a resource group that was not created for this box", "name", st.Name, "resource_group", rg)
-	}
-
-	return isBoxs, nil
-}
-
 func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
 	c, rg, vmName, err := a.recordedVM(req)
 	if err != nil {
+		return err
+	}
+
+	// A group that is gone is left to the instance view to report.
+	if _, err := a.checkRecordedGroup(ctx, c, req, rg, "read the status of the VM in it", warnWithoutKey); err != nil {
 		return err
 	}
 
