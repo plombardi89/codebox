@@ -1,9 +1,15 @@
 package hetzner
 
 import (
+	"context"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
+
+	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
@@ -33,5 +39,14 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 
 	if cfg.Location != "fsn1" || cfg.ServerType != DefaultServerType {
 		t.Errorf("Location=%q ServerType=%q, want fsn1 and the default type", cfg.Location, cfg.ServerType)
+	}
+}
+
+func TestUp_RequiresAnHCLOUDToken(t *testing.T) {
+	t.Setenv("HCLOUD_TOKEN", "")
+
+	err := New(slog.New(slog.DiscardHandler)).Up(context.Background(), provider.Request{Box: &state.Box{Name: "mybox"}})
+	if err == nil || !strings.Contains(err.Error(), "HCLOUD_TOKEN") {
+		t.Errorf("Up error = %v, want one naming HCLOUD_TOKEN", err)
 	}
 }

@@ -3,6 +3,7 @@ package hetzner
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"testing"
@@ -80,21 +81,6 @@ func TestRevokeAllSSH(t *testing.T) {
 	}
 }
 
-// TestListSSHRules_ReportsAMissingFirewall guards the most misleading output
-// the tool could give: a box with no firewall was reported as "reachable over
-// Tailscale only" while every port on its public address was open.
-func TestListSSHRules_ReportsAMissingFirewall(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
-
-	_, err := p.ListSSHRules(context.Background(), existingBox(id))
-	if !errors.Is(err, provider.ErrNoFirewall) {
-		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall", err)
-	}
-}
-
 func TestListSSHRules_ReportsADetachedFirewall(t *testing.T) {
 	t.Parallel()
 
@@ -114,32 +100,17 @@ func TestListSSHRules_ReportsADetachedFirewall(t *testing.T) {
 	}
 }
 
-// TestRevokeSSH_NeverCreatesAFirewall ensures a revoke on an unprotected box
-// does not start denying traffic the caller did not ask to change.
-func TestRevokeSSH_NeverCreatesAFirewall(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
-
-	removed, err := p.RevokeSSH(context.Background(), existingBox(id), "203.0.113.7")
-	if err != nil || removed {
-		t.Errorf("RevokeSSH = (%v, %v), want nothing removed", removed, err)
-	}
-
-	if api.firewallCount() != 0 {
-		t.Error("RevokeSSH created a firewall")
-	}
-}
-
 // TestAllowSSH_AttachesAFirewallWhenNoneExists documents that allowing access
 // to an unprotected box protects it: the new firewall permits only the range.
+// It is labelled with the box's key, so that 'up --recreate' can later adopt
+// it by name.
 func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
 	id := api.addServer("mybox", "running", nil)
 	req := existingBox(id)
+	req.SSHPublicKey = testPublicKey(t)
 
 	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
 		t.Fatalf("AllowSSH: %v", err)
@@ -152,6 +123,10 @@ func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 
 	if len(rules) != 1 || rules[0] != "203.0.113.7/32" {
 		t.Errorf("rules = %v, want only the allowed range", rules)
+	}
+
+	if fw, _ := api.firewallByName("codebox-mybox"); !maps.Equal(fw.Labels, ownLabels(t, req)) {
+		t.Errorf("firewall labels = %v, want %v", fw.Labels, ownLabels(t, req))
 	}
 }
 
@@ -179,29 +154,5 @@ func TestAllowSSH_RecordsANewFirewallBeforeWaiting(t *testing.T) {
 
 	if got := req.Box.ProviderData[KeyFirewallID]; got != strconv.FormatInt(fw.ID, 10) {
 		t.Errorf("firewall_id = %q, want the created firewall %d recorded", got, fw.ID)
-	}
-}
-
-// TestAllowSSH_LabelsANewFirewallWithTheKey ensures 'up --recreate' can later
-// adopt, by name, a firewall that 'firewall allow' had to create.
-func TestAllowSSH_LabelsANewFirewallWithTheKey(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
-	req := existingBox(id)
-	req.SSHPublicKey = testPublicKey(t)
-
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
-		t.Fatalf("AllowSSH: %v", err)
-	}
-
-	key, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		t.Fatalf("KeyID: %v", err)
-	}
-
-	if fw, _ := api.firewallByName("codebox-mybox"); fw.Labels[labelKey] != key {
-		t.Errorf("firewall labels = %v, want codebox-key=%s", fw.Labels, key)
 	}
 }

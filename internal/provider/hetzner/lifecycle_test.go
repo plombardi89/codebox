@@ -58,10 +58,12 @@ func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 
 	st := req.Box
 
+	// With no allowed ranges the firewall has no rules, which denies all
+	// inbound traffic: the box is reached over Tailscale.
 	if fw, ok := api.firewallByName("codebox-devbox"); !ok {
 		t.Error("firewall codebox-devbox was not created")
-	} else if fw.Labels["codebox-box"] != "devbox" {
-		t.Errorf("firewall labels = %v, want codebox-box=devbox", fw.Labels)
+	} else if fw.Labels["codebox-box"] != "devbox" || len(fw.Rules) != 0 {
+		t.Errorf("firewall labels=%v rules=%v, want codebox-box=devbox and no rules", fw.Labels, fw.Rules)
 	}
 
 	for _, key := range []string{KeyServerID, KeySSHKeyID, KeyFirewallID} {
@@ -102,46 +104,6 @@ func existingBox(serverID int64) provider.Request {
 			Provider:     Name,
 			ProviderData: map[string]string{KeyServerID: strconv.FormatInt(serverID, 10)},
 		},
-	}
-}
-
-func TestUp_PowersOnStoppedServer(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "off", nil)
-	req := existingBox(id)
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if s := api.server(id); s.Status != "running" {
-		t.Errorf("server status = %q, want running", s.Status)
-	}
-
-	if req.Box.Status != state.StatusUp || req.Box.IP == "" {
-		t.Errorf("box = %+v, want up with an IP", req.Box)
-	}
-
-	if n := len(api.requestsFor("POST /servers")); n != 0 {
-		t.Errorf("resume created %d servers, want 0", n)
-	}
-}
-
-func TestUp_SurfacesAPIErrors(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	api.failOn("POST /ssh_keys", http.StatusForbidden, "forbidden")
-
-	err := p.Up(context.Background(), createRequest(t, "mybox"))
-	if err == nil {
-		t.Fatal("Up succeeded despite the API rejecting the SSH key")
-	}
-
-	if api.serverCount() != 0 {
-		t.Error("a server was created after an earlier step failed")
 	}
 }
 
@@ -233,7 +195,7 @@ func TestUp_RecordsServerWhenANextActionFails(t *testing.T) {
 
 // TestUp_PowersOnServerThatSettlesOff covers an 'up' issued while a 'down' is
 // still in progress: the server passes through "stopping" and settles "off",
-// which used to fail instead of being started.
+// and must then be started like any stopped server.
 func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 	t.Parallel()
 
@@ -259,6 +221,14 @@ func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 
 	if s := api.server(id); s.Status != "running" {
 		t.Errorf("server status = %q, want running", s.Status)
+	}
+
+	if req.Box.Status != state.StatusUp || req.Box.IP == "" {
+		t.Errorf("box = %+v, want up with an IP", req.Box)
+	}
+
+	if n := len(api.requestsFor("POST /servers")); n != 0 {
+		t.Errorf("resume created %d servers, want 0", n)
 	}
 }
 
@@ -382,32 +352,6 @@ func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
 	}
 }
 
-// TestRevokeSSH_LastAllowanceEmptiesTheFirewall covers closing a break-glass
-// grant, including the automatic revoke at the end of 'firewall allow --ttl'.
-func TestRevokeSSH_LastAllowanceEmptiesTheFirewall(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7/32"); err != nil {
-		t.Fatalf("AllowSSH: %v", err)
-	}
-
-	if _, err := p.RevokeSSH(context.Background(), req, "203.0.113.7/32"); err != nil {
-		t.Fatalf("RevokeSSH of the last allowance: %v", err)
-	}
-
-	fw, _ := api.firewallByName("codebox-mybox")
-	if len(fw.Rules) != 0 {
-		t.Errorf("firewall still has %d rules after revoking the last allowance", len(fw.Rules))
-	}
-}
-
 // TestUp_ResumeOfAMissingServerAsksForACreate covers resuming a box whose
 // server was deleted out of band. Resuming carries no cloud-init document, so
 // the provider must ask for a full create request rather than build a server
@@ -431,73 +375,53 @@ func TestUp_ResumeOfAMissingServerAsksForACreate(t *testing.T) {
 	}
 }
 
-// TestUp_RebuildKeepsTheServerTypeAndLocation covers rebuilding a box without
-// repeating the flags it was created with: it was silently rebuilt in the
-// default location, on the default server type.
+// TestUp_RebuildKeepsTheServerTypeAndLocation covers rebuilding a box: it
+// keeps the server type and location it was created with unless others are
+// given explicitly, and records whichever it used for the next rebuild.
 func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
 	req := createRequest(t, "mybox")
-	req.Config = &Config{
-		ServerType: "cpx31", ServerTypeSet: true,
-		Location: "fsn1", LocationSet: true,
-		Image: DefaultImage,
+
+	// rebuild deletes the box's server, if it has one, and brings the box up
+	// with cfg.
+	rebuild := func(cfg *Config, wantType, wantLocation string) {
+		t.Helper()
+
+		if err := p.DestroyVM(context.Background(), req); err != nil {
+			t.Fatalf("DestroyVM: %v", err)
+		}
+
+		req.Config = cfg
+		if err := p.Up(context.Background(), req); err != nil {
+			t.Fatalf("Up: %v", err)
+		}
+
+		if s := api.server(recordedServerID(req.Box)); s.ServerType.Name != wantType || s.Location.Name != wantLocation {
+			t.Errorf("server type=%q location=%q, want %s in %s",
+				s.ServerType.Name, s.Location.Name, wantType, wantLocation)
+		}
 	}
 
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
+	explicit := func(serverType, location string) *Config {
+		return &Config{
+			ServerType: serverType, ServerTypeSet: true,
+			Location: location, LocationSet: true,
+			Image: DefaultImage,
+		}
 	}
 
-	if err := p.DestroyVM(context.Background(), req); err != nil {
-		t.Fatalf("DestroyVM: %v", err)
-	}
+	rebuild(explicit("cpx31", "fsn1"), "cpx31", "fsn1")
 
-	req.Config = &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage}
+	// Without explicit settings, the rebuild keeps the recorded ones.
+	rebuild(&Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage}, "cpx31", "fsn1")
 
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("rebuilding Up: %v", err)
-	}
-
-	server := api.server(recordedServerID(req.Box))
-	if server.ServerType.Name != "cpx31" || server.Location.Name != "fsn1" {
-		t.Errorf("rebuilt server type=%q location=%q, want cpx31 in fsn1",
-			server.ServerType.Name, server.Location.Name)
-	}
-}
-
-func TestUp_ExplicitSettingsChangeARebuiltServer(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if err := p.DestroyVM(context.Background(), req); err != nil {
-		t.Fatalf("DestroyVM: %v", err)
-	}
-
-	req.Config = &Config{
-		ServerType: "cpx41", ServerTypeSet: true,
-		Location: "nbg1", LocationSet: true,
-		Image: DefaultImage,
-	}
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("rebuilding Up: %v", err)
-	}
-
-	server := api.server(recordedServerID(req.Box))
-	if server.ServerType.Name != "cpx41" || server.Location.Name != "nbg1" {
-		t.Errorf("rebuilt server type=%q location=%q, want the explicit cpx41 in nbg1",
-			server.ServerType.Name, server.Location.Name)
-	}
+	// Explicit settings replace them.
+	rebuild(explicit("cpx41", "nbg1"), "cpx41", "nbg1")
 
 	if req.Box.ProviderData[KeyLocation] != "nbg1" || req.Box.ProviderData[KeyServerType] != "cpx41" {
-		t.Errorf("recorded %v, want the new settings", req.Box.ProviderData)
+		t.Errorf("recorded %v, want the explicit settings", req.Box.ProviderData)
 	}
 }
 

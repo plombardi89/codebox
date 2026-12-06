@@ -185,7 +185,9 @@ func TestDelete_LeavesAFirewallSharedWithAnotherServer(t *testing.T) {
 
 // TestFirewallOps_IgnoreAFirewallFoundOnlyByName ensures break-glass changes
 // act only on the firewall recorded for the box, never on another machine's
-// firewall that happens to share the name.
+// firewall that happens to share the name. Nor does a revoke create a
+// firewall for a box without one, which would start denying traffic the
+// caller did not ask to change.
 func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 	t.Parallel()
 
@@ -203,12 +205,17 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 		t.Errorf("ListSSHRules = (%v, %v), want ErrNoFirewall and no rules", rules, err)
 	}
 
-	if _, err := p.RevokeSSH(context.Background(), req, "198.51.100.0/24"); err != nil {
-		t.Fatalf("RevokeSSH: %v", err)
+	removed, err := p.RevokeSSH(context.Background(), req, "198.51.100.0/24")
+	if err != nil || removed {
+		t.Fatalf("RevokeSSH = (%v, %v), want nothing removed", removed, err)
 	}
 
 	if n := len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 0 {
 		t.Error("RevokeSSH rewrote another box's firewall")
+	}
+
+	if n := api.firewallCount(); n != 1 {
+		t.Errorf("firewalls = %d after RevokeSSH, want only the other box's", n)
 	}
 }
 

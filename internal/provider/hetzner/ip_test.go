@@ -7,40 +7,18 @@ import (
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 )
 
-// TestPublicIPv4 covers a corruption bug: net.IP is a slice, so calling
-// String() on an absent address returns the literal text "<nil>". That value
-// was persisted to state.json, written into the generated SSH config, and
-// handed to the readiness probe, producing baffling connection failures.
+// TestPublicIPv4 guards against net.IP rendering an absent address as the
+// literal text "<nil>", which would then be recorded as the box's address.
 func TestPublicIPv4(t *testing.T) {
 	t.Parallel()
 
-	withIP := &hcloud.Server{}
-	withIP.PublicNet.IPv4.IP = net.ParseIP("192.0.2.10")
-
-	withoutIP := &hcloud.Server{}
-
-	tests := []struct {
-		name   string
-		server *hcloud.Server
-		want   string
-	}{
-		{name: "server with IPv4", server: withIP, want: "192.0.2.10"},
-		{name: "IPv6-only server has no IPv4", server: withoutIP, want: ""},
+	server := &hcloud.Server{}
+	if got := publicIPv4(server); got != "" {
+		t.Errorf("publicIPv4 of an IPv6-only server = %q, want empty", got)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := publicIPv4(tt.server)
-
-			if got != tt.want {
-				t.Errorf("publicIPv4() = %q, want %q", got, tt.want)
-			}
-
-			if got == "<nil>" {
-				t.Error(`publicIPv4() returned the literal string "<nil>"`)
-			}
-		})
+	server.PublicNet.IPv4.IP = net.ParseIP("192.0.2.10")
+	if got := publicIPv4(server); got != "192.0.2.10" {
+		t.Errorf("publicIPv4 = %q, want 192.0.2.10", got)
 	}
 }
