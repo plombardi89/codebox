@@ -486,29 +486,42 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 // has stopped -- so the server's status is polled until it is off. A guest
 // that does not stop in time, hung or ignoring ACPI, has its power cut after
 // all, so that the box is stopped when 'down' returns.
+//
+// The time the guest is given covers the whole of that: the wait for the
+// shutdown action, which polls until it completes, as much as the wait for
+// the server to be off. When it is over the server is read again, since the
+// guest may have stopped just then. The caller's own cancellation is not the
+// time running out, and stops 'down' without cutting the power.
 func (h *hetznerProvider) shutDown(ctx context.Context, client *hcloud.Client, st *state.Box, server *hcloud.Server) error {
 	h.log.Info("shutting down server", "name", st.Name)
 
-	action, _, err := client.Server.Shutdown(ctx, server)
-	if err != nil {
-		return fmt.Errorf("shutting down server: %w", err)
-	}
+	grace, cancel := context.WithTimeout(ctx, h.timing.shutdownDeadline)
+	defer cancel()
 
-	if err := client.Action.WaitFor(ctx, action); err != nil {
-		return fmt.Errorf("waiting for shutdown: %w", err)
-	}
+	off, err := h.shutDownGracefully(grace, client, st, server)
 
-	_, off, err := h.pollServer(ctx, client, st, h.timing.shutdownDeadline, func(s *hcloud.Server) bool {
-		return s.Status == hcloud.ServerStatusOff
-	})
-	if err != nil || off {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case off:
+		return nil
+	case err != nil && grace.Err() == nil:
 		return err
+	}
+
+	server, err = getServer(ctx, client, st)
+	if err != nil {
+		return err
+	}
+
+	if server.Status == hcloud.ServerStatusOff {
+		return nil
 	}
 
 	h.log.Warn("the server did not shut down in time; powering it off",
 		"name", st.Name, "waited", h.timing.shutdownDeadline)
 
-	action, _, err = client.Server.Poweroff(ctx, server)
+	action, _, err := client.Server.Poweroff(ctx, server)
 	if err != nil {
 		return fmt.Errorf("powering off server: %w", err)
 	}
@@ -518,6 +531,27 @@ func (h *hetznerProvider) shutDown(ctx context.Context, client *hcloud.Client, s
 	}
 
 	return nil
+}
+
+// shutDownGracefully asks a server's guest to shut down, and waits until ctx
+// is done for the server to be off, reporting whether it is.
+func (h *hetznerProvider) shutDownGracefully(
+	ctx context.Context, client *hcloud.Client, st *state.Box, server *hcloud.Server,
+) (bool, error) {
+	action, _, err := client.Server.Shutdown(ctx, server)
+	if err != nil {
+		return false, fmt.Errorf("shutting down server: %w", err)
+	}
+
+	if err := client.Action.WaitFor(ctx, action); err != nil {
+		return false, fmt.Errorf("waiting for shutdown: %w", err)
+	}
+
+	_, off, err := h.pollServer(ctx, client, st, h.timing.shutdownDeadline, func(s *hcloud.Server) bool {
+		return s.Status == hcloud.ServerStatusOff
+	})
+
+	return off, err
 }
 
 func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {

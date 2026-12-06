@@ -70,6 +70,11 @@ type fakeAPI struct {
 	// negative value is a guest that ignores the request.
 	shutdownPolls int
 	shuttingDown  map[int64]int
+
+	// actions are the actions created, by ID, as GET /actions reports
+	// them. stuckCommands names commands whose actions never finish.
+	actions       map[int64]schema.Action
+	stuckCommands map[string]bool
 }
 
 // fakeRequest is one request the fake received.
@@ -92,6 +97,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		hooks:        map[string]func(http.ResponseWriter, *http.Request) bool{},
 		lingering:    map[int64]int{},
 		shuttingDown: map[int64]int{},
+		actions:      map[int64]schema.Action{},
 	}
 
 	f.routes()
@@ -216,9 +222,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeAPI) routes() {
-	f.mux.HandleFunc("GET /actions", func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusNotImplemented, "not_implemented", "action polling is not faked")
-	})
+	f.mux.HandleFunc("GET /actions", f.listActions)
 
 	f.mux.HandleFunc("GET /ssh_keys", f.listSSHKeys)
 	f.mux.HandleFunc("POST /ssh_keys", f.createSSHKey)
@@ -294,16 +298,37 @@ func (f *fakeAPI) newActionLocked(command, status string) schema.Action {
 		a.Error = &schema.ActionError{Code: "action_failed", Message: "injected action failure"}
 	}
 
-	if f.pendingActions && status == "success" {
-		running := a
-		running.Status = "running"
-		running.Progress = 0
-		running.Finished = nil
-
-		return running
+	if (f.pendingActions || f.stuckCommands[command]) && status == "success" {
+		a.Status = "running"
+		a.Progress = 0
+		a.Finished = nil
 	}
 
+	f.actions[a.ID] = a
+
 	return a
+}
+
+// listActions reports the actions asked for by ID, as clients waiting for
+// them poll.
+func (f *fakeAPI) listActions(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	out := []schema.Action{}
+
+	for _, raw := range r.URL.Query()["id"] {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			continue
+		}
+
+		if a, ok := f.actions[id]; ok {
+			out = append(out, a)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, schema.ActionListResponse{Actions: out})
 }
 
 // --- SSH keys --------------------------------------------------------------

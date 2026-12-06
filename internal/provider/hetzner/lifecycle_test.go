@@ -551,3 +551,83 @@ func TestCheckRebuild_SaysWhatIsWrong(t *testing.T) {
 		t.Error("CheckRebuild succeeded although the server type could not be looked up")
 	}
 }
+
+// TestDown_BoundsTheWholeGracePeriod covers a shutdown whose action never
+// completes, as when the API is slow to deliver it. The grace period a guest
+// is given covers the wait for the action as much as the wait for the
+// server to be off, so 'down' still cuts the power once it is over -- unless
+// the guest stopped meanwhile, which the server is read again to see.
+func TestDown_BoundsTheWholeGracePeriod(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		shutdownPolls int
+		wantActions   []string
+	}{
+		"the guest ignores the shutdown": {-1, []string{"shutdown", "poweroff"}},
+		"the guest shuts down":           {0, []string{"shutdown"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, api := newTestProvider(t)
+			api.shutdownPolls = tc.shutdownPolls
+			api.stuckCommands = map[string]bool{"shutdown": true}
+			p.timing.shutdownDeadline = 50 * time.Millisecond
+
+			id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
+			req := existingBox(id)
+
+			done := make(chan error, 1)
+
+			go func() { done <- p.Down(context.Background(), req) }()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Down: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Down waited on the shutdown action past the grace period")
+			}
+
+			if got := api.serverActions(); !slices.Equal(got, tc.wantActions) {
+				t.Errorf("server actions = %v, want %v", got, tc.wantActions)
+			}
+
+			if api.server(id).Status != "off" || req.Box.Status != state.StatusDown {
+				t.Errorf("server %q, box %q; want both stopped", api.server(id).Status, req.Box.Status)
+			}
+		})
+	}
+}
+
+// TestDown_KeepsTheCallersCancellationApart covers a 'down' cancelled during
+// the grace period, by Ctrl-C or --timeout: that is not the grace period
+// running out, and the guest's power is not cut.
+func TestDown_KeepsTheCallersCancellationApart(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	api.shutdownPolls = -1
+	api.stuckCommands = map[string]bool{"shutdown": true}
+	p.timing.shutdownDeadline = time.Hour
+
+	id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
+	req := existingBox(id)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	if err := p.Down(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Down error = %v, want the caller's deadline", err)
+	}
+
+	if got := api.serverActions(); !slices.Equal(got, []string{"shutdown"}) {
+		t.Errorf("server actions = %v, want only the shutdown", got)
+	}
+
+	if req.Box.Status == state.StatusDown {
+		t.Error("the box was recorded as stopped")
+	}
+}
