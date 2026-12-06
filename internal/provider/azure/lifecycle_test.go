@@ -637,3 +637,56 @@ func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {
 		t.Error("a VM was created without a create request")
 	}
 }
+
+// TestUp_TagsHowTheBoxIsReached ensures a box adopted on another machine can
+// be reached: discovery rebuilds local state from these tags, and without the
+// network mode a tailnet box was dialled on its firewalled public IP.
+func TestUp_TagsHowTheBoxIsReached(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := createRequest("mybox")
+	req.Box.Network = state.NetworkTailscale
+	req.Box.Profile = "python"
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	tags := f.resourceGroupTags(rgPrefix + "mybox")
+	if tags[tagNetwork] != state.NetworkTailscale || tags[tagProfile] != "python" {
+		t.Errorf("tags = %v, want the network mode and profile recorded", tags)
+	}
+}
+
+func TestDiscover_RestoresHowTheBoxIsReached(t *testing.T) {
+	t.Parallel()
+
+	for _, network := range []string{state.NetworkTailscale, state.NetworkPublic} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			rg := rgPrefix + "mybox"
+
+			f.addResourceGroup(rg, map[string]*string{
+				tagManaged: to.Ptr("true"),
+				tagUserID:  to.Ptr(testObjectID),
+				tagNetwork: to.Ptr(network),
+				tagProfile: to.Ptr("python"),
+			})
+			f.addVM(rg, "deallocated")
+			f.setSecret(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)),
+				azureutil.SSHPrivateKeySecretName, testED25519PrivateKey(t))
+
+			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
+			if err != nil || len(found) != 1 {
+				t.Fatalf("Discover = (%d boxes, %v), want one", len(found), err)
+			}
+
+			if box := found[0].Box; box.Network != network || box.Profile != "python" {
+				t.Errorf("network = %q, profile = %q, want %q and python", box.Network, box.Profile, network)
+			}
+		})
+	}
+}

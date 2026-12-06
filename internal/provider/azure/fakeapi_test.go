@@ -897,3 +897,21 @@ func (f *fakeAzure) deleteVM(rg string) {
 
 	delete(f.vms, key(rg, boxVMName))
 }
+
+// resourceGroupTags returns a stored group's tags as plain strings.
+func (f *fakeAzure) resourceGroupTags(name string) map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	out := map[string]string{}
+
+	if rg, ok := f.rgs[key(name)]; ok {
+		for k, v := range rg.Tags {
+			if v != nil {
+				out[k] = *v
+			}
+		}
+	}
+
+	return out
+}

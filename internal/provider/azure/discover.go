@@ -91,11 +91,11 @@ func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log 
 		return "", false
 	}
 
-	if azureutil.TagValue(rg.Tags, "codebox-managed") != "true" {
+	if azureutil.TagValue(rg.Tags, tagManaged) != "true" {
 		return "", false
 	}
 
-	if azureutil.TagValue(rg.Tags, "codebox-user-id") != userObjectID {
+	if azureutil.TagValue(rg.Tags, tagUserID) != userObjectID {
 		return "", false
 	}
 
@@ -211,7 +211,14 @@ func (a *azureProvider) syncBox(
 	}
 
 	// 4. Read SSH port from resource group tag.
-	sshPort := parseSSHPortTag(azureutil.TagValue(tags, "codebox-ssh-port"), log)
+	sshPort := parseSSHPortTag(azureutil.TagValue(tags, tagSSHPort), log)
+
+	// Boxes are created on the tailnet unless asked otherwise, so that is
+	// the mode assumed for a group without the tag.
+	network := azureutil.TagValue(tags, tagNetwork)
+	if network != state.NetworkPublic {
+		network = state.NetworkTailscale
+	}
 
 	now := time.Now()
 
@@ -222,7 +229,8 @@ func (a *azureProvider) syncBox(
 		IP:       ip,
 		SSHPort:  sshPort,
 		Image:    image,
-		Profile:  azureutil.TagValue(tags, "codebox-profile"),
+		Profile:  azureutil.TagValue(tags, tagProfile),
+		Network:  network,
 		ProviderData: map[string]string{
 			KeyResourceGroup:  rgName,
 			KeyVMName:         boxVMName,

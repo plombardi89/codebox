@@ -58,6 +58,15 @@ const rgPrefix = boxname.HostPrefix
 // boxVMName is the name of the single VM in each box's resource group.
 const boxVMName = "codebox"
 
+// Resource group tags codebox reads and writes.
+const (
+	tagManaged = "codebox-managed"
+	tagUserID  = "codebox-user-id"
+	tagSSHPort = "codebox-ssh-port"
+	tagNetwork = "codebox-network"
+	tagProfile = "codebox-profile"
+)
+
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &azureProvider{log: log}
@@ -167,7 +176,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, rgName, location, req.AllowedSSHCIDRs)
+	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, st, rgName, location, req.AllowedSSHCIDRs)
 	if err != nil {
 		return err
 	}
@@ -401,7 +410,7 @@ func (a *azureProvider) waitForStablePowerState(
 // createNetworkPrereqs creates the resource group, resolves the user identity,
 // and creates the NSG. It returns the identity info and NSG response.
 func (a *azureProvider) createNetworkPrereqs(
-	ctx context.Context, subID string, cred azcore.TokenCredential,
+	ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box,
 	rgName, location string, allowedSSH []string,
 ) (*azureutil.IdentityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
 	var nsgResp armnetwork.SecurityGroupsClientCreateOrUpdateResponse
@@ -416,13 +425,24 @@ func (a *azureProvider) createNetworkPrereqs(
 		return nil, nsgResp, fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
+	// The tags are what 'codebox sync' rebuilds a box's local state from on
+	// another machine, so everything needed to reach the box is recorded:
+	// without the network mode, an adopted tailnet box was dialled on its
+	// public IP, which its firewall denies.
+	tags := map[string]*string{
+		tagManaged: to.Ptr("true"),
+		tagUserID:  to.Ptr(identity.ObjectID),
+		tagSSHPort: to.Ptr(fmt.Sprintf("%d", state.DefaultSSHPort)),
+		tagNetwork: to.Ptr(st.Network),
+	}
+
+	if st.Profile != "" {
+		tags[tagProfile] = to.Ptr(st.Profile)
+	}
+
 	_, err = rgClient.CreateOrUpdate(ctx, rgName, armresources.ResourceGroup{
 		Location: to.Ptr(location),
-		Tags: map[string]*string{
-			"codebox-managed":  to.Ptr("true"),
-			"codebox-user-id":  to.Ptr(identity.ObjectID),
-			"codebox-ssh-port": to.Ptr(fmt.Sprintf("%d", state.DefaultSSHPort)),
-		},
+		Tags:     tags,
 	}, nil)
 	if err != nil {
 		return nil, nsgResp, fmt.Errorf("creating resource group: %w", err)
@@ -950,8 +970,8 @@ func (a *azureProvider) unrecordedResourceGroup(
 		return "", fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
-	if azureutil.TagValue(resp.Tags, "codebox-managed") != "true" ||
-		azureutil.TagValue(resp.Tags, "codebox-user-id") != identity.ObjectID {
+	if azureutil.TagValue(resp.Tags, tagManaged) != "true" ||
+		azureutil.TagValue(resp.Tags, tagUserID) != identity.ObjectID {
 		return "", fmt.Errorf(
 			"box %q has no resource group recorded, and %s is not tagged as a codebox group you own; "+
 				"refusing to delete it", st.Name, rg)
