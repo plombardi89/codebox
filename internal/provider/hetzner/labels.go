@@ -18,11 +18,11 @@ func md5Fingerprint(publicKey string) (string, error) {
 	return ssh.FingerprintLegacyMD5(pub), nil
 }
 
-// ownedByFingerprint reports whether an SSH key found by the fingerprint of
-// the box's public key belongs to the box. Holding the box's public key
-// proves it for a key uploaded by hand, without labels; a labelled key must
-// be labelled for this box.
-func ownedByFingerprint(labels map[string]string, box, key string) bool {
+// usableSSHKey reports whether the SSH key the box's state records may be
+// the box's: labelled as created for it, or carrying no labels at all, as a
+// key uploaded by hand that held the box's public key and was reused for it.
+// Only the former is the box's to delete (see provider.OwnedBy).
+func usableSSHKey(labels map[string]string, box, key string) bool {
 	if labels[provider.LabelBox] == "" && labels[provider.LabelKey] == "" {
 		return true
 	}

@@ -394,9 +394,10 @@ func sshKeyByFingerprint(ctx context.Context, client *hcloud.Client, publicKey s
 // creating it if needed.
 //
 // Hetzner keeps public keys unique per project, so a key with a matching
-// fingerprint is this box's own key. A key that merely has the expected name
-// holds some other public key, and is never reused: the server would then
-// trust a key this machine does not have.
+// fingerprint holds the box's own key, and is reused, even one uploaded by
+// hand -- though only one codebox created is deleted with the box. A key that
+// merely has the expected name holds some other public key, and is never
+// reused: the server would then trust a key this machine does not have.
 func (h *hetznerProvider) ensureSSHKey(
 	ctx context.Context, client *hcloud.Client, st *state.Box, publicKey, key string,
 ) (*hcloud.SSHKey, error) {
@@ -560,7 +561,7 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	// only record of what is left to clean up -- and a retry can finish.
 	var errs []error
 
-	if err := h.deleteSSHKey(ctx, client, st, res.sshKey); err != nil {
+	if err := h.deleteSSHKey(ctx, client, st, res.sshKey, req.KeyID); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -614,10 +615,19 @@ func (h *hetznerProvider) deleteServer(
 
 // deleteSSHKey removes the box's SSH key, if it has one, and clears its
 // recorded ID.
+//
+// Only a key codebox created for the box, labelled as such, is deleted. One
+// uploaded by hand that the box reused, because it held the box's public
+// key, is someone else's, and is left in place.
 func (h *hetznerProvider) deleteSSHKey(
-	ctx context.Context, client *hcloud.Client, st *state.Box, sshKey *hcloud.SSHKey,
+	ctx context.Context, client *hcloud.Client, st *state.Box, sshKey *hcloud.SSHKey, key string,
 ) error {
-	if sshKey != nil {
+	switch {
+	case sshKey == nil:
+	case !provider.OwnedBy(sshKey.Labels, st.Name, key):
+		h.log.Info("leaving the SSH key the box used, which codebox did not create", "name", sshKey.Name,
+			"ssh_key_id", sshKey.ID)
+	default:
 		h.log.Info("deleting SSH key", "ssh_key_id", sshKey.ID)
 
 		if _, err := client.SSHKey.Delete(ctx, sshKey); err != nil {

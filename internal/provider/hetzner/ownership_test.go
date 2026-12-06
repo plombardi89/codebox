@@ -169,8 +169,9 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 }
 
 // TestDelete_FindsAnUnrecordedKeyAndFirewall covers a create cut short before
-// the server was made. An SSH key holding the box's public key is the box's
-// even if it was uploaded by hand without labels.
+// the server was made. The firewall labelled as the box's is deleted. An SSH
+// key uploaded by hand is not, though it holds the box's public key: codebox
+// reuses such a key, but did not create it, and someone may rely on it.
 func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
 	t.Parallel()
 
@@ -184,7 +185,50 @@ func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if api.sshKeyCount() != 0 || api.firewallCount() != 0 {
-		t.Errorf("keys=%d firewalls=%d after Delete, want 0", api.sshKeyCount(), api.firewallCount())
+	if api.sshKeyCount() != 1 || api.firewallCount() != 0 {
+		t.Errorf("keys=%d firewalls=%d after Delete, want the key uploaded by hand kept and no firewall",
+			api.sshKeyCount(), api.firewallCount())
+	}
+}
+
+// TestDelete_KeepsAReusedSSHKey covers a box created with a public key that a
+// key uploaded by hand already held: the box used that key, and records it,
+// but Delete leaves it, since codebox did not create it. One codebox did
+// create, labelled as the box's, it deletes.
+func TestDelete_KeepsAReusedSSHKey(t *testing.T) {
+	t.Parallel()
+
+	for name, labelled := range map[string]bool{"uploaded by hand": false, "created by codebox": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, api := newTestProvider(t)
+			req := createRequest(t, "mybox")
+
+			if !labelled {
+				api.addSSHKey("uploaded-by-hand", req.SSHPublicKey, nil)
+			}
+
+			if err := p.Up(context.Background(), req); err != nil {
+				t.Fatalf("Up: %v", err)
+			}
+
+			if req.Box.ProviderData[KeySSHKeyID] == "" {
+				t.Fatal("the key the box uses was not recorded")
+			}
+
+			if err := p.Delete(context.Background(), req); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+
+			if kept := api.sshKeyCount() == 1; kept == labelled {
+				t.Errorf("SSH keys after Delete = %d, want the key kept only if it was uploaded by hand",
+					api.sshKeyCount())
+			}
+
+			if _, ok := req.Box.ProviderData[KeySSHKeyID]; ok {
+				t.Error("the record of the key was kept")
+			}
+		})
 	}
 }

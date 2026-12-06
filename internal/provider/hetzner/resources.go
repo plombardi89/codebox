@@ -63,7 +63,7 @@ func (h *hetznerProvider) resolve(ctx context.Context, client *hcloud.Client, re
 	}
 
 	if res.sshKey, err = lookUpRecorded(ctx, st, KeySSHKeyID, "SSH key", client.SSHKey.GetByID,
-		func(k *hcloud.SSHKey) bool { return ownedByFingerprint(k.Labels, st.Name, key) }, &found); err != nil {
+		func(k *hcloud.SSHKey) bool { return usableSSHKey(k.Labels, st.Name, key) }, &found); err != nil {
 		return nil, err
 	}
 
@@ -126,11 +126,11 @@ func lookUpRecorded[T any](
 // as after a create cut short by a forced exit, which saves no state at all,
 // and records each one it finds.
 //
-// Each is taken only if it is shown to be the box's: the server and
-// firewall, found by name, by labels carrying the box's key; the SSH key by
-// holding the box's public key, and by its labels if it has any. A server or
-// firewall of the box's name that is labelled for another box is noted in
-// res, and left alone.
+// Each is taken only if its labels show it was created for the box: the
+// server and firewall, found by name, and the SSH key, found by holding the
+// box's public key. A key uploaded by hand holds it too, but codebox did not
+// create it, and does not take it over. A server or firewall of the box's
+// name that is labelled for another box is noted in res, and left alone.
 func (h *hetznerProvider) findUnrecorded(
 	ctx context.Context, client *hcloud.Client, req provider.Request, res *boxResources,
 ) error {
@@ -164,7 +164,7 @@ func (h *hetznerProvider) findUnrecorded(
 			return err
 		}
 
-		if sshKey != nil && ownedByFingerprint(sshKey.Labels, st.Name, key) {
+		if sshKey != nil && provider.OwnedBy(sshKey.Labels, st.Name, key) {
 			res.sshKey = sshKey
 			record("SSH key", KeySSHKeyID, sshKey.ID)
 		}
