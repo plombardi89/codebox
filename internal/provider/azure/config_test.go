@@ -10,28 +10,30 @@ import (
 )
 
 func TestResolveSubscriptionID(t *testing.T) {
-	t.Setenv("AZURE_SUBSCRIPTION_ID", "from-env")
-
 	recorded := &state.Box{Name: "mybox", ProviderData: map[string]string{KeySubscriptionID: "recorded"}}
 	fresh := &state.Box{Name: "mybox"}
 
 	tests := []struct {
 		name    string
+		env     string
 		flag    string
 		box     *state.Box
 		want    string
 		wantErr string
 	}{
-		{name: "recorded beats environment", box: recorded, want: "recorded"},
+		{name: "recorded beats environment", env: "from-env", box: recorded, want: "recorded"},
 		{name: "matching flag is accepted", flag: "RECORDED", box: recorded, want: "recorded"},
 		{name: "conflicting flag is refused", flag: "other", box: recorded, wantErr: "lives in subscription recorded"},
-		{name: "flag applies to a new box", flag: "from-flag", box: fresh, want: "from-flag"},
-		{name: "environment applies to a new box", box: fresh, want: "from-env"},
-		{name: "no box (discovery) uses the flag", flag: "from-flag", want: "from-flag"},
+		{name: "flag applies to a new box", env: "from-env", flag: "from-flag", box: fresh, want: "from-flag"},
+		{name: "environment applies to a new box", env: "from-env", box: fresh, want: "from-env"},
+		{name: "no box (discovery) uses the flag", env: "from-env", flag: "from-flag", want: "from-flag"},
+		{name: "nothing set is refused", box: fresh, wantErr: "AZURE_SUBSCRIPTION_ID"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("AZURE_SUBSCRIPTION_ID", tt.env)
+
 			got, err := resolveSubscriptionID(&Config{SubscriptionID: tt.flag}, tt.box)
 
 			if tt.wantErr != "" {
