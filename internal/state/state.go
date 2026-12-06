@@ -205,10 +205,13 @@ func Load(stateFile string) (*Box, error) {
 			ErrSchemaUnsupported, stateFile)
 	}
 
-	// Boxes written before the network mode was recorded are assumed to be
-	// on the tailnet, the default then as now. Whether a tailnet name was
-	// recorded is no guide: it was cleared after a failed wait for SSH, and
-	// set when a box without Tailscale was resumed.
+	// State written before the network mode was recorded came from
+	// pre-release builds of this version, which put a box on the tailnet
+	// unless --no-tailscale was passed, so that is assumed. Whether a
+	// tailnet name was recorded is no guide: those builds cleared it after a
+	// failed wait for SSH, and set it when a box without Tailscale was
+	// resumed. A box created with --no-tailscale by such a build needs
+	// 'codebox up --recreate --no-tailscale'.
 	if s.Network == "" {
 		s.Network = NetworkTailscale
 	}
