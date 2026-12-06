@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
@@ -74,12 +73,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return fmt.Errorf("getting provider: %w", err)
-	}
-
-	cfg, err := p.ParseConfig(cmd.Flags())
+	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
 		return err
 	}
@@ -88,14 +82,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		"Delete codebox %q and all of its %s resources? This cannot be undone.", name, st.Provider,
 	)
 
-	ok, err := confirm(cmd, prompt)
-	if err != nil {
-		return err
-	}
-
-	if !ok {
-		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
-
+	if ok, err := confirm(cmd, prompt); err != nil || !ok {
 		return err
 	}
 
@@ -159,11 +146,7 @@ func deleteRemote(
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
-	if err := mutagen.EnsureInstalled(); err == nil {
-		if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
-			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
-		}
-	}
+	stopSyncSessions(cmd, name, log)
 
 	log.Info("deleting remote resources", "name", name)
 
@@ -213,21 +196,11 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 	ok, err := confirm(cmd, fmt.Sprintf(
 		"codebox will stop tracking %q. Any cloud resources listed above will keep running and "+
 			"billing until you remove them yourself. Continue?", name))
-	if err != nil {
+	if err != nil || !ok {
 		return err
 	}
 
-	if !ok {
-		_, err := fmt.Fprintln(errOut, "Aborted.")
-
-		return err
-	}
-
-	if err := mutagen.EnsureInstalled(); err == nil {
-		if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
-			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
-		}
-	}
+	stopSyncSessions(cmd, name, log)
 
 	if err := sshconfig.RemoveBoxEntry(dataDir, name); err != nil {
 		log.Warn("could not remove SSH config entry", "error", err)

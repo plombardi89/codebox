@@ -36,6 +36,18 @@ func loadBoxForSync(dataDir, name string) (*state.Box, error) {
 	return loadRunningBox(dataDir, name)
 }
 
+// stopSyncSessions terminates a box's file sync sessions, best effort: left
+// running, they retry against a host that is stopped or gone.
+func stopSyncSessions(cmd *cobra.Command, name string, log *slog.Logger) {
+	if mutagen.EnsureInstalled() != nil {
+		return
+	}
+
+	if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
+		log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
+	}
+}
+
 func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "start <name> <local>:<remote> [<local>:<remote> ...]",

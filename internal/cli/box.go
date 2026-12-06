@@ -8,7 +8,10 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/spf13/cobra"
+
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -94,4 +97,20 @@ func releaser(unlock state.Unlock, log *slog.Logger) func() {
 			log.Warn("releasing box lock", "error", err)
 		}
 	})
+}
+
+// boxProvider returns a box's provider, and its configuration as given by the
+// command's flags.
+func boxProvider(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (provider.Provider, provider.Config, error) {
+	p, err := reg.Get(st.Provider)
+	if err != nil {
+		return nil, nil, fmt.Errorf("getting provider: %w", err)
+	}
+
+	cfg, err := p.ParseConfig(cmd.Flags())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return p, cfg, nil
 }

@@ -123,10 +123,9 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		p, req, err = prepareResume(cmd, reg, st)
 	}
 
+	// The user declined, and confirm said so.
 	if errors.Is(err, errAborted) {
-		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
-
-		return err
+		return nil
 	}
 
 	if err != nil {
@@ -556,12 +555,7 @@ func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (p
 		return nil, provider.Request{}, err
 	}
 
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return nil, provider.Request{}, fmt.Errorf("getting provider: %w", err)
-	}
-
-	cfg, err := p.ParseConfig(cmd.Flags())
+	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
 		return nil, provider.Request{}, err
 	}

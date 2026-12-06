@@ -56,7 +56,7 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 		return nil, req, errDeletedBox(name)
 	}
 
-	p, err := reg.Get(st.Provider)
+	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
 		return nil, req, err
 	}
@@ -64,11 +64,6 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 	fw, ok := p.(provider.Firewaller)
 	if !ok {
 		return nil, req, fmt.Errorf("provider %q does not support firewall management", st.Provider)
-	}
-
-	cfg, err := p.ParseConfig(cmd.Flags())
-	if err != nil {
-		return nil, req, err
 	}
 
 	req = provider.Request{Box: st, Config: cfg}
@@ -215,13 +210,7 @@ func runFirewallAllow(
 	if provider.CoversEverything(cidr) {
 		ok, err := confirm(cmd, fmt.Sprintf(
 			"Allow SSH to %q from the entire internet (%s)?", name, cidr))
-		if err != nil {
-			return err
-		}
-
-		if !ok {
-			_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
-
+		if err != nil || !ok {
 			return err
 		}
 	}
@@ -568,13 +557,7 @@ func runFirewallRevoke(
 	if req.Box.Network == state.NetworkPublic {
 		ok, err := confirm(cmd, fmt.Sprintf(
 			"%s was created without Tailscale, so public SSH is the only way to reach it. Revoke anyway?", name))
-		if err != nil {
-			return err
-		}
-
-		if !ok {
-			_, err := fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
-
+		if err != nil || !ok {
 			return err
 		}
 	}

@@ -183,12 +183,7 @@ func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string
 		return nil, err
 	}
 
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return nil, err
-	}
-
-	cfg, err := p.ParseConfig(cmd.Flags())
+	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
 		return nil, err
 	}

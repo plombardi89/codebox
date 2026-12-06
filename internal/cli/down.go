@@ -7,7 +7,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -50,12 +49,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		return errDeletedBox(name)
 	}
 
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return fmt.Errorf("getting provider: %w", err)
-	}
-
-	cfg, err := p.ParseConfig(cmd.Flags())
+	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
 		return err
 	}
@@ -80,13 +74,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 
 	log.Info("stopping box", "name", name)
 
-	// Best-effort: terminate any mutagen file sync sessions for this box.
-	// Sessions left running retry against a stopped host indefinitely.
-	if err := mutagen.EnsureInstalled(); err == nil {
-		if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
-			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
-		}
-	}
+	stopSyncSessions(cmd, name, log)
 
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(),
 		"Stopping %s; this can take a minute...\n", name); err != nil {
