@@ -30,49 +30,49 @@ func (f fakeProvider) Delete(context.Context, provider.Request) error    { retur
 func (f fakeProvider) DestroyVM(context.Context, provider.Request) error { return nil }
 func (f fakeProvider) Status(context.Context, provider.Request) error    { return nil }
 
-// TestSecret_NeverRendersItsValue is the structural guarantee that replaced a
-// plain string map: a credential must not be printable by accident, whether
-// through fmt verbs or structured logging.
+// TestSecret_NeverRendersItsValue checks that a credential cannot be printed
+// by accident, whether through fmt verbs, a struct that carries it, or
+// structured logging.
 func TestSecret_NeverRendersItsValue(t *testing.T) {
 	t.Parallel()
 
 	const material = "SUPERSECRETKEYMATERIAL"
 
 	s := provider.NewSecret(material)
+	req := provider.Request{UserData: s}
+
+	var logged bytes.Buffer
+
+	slog.New(slog.NewTextHandler(&logged, nil)).Info("request", "user_data", s)
 
 	// Each verb is exercised deliberately: the point of the test is that no
 	// formatting path can expose the value, including the ones a linter would
-	// otherwise suggest simplifying away.
-	renderings := []string{
-		s.String(),
-		fmt.Sprintf("%v", s),
-		fmt.Sprintf("%s", s), //nolint:staticcheck // S1025: verifying the %s path specifically.
-		fmt.Sprintf("%+v", s),
-		fmt.Sprint(s),
+	// otherwise suggest simplifying away. A positive match on the placeholder
+	// also catches an encoded leak, such as %x printing the value in hex.
+	renderings := map[string]string{
+		"String":     s.String(),
+		"Sprint":     fmt.Sprint(s),
+		"%v":         fmt.Sprintf("%v", s),
+		"%+v":        fmt.Sprintf("%+v", s),
+		"%s":         fmt.Sprintf("%s", s), //nolint:staticcheck // S1025: verifying the %s path specifically.
+		"%q":         fmt.Sprintf("%q", s),
+		"%#v":        fmt.Sprintf("%#v", s),
+		"%d":         fmt.Sprintf("%d", s),
+		"%x":         fmt.Sprintf("%x", s),
+		"struct %+v": fmt.Sprintf("%+v", req),
+		"struct %#v": fmt.Sprintf("%#v", req),
+		"slog":       logged.String(),
 	}
 
-	for i, got := range renderings {
-		if strings.Contains(got, material) {
-			t.Errorf("rendering %d leaked the secret: %q", i, got)
+	for name, got := range renderings {
+		if strings.Contains(got, material) || !strings.Contains(got, "[REDACTED]") {
+			t.Errorf("%s rendered %q, want the placeholder and not the secret", name, got)
 		}
 	}
 
 	// It must still be retrievable where it is genuinely needed.
 	if s.Reveal() != material {
 		t.Errorf("Reveal() = %q, want the original value", s.Reveal())
-	}
-}
-
-func TestSecret_RedactedByStructuredLogging(t *testing.T) {
-	t.Parallel()
-
-	var buf bytes.Buffer
-
-	log := slog.New(slog.NewTextHandler(&buf, nil))
-	log.Info("request", "user_data", provider.NewSecret("tskey-auth-SUPERSECRET"))
-
-	if strings.Contains(buf.String(), "SUPERSECRET") {
-		t.Errorf("structured logging leaked the secret: %s", buf.String())
 	}
 }
 

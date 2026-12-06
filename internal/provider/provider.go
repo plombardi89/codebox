@@ -31,9 +31,10 @@ var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created
 //
 // The previous option map was a plain map[string]string holding the SSH
 // private key and the cloud-init document, and a single log call printed all
-// of it. Secret implements slog.LogValuer and fmt.Stringer so that even a
-// direct interpolation renders as a placeholder; the value is only reachable
-// through Reveal, which reads as deliberate at the call site.
+// of it. Secret implements fmt.Formatter, fmt.Stringer and slog.LogValuer so
+// that even a direct interpolation renders as a placeholder, whatever the
+// verb; the value is only reachable through Reveal, which reads as deliberate
+// at the call site.
 type Secret struct {
 	value string
 }
@@ -61,6 +62,13 @@ func (s Secret) String() string {
 	}
 
 	return "[REDACTED]"
+}
+
+// Format implements fmt.Formatter. Without it, %#v prints the struct's
+// fields, and verbs a string does not accept, such as %d, print the value
+// inside the error text.
+func (s Secret) Format(f fmt.State, _ rune) {
+	_, _ = fmt.Fprint(f, s.String()) //nolint:errcheck // fmt.State writes to a buffer and cannot fail.
 }
 
 // LogValue implements slog.LogValuer, so structured logging redacts too.
