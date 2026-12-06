@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -60,11 +61,16 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	localPort := mustFlag(cmd.Flags().GetInt("port"))
 
 	// A fixed default port could be held by another 'codebox opencode' or a
-	// local 'opencode serve', and the TUI would attach to that instead.
+	// local 'opencode serve', and the TUI would attach to that instead. A
+	// port chosen with --port is checked for the same reason: ssh fails to
+	// bind a busy port only once it has connected, and the health check can
+	// reach whatever holds it before then.
 	if localPort == 0 {
 		if localPort, err = freeLocalPort(cmd.Context()); err != nil {
 			return err
 		}
+	} else if err := checkLocalPortFree(cmd.Context(), localPort); err != nil {
+		return err
 	}
 
 	// --wait: poll until SSH is reachable before proceeding.
@@ -192,7 +198,11 @@ func tunnelArgs(keyPath string, sshPort, localPort int, host string) []string {
 		// already listens there, and the TUI attaches to the wrong server.
 		"-o", "ExitOnForwardFailure=yes",
 		"-N",
-		"-L", fmt.Sprintf("%d:127.0.0.1:%d", localPort, remoteOpenCodePort),
+		// Bound to loopback explicitly: with no address, ssh binds every
+		// interface when GatewayPorts is set in the user's ssh config, and
+		// OpenCode, which runs commands on the box, would be open to their
+		// network.
+		"-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, remoteOpenCodePort),
 		fmt.Sprintf("%s@%s", state.DefaultUser, host),
 	)
 }
@@ -217,6 +227,20 @@ func freeLocalPort(ctx context.Context) (int, error) {
 	}
 
 	return tcpAddr.Port, nil
+}
+
+// checkLocalPortFree reports an error if nothing can listen on a loopback
+// port right now, because something already does.
+func checkLocalPortFree(ctx context.Context, port int) error {
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return fmt.Errorf("local port %d is in use or unavailable (%w); choose another with --port, "+
+			"or leave --port out to use a free one", port, err)
+	}
+
+	return ln.Close()
 }
 
 // tailBuffer keeps the last limit bytes written to it. It is safe for

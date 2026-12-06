@@ -177,6 +177,8 @@ Attach to the OpenCode server running on a codebox.
 
 The VM runs `opencode serve` as a systemd user service that starts on boot and survives SSH disconnects. This command sets up an SSH tunnel with local port forwarding and runs `opencode attach` locally. Exiting the TUI tears down only the tunnel; the remote server keeps running.
 
+The tunnel listens on `127.0.0.1` only, even if your ssh config sets `GatewayPorts`, so OpenCode is never exposed to your network. A `--port` that something already listens on is refused before the tunnel starts, rather than risk attaching to whatever holds it.
+
 ```sh
 codebox opencode mybox
 codebox opencode mybox --wait 5m                # wait for SSH first
