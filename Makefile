@@ -27,7 +27,7 @@ LDFLAGS=-ldflags "-s -w \
 	-X $(VERSIONPKG).commit=$(COMMIT) \
 	-X $(VERSIONPKG).date=$(DATE)"
 
-.PHONY: lint-version default all codebox azure-token-inspect fmt fmt-check lint test cover cover-html check tidy clean
+.PHONY: lint-version default all codebox fmt fmt-check lint test cover cover-html check tidy clean
 
 default: fmt lint codebox
 
@@ -35,9 +35,6 @@ all: check codebox
 
 codebox:
 	$(GOBUILD) $(LDFLAGS) -o bin/codebox ./cmd/codebox
-
-azure-token-inspect:
-	$(GOBUILD) -o bin/azure-token-inspect ./hack/cmd/azure-token-inspect
 
 # fmt rewrites files in place. Never run this in CI.
 fmt:

@@ -15,8 +15,6 @@ import (
 type jwtClaims struct {
 	OID      string `json:"oid"`
 	TenantID string `json:"tid"`
-	UPN      string `json:"upn"`
-	Email    string `json:"email"`
 }
 
 // IdentityInfo contains the user's Azure AD identity details extracted from
@@ -24,7 +22,6 @@ type jwtClaims struct {
 type IdentityInfo struct {
 	ObjectID string
 	TenantID string
-	UPN      string // User Principal Name or email address
 }
 
 // IdentityFromCredential extracts the caller's Azure AD Object ID and Tenant
@@ -53,31 +50,7 @@ func IdentityFromCredential(ctx context.Context, cred azcore.TokenCredential) (*
 	return &IdentityInfo{
 		ObjectID: claims.OID,
 		TenantID: claims.TenantID,
-		UPN:      userPrincipalName(claims),
 	}, nil
-}
-
-// userPrincipalName returns the user's principal name from JWT claims,
-// preferring the upn claim and falling back to email.
-func userPrincipalName(claims *jwtClaims) string {
-	if claims.UPN != "" {
-		return claims.UPN
-	}
-
-	return claims.Email
-}
-
-// IsMicrosoftUser reports whether the identity belongs to a @microsoft.com
-// account.
-//
-// This is diagnostic only and must not be used as a security control. It once
-// decided whether a box's SSH port was opened to the whole internet or only to
-// a corporate service tag, which was unsound twice over: the UPN comes from a
-// JWT this process decodes without verifying its signature, and service
-// principals and managed identities carry no UPN at all, so the check failed
-// open for every CI and automation run.
-func IsMicrosoftUser(info *IdentityInfo) bool {
-	return strings.HasSuffix(strings.ToLower(info.UPN), "@microsoft.com")
 }
 
 // decodeJWTClaims splits a JWT into its three parts and base64-decodes the

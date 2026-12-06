@@ -56,31 +56,3 @@ func TestJWTPayloadFormat(t *testing.T) {
 		t.Errorf("tid = %q, want %q", result["tid"], claims["tid"])
 	}
 }
-
-func TestIsMicrosoftUser(t *testing.T) {
-	tests := []struct {
-		name string
-		upn  string
-		want bool
-	}{
-		{"microsoft UPN", "user@microsoft.com", true},
-		{"microsoft UPN uppercase", "User@Microsoft.COM", true},
-		{"non-microsoft UPN", "user@contoso.com", false},
-		{"microsoft subdomain", "user@teams.microsoft.com", false},
-		{"empty UPN", "", false},
-		{"email-only microsoft", "user@microsoft.com", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			info := &azureutil.IdentityInfo{
-				ObjectID: "oid",
-				TenantID: "tid",
-				UPN:      tt.upn,
-			}
-			if got := azureutil.IsMicrosoftUser(info); got != tt.want {
-				t.Errorf("IsMicrosoftUser(UPN=%q) = %v, want %v", tt.upn, got, tt.want)
-			}
-		})
-	}
-}

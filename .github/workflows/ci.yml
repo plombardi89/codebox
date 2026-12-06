@@ -28,7 +28,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Build all targets
-        run: make codebox azure-token-inspect
+        run: make codebox
       - name: Verify go.mod is tidy
         run: |
           go mod tidy
