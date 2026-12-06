@@ -1,0 +1,52 @@
+package azure
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/plombardi89/codebox/internal/state"
+)
+
+func TestResolveSubscriptionID(t *testing.T) {
+	t.Setenv("AZURE_SUBSCRIPTION_ID", "from-env")
+
+	recorded := &state.Box{Name: "mybox", ProviderData: map[string]string{KeySubscriptionID: "recorded"}}
+	fresh := &state.Box{Name: "mybox"}
+
+	tests := []struct {
+		name    string
+		flag    string
+		box     *state.Box
+		want    string
+		wantErr string
+	}{
+		{name: "recorded beats environment", box: recorded, want: "recorded"},
+		{name: "matching flag is accepted", flag: "RECORDED", box: recorded, want: "recorded"},
+		{name: "conflicting flag is refused", flag: "other", box: recorded, wantErr: "lives in subscription recorded"},
+		{name: "flag applies to a new box", flag: "from-flag", box: fresh, want: "from-flag"},
+		{name: "environment applies to a new box", box: fresh, want: "from-env"},
+		{name: "no box (discovery) uses the flag", flag: "from-flag", want: "from-flag"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := resolveSubscriptionID(&Config{SubscriptionID: tt.flag}, tt.box)
+
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want it to mention %q", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if got != tt.want {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

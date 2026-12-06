@@ -3,6 +3,7 @@ package azure
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -77,18 +78,35 @@ func configFrom(req provider.Request) (*Config, error) {
 	return cfg, nil
 }
 
-// resolveSubscriptionID picks the subscription to operate in, preferring an
-// explicit flag, then the value persisted from a previous Up, then the
-// environment.
+// resolveSubscriptionID picks the subscription to operate in.
+//
+// A box's recorded subscription always wins, because that is where its
+// resources are. Letting the flag override it meant 'rm --azure-subscription-id
+// <other>' got a 404 for the resource group, treated that as "already gone",
+// and deleted the local state while the real group kept running. A flag that
+// disagrees with the recorded value is therefore an error, not a choice.
+//
+// The flag, then the environment, apply only to boxes not yet created.
 func resolveSubscriptionID(cfg *Config, st *state.Box) (string, error) {
-	if cfg != nil && cfg.SubscriptionID != "" {
-		return cfg.SubscriptionID, nil
+	var flag string
+	if cfg != nil {
+		flag = cfg.SubscriptionID
 	}
 
-	if st != nil && st.ProviderData != nil {
-		if id := st.ProviderData[KeySubscriptionID]; id != "" {
-			return id, nil
+	if st != nil {
+		if recorded := st.ProviderData[KeySubscriptionID]; recorded != "" {
+			if flag != "" && !strings.EqualFold(flag, recorded) {
+				return "", fmt.Errorf(
+					"box %q lives in subscription %s, but --azure-subscription-id is %s; "+
+						"omit the flag to operate on this box", st.Name, recorded, flag)
+			}
+
+			return recorded, nil
 		}
+	}
+
+	if flag != "" {
+		return flag, nil
 	}
 
 	if id := os.Getenv("AZURE_SUBSCRIPTION_ID"); id != "" {

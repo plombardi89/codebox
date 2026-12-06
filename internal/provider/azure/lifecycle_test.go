@@ -35,14 +35,14 @@ func TestUp_CreatesBox(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	req := createRequest("mybox")
+	req := createRequest("devbox")
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
 	st := req.Box
-	rg := rgPrefix + "mybox"
+	rg := "codebox-devbox"
 
 	want := map[string]string{
 		KeyResourceGroup:  rg,
@@ -132,11 +132,11 @@ func TestDelete_RemovesResourceGroup(t *testing.T) {
 	}
 }
 
-// upBox creates a box through Up and returns its request.
-func upBox(t *testing.T, p *azureProvider, name string) provider.Request {
+// upBox creates the box "mybox" through Up and returns its request.
+func upBox(t *testing.T, p *azureProvider) provider.Request {
 	t.Helper()
 
-	req := createRequest(name)
+	req := createRequest("mybox")
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestStatus_MapsPowerState(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	req := upBox(t, p, "mybox")
+	req := upBox(t, p)
 	rg := req.Box.ProviderData[KeyResourceGroup]
 
 	f.setPowerState(rg, "codebox", "deallocated")
@@ -195,7 +195,7 @@ func TestDestroyVM_RemovesVMAndDisk(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	req := upBox(t, p, "mybox")
+	req := upBox(t, p)
 	rg := req.Box.ProviderData[KeyResourceGroup]
 
 	if err := p.DestroyVM(context.Background(), req); err != nil {
@@ -224,7 +224,7 @@ func TestUp_PurgesItsOwnSoftDeletedVault(t *testing.T) {
 
 	f.addDeletedVault(kv, armID(rg, "Microsoft.KeyVault/vaults", kv))
 
-	upBox(t, p, "mybox")
+	upBox(t, p)
 
 	if !f.hasVault(kv) {
 		t.Error("vault was not recreated after purging the soft-deleted one")
@@ -456,5 +456,24 @@ func TestDelete_NothingRecordedAndNothingThere(t *testing.T) {
 
 	if err := p.Delete(context.Background(), req); err != nil {
 		t.Fatalf("Delete of a box with no cloud resources: %v", err)
+	}
+}
+
+// TestDelete_RefusesAConflictingSubscription is the data-loss case: with the
+// flag overriding the recorded subscription, the group lookup 404'd, Delete
+// reported success and 'rm' removed the local state of a running box.
+func TestDelete_RefusesAConflictingSubscription(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	req.Config = &Config{SubscriptionID: "00000000-0000-0000-0000-0000000000ff"}
+
+	if err := p.Delete(context.Background(), req); err == nil {
+		t.Fatal("Delete succeeded in a subscription the box does not live in")
+	}
+
+	if !f.hasResourceGroup(rgPrefix + "mybox") {
+		t.Error("the resource group was deleted")
 	}
 }
