@@ -63,7 +63,7 @@ Every box joins your tailnet asking for the hostname `codebox-<name>`, and its c
 
 codebox finds a box by asking the local Tailscale client which online machine reports that hostname, and connects to its MagicDNS name. This matters because the name a box asks for is not always the name it gets: a machine that has gone away keeps its name for a while (indefinitely, unless removed), so a box recreated under the same name typically joins as `codebox-<name>-1`. codebox follows it either way, and records the name it was reached at.
 
-**Without Tailscale.** `codebox up --no-tailscale` creates a box reachable over its public IP. The firewall is then scoped to your machine's detected public IPv4 address, or to `--ssh-allow-cidr` if you pass one. It is never opened to the internet implicitly. A box keeps the network mode it was created with; `--recreate --no-tailscale` changes it.
+**Without Tailscale.** `codebox up --no-tailscale` creates a box reachable over its public IP. The firewall is then scoped to your machine's detected public IPv4 address, or to `--ssh-allow-cidr` if you pass one. It is never opened to the internet implicitly: an `--ssh-allow-cidr` that covers an entire address family (`0.0.0.0/0`, `::/0`) asks for confirmation whenever a VM is created with it, as `firewall allow` does; pass `--yes` in scripts. A box keeps the network mode it was created with; `--recreate --no-tailscale` changes it.
 
 **Break-glass.** When the tailnet is unavailable, open public SSH, connect to the public IP, and close it again:
 
@@ -124,7 +124,7 @@ If a box's VM has been deleted outside codebox, `up` creates a new one, and only
 | `--provider` | `hetzner` | Cloud provider (`hetzner` or `azure`) |
 | `--profile` | | Box profile name (see [Profiles](#profiles)); creation only |
 | `--recreate` | `false` | Destroy and recreate the VM with fresh cloud-init |
-| `--yes`, `-y` | `false` | Skip the `--recreate` confirmation |
+| `--yes`, `-y` | `false` | Skip confirmations: `--recreate`, and SSH open to the entire internet |
 | `--no-tailscale` | `false` | Reach the box over its public IP; creation only |
 | `--ssh-allow-cidr` | | Source range for SSH with `--no-tailscale`; creation only |
 | `--wait` | `5m` | Wait for SSH after the VM is ready (`0` to disable) |

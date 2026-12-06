@@ -268,6 +268,20 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 			return in, err
 		}
 
+		// The same rule as 'firewall allow': opening a box to an entire
+		// address family is as consequential as deleting one.
+		if provider.CoversEverything(cidr) {
+			ok, err := confirm(cmd, fmt.Sprintf(
+				"Create the VM with SSH open to the entire internet (%s)?", cidr))
+			if err != nil {
+				return in, err
+			}
+
+			if !ok {
+				return in, errAborted
+			}
+		}
+
 		in.allowedSSH = []string{cidr}
 
 		if chosen {

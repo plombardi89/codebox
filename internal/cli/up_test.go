@@ -314,6 +314,40 @@ func TestUp_NewBox(t *testing.T) {
 	}
 }
 
+// TestUp_OpeningSSHToEveryoneRequiresConfirmation applies the rule 'firewall
+// allow' has: a box reachable from an entire address family is confirmed
+// first, and refused on a non-terminal without --yes, before anything is
+// created.
+func TestUp_OpeningSSHToEveryoneRequiresConfirmation(t *testing.T) {
+	for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+		t.Run(cidr, func(t *testing.T) {
+			env := newTestEnv(t)
+			args := []string{"up", "newbox", "--no-tailscale", "--ssh-allow-cidr", cidr, "--wait", "0"}
+
+			err := env.run(args...)
+			if err == nil || !strings.Contains(err.Error(), "--yes") {
+				t.Fatalf("error = %v, want a refusal asking for --yes", err)
+			}
+
+			if env.provider.upCalls != 0 {
+				t.Error("the provider was called without confirmation")
+			}
+
+			if _, err := os.Stat(filepath.Join(env.dataDir, "newbox")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("box directory exists after a refused create (stat error %v)", err)
+			}
+
+			if err := env.run(append(args, "--yes")...); err != nil {
+				t.Fatalf("with --yes: %v", err)
+			}
+
+			if got := env.provider.upRequests[0].AllowedSSHCIDRs; !slices.Equal(got, []string{cidr}) {
+				t.Errorf("AllowedSSHCIDRs = %v, want %s", got, cidr)
+			}
+		})
+	}
+}
+
 // TestUp_PassesTheAuthKeyThrough: codebox treats the key as opaque and hands
 // it to the box.
 func TestUp_PassesTheAuthKeyThrough(t *testing.T) {
