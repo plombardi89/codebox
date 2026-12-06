@@ -3,6 +3,7 @@ package sshkey_test
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -374,18 +375,44 @@ func TestGenerate_MissingPrivateKeyRegenerates(t *testing.T) {
 	}
 }
 
-// TestWriteKeyPair_TightensLoosePermissions covers a real exposure: os.WriteFile
-// ignores its perm argument when the file already exists, so a private key
-// previously stored 0644 stayed 0644 and OpenSSH would refuse to use it.
-func TestWriteKeyPair_TightensLoosePermissions(t *testing.T) {
+// TestWriteKeyPair_RefusesToReplaceAPrivateKey guards against discovery or
+// any other caller silently replacing a box's key: the VM trusting the old
+// one would be unreachable, permanently on a provider without key escrow.
+func TestWriteKeyPair_RefusesToReplaceAPrivateKey(t *testing.T) {
 	sshDir := t.TempDir()
 	privPath := sshkey.PrivateKeyPath(sshDir)
 
-	if err := os.WriteFile(privPath, []byte("old-key"), 0o644); err != nil {
+	if err := os.WriteFile(privPath, []byte("old-key"), 0o600); err != nil {
+		t.Fatalf("seeding key: %v", err)
+	}
+
+	err := sshkey.WriteKeyPair(sshDir, []byte("new-key"), []byte("new-pub"))
+	if !errors.Is(err, sshkey.ErrKeyExists) {
+		t.Fatalf("WriteKeyPair error = %v, want ErrKeyExists", err)
+	}
+
+	got, err := os.ReadFile(privPath)
+	if err != nil {
+		t.Fatalf("reading key: %v", err)
+	}
+
+	if string(got) != "old-key" {
+		t.Errorf("private key = %q, want it left untouched", got)
+	}
+}
+
+// TestWriteKeyPair_SameKeyTightensPermissions covers rewriting an identical
+// key: os.WriteFile ignores its perm argument for an existing file, so a key
+// stored 0644 used to stay 0644 and OpenSSH would refuse to use it.
+func TestWriteKeyPair_SameKeyTightensPermissions(t *testing.T) {
+	sshDir := t.TempDir()
+	privPath := sshkey.PrivateKeyPath(sshDir)
+
+	if err := os.WriteFile(privPath, []byte("the-key"), 0o644); err != nil {
 		t.Fatalf("seeding loose-permission key: %v", err)
 	}
 
-	if err := sshkey.WriteKeyPair(sshDir, []byte("new-key"), []byte("new-pub")); err != nil {
+	if err := sshkey.WriteKeyPair(sshDir, []byte("the-key"), []byte("the-pub")); err != nil {
 		t.Fatalf("WriteKeyPair: %v", err)
 	}
 

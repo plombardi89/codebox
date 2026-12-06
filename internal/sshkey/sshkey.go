@@ -2,6 +2,7 @@
 package sshkey
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -159,20 +160,38 @@ func DerivePublicKey(privateKeyPEM []byte) ([]byte, error) {
 	return ssh.MarshalAuthorizedKey(signer.PublicKey()), nil
 }
 
+// ErrKeyExists is returned by WriteKeyPair when sshDir already holds a
+// different private key.
+var ErrKeyExists = errors.New("a different SSH private key already exists")
+
 // WriteKeyPair writes an SSH key pair into sshDir, creating the directory
 // (mode 0700) if needed. The private key is written with mode 0600 and the
 // public key with mode 0644.
 //
+// An existing private key is never replaced by a different one: a VM that
+// trusts it would then be unreachable from this machine, permanently on a
+// provider that does not escrow keys. Writing the same key again is allowed,
+// and reapplies the permissions.
+//
 // Both files are written atomically, so an interrupted call cannot leave a
-// private key without its public counterpart. Permissions are reapplied even
-// when a file already exists, which tightens a key that was previously stored
-// with looser modes.
+// truncated key behind.
 func WriteKeyPair(sshDir string, privateKeyPEM, publicKey []byte) error {
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
 		return fmt.Errorf("sshkey: create directory %s: %w", sshDir, err)
 	}
 
-	if err := atomicfile.Write(PrivateKeyPath(sshDir), privateKeyPEM, privateKeyPerm); err != nil {
+	privPath := PrivateKeyPath(sshDir)
+
+	existing, err := readKeyFile(privPath)
+
+	switch {
+	case err == nil && !bytes.Equal(existing, privateKeyPEM):
+		return fmt.Errorf("sshkey: %s: %w", privPath, ErrKeyExists)
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("sshkey: read %s: %w", privPath, err)
+	}
+
+	if err := atomicfile.Write(privPath, privateKeyPEM, privateKeyPerm); err != nil {
 		return fmt.Errorf("sshkey: write private key: %w", err)
 	}
 

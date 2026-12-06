@@ -18,9 +18,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/azureutil"
 	"github.com/plombardi89/codebox/internal/boxname"
-	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -31,7 +29,7 @@ import (
 // Azure API logic. Previously it sat in internal/cli and duplicated this
 // package's credential handling, subscription resolution, power-state mapping,
 // Key Vault naming and resource-group prefix.
-func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config, dataDir string) ([]*state.Box, error) {
+func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]provider.DiscoveredBox, error) {
 	subID, cred, err := a.authFor(provider.Request{Config: cfg})
 	if err != nil {
 		return nil, err
@@ -50,7 +48,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config, dataD
 	}
 
 	var (
-		found    []*state.Box
+		found    []provider.DiscoveredBox
 		failures []error
 	)
 
@@ -70,7 +68,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config, dataD
 
 			a.log.Info("discovered codebox", "name", name, "resource_group", *rg.Name)
 
-			box, err := a.syncBox(ctx, subID, cred, dataDir, name, *rg.Name, rg.Tags)
+			box, err := a.syncBox(ctx, subID, cred, name, *rg.Name, rg.Tags)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", name, err))
 				continue
@@ -80,15 +78,10 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config, dataD
 		}
 	}
 
-	if len(failures) > 0 && len(found) == 0 {
-		return nil, errors.Join(failures...)
-	}
-
-	for _, err := range failures {
-		a.log.Warn("could not discover box", "error", err)
-	}
-
-	return found, nil
+	// Per-box failures travel with the boxes that were found, so the caller
+	// can adopt what it can and still report -- and exit non-zero for --
+	// the rest. Logging them here and returning success hid them.
+	return found, errors.Join(failures...)
 }
 
 // codeboxNameFromRG reports whether a resource group is a codebox belonging to
@@ -126,51 +119,35 @@ func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log 
 	return name, true
 }
 
-// syncBox performs the full sync for a single Azure codebox: downloads the SSH
-// key from Key Vault, queries VM state, and constructs a Box.
+// syncBox reconstructs a single Azure codebox: it fetches the SSH key from
+// Key Vault and queries the VM's state. It writes nothing locally.
 func (a *azureProvider) syncBox(
 	ctx context.Context,
 	subID string,
 	cred azcore.TokenCredential,
-	dataDir, name, rgName string,
+	name, rgName string,
 	tags map[string]*string,
-) (*state.Box, error) {
+) (provider.DiscoveredBox, error) {
 	log := a.log
 
-	// 1. Ensure local directory structure exists.
-	if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
-		return nil, fmt.Errorf("creating box directory: %w", err)
-	}
-
-	// 2. Retrieve SSH private key from Key Vault.
 	rgID := azureutil.ResourceGroupID(subID, rgName)
 
 	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, cred, rgID)
 	if err != nil {
-		return nil, err
-	}
-
-	pubKey, err := sshkey.DerivePublicKey(privKeyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("deriving public key: %w", err)
-	}
-
-	sshDir := datadir.SSHDir(dataDir, name)
-	if err := sshkey.WriteKeyPair(sshDir, privKeyPEM, pubKey); err != nil {
-		return nil, fmt.Errorf("writing SSH keys: %w", err)
+		return provider.DiscoveredBox{}, err
 	}
 
 	// 3. Query VM to get status, IP, and image.
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
-		return nil, fmt.Errorf("creating VM client: %w", err)
+		return provider.DiscoveredBox{}, fmt.Errorf("creating VM client: %w", err)
 	}
 
-	vm, err := vmClient.Get(ctx, rgName, "codebox", &armcompute.VirtualMachinesClientGetOptions{
+	vm, err := vmClient.Get(ctx, rgName, boxVMName, &armcompute.VirtualMachinesClientGetOptions{
 		Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("getting VM: %w", err)
+		return provider.DiscoveredBox{}, fmt.Errorf("getting VM: %w", err)
 	}
 
 	// Determine power state.
@@ -213,7 +190,7 @@ func (a *azureProvider) syncBox(
 	if status == state.StatusUp {
 		pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, a.clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("creating public IP client: %w", err)
+			return provider.DiscoveredBox{}, fmt.Errorf("creating public IP client: %w", err)
 		}
 
 		pipResp, err := pipClient.Get(ctx, rgName, "codebox", nil)
@@ -238,7 +215,7 @@ func (a *azureProvider) syncBox(
 
 	now := time.Now()
 
-	return &state.Box{
+	box := &state.Box{
 		Name:     name,
 		Provider: Name,
 		Status:   status,
@@ -248,13 +225,15 @@ func (a *azureProvider) syncBox(
 		Profile:  azureutil.TagValue(tags, "codebox-profile"),
 		ProviderData: map[string]string{
 			KeyResourceGroup:  rgName,
-			KeyVMName:         "codebox",
+			KeyVMName:         boxVMName,
 			KeyKeyVaultName:   kvName,
 			KeySubscriptionID: subID,
 		},
 		CreatedAt: now,
 		UpdatedAt: now,
-	}, nil
+	}
+
+	return provider.DiscoveredBox{Box: box, PrivateKey: provider.NewSecret(string(privKeyPEM))}, nil
 }
 
 // fetchSSHPrivateKey retrieves a box's SSH private key from its Key Vault,

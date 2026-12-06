@@ -262,21 +262,56 @@ func TestDiscover_RecoversBoxAndKey(t *testing.T) {
 	})
 	f.addResourceGroup("unrelated", nil)
 	f.addVM(rg, "deallocated")
-	f.setSecret(kv, azureutil.SSHPrivateKeySecretName, testED25519PrivateKey(t))
 
-	dataDir := t.TempDir()
+	privateKey := testED25519PrivateKey(t)
+	f.setSecret(kv, azureutil.SSHPrivateKeySecretName, privateKey)
 
-	boxes, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription}, dataDir)
+	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
 
-	if len(boxes) != 1 || boxes[0].Name != "mybox" {
-		t.Fatalf("Discover returned %+v, want only mybox", boxes)
+	if len(found) != 1 || found[0].Box.Name != "mybox" {
+		t.Fatalf("Discover returned %+v, want only mybox", found)
 	}
 
-	if boxes[0].Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", boxes[0].Status)
+	if found[0].Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", found[0].Box.Status)
+	}
+
+	if found[0].PrivateKey.Reveal() != privateKey {
+		t.Error("discovered private key does not match the escrowed one")
+	}
+}
+
+// TestDiscover_ReturnsPartialResults ensures one box's failure neither hides
+// the boxes that were found nor goes unreported.
+func TestDiscover_ReturnsPartialResults(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	tags := map[string]*string{
+		"codebox-managed": to.Ptr("true"),
+		"codebox-user-id": to.Ptr(testObjectID),
+	}
+
+	for _, name := range []string{"good", "broken"} {
+		rg := rgPrefix + name
+		f.addResourceGroup(rg, tags)
+		f.addVM(rg, "running")
+	}
+
+	goodRG := rgPrefix + "good"
+	f.setSecret(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, goodRG)),
+		azureutil.SSHPrivateKeySecretName, testED25519PrivateKey(t))
+
+	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
+	if err == nil {
+		t.Error("Discover reported no error although one box has no escrowed key")
+	}
+
+	if len(found) != 1 || found[0].Box.Name != "good" {
+		t.Errorf("Discover returned %d boxes, want only the discoverable one", len(found))
 	}
 }
 

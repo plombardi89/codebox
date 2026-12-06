@@ -137,9 +137,24 @@ type Provider interface {
 // It is optional: Hetzner has no equivalent of the Azure resource-group tags
 // and Key Vault escrow this relies on.
 type Discoverer interface {
-	// Discover returns the boxes belonging to the caller, writing any
-	// recovered SSH keys under dataDir.
-	Discover(ctx context.Context, cfg Config, dataDir string) ([]*state.Box, error)
+	// Discover returns the boxes belonging to the caller.
+	//
+	// It writes nothing locally. Deciding whether a box may be adopted --
+	// and above all never replacing an existing local SSH key -- is the
+	// caller's job, and must happen before anything touches the disk.
+	//
+	// A failure affecting only some boxes is returned alongside the boxes
+	// that were found, joined with errors.Join, one error per box.
+	Discover(ctx context.Context, cfg Config) ([]DiscoveredBox, error)
+}
+
+// DiscoveredBox is a box found by a Discoverer.
+type DiscoveredBox struct {
+	// Box is the reconstructed local state.
+	Box *state.Box
+
+	// PrivateKey is the box's SSH private key in OpenSSH PEM form.
+	PrivateKey Secret
 }
 
 // KeyEscrower is implemented by providers that store a box's SSH private key
