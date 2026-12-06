@@ -15,7 +15,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/plombardi89/codebox/internal/azureutil"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -79,7 +78,7 @@ func TestUp_CreatesBox(t *testing.T) {
 		KeyResourceGroup:  rg,
 		KeyVMName:         "codebox",
 		KeySubscriptionID: testSubscription,
-		KeyKeyVaultName:   azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)),
+		KeyKeyVaultName:   keyVaultName(resourceGroupID(testSubscription, rg)),
 	}
 
 	for k, v := range want {
@@ -100,7 +99,7 @@ func TestUp_CreatesBox(t *testing.T) {
 		t.Errorf("OS disk DeleteOption = %q, want %q so the disk goes with the VM", got, armcompute.DiskDeleteOptionTypesDelete)
 	}
 
-	if got, ok := f.secret(want[KeyKeyVaultName], azureutil.SSHPrivateKeySecretName); !ok || got != testPrivateKey {
+	if got, ok := f.secret(want[KeyKeyVaultName], sshPrivateKeySecretName); !ok || got != testPrivateKey {
 		t.Errorf("escrowed private key = %q (present %v), want the request's key", got, ok)
 	}
 
@@ -255,7 +254,7 @@ func TestUp_PurgesItsOwnSoftDeletedVault(t *testing.T) {
 
 	p, f := newTestProvider(t)
 	rg := rgPrefix + "mybox"
-	kv := azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg))
+	kv := keyVaultName(resourceGroupID(testSubscription, rg))
 
 	f.addDeletedVault(kv, armID(rg, "Microsoft.KeyVault/vaults", kv))
 
@@ -271,7 +270,7 @@ func TestUp_RefusesToPurgeAForeignVault(t *testing.T) {
 
 	p, f := newTestProvider(t)
 	rg := rgPrefix + "mybox"
-	kv := azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg))
+	kv := keyVaultName(resourceGroupID(testSubscription, rg))
 
 	f.addDeletedVault(kv, "/subscriptions/other/resourceGroups/someone-else/providers/Microsoft.KeyVault/vaults/"+kv)
 
@@ -289,7 +288,7 @@ func TestDiscover_RecoversBoxAndKey(t *testing.T) {
 
 	p, f := newTestProvider(t)
 	rg := rgPrefix + "mybox"
-	kv := azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg))
+	kv := keyVaultName(resourceGroupID(testSubscription, rg))
 
 	f.addResourceGroup(rg, map[string]*string{
 		"codebox-managed": to.Ptr("true"),
@@ -337,7 +336,7 @@ func TestDiscover_ReturnsPartialResults(t *testing.T) {
 	}
 
 	goodRG := rgPrefix + "good"
-	f.setEscrowedKey(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, goodRG)), testED25519PrivateKey(t))
+	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, goodRG)), testED25519PrivateKey(t))
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err == nil {
@@ -726,7 +725,7 @@ func TestDiscover_RestoresHowTheBoxIsReached(t *testing.T) {
 				tagProfile: to.Ptr("python"),
 			})
 			f.addVM(rg, "deallocated")
-			f.setEscrowedKey(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
+			f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
 
 			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 			if err != nil || len(found) != 1 {
@@ -891,7 +890,7 @@ func TestDiscover_RecordsRegionAndSize(t *testing.T) {
 
 	f.addResourceGroupIn(rg, "westeurope", groupTags(t, testPublicKey))
 	f.addVM(rg, "deallocated")
-	f.setEscrowedKey(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
+	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err != nil || len(found) != 1 {

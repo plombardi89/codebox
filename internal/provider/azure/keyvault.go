@@ -1,6 +1,4 @@
-// Package azureutil holds small helpers shared by the Azure provider and the
-// Azure discovery path.
-package azureutil
+package azure
 
 import (
 	"crypto/sha256"
@@ -8,10 +6,10 @@ import (
 	"strings"
 )
 
-// namePrefix is prepended to every generated Key Vault name.
-const namePrefix = "cb-"
+// keyVaultPrefix is prepended to every generated Key Vault name.
+const keyVaultPrefix = "cb-"
 
-// KeyVaultName returns a deterministic Key Vault name derived from the full
+// keyVaultName returns a deterministic Key Vault name derived from the full
 // ARM resource group ID. The ID is normalised to lowercase before hashing so
 // the result is stable across case variations.
 //
@@ -24,18 +22,23 @@ const namePrefix = "cb-"
 // make a collision likely at a few tens of thousands of vaults platform-wide.
 // A collision is not merely inconvenient: vault creation fails, and the purge
 // path would target a vault belonging to someone else.
-func KeyVaultName(resourceGroupID string) string {
-	h := sha256.Sum256([]byte(strings.ToLower(resourceGroupID)))
-	return fmt.Sprintf("%s%x", namePrefix, h[:8]) // 8 bytes = 16 hex chars
+func keyVaultName(rgID string) string {
+	h := sha256.Sum256([]byte(strings.ToLower(rgID)))
+	return fmt.Sprintf("%s%x", keyVaultPrefix, h[:8]) // 8 bytes = 16 hex chars
 }
 
-// KeyVaultURL returns the HTTPS URL for the given Key Vault name.
-func KeyVaultURL(kvName string) string {
+// resourceGroupID returns the full ARM resource ID for a resource group.
+func resourceGroupID(subscriptionID, rgName string) string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", subscriptionID, rgName)
+}
+
+// keyVaultURL returns the HTTPS URL for the given Key Vault name.
+func keyVaultURL(kvName string) string {
 	return fmt.Sprintf("https://%s.vault.azure.net", kvName)
 }
 
-// SSHPrivateKeySecretName is the name used for the SSH private key secret
+// sshPrivateKeySecretName is the name used for the SSH private key secret
 // stored in each codebox's Key Vault.
 //
 //nolint:gosec // G101: this is the NAME of a Key Vault secret, not a credential.
-const SSHPrivateKeySecretName = "ssh-private-key"
+const sshPrivateKeySecretName = "ssh-private-key"

@@ -1,4 +1,4 @@
-package azureutil_test
+package azure
 
 import (
 	"context"
@@ -8,8 +8,6 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
-
-	"github.com/plombardi89/codebox/internal/azureutil"
 )
 
 // claimsCredential returns an unsigned JWT carrying the given claims.
@@ -34,8 +32,8 @@ func TestIdentityFromCredential_RequiresBothIDs(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if _, err := azureutil.IdentityFromCredential(context.Background(), cred); err == nil {
-				t.Error("IdentityFromCredential accepted the token")
+			if _, err := identityFromCredential(context.Background(), cred); err == nil {
+				t.Error("identityFromCredential accepted the token")
 			}
 		})
 	}

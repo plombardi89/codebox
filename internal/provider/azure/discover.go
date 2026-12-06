@@ -15,7 +15,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
-	"github.com/plombardi89/codebox/internal/azureutil"
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
@@ -34,7 +33,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 		return nil, err
 	}
 
-	identity, err := azureutil.IdentityFromCredential(ctx, cred)
+	identity, err := identityFromCredential(ctx, cred)
 	if err != nil {
 		return nil, fmt.Errorf("resolving Azure identity: %w", err)
 	}
@@ -90,11 +89,11 @@ func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log 
 		return "", false
 	}
 
-	if azureutil.TagValue(rg.Tags, tagManaged) != "true" {
+	if tagValue(rg.Tags, tagManaged) != "true" {
 		return "", false
 	}
 
-	if azureutil.TagValue(rg.Tags, tagUserID) != userObjectID {
+	if tagValue(rg.Tags, tagUserID) != userObjectID {
 		return "", false
 	}
 
@@ -130,7 +129,7 @@ func (a *azureProvider) syncBox(
 	log := a.log
 	rgName, tags := *rg.Name, rg.Tags
 
-	rgID := azureutil.ResourceGroupID(subID, rgName)
+	rgID := resourceGroupID(subID, rgName)
 
 	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, cred, rgID)
 	if err != nil {
@@ -154,7 +153,7 @@ func (a *azureProvider) syncBox(
 	status := state.StatusUnknown
 
 	if vm.Properties != nil && vm.Properties.InstanceView != nil {
-		powerState := azureutil.ExtractPowerState(vm.Properties.InstanceView.Statuses)
+		powerState := extractPowerState(vm.Properties.InstanceView.Statuses)
 		switch powerState {
 		case "running":
 			status = state.StatusUp
@@ -212,7 +211,7 @@ func (a *azureProvider) syncBox(
 
 	// Boxes are created on the tailnet unless asked otherwise, so that is
 	// the mode assumed for a group without the tag.
-	network := azureutil.TagValue(tags, tagNetwork)
+	network := tagValue(tags, tagNetwork)
 	if network != state.NetworkPublic {
 		network = state.NetworkTailscale
 	}
@@ -226,7 +225,7 @@ func (a *azureProvider) syncBox(
 		IP:       ip,
 		SSHPort:  state.DefaultSSHPort,
 		Image:    image,
-		Profile:  azureutil.TagValue(tags, tagProfile),
+		Profile:  tagValue(tags, tagProfile),
 		Network:  network,
 		ProviderData: map[string]string{
 			KeyResourceGroup:  rgName,
@@ -259,16 +258,16 @@ func (a *azureProvider) fetchSSHPrivateKey(
 	cred azcore.TokenCredential,
 	rgID string,
 ) (kvName string, privKeyPEM []byte, err error) {
-	kvName = azureutil.KeyVaultName(rgID)
+	kvName = keyVaultName(rgID)
 
 	a.log.Info("retrieving SSH key from Key Vault", "vault", kvName)
 
-	secretClient, err := azsecrets.NewClient(azureutil.KeyVaultURL(kvName), cred, a.secretsOptions)
+	secretClient, err := azsecrets.NewClient(keyVaultURL(kvName), cred, a.secretsOptions)
 	if err != nil {
 		return "", nil, fmt.Errorf("creating Key Vault secrets client: %w", err)
 	}
 
-	resp, err := secretClient.GetSecret(ctx, azureutil.SSHPrivateKeySecretName, "", nil)
+	resp, err := secretClient.GetSecret(ctx, sshPrivateKeySecretName, "", nil)
 	if err != nil {
 		return "", nil, fmt.Errorf("retrieving SSH private key from Key Vault %s: %w", kvName, err)
 	}

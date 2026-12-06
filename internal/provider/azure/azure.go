@@ -20,7 +20,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
-	"github.com/plombardi89/codebox/internal/azureutil"
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
@@ -352,7 +351,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 		return err
 	}
 
-	powerState := azureutil.ExtractPowerState(resp.Statuses)
+	powerState := extractPowerState(resp.Statuses)
 
 	switch powerState {
 	case "starting", "stopping", "deallocating", "unknown":
@@ -402,6 +401,22 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 	return nil
 }
 
+// extractPowerState finds the PowerState from a list of instance view statuses.
+// Azure power state codes look like "PowerState/running", "PowerState/deallocated", etc.
+func extractPowerState(statuses []*armcompute.InstanceViewStatus) string {
+	for _, s := range statuses {
+		if s.Code == nil {
+			continue
+		}
+
+		if strings.HasPrefix(*s.Code, "PowerState/") {
+			return strings.TrimPrefix(*s.Code, "PowerState/")
+		}
+	}
+
+	return "unknown"
+}
+
 // provisioningFailure returns an error if a VM's instance view reports that
 // it was never provisioned.
 //
@@ -415,7 +430,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 // capacity -- leaves "failed" beside a perfectly good "deallocated", and that
 // VM needs a retry, not a --recreate that destroys its disk.
 func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatus) error {
-	if azureutil.ExtractPowerState(statuses) != "unknown" {
+	if extractPowerState(statuses) != "unknown" {
 		return nil
 	}
 
@@ -464,7 +479,7 @@ func (a *azureProvider) waitForStablePowerState(
 			return "", err
 		}
 
-		switch powerState := azureutil.ExtractPowerState(resp.Statuses); powerState {
+		switch powerState := extractPowerState(resp.Statuses); powerState {
 		case "running", "deallocated", "stopped":
 			return powerState, nil
 		}
@@ -521,12 +536,22 @@ func (a *azureProvider) claimResourceGroup(
 	return *resp.Location, nil
 }
 
+// tagValue returns the string value of an Azure resource tag, or "" if the tag
+// is missing or nil.
+func tagValue(tags map[string]*string, key string) string {
+	if v, ok := tags[key]; ok && v != nil {
+		return *v
+	}
+
+	return ""
+}
+
 // taggedWithKey reports whether a resource group's tags mark it as created by
 // codebox for the box whose key has the given ID.
 func taggedWithKey(tags map[string]*string, keyID string) bool {
 	return keyID != "" &&
-		azureutil.TagValue(tags, tagManaged) == "true" &&
-		azureutil.TagValue(tags, tagKey) == keyID
+		tagValue(tags, tagManaged) == "true" &&
+		tagValue(tags, tagKey) == keyID
 }
 
 // createNetworkPrereqs creates the resource group, resolves the user identity,
@@ -534,7 +559,7 @@ func taggedWithKey(tags map[string]*string, keyID string) bool {
 func (a *azureProvider) createNetworkPrereqs(
 	ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box,
 	rgName, location, keyID string, allowedSSH []string,
-) (*azureutil.IdentityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
+) (*identityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
 	var nsgResp armnetwork.SecurityGroupsClientCreateOrUpdateResponse
 
 	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
@@ -542,7 +567,7 @@ func (a *azureProvider) createNetworkPrereqs(
 		return nil, nsgResp, fmt.Errorf("creating resource groups client: %w", err)
 	}
 
-	identity, err := azureutil.IdentityFromCredential(ctx, cred)
+	identity, err := identityFromCredential(ctx, cred)
 	if err != nil {
 		return nil, nsgResp, fmt.Errorf("resolving Azure identity: %w", err)
 	}
@@ -811,10 +836,10 @@ func (a *azureProvider) createVM(
 // as a secret. Returns the Key Vault name.
 func (a *azureProvider) createKeyVaultAndStoreKey(
 	ctx context.Context, subID string, cred azcore.TokenCredential,
-	identity *azureutil.IdentityInfo, rgName, location, sshPrivKey string,
+	identity *identityInfo, rgName, location, sshPrivKey string,
 ) (string, error) {
-	rgID := azureutil.ResourceGroupID(subID, rgName)
-	kvName := azureutil.KeyVaultName(rgID)
+	rgID := resourceGroupID(subID, rgName)
+	kvName := keyVaultName(rgID)
 	a.log.Info("creating Key Vault", "name", kvName, "resource_group", rgName)
 
 	if err := a.ensureKeyVaultPurged(ctx, subID, cred, kvName, location, rgID); err != nil {
@@ -859,14 +884,14 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 
 	if sshPrivKey != "" {
 		a.log.Info("storing SSH private key in Key Vault", "vault", kvName)
-		kvURL := azureutil.KeyVaultURL(kvName)
+		kvURL := keyVaultURL(kvName)
 
 		secretClient, err := azsecrets.NewClient(kvURL, cred, a.secretsOptions)
 		if err != nil {
 			return "", fmt.Errorf("creating Key Vault secrets client: %w", err)
 		}
 
-		_, err = secretClient.SetSecret(ctx, azureutil.SSHPrivateKeySecretName, azsecrets.SetSecretParameters{
+		_, err = secretClient.SetSecret(ctx, sshPrivateKeySecretName, azsecrets.SetSecretParameters{
 			Value: to.Ptr(sshPrivKey),
 		}, nil)
 		if err != nil {
@@ -1107,12 +1132,12 @@ func (a *azureProvider) unrecordedResourceGroup(
 				"remove its local state with 'codebox rm --forget'", st.Name, rg)
 	}
 
-	identity, err := azureutil.IdentityFromCredential(ctx, cred)
+	identity, err := identityFromCredential(ctx, cred)
 	if err != nil {
 		return "", fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
-	if azureutil.TagValue(resp.Tags, tagUserID) != identity.ObjectID || !taggedWithKey(resp.Tags, keyID) {
+	if tagValue(resp.Tags, tagUserID) != identity.ObjectID || !taggedWithKey(resp.Tags, keyID) {
 		a.log.Warn("leaving a resource group that was not created for this box", "name", st.Name, "resource_group", rg)
 
 		return "", nil
@@ -1149,7 +1174,7 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 		return fmt.Errorf("getting VM instance view: %w", err)
 	}
 
-	powerState := azureutil.ExtractPowerState(resp.Statuses)
+	powerState := extractPowerState(resp.Statuses)
 	switch powerState {
 	case "running":
 		st.Status = state.StatusUp

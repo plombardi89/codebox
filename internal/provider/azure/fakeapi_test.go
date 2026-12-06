@@ -31,8 +31,6 @@ import (
 	resourcesfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/fake"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 	secretsfake "github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets/fake"
-
-	"github.com/plombardi89/codebox/internal/azureutil"
 )
 
 const (
@@ -961,7 +959,7 @@ func (f *fakeAzure) setEscrowedKey(vault, privateKey string) {
 		f.secrets[host] = map[string]string{}
 	}
 
-	f.secrets[host][azureutil.SSHPrivateKeySecretName] = privateKey
+	f.secrets[host][sshPrivateKeySecretName] = privateKey
 }
 
 func (f *fakeAzure) secretsServer() *secretsfake.Server {

@@ -1,4 +1,4 @@
-package azureutil
+package azure
 
 import (
 	"context"
@@ -17,16 +17,16 @@ type jwtClaims struct {
 	TenantID string `json:"tid"`
 }
 
-// IdentityInfo contains the user's Azure AD identity details extracted from
+// identityInfo contains the user's Azure AD identity details extracted from
 // their credential's access token.
-type IdentityInfo struct {
+type identityInfo struct {
 	ObjectID string
 	TenantID string
 }
 
-// IdentityFromCredential extracts the caller's Azure AD Object ID and Tenant
+// identityFromCredential extracts the caller's Azure AD Object ID and Tenant
 // ID by requesting an ARM token and decoding the JWT payload.
-func IdentityFromCredential(ctx context.Context, cred azcore.TokenCredential) (*IdentityInfo, error) {
+func identityFromCredential(ctx context.Context, cred azcore.TokenCredential) (*identityInfo, error) {
 	token, err := cred.GetToken(ctx, policy.TokenRequestOptions{
 		Scopes: []string{"https://management.azure.com/.default"},
 	})
@@ -47,7 +47,7 @@ func IdentityFromCredential(ctx context.Context, cred azcore.TokenCredential) (*
 		return nil, fmt.Errorf("JWT does not contain a tid claim")
 	}
 
-	return &IdentityInfo{
+	return &identityInfo{
 		ObjectID: claims.OID,
 		TenantID: claims.TenantID,
 	}, nil
