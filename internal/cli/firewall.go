@@ -10,8 +10,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/publicip"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -50,6 +52,10 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 		return nil, req, err
 	}
 
+	if st.Status == state.StatusDeleted {
+		return nil, req, errDeletedBox(name)
+	}
+
 	p, err := reg.Get(st.Provider)
 	if err != nil {
 		return nil, req, err
@@ -65,7 +71,38 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 		return nil, req, err
 	}
 
-	return fw, provider.Request{Box: st, Config: cfg}, nil
+	req = provider.Request{Box: st, Config: cfg}
+
+	// The public key lets a provider label a firewall it has to create as
+	// this box's, so the box's own later commands recognise it.
+	if pub, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, name)); err == nil {
+		req.SSHPublicKey = pub
+	}
+
+	return fw, req, nil
+}
+
+// saveFirewallState persists what a firewall change recorded in the box --
+// such as the ID of a firewall the provider had to create -- whether or not
+// the change succeeded. Without it the next command, reading the old state,
+// could not see that firewall at all: it could not be listed or revoked, and
+// a --ttl grant on it was never closed.
+func saveFirewallState(dataDir string, st *state.Box, log *slog.Logger) {
+	if err := state.Save(state.Path(datadir.BoxDir(dataDir, st.Name)), st, log); err != nil {
+		log.Error("could not persist box state after a firewall change", "name", st.Name, "error", err)
+	}
+}
+
+// containsCIDR reports whether a provider's list of sources includes cidr,
+// comparing normalised forms.
+func containsCIDR(sources []string, cidr string) bool {
+	for _, s := range sources {
+		if n, err := provider.NormaliseCIDR(s); s == cidr || (err == nil && n == cidr) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // registerProviderFlags lets provider config be parsed by firewall commands.
@@ -206,9 +243,17 @@ func runFirewallAllow(
 		}
 	}
 
+	// Whether the range was already allowed decides what --ttl may revoke
+	// if the allow fails partway. A failed list means it cannot be known.
+	before, listErr := fw.ListSSHRules(cmd.Context(), req)
+	knownBefore := listErr == nil || errors.Is(listErr, provider.ErrNoFirewall)
+	allowedBefore := listErr == nil && containsCIDR(before, cidr)
+
 	log.Info("permitting public SSH", "box", name, "cidr", cidr)
 
 	added, allowErr := fw.AllowSSH(cmd.Context(), req, cidr)
+
+	saveFirewallState(dataDir, req.Box, log)
 
 	out := cmd.OutOrStdout()
 
@@ -251,19 +296,30 @@ func runFirewallAllow(
 	}
 
 	// A failed or interrupted allow may still have taken effect: the rule
-	// can be applied before the provider's call returns its error. Revoke
-	// anyway, rather than assume nothing changed.
+	// can be applied before the provider's call returns its error. Revoke it
+	// then -- but only if the range was known not to be allowed before, or
+	// this would remove a grant someone else made, such as the only way into
+	// a --no-tailscale box.
 	if allowErr != nil {
 		allowErr = fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr)
+
+		if allowedBefore {
+			return allowErr
+		}
+
+		if !knownBefore {
+			return fmt.Errorf("%w; it could not be checked whether %s was allowed before, so it was not "+
+				"revoked automatically: check with 'codebox firewall ls %s'", allowErr, cidr, name)
+		}
 
 		ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
 		defer cancel()
 
-		if err := revokeGrant(ctx, fw, req, name, cidr, out); err != nil {
-			return errors.Join(allowErr, err)
-		}
+		_, revokeErr := revokeGrant(ctx, fw, req, name, cidr, out)
 
-		return allowErr
+		saveFirewallState(dataDir, req.Box, log)
+
+		return errors.Join(allowErr, revokeErr)
 	}
 
 	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
@@ -342,25 +398,45 @@ func waitAndRevoke(
 		return stillExposed(name, cidr, err)
 	}
 
-	return revokeGrant(ctx, fw, provider.Request{Box: st, Config: cfg}, name, cidr, out)
+	req := provider.Request{Box: st, Config: cfg}
+
+	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
+
+	saveFirewallState(dataDir, st, log)
+
+	if err != nil {
+		return err
+	}
+
+	// This command added the allowance, so it must still be there to remove.
+	// Finding nothing means codebox is looking at the wrong firewall, and the
+	// grant may still be open: say so rather than exit as if it were closed.
+	if !removed {
+		return fmt.Errorf("the allowance from %s was not found when revoking it, so it may still be open; "+
+			"check with 'codebox firewall ls %s'", cidr, name)
+	}
+
+	return nil
 }
 
-// revokeGrant removes an allowance this command created. ctx must not be the
-// command's own context, which is cancelled by the very interrupt that should
-// trigger the revoke.
-func revokeGrant(ctx context.Context, fw provider.Firewaller, req provider.Request, name, cidr string, out io.Writer) error {
+// revokeGrant removes an allowance this command created, reporting whether it
+// was there. ctx must not be the command's own context, which is cancelled by
+// the very interrupt that should trigger the revoke.
+func revokeGrant(
+	ctx context.Context, fw provider.Firewaller, req provider.Request, name, cidr string, out io.Writer,
+) (bool, error) {
 	removed, err := fw.RevokeSSH(ctx, req, cidr)
 	if err != nil {
-		return stillExposed(name, cidr, err)
+		return false, stillExposed(name, cidr, err)
 	}
 
 	if !removed {
-		return nil
+		return false, nil
 	}
 
 	_, err = fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
 
-	return err
+	return true, err
 }
 
 // stillExposed explains that a temporary grant could not be revoked.
@@ -473,8 +549,21 @@ func runFirewallRevoke(
 
 	out := cmd.OutOrStdout()
 
-	if all && len(args) == nameAndCIDR {
+	var cidr string
+
+	switch {
+	case all && len(args) == nameAndCIDR:
 		return fmt.Errorf("--all cannot be combined with an explicit CIDR")
+
+	case all:
+
+	case len(args) == nameAndCIDR:
+		if cidr, err = provider.NormaliseCIDR(args[1]); err != nil {
+			return err
+		}
+
+	default:
+		return fmt.Errorf("specify a CIDR to revoke, or pass --all to remove every allowance")
 	}
 
 	// A box without Tailscale is reached only through these allowances, so
@@ -495,8 +584,9 @@ func runFirewallRevoke(
 		}
 	}
 
-	switch {
-	case all:
+	defer saveFirewallState(dataDir, req.Box, log)
+
+	if all {
 		log.Info("revoking all public SSH", "box", name)
 
 		removed, err := fw.RevokeAllSSH(cmd.Context(), req)
@@ -517,35 +607,26 @@ func runFirewallRevoke(
 		}
 
 		return nil
+	}
 
-	case len(args) == nameAndCIDR:
-		cidr, err := provider.NormaliseCIDR(args[1])
-		if err != nil {
-			return err
-		}
+	log.Info("revoking public SSH", "box", name, "cidr", cidr)
 
-		log.Info("revoking public SSH", "box", name, "cidr", cidr)
+	removed, err := fw.RevokeSSH(cmd.Context(), req, cidr)
+	if err != nil {
+		return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
+	}
 
-		removed, err := fw.RevokeSSH(cmd.Context(), req, cidr)
-		if err != nil {
-			return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
-		}
-
-		// Saying "revoked" for a range that was never allowed hid typos:
-		// the intended range stayed open while the output looked right.
-		if !removed {
-			_, err := fmt.Fprintf(cmd.ErrOrStderr(),
-				"%s was not allowed to reach %s; nothing to revoke. See 'codebox firewall ls %s'.\n",
-				cidr, name, name)
-
-			return err
-		}
-
-		_, err = fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
+	// Saying "revoked" for a range that was never allowed hid typos: the
+	// intended range stayed open while the output looked right.
+	if !removed {
+		_, err := fmt.Fprintf(cmd.ErrOrStderr(),
+			"%s was not allowed to reach %s; nothing to revoke. See 'codebox firewall ls %s'.\n",
+			cidr, name, name)
 
 		return err
-
-	default:
-		return fmt.Errorf("specify a CIDR to revoke, or pass --all to remove every allowance")
 	}
+
+	_, err = fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
+
+	return err
 }

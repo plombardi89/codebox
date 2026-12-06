@@ -52,6 +52,10 @@ type fakeAPI struct {
 	// poll for them; they complete on the first poll.
 	pendingActions bool
 
+	// createActionStatus, when set, gives firewall creates an action with
+	// this status, as the API does when it applies the rules at once.
+	createActionStatus string
+
 	// lingerAfterDelete is how many GETs a deleted server keeps answering
 	// before it disappears, mimicking asynchronous deletion.
 	lingerAfterDelete int
@@ -506,9 +510,14 @@ func (f *fakeAPI) createFirewall(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	fw := *f.firewalls[id]
+
+	actions := []schema.Action{}
+	if f.createActionStatus != "" {
+		actions = append(actions, f.newActionLocked("set_firewall_rules", f.createActionStatus))
+	}
 	f.mu.Unlock()
 
-	writeJSON(w, http.StatusCreated, schema.FirewallCreateResponse{Firewall: fw, Actions: []schema.Action{}})
+	writeJSON(w, http.StatusCreated, schema.FirewallCreateResponse{Firewall: fw, Actions: actions})
 }
 
 func (f *fakeAPI) getFirewall(w http.ResponseWriter, r *http.Request) {

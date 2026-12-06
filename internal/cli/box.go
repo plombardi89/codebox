@@ -12,6 +12,13 @@ import (
 // errNoSuchBox is returned when a box has no local state.
 var errNoSuchBox = errors.New("no such codebox")
 
+// errDeletedBox explains that a box's cloud resources were deleted with
+// 'rm --keep-local', so there is nothing in the cloud to act on.
+func errDeletedBox(name string) error {
+	return fmt.Errorf("codebox %q has no cloud resources: they were deleted with 'rm --keep-local'; "+
+		"'codebox up %s' creates it again", name, name)
+}
+
 // loadBox reads a box's state, reporting a missing box in terms the user can
 // act on.
 //

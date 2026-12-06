@@ -468,3 +468,101 @@ func TestFirewallRevoke_ConfirmsForAPublicBox(t *testing.T) {
 		t.Error("revoke --all --yes did not revoke")
 	}
 }
+
+// TestFirewallAllow_SavesWhatTheProviderRecorded covers a firewall the
+// provider had to create: its ID was never saved, so later commands could not
+// see it, and a --ttl grant on it was never revoked.
+func TestFirewallAllow_SavesWhatTheProviderRecorded(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.recordOnAllow = map[string]string{"firewall_id": "99"}
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall allow: %v", err)
+	}
+
+	if got := loadState(t, env, "mybox").ProviderData["firewall_id"]; got != "99" {
+		t.Errorf("firewall_id on disk = %q, want the one the provider recorded", got)
+	}
+}
+
+// TestFirewallAllow_TTLReportsAVanishedAllowance ensures a --ttl revoke that
+// finds nothing to remove is reported: the grant may still be open on a
+// firewall codebox is not looking at.
+func TestFirewallAllow_TTLReportsAVanishedAllowance(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+	fw.SetRules()
+	cancel()
+
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), "was not found when revoking it") {
+		t.Errorf("error = %v, want the missing allowance reported", err)
+	}
+}
+
+// TestFirewallAllow_TTLKeepsAnExistingRuleWhenAllowFails covers a failed
+// allow from an address that was already allowed -- the bootstrap rule of a
+// --no-tailscale box: revoking "just in case" removed the only way in.
+func TestFirewallAllow_TTLKeepsAnExistingRuleWhenAllowFails(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.SetRules("203.0.113.7/32")
+	fw.allowErr = errors.New("transient API error")
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h"); err == nil {
+		t.Fatal("allow --ttl succeeded although the allow failed")
+	}
+
+	if len(fw.Rules()) != 1 {
+		t.Error("a rule that existed before the failed allow was revoked")
+	}
+}
+
+// TestFirewallAllow_TTLLeavesAnUnverifiableRule covers a failed allow when
+// the rules could not be listed beforehand: whether the range was already
+// allowed is unknown, so it is left alone and the user told to check.
+func TestFirewallAllow_TTLLeavesAnUnverifiableRule(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.listErr = errors.New("listing failed")
+	fw.allowFailsAfterApplying = errors.New("timed out")
+
+	err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+	if err == nil || !strings.Contains(err.Error(), "codebox firewall ls mybox") {
+		t.Errorf("error = %v, want it to say to check the rules", err)
+	}
+
+	if len(fw.Rules()) != 1 {
+		t.Error("a rule of unknown origin was revoked")
+	}
+}
+
+// TestFirewall_RefusesADeletedBox covers a box deleted with 'rm --keep-local':
+// on Hetzner an allow created a firewall it could not attach, then left it
+// orphaned.
+func TestFirewall_RefusesADeletedBox(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
+
+	err := env.run("firewall", "allow", "mybox", "203.0.113.7")
+	if err == nil || !strings.Contains(err.Error(), "no cloud resources") {
+		t.Errorf("error = %v, want the deleted box refused", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("a rule was added for a box with no cloud resources")
+	}
+}
+
+func TestFirewallRevoke_ChecksArgumentsBeforeAsking(t *testing.T) {
+	env, _ := newFirewallEnv(t)
+	env.writeBox(t, &state.Box{
+		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, Network: state.NetworkPublic, IP: "192.0.2.1",
+	})
+
+	err := env.run("firewall", "revoke", "mybox")
+	if err == nil || !strings.Contains(err.Error(), "specify a CIDR") {
+		t.Errorf("error = %v, want the missing argument reported before any prompt", err)
+	}
+}

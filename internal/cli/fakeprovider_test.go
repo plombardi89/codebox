@@ -149,6 +149,13 @@ type fakeFirewaller struct {
 
 	// listErr, when set, is returned by ListSSHRules.
 	listErr error
+
+	// allowErr, when set, makes AllowSSH fail without changing anything.
+	allowErr error
+
+	// recordOnAllow is written into the box's ProviderData by AllowSSH, as a
+	// provider does when it has to create a firewall.
+	recordOnAllow map[string]string
 }
 
 // Rules returns a copy of the current rule set.
@@ -167,9 +174,18 @@ func (f *fakeFirewaller) SetRules(rules ...string) {
 	f.rules = rules
 }
 
-func (f *fakeFirewaller) AllowSSH(_ context.Context, _ provider.Request, cidr string) (bool, error) {
+func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
 	if f.err != nil {
 		return false, f.err
+	}
+
+	if f.allowErr != nil {
+		return false, f.allowErr
+	}
+
+	for k, v := range f.recordOnAllow {
+		req.Box.EnsureProviderData()
+		req.Box.ProviderData[k] = v
 	}
 
 	f.mu.Lock()

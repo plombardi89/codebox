@@ -50,6 +50,10 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		return err
 	}
 
+	if st.Status == state.StatusDeleted {
+		return errDeletedBox(name)
+	}
+
 	p, err := reg.Get(st.Provider)
 	if err != nil {
 		return fmt.Errorf("getting provider: %w", err)

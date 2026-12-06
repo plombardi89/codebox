@@ -127,6 +127,17 @@ func (h *hetznerProvider) ensureFirewall(
 			return nil, fmt.Errorf("creating firewall %s: %w", name, err)
 		}
 
+		if result.Firewall == nil {
+			return nil, fmt.Errorf("creating firewall %s: the API returned no firewall", name)
+		}
+
+		// Record the firewall the moment it exists. If the wait below fails,
+		// an unrecorded firewall could not be found by the box's own later
+		// commands, would block re-creating one under its name, and would
+		// never be deleted.
+		st.EnsureProviderData()
+		st.ProviderData[KeyFirewallID] = strconv.FormatInt(result.Firewall.ID, 10)
+
 		if err := waitForActions(ctx, client, result.Actions); err != nil {
 			return nil, err
 		}
@@ -373,13 +384,19 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 		return false, nil
 	}
 
-	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), "")
+	// Label a firewall created here with the box's key when it is known, so
+	// that 'up --recreate' can recognise it as the box's own by name.
+	var key string
+	if req.SSHPublicKey != "" {
+		if key, err = keyLabel(req.SSHPublicKey); err != nil {
+			return false, err
+		}
+	}
+
+	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), key)
 	if err != nil {
 		return false, err
 	}
-
-	req.Box.EnsureProviderData()
-	req.Box.ProviderData[KeyFirewallID] = strconv.FormatInt(fw.ID, 10)
 
 	if err := h.attachFirewall(ctx, client, req.Box, fw); err != nil {
 		return false, err

@@ -154,3 +154,54 @@ func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 		t.Errorf("rules = %v, want only the allowed range", rules)
 	}
 }
+
+// TestAllowSSH_RecordsANewFirewallBeforeWaiting covers an allow whose wait for
+// the firewall's actions fails: the firewall existed but was never recorded,
+// so later commands could not find it, a second allow failed on its name,
+// and 'rm' never deleted it.
+func TestAllowSSH_RecordsANewFirewallBeforeWaiting(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+	req := existingBox(id)
+
+	api.createActionStatus = "error"
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err == nil {
+		t.Fatal("AllowSSH succeeded although the firewall's action failed")
+	}
+
+	fw, ok := api.firewallByName("codebox-mybox")
+	if !ok {
+		t.Fatal("no firewall was created")
+	}
+
+	if got := req.Box.ProviderData[KeyFirewallID]; got != strconv.FormatInt(fw.ID, 10) {
+		t.Errorf("firewall_id = %q, want the created firewall %d recorded", got, fw.ID)
+	}
+}
+
+// TestAllowSSH_LabelsANewFirewallWithTheKey ensures 'up --recreate' can later
+// adopt, by name, a firewall that 'firewall allow' had to create.
+func TestAllowSSH_LabelsANewFirewallWithTheKey(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+	req := existingBox(id)
+	req.SSHPublicKey = testPublicKey(t)
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	key, err := keyLabel(req.SSHPublicKey)
+	if err != nil {
+		t.Fatalf("keyLabel: %v", err)
+	}
+
+	if fw, _ := api.firewallByName("codebox-mybox"); fw.Labels[labelKey] != key {
+		t.Errorf("firewall labels = %v, want codebox-key=%s", fw.Labels, key)
+	}
+}

@@ -890,3 +890,17 @@ func TestLs_RefreshStopsWhenInterrupted(t *testing.T) {
 		t.Error("the refresh carried on after the interrupt")
 	}
 }
+
+func TestDown_RefusesADeletedBox(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
+
+	err := env.run("down", "mybox")
+	if err == nil || !strings.Contains(err.Error(), "no cloud resources") {
+		t.Errorf("error = %v, want the deleted box refused", err)
+	}
+
+	if env.provider.downCalls != 0 || env.provider.statusCalls != 0 {
+		t.Error("the provider was called for a box with no cloud resources")
+	}
+}
