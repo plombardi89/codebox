@@ -178,7 +178,9 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 			return
 		}
 
-		if saveErr := state.Save(stateFile, req.Box, log); saveErr != nil {
+		// st, not req.Box: providers record into the same box, and req is
+		// reassigned below, to an empty request if building it fails.
+		if saveErr := state.Save(stateFile, st, log); saveErr != nil {
 			log.Error("could not persist box state; cloud resources may be unrecorded",
 				"name", name, "error", saveErr)
 
@@ -200,9 +202,12 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 			return fmt.Errorf("the VM of %s no longer exists and must be recreated: %w", name, inErr)
 		}
 
-		if req, err = buildCreateRequest(cmd, p, st, dataDir, in, log); err != nil {
-			return err
+		createReq, buildErr := buildCreateRequest(cmd, p, st, dataDir, in, log)
+		if buildErr != nil {
+			return buildErr
 		}
+
+		req = createReq
 
 		st.SetProvisioning()
 

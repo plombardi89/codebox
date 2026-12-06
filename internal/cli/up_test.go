@@ -330,3 +330,26 @@ func TestUp_CreatesADeletedBoxAgain(t *testing.T) {
 		t.Error("the box's key pair was replaced")
 	}
 }
+
+// TestUp_FailedRecreateOfAMissingVMDoesNotPanic covers a create request that
+// cannot be built after the provider reports the VM gone: the deferred save
+// was handed the empty request's nil box and panicked.
+func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	env.provider.vmMissing = true
+
+	// Without the public key, the create request cannot be built.
+	if err := os.Remove(sshkey.PublicKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
+		t.Fatalf("removing public key: %v", err)
+	}
+
+	if err := env.run("up", "mybox", "--wait", "0"); err == nil {
+		t.Fatal("up succeeded without a public key to create the VM with")
+	}
+
+	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
+		t.Errorf("state was not preserved: %+v", st)
+	}
+}
