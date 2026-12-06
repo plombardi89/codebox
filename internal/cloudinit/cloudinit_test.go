@@ -18,8 +18,9 @@ func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 // semanage must label port 2222 before sshd is moved there and restarted;
 // OpenCode must be installed before its service is enabled; profile packages
 // come after SSH and OpenCode so that a bad one cannot hold them up; the
-// upgrade is last. The prompt is added to the .zshrc that sets the theme,
-// before zsh becomes the login shell.
+// upgrade starts after the rest, and the failed steps are reported once every
+// step has run. The prompt is added to the .zshrc that sets the theme, before
+// zsh becomes the login shell.
 func TestGenerate_Order(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     pubKey,
@@ -44,6 +45,7 @@ func TestGenerate_Order(t *testing.T) {
 		"systemctl --user enable --now opencode-serve.service",
 		"dnf install -y --skip-unavailable",
 		"systemd-run --unit=codebox-upgrade",
+		"codebox setup failed",
 	)
 
 	assertOrder(t, out,

@@ -64,8 +64,17 @@ var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"
 //     together, a large profile held up the SSH setup, and one unavailable
 //     name failed the whole transaction -- semanage included, leaving sshd
 //     unable to move to port 2222.
-//   - A full upgrade runs last, detached with systemd-run so that it outlives
-//     cloud-init: it takes minutes, and the box is usable without it.
+//   - cloud-init joins the runcmd entries, one per line, into a single
+//     /bin/sh script that it runs without -e. Every step runs whatever failed
+//     before it -- the SSH setup in particular, which is the way in when the
+//     tailnet join fails -- but the script's exit status is its last
+//     command's alone. So each required step adds its name to codebox_failed
+//     when it fails, and the last entry names them on stderr and exits
+//     non-zero, which 'cloud-init status' reports as an error. Go, the zsh
+//     setup and profile packages are best-effort and are not tracked.
+//   - A full upgrade starts last, before the failures are reported, detached
+//     with systemd-run so that it outlives cloud-init: it takes minutes, and
+//     the box is usable without it.
 const cloudInitTemplate = `#cloud-config
 disable_root: true
 ssh_pwauth: false
@@ -95,25 +104,26 @@ write_files:
       export PATH="/usr/local/go/bin:$PATH"
 
 runcmd:
+  - codebox_failed=""
 {{- if .TailScaleAuth}}
-  - curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/tailscale-install.sh https://tailscale.com/install.sh && sh /tmp/tailscale-install.sh
+  - curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/tailscale-install.sh https://tailscale.com/install.sh && sh /tmp/tailscale-install.sh || codebox_failed="$codebox_failed tailscale-install"
   - |
     for attempt in 1 2 3 4 5; do
       tailscale up --auth-key=file:` + authKeyPath + ` --hostname={{.TailscaleHostname}} --ssh=false --timeout=60s && break
-      sleep 10
+      if [ "$attempt" = 5 ]; then codebox_failed="$codebox_failed tailscale-join"; else sleep 10; fi
     done
   - rm -f ` + authKeyPath + `
 {{- end}}
-  - dnf install -y{{range .BasePackages}} {{shellQuote .}}{{end}}
+  - dnf install -y{{range .BasePackages}} {{shellQuote .}}{{end}} || codebox_failed="$codebox_failed base-packages"
   - systemctl mask systemd-binfmt.service
-  - systemctl enable --now firewalld
-  - firewall-cmd --permanent --add-port=2222/tcp
-  - firewall-cmd --permanent --remove-service=ssh
-  - firewall-cmd --reload
-  - semanage port -a -t ssh_port_t -p tcp 2222
-  - printf 'Port 2222\nPermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/99-codebox.conf
-  - systemctl restart sshd
-  - systemctl enable --now fail2ban
+  - systemctl enable --now firewalld || codebox_failed="$codebox_failed firewalld"
+  - firewall-cmd --permanent --add-port=2222/tcp || codebox_failed="$codebox_failed firewalld-port-2222"
+  - firewall-cmd --permanent --remove-service=ssh || codebox_failed="$codebox_failed firewalld-remove-ssh"
+  - firewall-cmd --reload || codebox_failed="$codebox_failed firewalld-reload"
+  - semanage port -a -t ssh_port_t -p tcp 2222 || codebox_failed="$codebox_failed selinux-port-2222"
+  - printf 'Port 2222\nPermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/99-codebox.conf || codebox_failed="$codebox_failed sshd-config"
+  - systemctl restart sshd || codebox_failed="$codebox_failed sshd-restart"
+  - systemctl enable --now fail2ban || codebox_failed="$codebox_failed fail2ban"
   - curl -fsSL https://go.dev/dl/go1.24.4.linux-amd64.tar.gz -o /tmp/go.tar.gz && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz
   - su - dev -c 'sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended'
   - su - dev -c 'curl -fsSL https://raw.githubusercontent.com/win0err/aphrodite-terminal-theme/master/aphrodite.zsh-theme -o ~/.oh-my-zsh/custom/themes/aphrodite.zsh-theme'
@@ -123,15 +133,20 @@ runcmd:
   - su - dev -c 'echo "source ~/.codebox-prompt.zsh" >> ~/.zshrc'
 {{- end}}
   - chsh -s /usr/bin/zsh dev
-  - su - dev -c 'curl -fsSL https://opencode.ai/install | bash'
-  - loginctl enable-linger dev
-  - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service'
-  - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service'
+  - su - dev -c 'curl -fsSL https://opencode.ai/install | bash' || codebox_failed="$codebox_failed opencode-install"
+  - loginctl enable-linger dev || codebox_failed="$codebox_failed opencode-linger"
+  - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service' || codebox_failed="$codebox_failed opencode-unit"
+  - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service' || codebox_failed="$codebox_failed opencode-service"
 {{- if .ExtraPackages}}
   - dnf install -y --skip-unavailable{{range .ExtraPackages}} {{shellQuote .}}{{end}}
 {{- end}}
   - systemctl reset-failed
   - systemd-run --unit=codebox-upgrade --description="codebox deferred package upgrade" dnf -y upgrade
+  - |
+    if [ -n "$codebox_failed" ]; then
+      echo "codebox setup failed:$codebox_failed; see /var/log/cloud-init-output.log" >&2
+      exit 1
+    fi
 `
 
 var tmpl = template.Must(template.New("cloud-init").Funcs(template.FuncMap{
