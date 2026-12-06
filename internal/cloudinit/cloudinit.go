@@ -24,18 +24,13 @@ type Config struct {
 	BoxName       string   // box name shown in the shell prompt (empty = no prompt customization)
 }
 
-// TailscaleHostname returns the MagicDNS hostname the box joins the tailnet
+// TailscaleHostname returns the MagicDNS hostname a box joins the tailnet
 // under.
 //
 // It is derived from the box name, which is validated as a DNS label, so the
 // resulting hostname is always resolvable. Clients reach a box by this name
 // rather than by public IP, which is what allows the cloud firewall to deny
 // inbound SSH entirely.
-func (c Config) TailscaleHostname() string {
-	return TailscaleHostname(c.BoxName)
-}
-
-// TailscaleHostname returns the MagicDNS hostname for a box name.
 func TailscaleHostname(boxName string) string {
 	return boxname.HostPrefix + boxName
 }
@@ -198,25 +193,13 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 		}
 	}
 
-	log.Debug("generating cloud-init")
-
-	if len(cfg.ExtraPackages) > 0 {
-		log.Debug("extra packages from profile", "packages", cfg.ExtraPackages)
-	}
-
-	if cfg.TailScaleAuth != "" {
-		log.Debug("tailscale enabled")
-	} else {
-		log.Debug("tailscale disabled")
-	}
-
 	data := struct {
 		Config
 		TailscaleHostname string
 		BasePackages      []string
 	}{
 		Config:            cfg,
-		TailscaleHostname: cfg.TailscaleHostname(),
+		TailscaleHostname: TailscaleHostname(cfg.BoxName),
 		BasePackages:      basePackages,
 	}
 
