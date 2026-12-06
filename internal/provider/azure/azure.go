@@ -12,6 +12,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
@@ -52,6 +53,9 @@ const Name = "azure"
 // rgPrefix is prepended to a box name to form its resource group name.
 const rgPrefix = boxname.HostPrefix
 
+// boxVMName is the name of the single VM in each box's resource group.
+const boxVMName = "codebox"
+
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &azureProvider{log: log}
@@ -81,6 +85,19 @@ type azureProvider struct {
 type timing struct {
 	powerPoll     time.Duration
 	powerDeadline time.Duration
+
+	// lroPoll is how often long-running operations are polled. Zero leaves
+	// the SDK default, which honours the service's Retry-After.
+	lroPoll time.Duration
+}
+
+// pollOptions returns the options for polling a long-running operation.
+func (a *azureProvider) pollOptions() *runtime.PollUntilDoneOptions {
+	if a.timing.lroPoll == 0 {
+		return nil
+	}
+
+	return &runtime.PollUntilDoneOptions{Frequency: a.timing.lroPoll}
 }
 
 func orDefault(d, def time.Duration) time.Duration {
@@ -129,6 +146,12 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// No existing VM -- create from scratch.
 	st.EnsureProviderData()
 
+	// Record where the box's resources live before creating any of them.
+	// Every resource goes into this one group, so with it recorded an
+	// interrupted or failed create can always be cleaned up by 'rm'.
+	st.ProviderData[KeySubscriptionID] = subID
+	st.ProviderData[KeyResourceGroup] = rgName
+
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
 	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, rgName, location, req.AllowedSSHCIDRs)
@@ -166,13 +189,19 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
-	if err := a.createVM(ctx, subID, cred, rgName, location, vmSize, req.SSHPublicKey, userData, nicResp.ID); err != nil {
+	// The Key Vault comes before the VM: it is the step most likely to fail
+	// (name conflicts, purge refusals, permissions), and failing after the
+	// VM exists would leave the most expensive resource running for a box
+	// that never finished being created.
+	kvName, err := a.createKeyVaultAndStoreKey(ctx, subID, cred, identity, rgName, location, req.SSHPrivateKey.Reveal())
+	if err != nil {
 		return err
 	}
 
-	kvName, err := a.createKeyVaultAndStoreKey(ctx, subID, cred, identity, rgName, location, req.SSHPrivateKey.Reveal())
-	if err != nil {
+	st.ProviderData[KeyKeyVaultName] = kvName
+
+	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
+	if err := a.createVM(ctx, subID, cred, st, rgName, location, vmSize, req.SSHPublicKey, userData, nicResp.ID); err != nil {
 		return err
 	}
 
@@ -184,10 +213,6 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	st.SetUp(ip)
 	st.Image = "Fedora-Cloud-43-x64"
-	st.ProviderData[KeyResourceGroup] = rgName
-	st.ProviderData[KeyVMName] = "codebox"
-	st.ProviderData[KeyKeyVaultName] = kvName
-	st.ProviderData[KeySubscriptionID] = subID
 	a.log.Debug("VM created", "resource_group", rgName, "ip", st.IP)
 
 	return nil
@@ -263,7 +288,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 			return fmt.Errorf("starting VM: %w", err)
 		}
 
-		if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+		if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 			return fmt.Errorf("waiting for VM start: %w", err)
 		}
 
@@ -276,10 +301,11 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 
 		return nil
 
-	case "starting", "stopping", "deallocating", "stopped":
+	case "starting", "stopping", "deallocating", "stopped", "unknown":
 		// Transient states settle on their own. Failing here turned an
 		// 'up' issued shortly after a 'down' into a hard error the user
-		// would simply retry.
+		// would simply retry. "unknown" is what a VM still being
+		// provisioned reports -- the case after an interrupted create.
 		a.log.Info("waiting for VM to settle", "name", st.Name, "power_state", powerState)
 
 		settled, err := a.waitForStablePowerState(ctx, vmClient, rg, vmName)
@@ -295,7 +321,7 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 				return fmt.Errorf("starting VM: %w", err)
 			}
 
-			if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+			if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 				return fmt.Errorf("waiting for VM start: %w", err)
 			}
 		}
@@ -400,7 +426,7 @@ func (a *azureProvider) createNetworkPrereqs(
 		return nil, nsgResp, fmt.Errorf("creating NSG: %w", err)
 	}
 
-	nsgResp, err = nsgPoller.PollUntilDone(ctx, nil)
+	nsgResp, err = nsgPoller.PollUntilDone(ctx, a.pollOptions())
 	if err != nil {
 		return nil, nsgResp, fmt.Errorf("waiting for NSG creation: %w", err)
 	}
@@ -437,7 +463,7 @@ func (a *azureProvider) createVNet(ctx context.Context, subID string, cred azcor
 		return "", fmt.Errorf("creating VNet: %w", err)
 	}
 
-	vnetResp, err := vnetPoller.PollUntilDone(ctx, nil)
+	vnetResp, err := vnetPoller.PollUntilDone(ctx, a.pollOptions())
 	if err != nil {
 		return "", fmt.Errorf("waiting for VNet creation: %w", err)
 	}
@@ -475,7 +501,7 @@ func (a *azureProvider) createPublicIP(ctx context.Context, subID string, cred a
 		return armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{}, fmt.Errorf("creating public IP: %w", err)
 	}
 
-	resp, err := pipPoller.PollUntilDone(ctx, nil)
+	resp, err := pipPoller.PollUntilDone(ctx, a.pollOptions())
 	if err != nil {
 		return armnetwork.PublicIPAddressesClientCreateOrUpdateResponse{}, fmt.Errorf("waiting for public IP creation: %w", err)
 	}
@@ -515,7 +541,7 @@ func (a *azureProvider) createNIC(
 		return armnetwork.InterfacesClientCreateOrUpdateResponse{}, fmt.Errorf("creating NIC: %w", err)
 	}
 
-	resp, err := nicPoller.PollUntilDone(ctx, nil)
+	resp, err := nicPoller.PollUntilDone(ctx, a.pollOptions())
 	if err != nil {
 		return armnetwork.InterfacesClientCreateOrUpdateResponse{}, fmt.Errorf("waiting for NIC creation: %w", err)
 	}
@@ -524,18 +550,22 @@ func (a *azureProvider) createNIC(
 }
 
 // createVM creates the virtual machine with the given configuration.
+//
+// The VM's name is recorded in st as soon as Azure accepts the request, before
+// waiting for provisioning, which takes minutes. An interrupt during that wait
+// then resumes the VM on the next 'up' rather than trying to create it again.
 func (a *azureProvider) createVM(
-	ctx context.Context, subID string, cred azcore.TokenCredential,
+	ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box,
 	rgName, location, vmSize, pubKey, userData string, nicID *string,
 ) error {
-	a.log.Info("creating VM", "name", "codebox", "resource_group", rgName, "vm_size", vmSize)
+	a.log.Info("creating VM", "name", boxVMName, "resource_group", rgName, "vm_size", vmSize)
 
 	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating VM client: %w", err)
 	}
 
-	vmPoller, err := vmClient.BeginCreateOrUpdate(ctx, rgName, "codebox", armcompute.VirtualMachine{
+	vmPoller, err := vmClient.BeginCreateOrUpdate(ctx, rgName, boxVMName, armcompute.VirtualMachine{
 		Location: to.Ptr(location),
 		Properties: &armcompute.VirtualMachineProperties{
 			HardwareProfile: &armcompute.HardwareProfile{
@@ -589,7 +619,9 @@ func (a *azureProvider) createVM(
 		return fmt.Errorf("creating VM: %w", err)
 	}
 
-	if _, err := vmPoller.PollUntilDone(ctx, nil); err != nil {
+	st.ProviderData[KeyVMName] = boxVMName
+
+	if _, err := vmPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		return fmt.Errorf("waiting for VM creation: %w", err)
 	}
 
@@ -642,7 +674,7 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 		return "", fmt.Errorf("creating Key Vault: %w", err)
 	}
 
-	if _, err := kvPoller.PollUntilDone(ctx, nil); err != nil {
+	if _, err := kvPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		return "", fmt.Errorf("waiting for Key Vault creation: %w", err)
 	}
 
@@ -703,7 +735,7 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 		return fmt.Errorf("deallocating VM: %w", err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		if isNotFound(err) {
 			a.log.Info("VM disappeared during deallocation", "resource_group", rg, "vm_name", vmName)
 			st.SetDown()
@@ -773,7 +805,7 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 		return fmt.Errorf("deleting VM: %w", err)
 	}
 
-	if _, err := vmPoller.PollUntilDone(ctx, nil); err != nil {
+	if _, err := vmPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		return fmt.Errorf("waiting for VM deletion: %w", err)
 	}
 
@@ -798,7 +830,7 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 			return fmt.Errorf("deleting OS disk: %w", err)
 		}
 
-		if _, err := diskPoller.PollUntilDone(ctx, nil); err != nil {
+		if _, err := diskPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 			return fmt.Errorf("waiting for OS disk deletion: %w", err)
 		}
 
@@ -816,17 +848,23 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 		return err
 	}
 
-	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
-	if err != nil {
-		return err
-	}
-
-	a.log.Info("deleting resource group", "name", rg)
-
 	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return fmt.Errorf("creating resource groups client: %w", err)
 	}
+
+	rg := st.ProviderData[KeyResourceGroup]
+	if rg == "" {
+		// The group's name was never saved, which happens when the process
+		// is killed outright during creation. Fall back to the name codebox
+		// would have used, but only delete it if it is provably ours.
+		rg, err = a.unrecordedResourceGroup(ctx, rgClient, cred, st)
+		if err != nil || rg == "" {
+			return err
+		}
+	}
+
+	a.log.Info("deleting resource group", "name", rg)
 
 	poller, err := rgClient.BeginDelete(ctx, rg, nil)
 	if err != nil {
@@ -838,7 +876,7 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 		return fmt.Errorf("deleting resource group: %w", err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		if isNotFound(err) {
 			a.log.Info("resource group disappeared during deletion", "name", rg)
 			return nil
@@ -850,6 +888,42 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 	a.log.Info("resource group deleted", "name", rg)
 
 	return nil
+}
+
+// unrecordedResourceGroup returns the conventional resource group name for a
+// box whose state does not record one, or "" if no such group exists.
+//
+// A group is only returned if its tags mark it as a codebox group owned by
+// the caller. The name alone is not enough: resource group names are chosen
+// by whoever creates them, and deleting a group deletes everything in it.
+func (a *azureProvider) unrecordedResourceGroup(
+	ctx context.Context, rgClient *armresources.ResourceGroupsClient, cred azcore.TokenCredential, st *state.Box,
+) (string, error) {
+	rg := rgPrefix + st.Name
+
+	resp, err := rgClient.Get(ctx, rg, nil)
+	if err != nil {
+		if isNotFound(err) {
+			a.log.Info("box has no resource group recorded and none exists", "name", st.Name)
+			return "", nil
+		}
+
+		return "", fmt.Errorf("looking up resource group %s: %w", rg, err)
+	}
+
+	identity, err := azureutil.IdentityFromCredential(ctx, cred)
+	if err != nil {
+		return "", fmt.Errorf("resolving Azure identity: %w", err)
+	}
+
+	if azureutil.TagValue(resp.Tags, "codebox-managed") != "true" ||
+		azureutil.TagValue(resp.Tags, "codebox-user-id") != identity.ObjectID {
+		return "", fmt.Errorf(
+			"box %q has no resource group recorded, and %s is not tagged as a codebox group you own; "+
+				"refusing to delete it", st.Name, rg)
+	}
+
+	return rg, nil
 }
 
 func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
@@ -961,7 +1035,7 @@ func (a *azureProvider) ensureKeyVaultPurged(
 		return fmt.Errorf("purging Key Vault: %w", err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		return fmt.Errorf("waiting for Key Vault purge: %w", err)
 	}
 

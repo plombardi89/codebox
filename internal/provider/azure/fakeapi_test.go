@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -60,6 +61,10 @@ type fakeAzure struct {
 	calls         []string
 	failures      map[string]int
 	blocks        map[string]bool
+
+	// vmCreateFailsWhilePolling makes VM creation accepted but then fail
+	// while the client waits for it, like a provisioning failure.
+	vmCreateFailsWhilePolling bool
 }
 
 type fakeVM struct {
@@ -107,7 +112,7 @@ func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 			Transport: tr,
 			Retry:     policy.RetryOptions{MaxRetries: -1},
 		}},
-		timing: timing{powerPoll: time.Millisecond, powerDeadline: time.Second},
+		timing: timing{powerPoll: time.Millisecond, powerDeadline: time.Second, lroPoll: time.Millisecond},
 	}
 
 	return p, f
@@ -582,6 +587,15 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			}
 
 			f.vms[key(rg, name)] = &fakeVM{vm: params, powerState: "running"}
+
+			if f.vmCreateFailsWhilePolling {
+				f.vms[key(rg, name)].powerState = "unknown"
+
+				resp.AddNonTerminalResponse(http.StatusCreated, nil)
+				resp.AddPollingError(errors.New("injected provisioning failure"))
+
+				return resp, errResp
+			}
 
 			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientCreateOrUpdateResponse{VirtualMachine: params}, nil)
 

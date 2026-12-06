@@ -296,3 +296,165 @@ func testED25519PrivateKey(t *testing.T) string {
 
 	return string(pem.EncodeToMemory(block))
 }
+
+// TestUp_RecordsResourceGroupWhenVMCreationFails covers the most common
+// first-run failure (quota, or a VM size the region does not offer). The
+// group, network, public IP and vault already exist; without the group
+// recorded, 'rm' could not clean any of it up.
+func TestUp_RecordsResourceGroupWhenVMCreationFails(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	f.failOn("VirtualMachinesClient.BeginCreateOrUpdate", http.StatusConflict)
+
+	req := createRequest("mybox")
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up succeeded despite VM creation failing")
+	}
+
+	for _, k := range []string{KeyResourceGroup, KeySubscriptionID, KeyKeyVaultName} {
+		if req.Box.ProviderData[k] == "" {
+			t.Errorf("ProviderData[%q] not recorded; the created resources are orphaned", k)
+		}
+	}
+
+	if err := p.Delete(context.Background(), req); err != nil {
+		t.Fatalf("Delete after a failed create: %v", err)
+	}
+
+	if f.hasResourceGroup(rgPrefix + "mybox") {
+		t.Error("resource group survived Delete")
+	}
+}
+
+// TestUp_DoesNotCreateAVMWhenEscrowFails ensures the expensive resource is
+// created last: a Key Vault failure used to leave a running, billed VM for a
+// box that never finished being created.
+func TestUp_DoesNotCreateAVMWhenEscrowFails(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	f.failOn("Client.SetSecret", http.StatusForbidden)
+
+	req := createRequest("mybox")
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up succeeded despite the key escrow failing")
+	}
+
+	if f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
+		t.Error("a VM was created although escrowing its key failed")
+	}
+
+	if req.Box.ProviderData[KeyResourceGroup] == "" {
+		t.Error("resource group not recorded")
+	}
+}
+
+// TestUp_RecordsVMOnceAccepted covers an interrupt or failure while waiting
+// for the VM to provision, which takes minutes: the VM exists, so the next
+// 'up' must resume it rather than try to create it again.
+func TestUp_RecordsVMOnceAccepted(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	f.vmCreateFailsWhilePolling = true
+
+	req := createRequest("mybox")
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up succeeded despite provisioning failing")
+	}
+
+	if req.Box.ProviderData[KeyVMName] != boxVMName {
+		t.Errorf("vm_name = %q, want %q recorded once the create was accepted",
+			req.Box.ProviderData[KeyVMName], boxVMName)
+	}
+
+	// Provisioning finishes in the background; the next 'up' resumes it.
+	f.vmCreateFailsWhilePolling = false
+	f.setPowerState(rgPrefix+"mybox", boxVMName, "running")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up after an interrupted create: %v", err)
+	}
+
+	if req.Box.Status != state.StatusUp {
+		t.Errorf("Status = %q, want up", req.Box.Status)
+	}
+}
+
+// TestDelete_FallsBackToTheConventionalGroup covers a box whose state was
+// never saved after creation began -- a forced exit, for example.
+func TestDelete_FallsBackToTheConventionalGroup(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	rg := rgPrefix + "mybox"
+
+	f.addResourceGroup(rg, map[string]*string{
+		"codebox-managed": to.Ptr("true"),
+		"codebox-user-id": to.Ptr(testObjectID),
+	})
+
+	req := provider.Request{
+		Box:    &state.Box{Name: "mybox", Provider: Name},
+		Config: &Config{SubscriptionID: testSubscription},
+	}
+
+	if err := p.Delete(context.Background(), req); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if f.hasResourceGroup(rg) {
+		t.Error("the box's resource group survived Delete")
+	}
+}
+
+// TestDelete_RefusesAnUnownedGroup ensures the fallback never deletes a group
+// merely because its name matches.
+func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
+	t.Parallel()
+
+	for name, tags := range map[string]map[string]*string{
+		"untagged":      nil,
+		"another owner": {"codebox-managed": to.Ptr("true"), "codebox-user-id": to.Ptr("someone-else")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			rg := rgPrefix + "mybox"
+			f.addResourceGroup(rg, tags)
+
+			req := provider.Request{
+				Box:    &state.Box{Name: "mybox", Provider: Name},
+				Config: &Config{SubscriptionID: testSubscription},
+			}
+
+			if err := p.Delete(context.Background(), req); err == nil {
+				t.Fatal("Delete accepted a group it cannot prove is the box's")
+			}
+
+			if !f.hasResourceGroup(rg) {
+				t.Error("an unowned resource group was deleted")
+			}
+		})
+	}
+}
+
+func TestDelete_NothingRecordedAndNothingThere(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newTestProvider(t)
+
+	req := provider.Request{
+		Box:    &state.Box{Name: "mybox", Provider: Name},
+		Config: &Config{SubscriptionID: testSubscription},
+	}
+
+	if err := p.Delete(context.Background(), req); err != nil {
+		t.Fatalf("Delete of a box with no cloud resources: %v", err)
+	}
+}

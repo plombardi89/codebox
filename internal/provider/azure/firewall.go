@@ -155,7 +155,7 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 		return fmt.Errorf("updating network security group: %w", err)
 	}
 
-	if _, err := poller.PollUntilDone(ctx, nil); err != nil {
+	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		return fmt.Errorf("waiting for network security group update: %w", err)
 	}
 
