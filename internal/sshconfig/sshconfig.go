@@ -47,8 +47,12 @@ func HostAlias(name string) string {
 // for a host wins. HostAlias can thus lead to another data directory's box of
 // the same name; this alias cannot, so it is the one codebox's own tools, such
 // as file sync, connect through.
+//
+// The key ID is joined with a dot, which no box name can contain, so this is
+// never another box's HostAlias: with a hyphen, the box named dev-<keyID>
+// would have had dev's internal alias as its own.
 func InternalAlias(name, keyID string) string {
-	return HostAlias(name) + "-" + keyID
+	return HostAlias(name) + "." + keyID
 }
 
 // ConfigPath returns the path to the codebox SSH config file.

@@ -3,11 +3,13 @@ package sshconfig_test
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 )
 
@@ -30,7 +32,7 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 	s := string(content)
 
 	for _, want := range []string{
-		"Host codebox-mybox codebox-mybox-0123456789abcdef\n",
+		"Host codebox-mybox codebox-mybox.0123456789abcdef\n",
 		"HostName 1.2.3.4",
 		"Port 2222",
 		"User dev",
@@ -427,9 +429,76 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 }
 
 func TestInternalAlias(t *testing.T) {
-	if got := sshconfig.InternalAlias("mybox", testKeyID); got != "codebox-mybox-0123456789abcdef" {
+	if got := sshconfig.InternalAlias("mybox", testKeyID); got != "codebox-mybox.0123456789abcdef" {
 		t.Errorf("InternalAlias = %q", got)
 	}
+}
+
+// TestInternalAlias_IsNoBoxsAlias covers a box named after another box and
+// its key ID: the box dev-<keyid> has the alias codebox-dev-<keyid>, which
+// was also dev's internal alias.
+func TestInternalAlias_IsNoBoxsAlias(t *testing.T) {
+	for _, name := range []string{"dev", "a", "my-box-2", strings.Repeat("x", boxname.MaxLen)} {
+		internal := sshconfig.InternalAlias(name, testKeyID)
+
+		if other, ok := strings.CutPrefix(internal, boxname.HostPrefix); ok && boxname.Validate(other) == nil {
+			t.Errorf("InternalAlias(%q) = %q, which is the alias of the box %q", name, internal, other)
+		}
+	}
+}
+
+// TestInternalAlias_ReachesItsOwnBox runs ssh -G where the box
+// dev-<keyid>'s entry comes before dev's, as it would from a data directory
+// included first: ssh, and so file sync, must still reach dev through its
+// internal alias, and dev-<keyid> through its own alias.
+func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
+	dataDir := t.TempDir()
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "dev-"+testKeyID, "fedcba9876543210", "192.0.2.2", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry dev-%s: %v", testKeyID, err)
+	}
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "dev", testKeyID, "192.0.2.1", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry dev: %v", err)
+	}
+
+	if got := sshG(t, sshconfig.ConfigPath(dataDir), sshconfig.InternalAlias("dev", testKeyID))["hostname"]; got != "192.0.2.1" {
+		t.Errorf("dev's internal alias leads to %s, want dev's address 192.0.2.1", got)
+	}
+
+	if got := sshG(t, sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+testKeyID))["hostname"]; got != "192.0.2.2" {
+		t.Errorf("dev-%s's alias leads to %s, want its address 192.0.2.2", testKeyID, got)
+	}
+}
+
+// sshG returns the configuration ssh applies to host with the config file at
+// path, as 'ssh -G' prints it: lowercase keywords and their values. It skips
+// the test where ssh is not installed.
+func sshG(t *testing.T, path, host string) map[string]string {
+	t.Helper()
+
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("ssh is not installed")
+	}
+
+	cmd := exec.CommandContext(t.Context(), sshPath, "-G", "-F", path, host)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ssh -G -F %s %s: %v", path, host, err)
+	}
+
+	config := map[string]string{}
+
+	for line := range strings.Lines(string(out)) {
+		if keyword, value, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			config[keyword] = value
+		}
+	}
+
+	return config
 }
 
 // TestQuotePath renders a path as ssh's config parser, which also parses

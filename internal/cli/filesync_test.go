@@ -174,7 +174,7 @@ func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 		t.Fatalf("filesync start: %v", err)
 	}
 
-	for _, want := range []string{"--label codebox-key=" + id, "codebox-mybox-" + id + ":/home/dev/project"} {
+	for _, want := range []string{"--label codebox-key=" + id, "codebox-mybox." + id + ":/home/dev/project"} {
 		if !strings.Contains(env.out.String(), want) {
 			t.Errorf("output = %q, want %q", env.out, want)
 		}
@@ -185,7 +185,7 @@ func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 		t.Fatalf("reading ssh_config: %v", err)
 	}
 
-	for _, want := range []string{"Host codebox-mybox codebox-mybox-" + id + "\n", "HostName codebox-mybox-1.tail.ts.net"} {
+	for _, want := range []string{"Host codebox-mybox codebox-mybox." + id + "\n", "HostName codebox-mybox-1.tail.ts.net"} {
 		if !strings.Contains(string(config), want) {
 			t.Errorf("ssh_config = %q, want %q", config, want)
 		}
