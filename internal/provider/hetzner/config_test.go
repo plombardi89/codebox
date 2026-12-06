@@ -40,6 +40,12 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 	if cfg.Location != "fsn1" || cfg.ServerType != DefaultServerType {
 		t.Errorf("Location=%q ServerType=%q, want fsn1 and the default type", cfg.Location, cfg.ServerType)
 	}
+
+	// Fedora 43 is deprecated by Hetzner and can no longer be created from
+	// 12 February 2027.
+	if cfg.Image != "fedora-45" {
+		t.Errorf("Image = %q, want fedora-45", cfg.Image)
+	}
 }
 
 func TestUp_RequiresAnHCLOUDToken(t *testing.T) {

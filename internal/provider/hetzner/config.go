@@ -16,7 +16,7 @@ import (
 const (
 	DefaultServerType = "cx33"
 	DefaultLocation   = "hel1"
-	DefaultImage      = "fedora-43"
+	DefaultImage      = "fedora-45"
 )
 
 // httpTimeout bounds every Hetzner API call.
