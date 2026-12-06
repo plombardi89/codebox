@@ -72,7 +72,7 @@ codebox firewall allow mybox                   # allow this machine's address
 codebox ssh mybox --public                     # connect to the public IP
 codebox firewall revoke mybox --all            # close it again
 
-codebox firewall ls mybox                      # what is currently allowed
+codebox firewall ls mybox                      # what codebox currently allows
 codebox firewall allow mybox 203.0.113.0/24    # allow a specific range
 codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
 ```
@@ -198,7 +198,9 @@ State is read from the local data directory, so it can be stale if a box was cha
 
 ### `codebox firewall`
 
-Inspect and adjust public SSH access. See [Networking model](#networking-model). `codebox firewall ls` warns if no cloud firewall protects a box at all.
+Inspect and adjust public SSH access. See [Networking model](#networking-model).
+
+`codebox firewall ls` lists the ranges codebox's own firewall rules allow ("codebox allows public SSH to mybox from: ..."), or says that codebox allows none. That is all it checks: rules made outside codebox, and anything else between the box and the internet, are not examined, so it is not a verdict on whether the box is reachable. It warns if no cloud firewall protects a box at all.
 
 ### `codebox filesync`
 

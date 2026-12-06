@@ -105,8 +105,13 @@ func containsCIDR(sources []string, cidr string) bool {
 
 func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               "ls <name>",
-		Short:             "List the public SSH allowances for a codebox",
+		Use:   "ls <name>",
+		Short: "List the public SSH allowances codebox manages for a codebox",
+		Long: "List the source ranges codebox's own firewall rules allow to reach SSH on the\n" +
+			"box's public address.\n\n" +
+			"Only codebox's rules are listed: rules made outside codebox, and anything else\n" +
+			"between the box and the internet, are not checked, so an empty list does not\n" +
+			"prove the box is unreachable.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -129,10 +134,17 @@ func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 				return fmt.Errorf("listing firewall rules: %w", err)
 			}
 
+			// What is listed is what codebox's own rules allow. Rules made
+			// outside codebox, and anything in front of the box, are not
+			// checked, so this says nothing about how the box can actually
+			// be reached.
 			if len(rules) == 0 {
-				_, err := fmt.Fprintf(cmd.ErrOrStderr(),
-					"No public SSH access to %s. The box is reachable over Tailscale only.\n", args[0])
+				_, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox allows no public SSH to %s.\n", args[0])
 
+				return err
+			}
+
+			if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox allows public SSH to %s from:\n", args[0]); err != nil {
 				return err
 			}
 

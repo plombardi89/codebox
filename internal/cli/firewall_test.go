@@ -37,13 +37,15 @@ func TestFirewallAllowAndRevoke(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 
 	// The default posture is the interesting one: it is said plainly rather
-	// than shown as an empty list.
+	// than shown as an empty list -- as what codebox allows, which is all it
+	// checked, not as a claim about how the box can be reached.
 	if err := env.run("firewall", "ls", "mybox"); err != nil {
 		t.Fatalf("firewall ls: %v", err)
 	}
 
-	if !strings.Contains(env.errOut.String(), "Tailscale only") {
-		t.Errorf("stderr = %q, want it to explain the box is tailnet-only", env.errOut)
+	if got := env.errOut.String(); !strings.Contains(got, "codebox allows no public SSH to mybox") ||
+		strings.Contains(got, "Tailscale only") {
+		t.Errorf("stderr = %q, want it to say codebox allows no public SSH, and nothing more", got)
 	}
 
 	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
@@ -65,6 +67,10 @@ func TestFirewallAllowAndRevoke(t *testing.T) {
 
 	if !strings.Contains(env.out.String(), "203.0.113.7/32") {
 		t.Errorf("ls output missing the rule:\n%s", env.out)
+	}
+
+	if !strings.Contains(env.errOut.String(), "codebox allows public SSH to mybox from") {
+		t.Errorf("stderr = %q, want it to say what codebox allows", env.errOut)
 	}
 
 	if err := env.run("firewall", "revoke", "mybox", "203.0.113.7/32"); err != nil {
@@ -296,8 +302,8 @@ func TestFirewallLs_ReportsAMissingFirewall(t *testing.T) {
 		t.Errorf("stderr = %q, want a warning that the box is unprotected", env.errOut)
 	}
 
-	if strings.Contains(env.errOut.String(), "Tailscale only") {
-		t.Error("an unprotected box was described as tailnet-only")
+	if strings.Contains(env.errOut.String(), "allows no public SSH") {
+		t.Error("an unprotected box was described as closed to public SSH")
 	}
 }
 
