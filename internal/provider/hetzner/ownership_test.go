@@ -43,22 +43,30 @@ func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
 	}
 }
 
-// TestUp_AdoptsItsOwnServer covers an interrupted create that made the server
-// but never saved its ID: the retry must pick it up rather than fail on the
-// duplicate name.
+// TestUp_AdoptsItsOwnServer covers a create cut short after the server was
+// made, by a forced exit that saved none of the IDs: the retry must pick up
+// the server rather than fail on the duplicate name, and record its SSH key
+// and firewall too, or 'rm' would leave them behind.
 func TestUp_AdoptsItsOwnServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
 	req := createRequest(t, "mybox")
-	id := api.addServer("mybox", "running", ownLabels(t, req))
+	labels := ownLabels(t, req)
+	id := api.addServer("mybox", "running", labels)
+	sshKey := api.addSSHKey("codebox-mybox", req.SSHPublicKey, labels)
+	fwID := api.addFirewall("codebox-mybox", labels, nil)
+	api.attach(fwID, id)
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if got := req.Box.ProviderData[KeyServerID]; got != strconv.FormatInt(id, 10) {
-		t.Errorf("server_id = %q, want the existing server %d", got, id)
+	want := map[string]int64{KeyServerID: id, KeySSHKeyID: sshKey.ID, KeyFirewallID: fwID}
+	for k, wantID := range want {
+		if got := req.Box.ProviderData[k]; got != strconv.FormatInt(wantID, 10) {
+			t.Errorf("%s = %q, want the existing %d", k, got, wantID)
+		}
 	}
 
 	if n := len(api.requestsFor("POST /servers")); n != 0 {
@@ -240,9 +248,10 @@ func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
 	}
 }
 
-// TestDelete_FindsAnUnrecordedServer covers a create whose response was lost,
-// leaving the server's ID unrecorded: Delete must still delete the VM, and
-// then the box's firewall, which is attached to it.
+// TestDelete_FindsAnUnrecordedServer covers a create cut short by a forced
+// exit, which saves none of the IDs: Delete must still delete the VM, its
+// firewall, which is attached to it, and its SSH key. Left behind, the key
+// and firewall would block creating a box of the same name again.
 func TestDelete_FindsAnUnrecordedServer(t *testing.T) {
 	t.Parallel()
 
@@ -251,32 +260,52 @@ func TestDelete_FindsAnUnrecordedServer(t *testing.T) {
 	labels := ownLabels(t, req)
 
 	serverID := api.addServer("mybox", "running", labels)
+	api.addSSHKey("codebox-mybox", req.SSHPublicKey, labels)
 	fwID := api.addFirewall("codebox-mybox", labels, nil)
 	api.attach(fwID, serverID)
-
-	req.Box.ProviderData = map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)}
 
 	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if _, ok := api.firewall(fwID); ok {
-		t.Error("the box's firewall survived Delete")
+	if api.serverCount() != 0 || api.sshKeyCount() != 0 || api.firewallCount() != 0 {
+		t.Errorf("servers=%d keys=%d firewalls=%d after Delete, want none of the box's left",
+			api.serverCount(), api.sshKeyCount(), api.firewallCount())
+	}
+}
+
+// TestDelete_FindsAnUnrecordedKeyAndFirewall covers a create cut short before
+// the server was made. An SSH key holding the box's public key is the box's
+// even if it was uploaded by hand without labels.
+func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	api.addSSHKey("uploaded-by-hand", req.SSHPublicKey, nil)
+	api.addFirewall("codebox-mybox", ownLabels(t, req), nil)
+
+	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
+		t.Fatalf("Delete: %v", err)
 	}
 
-	if api.server(serverID).ID != 0 {
-		t.Error("the box's server survived Delete")
+	if api.sshKeyCount() != 0 || api.firewallCount() != 0 {
+		t.Errorf("keys=%d firewalls=%d after Delete, want 0", api.sshKeyCount(), api.firewallCount())
 	}
 }
 
 // TestDelete_LeavesAnotherBoxsServer ensures the lookup by name never takes a
-// same-named server created for another key pair.
+// same-named server or firewall created for another key pair, nor an SSH key
+// labelled for another box.
 func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
 	req := createRequest(t, "mybox")
 	other := api.addServer("mybox", "running", boxLabels("mybox", "another-key"))
+	api.addFirewall("codebox-mybox", boxLabels("mybox", "another-key"), nil)
+	api.addSSHKey("codebox-other", req.SSHPublicKey, boxLabels("other", "another-key"))
 
 	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -284,6 +313,11 @@ func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 
 	if api.server(other).ID == 0 {
 		t.Error("another box's server was deleted")
+	}
+
+	if api.firewallCount() != 1 || api.sshKeyCount() != 1 {
+		t.Errorf("firewalls=%d keys=%d after Delete, want another box's left alone",
+			api.firewallCount(), api.sshKeyCount())
 	}
 }
 

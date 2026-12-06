@@ -53,6 +53,18 @@ func ownedByName(labels map[string]string, box, key string) bool {
 	return key != "" && labels[labelBox] == box && labels[labelKey] == key
 }
 
+// ownedByFingerprint reports whether an SSH key found by the fingerprint of
+// the box's public key belongs to the box. Holding the box's public key
+// proves it for a key uploaded by hand, without labels; a labelled key must
+// be labelled for this box.
+func ownedByFingerprint(labels map[string]string, box, key string) bool {
+	if labels[labelBox] == "" && labels[labelKey] == "" {
+		return true
+	}
+
+	return ownedByName(labels, box, key)
+}
+
 // appliedToOtherServer reports whether a firewall is attached to any server
 // other than serverID. A serverID of 0 means the box has no server, so any
 // attachment belongs to someone else.

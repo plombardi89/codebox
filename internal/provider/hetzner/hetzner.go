@@ -391,6 +391,12 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	}
 
 	if adopted {
+		// Whatever kept the server's ID from being saved kept its SSH key's
+		// and firewall's too.
+		if err := h.findUnrecorded(ctx, client, req); err != nil {
+			return err
+		}
+
 		return h.resumeServer(ctx, client, st)
 	}
 
@@ -502,6 +508,21 @@ func serverByName(ctx context.Context, client *hcloud.Client, st *state.Box, key
 	return server, server != nil && ownedByName(server.Labels, st.Name, key), nil
 }
 
+// sshKeyByFingerprint returns the project SSH key holding publicKey, if any.
+func sshKeyByFingerprint(ctx context.Context, client *hcloud.Client, publicKey string) (*hcloud.SSHKey, error) {
+	fingerprint, err := md5Fingerprint(publicKey)
+	if err != nil {
+		return nil, err
+	}
+
+	sshKey, _, err := client.SSHKey.GetByFingerprint(ctx, fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("looking up SSH key: %w", err)
+	}
+
+	return sshKey, nil
+}
+
 // ensureSSHKey returns the project SSH key holding the box's public key,
 // creating it if needed.
 //
@@ -512,14 +533,9 @@ func serverByName(ctx context.Context, client *hcloud.Client, st *state.Box, key
 func (h *hetznerProvider) ensureSSHKey(
 	ctx context.Context, client *hcloud.Client, st *state.Box, publicKey, key string,
 ) (*hcloud.SSHKey, error) {
-	fingerprint, err := md5Fingerprint(publicKey)
+	sshKey, err := sshKeyByFingerprint(ctx, client, publicKey)
 	if err != nil {
 		return nil, err
-	}
-
-	sshKey, _, err := client.SSHKey.GetByFingerprint(ctx, fingerprint)
-	if err != nil {
-		return nil, fmt.Errorf("looking up SSH key: %w", err)
 	}
 
 	if sshKey != nil {
@@ -654,7 +670,7 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	if err := h.findUnrecordedServer(ctx, client, req); err != nil {
+	if err := h.findUnrecorded(ctx, client, req); err != nil {
 		return err
 	}
 
@@ -725,35 +741,78 @@ func (h *hetznerProvider) deleteServer(
 	return nil
 }
 
-// findUnrecordedServer records the box's server when its ID was never saved,
-// as after a create whose response was lost. Without it, Delete would leave
-// the VM running and refuse to delete the box's firewall as attached to a
-// server that is not the box's.
+// findUnrecorded records the box's server, SSH key and firewall when their
+// IDs were never saved, as after a create cut short by a forced exit, which
+// saves no state at all. Without it, Delete would leave them in place -- the
+// VM running, the key and firewall blocking a later create under the box's
+// name -- and a box whose server Up adopted would have no firewall to change.
 //
-// The server is looked up by name and taken only if its labels carry the
-// box's key, as Up does; a same-named server that is not the box's is left
-// alone.
-func (h *hetznerProvider) findUnrecordedServer(ctx context.Context, client *hcloud.Client, req provider.Request) error {
+// Each is taken only if it is shown to be the box's: the server and firewall,
+// found by name, by labels carrying the box's key, as Up does; the SSH key by
+// holding the box's public key, and by its labels if it has any. Without a
+// readable public key nothing can be shown to be the box's, so nothing is
+// taken -- and that is no reason to stop a delete.
+func (h *hetznerProvider) findUnrecorded(ctx context.Context, client *hcloud.Client, req provider.Request) error {
 	st := req.Box
-	if st.ProviderData[KeyServerID] != "" {
-		return nil
-	}
 
-	// Without a readable key no server can be shown to be the box's, so
-	// none is taken -- and that is no reason to stop the rest of the delete.
 	key, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
 		return nil
 	}
 
-	server, owned, err := serverByName(ctx, client, st, key)
-	if err != nil || !owned {
-		return err
-	}
-
-	h.log.Warn("found the box's unrecorded server", "name", st.Name, "server_id", server.ID)
 	st.EnsureProviderData()
-	st.ProviderData[KeyServerID] = strconv.FormatInt(server.ID, 10)
+
+	for _, r := range []struct {
+		key string
+
+		// find returns the ID of the box's resource, or 0 if it has none.
+		find func() (int64, error)
+	}{
+		{KeyServerID, func() (int64, error) {
+			server, owned, err := serverByName(ctx, client, st, key)
+			if err != nil || !owned {
+				return 0, err
+			}
+
+			return server.ID, nil
+		}},
+		{KeySSHKeyID, func() (int64, error) {
+			sshKey, err := sshKeyByFingerprint(ctx, client, req.SSHPublicKey)
+			if err != nil || sshKey == nil || !ownedByFingerprint(sshKey.Labels, st.Name, key) {
+				return 0, err
+			}
+
+			return sshKey.ID, nil
+		}},
+		{KeyFirewallID, func() (int64, error) {
+			name := boxname.HostPrefix + st.Name
+
+			fw, _, err := client.Firewall.GetByName(ctx, name)
+			if err != nil {
+				return 0, fmt.Errorf("looking up firewall %s: %w", name, err)
+			}
+
+			if fw == nil || !ownedByName(fw.Labels, st.Name, key) {
+				return 0, nil
+			}
+
+			return fw.ID, nil
+		}},
+	} {
+		if st.ProviderData[r.key] != "" {
+			continue
+		}
+
+		id, err := r.find()
+		if err != nil {
+			return err
+		}
+
+		if id != 0 {
+			h.log.Warn("found the box's unrecorded resource", "name", st.Name, r.key, id)
+			st.ProviderData[r.key] = strconv.FormatInt(id, 10)
+		}
+	}
 
 	return nil
 }
