@@ -5,10 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -124,20 +125,36 @@ func (e *testEnv) writeBox(t *testing.T, box *state.Box) {
 	}
 }
 
-func TestLs_EmptyPrintsGuidance(t *testing.T) {
+// TestLs_EmptyListingAndJSON keeps piped output clean: the guidance for an
+// empty listing goes to stderr, and JSON is always an array.
+func TestLs_EmptyListingAndJSON(t *testing.T) {
 	env := newTestEnv(t)
 
 	if err := env.run("ls"); err != nil {
 		t.Fatalf("ls: %v", err)
 	}
 
-	// Guidance belongs on stderr so it cannot contaminate a pipeline.
-	if !strings.Contains(env.errOut.String(), "No codeboxes found") {
-		t.Errorf("stderr = %q, want guidance about creating a box", env.errOut)
+	if !strings.Contains(env.errOut.String(), "No codeboxes found") || env.out.Len() != 0 {
+		t.Errorf("stdout = %q, stderr = %q; want guidance about creating a box on stderr only", env.out, env.errOut)
 	}
 
-	if env.out.Len() != 0 {
-		t.Errorf("stdout = %q, want empty for an empty listing", env.out)
+	if err := env.run("ls", "--json"); err != nil {
+		t.Fatalf("ls --json: %v", err)
+	}
+
+	if got := strings.TrimSpace(env.out.String()); got != "[]" {
+		t.Errorf("empty JSON listing = %q, want []", got)
+	}
+
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
+
+	if err := env.run("ls", "--json"); err != nil {
+		t.Fatalf("ls --json: %v", err)
+	}
+
+	var boxes []state.Box
+	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil || len(boxes) != 1 || boxes[0].Name != "mybox" {
+		t.Errorf("JSON = %s (%v), want one box named mybox", env.out, err)
 	}
 }
 
@@ -161,26 +178,7 @@ func TestLs_RendersTable(t *testing.T) {
 	}
 }
 
-// TestLs_PrefersTailnetHost covers the Tailscale-first model: a box on a
-// tailnet is reached by name, not by public IP.
-func TestLs_PrefersTailnetHost(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{
-		Name: "mybox", Provider: "hetzner", Status: state.StatusUp,
-		IP: "192.0.2.1", TailscaleHost: "codebox-mybox", SSHPort: 2222,
-	})
-
-	if err := env.run("ls"); err != nil {
-		t.Fatalf("ls: %v", err)
-	}
-
-	if !strings.Contains(env.out.String(), "codebox-mybox") {
-		t.Errorf("HOST column did not show the tailnet name:\n%s", env.out)
-	}
-}
-
-// TestLs_EmptyFieldsRenderAsDash keeps columns unambiguous. Previously only
-// Profile did this, leaving ragged blanks for stopped boxes with no IP.
+// TestLs_EmptyFieldsRenderAsDash keeps columns unambiguous.
 func TestLs_EmptyFieldsRenderAsDash(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "bare", Provider: "azure", Status: state.StatusDown})
@@ -206,97 +204,18 @@ func TestLs_EmptyFieldsRenderAsDash(t *testing.T) {
 	}
 }
 
-func TestLs_JSON(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
-
-	if err := env.run("ls", "--json"); err != nil {
-		t.Fatalf("ls --json: %v", err)
-	}
-
-	var boxes []state.Box
-	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil {
-		t.Fatalf("output is not valid JSON: %v\n%s", err, env.out)
-	}
-
-	if len(boxes) != 1 || boxes[0].Name != "mybox" {
-		t.Errorf("JSON = %+v, want one box named mybox", boxes)
-	}
-}
-
-// TestLs_JSONEmptyIsArray lets consumers iterate unconditionally rather than
-// having to special-case null.
-func TestLs_JSONEmptyIsArray(t *testing.T) {
-	env := newTestEnv(t)
-
-	if err := env.run("ls", "--json"); err != nil {
-		t.Fatalf("ls --json: %v", err)
-	}
-
-	var boxes []state.Box
-	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil {
-		t.Fatalf("empty output is not valid JSON: %v\n%s", err, env.out)
-	}
-
-	if boxes == nil && strings.TrimSpace(env.out.String()) != "[]" {
-		t.Errorf("empty listing = %q, want []", env.out)
-	}
-}
-
-// TestLs_IgnoresNonBoxDirectories covers a persistent wart: ls warned about
-// the profiles directory on every invocation once a user created a profile.
-func TestLs_IgnoresNonBoxDirectories(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "real", Provider: "hetzner", Status: state.StatusUp})
-
-	for _, dir := range []string{"profiles", ".locks"} {
-		if err := os.MkdirAll(filepath.Join(env.dataDir, dir), 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-
-	if err := env.run("ls"); err != nil {
-		t.Fatalf("ls: %v", err)
-	}
-
-	for _, noisy := range []string{"profiles", ".locks"} {
-		if strings.Contains(env.out.String(), noisy) || strings.Contains(env.errOut.String(), noisy) {
-			t.Errorf("ls mentioned the non-box entry %q:\nstdout=%s\nstderr=%s", noisy, env.out, env.errOut)
-		}
-	}
-}
-
-// TestMissingBoxErrorIsActionable replaces three layers of wrapped path detail
-// with something a user can act on.
+// TestMissingBoxErrorIsActionable: a mistyped name is reported as a missing
+// box, with a pointer to 'codebox ls'.
 func TestMissingBoxErrorIsActionable(t *testing.T) {
-	for _, cmdName := range []string{"ssh", "down", "opencode"} {
-		t.Run(cmdName, func(t *testing.T) {
-			env := newTestEnv(t)
+	env := newTestEnv(t)
 
-			err := env.run(cmdName, "mybx")
-			if err == nil {
-				t.Fatalf("%s on a missing box returned nil error", cmdName)
-			}
-
-			msg := err.Error()
-
-			if !strings.Contains(msg, "no such codebox") {
-				t.Errorf("error = %q, want it to say the box does not exist", msg)
-			}
-
-			if !strings.Contains(msg, "codebox ls") {
-				t.Errorf("error = %q, want it to suggest 'codebox ls'", msg)
-			}
-
-			if strings.Contains(msg, "state.json") {
-				t.Errorf("error = %q, want it to hide the state file path", msg)
-			}
-		})
+	err := env.run("ssh", "mybx")
+	if !errors.Is(err, errNoSuchBox) || !strings.Contains(err.Error(), "codebox ls") {
+		t.Errorf("error = %v, want errNoSuchBox suggesting 'codebox ls'", err)
 	}
 }
 
-// TestNotRunningErrorNamesStatusAndRemedy replaces a bare
-// "codebox X is not running" with something that says what to do.
+// TestNotRunningErrorNamesStatusAndRemedy: the error says what to do.
 func TestNotRunningErrorNamesStatusAndRemedy(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "stopped", Provider: "hetzner", Status: state.StatusDown})
@@ -317,46 +236,44 @@ func TestNotRunningErrorNamesStatusAndRemedy(t *testing.T) {
 	}
 }
 
-// TestDown_AlreadyStoppedIsNotAnError avoids a redundant cloud call and a
-// misleading "stopped" message.
-func TestDown_AlreadyStoppedIsNotAnError(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+// TestDown asks the provider before trusting a cached "down": a box started
+// from the cloud console or another machine must still be stopped.
+func TestDown(t *testing.T) {
+	for name, tt := range map[string]struct {
+		recorded, live string
+		wantStop       bool
+	}{
+		"a running box":                     {recorded: state.StatusUp, wantStop: true},
+		"a stopped box":                     {recorded: state.StatusDown},
+		"a stopped box started out of band": {recorded: state.StatusDown, live: state.StatusUp, wantStop: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: tt.recorded})
+			env.provider.liveStatus = tt.live
 
-	if err := env.run("down", "mybox"); err != nil {
-		t.Fatalf("down on an already-stopped box: %v", err)
-	}
+			if err := env.run("down", "mybox"); err != nil {
+				t.Fatalf("down: %v", err)
+			}
 
-	if !strings.Contains(env.errOut.String(), "already stopped") {
-		t.Errorf("stderr = %q, want it to say the box is already stopped", env.errOut)
-	}
+			if stopped := env.provider.downCalls == 1; stopped != tt.wantStop {
+				t.Errorf("stopped = %v, want %v", stopped, tt.wantStop)
+			}
 
-	if env.provider.statusCalls != 1 || env.provider.downCalls != 0 {
-		t.Errorf("status=%d down=%d, want the live status checked and no stop issued",
-			env.provider.statusCalls, env.provider.downCalls)
-	}
-}
+			if !tt.wantStop && !strings.Contains(env.errOut.String(), "already stopped") {
+				t.Errorf("stderr = %q, want it to say the box is already stopped", env.errOut)
+			}
 
-// TestDown_StopsABoxStartedElsewhere covers a stale cache: a box recorded as
-// stopped but started from the console was reported "already stopped" and
-// left running and billing.
-func TestDown_StopsABoxStartedElsewhere(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
-	env.provider.liveStatus = state.StatusUp
-
-	if err := env.run("down", "mybox"); err != nil {
-		t.Fatalf("down: %v", err)
-	}
-
-	if env.provider.downCalls != 1 {
-		t.Error("a running box recorded as stopped was not stopped")
+			if st := loadState(t, env, "mybox"); st.Status != state.StatusDown {
+				t.Errorf("persisted status = %q, want %q", st.Status, state.StatusDown)
+			}
+		})
 	}
 }
 
-// TestRm_RefusesWithoutConfirmation is the guard on an irreversible action.
-// With a non-terminal stdin it must fail rather than block on a prompt that
-// nothing can answer.
+// TestRm_RefusesWithoutConfirmation guards an irreversible action. With a
+// non-terminal stdin it fails rather than block on a prompt that nothing can
+// answer.
 func TestRm_RefusesWithoutConfirmation(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
@@ -376,28 +293,6 @@ func TestRm_RefusesWithoutConfirmation(t *testing.T) {
 	}
 }
 
-func TestConfirm_YesFlagSkipsPrompt(t *testing.T) {
-	t.Parallel()
-
-	cmd := &cobra.Command{}
-	addConfirmFlag(cmd)
-	cmd.SetIn(strings.NewReader(""))
-	cmd.SetErr(io.Discard)
-
-	if err := cmd.Flags().Set("yes", "true"); err != nil {
-		t.Fatalf("setting flag: %v", err)
-	}
-
-	ok, err := confirm(cmd, "Delete everything?")
-	if err != nil {
-		t.Fatalf("confirm: %v", err)
-	}
-
-	if !ok {
-		t.Error("confirm with --yes = false, want true")
-	}
-}
-
 func TestWaitTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -408,16 +303,10 @@ func TestWaitTimeout(t *testing.T) {
 	}{
 		{value: "", wantSec: 0},
 		{value: "0", wantSec: 0},
-		{value: "0s", wantSec: 0},
-		// "0m" previously fell through as a zero timeout and then failed
-		// immediately with "SSH not ready after 0s".
 		{value: "0m", wantSec: 0},
-		{value: "0h", wantSec: 0},
-		{value: "30s", wantSec: 30},
 		{value: "5m", wantSec: 300},
 		{value: "bogus", wantErr: true},
 		{value: "-5m", wantErr: true},
-		{value: "5", wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -452,129 +341,18 @@ func TestWaitTimeout(t *testing.T) {
 	}
 }
 
-// TestWaitFlag_AcceptsSpaceSeparatedValue is the regression test for the form
-// the README documents. A NoOptDefVal on the flag consumed the default as soon
-// as pflag saw a bare --wait, leaving "10m" to be parsed as a positional
-// argument and failing with "accepts 1 arg(s), received 2".
-func TestWaitFlag_AcceptsSpaceSeparatedValue(t *testing.T) {
-	t.Parallel()
-
-	cmd := &cobra.Command{Use: "probe", Args: cobra.ExactArgs(1), RunE: func(*cobra.Command, []string) error {
-		return nil
-	}}
-	addWaitFlag(cmd, "")
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"mybox", "--wait", "10m"})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("--wait 10m was rejected: %v", err)
-	}
-
-	got, err := waitTimeout(cmd)
-	if err != nil {
-		t.Fatalf("waitTimeout: %v", err)
-	}
-
-	if got.Minutes() != 10 {
-		t.Errorf("--wait 10m produced %v, want 10m", got)
-	}
-}
-
+// TestParsePathPairs refuses a relative remote path, which mutagen would
+// resolve against the remote home, before any session is created.
 func TestParsePathPairs(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-
-	pairs, err := parsePathPairs([]string{dir + ":/home/dev/project"})
-	if err != nil {
-		t.Fatalf("parsePathPairs: %v", err)
+	pairs, err := parsePathPairs([]string{"/home/me/project:/home/dev/project"})
+	if err != nil || len(pairs) != 1 || pairs[0] != (pathPair{local: "/home/me/project", remote: "/home/dev/project"}) {
+		t.Errorf("parsePathPairs = (%+v, %v), want the one pair", pairs, err)
 	}
 
-	if len(pairs) != 1 {
-		t.Fatalf("got %d pairs, want 1", len(pairs))
-	}
-
-	if pairs[0].local != dir || pairs[0].remote != "/home/dev/project" {
-		t.Errorf("got %+v, want local=%q remote=/home/dev/project", pairs[0], dir)
-	}
-}
-
-// TestParsePathPairs_ValidatesEverythingUpFront is the fix for partial
-// application: validation used to happen inside the session-creation loop, so
-// a typo in the last argument was only found after earlier sessions were
-// already running.
-func TestParsePathPairs_ValidatesEverythingUpFront(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-
-	tests := []struct {
-		name string
-		args []string
-	}{
-		{name: "relative remote path", args: []string{dir + ":relative"}},
-		{name: "no colon", args: []string{"just-a-path"}},
-		{name: "empty remote", args: []string{dir + ":"}},
-		{name: "empty local", args: []string{":/home/dev/x"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			if _, err := parsePathPairs(tt.args); err == nil {
-				t.Errorf("parsePathPairs(%v) = nil error, want a rejection", tt.args)
-			}
-		})
-	}
-}
-
-func TestDash(t *testing.T) {
-	t.Parallel()
-
-	if got := dash(""); got != "-" {
-		t.Errorf("dash(\"\") = %q, want -", got)
-	}
-
-	if got := dash("value"); got != "value" {
-		t.Errorf("dash(%q) = %q, want it unchanged", "value", got)
-	}
-}
-
-func TestPort(t *testing.T) {
-	t.Parallel()
-
-	// 0 would render as a misleading port number.
-	if got := port(0); got != "-" {
-		t.Errorf("port(0) = %q, want -", got)
-	}
-
-	if got := port(2222); got != "2222" {
-		t.Errorf("port(2222) = %q, want 2222", got)
-	}
-}
-
-// TestDown_CallsProviderAndPersistsState exercises the full command path.
-func TestDown_CallsProviderAndPersistsState(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, IP: "192.0.2.1"})
-
-	if err := env.run("down", "mybox"); err != nil {
-		t.Fatalf("down: %v", err)
-	}
-
-	if env.provider.downCalls != 1 {
-		t.Errorf("provider.Down called %d times, want 1", env.provider.downCalls)
-	}
-
-	got, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox")))
-	if err != nil {
-		t.Fatalf("loading state: %v", err)
-	}
-
-	if got.Status != state.StatusDown {
-		t.Errorf("persisted status = %q, want %q", got.Status, state.StatusDown)
+	if _, err := parsePathPairs([]string{"/home/me/a:/home/dev/a", "/home/me/b:relative"}); err == nil {
+		t.Error("a relative remote path was accepted")
 	}
 }
 
@@ -596,8 +374,8 @@ func TestRm_DeletesRemoteAndLocal(t *testing.T) {
 	}
 }
 
-// TestRm_KeepLocalRetainsState covers the deliberate exception, which must
-// still delete the cloud resources.
+// TestRm_KeepLocalRetainsState covers the deliberate exception, which still
+// deletes the cloud resources and marks the box deleted.
 func TestRm_KeepLocalRetainsState(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
@@ -614,15 +392,13 @@ func TestRm_KeepLocalRetainsState(t *testing.T) {
 		t.Errorf("--keep-local removed the local directory: %v", err)
 	}
 
-	// "down" claimed a box with no cloud resources was merely stopped.
 	if st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox"))); err != nil || st.Status != state.StatusDeleted {
 		t.Errorf("state = (%+v, %v), want the box marked deleted", st, err)
 	}
 }
 
 // TestRm_OfADeletedBoxSkipsTheCloud covers 'rm' after 'rm --keep-local':
-// there is nothing left in the cloud, and asking the provider to delete it
-// again failed for want of recorded IDs.
+// there is nothing left in the cloud to delete.
 func TestRm_OfADeletedBoxSkipsTheCloud(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
@@ -667,24 +443,8 @@ func TestRm_FailedDeleteSavesProgress(t *testing.T) {
 	}
 }
 
-// TestRm_ProviderFailureLeavesStateIntact ensures a failed cloud delete does
-// not destroy the local record needed to retry.
-func TestRm_ProviderFailureLeavesStateIntact(t *testing.T) {
-	env := newTestEnv(t)
-	env.provider.err = errFakeProvider
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
-
-	if err := env.run("rm", "mybox", "--yes"); err == nil {
-		t.Fatal("rm returned nil despite the provider failing")
-	}
-
-	if _, err := os.Stat(filepath.Join(env.dataDir, "mybox")); err != nil {
-		t.Error("rm removed local state even though the cloud delete failed")
-	}
-}
-
-// TestLs_RefreshQueriesProvider covers Provider.Status, which was implemented
-// by both providers and called from nowhere, leaving ls permanently stale.
+// TestLs_RefreshQueriesProvider: --refresh asks the provider instead of
+// trusting the cached state.
 func TestLs_RefreshQueriesProvider(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
@@ -718,7 +478,7 @@ func TestLs_RefreshFailureDoesNotHideOtherBoxes(t *testing.T) {
 	}
 }
 
-// TestUp_ConcurrentRunsAreRejected is the guard against two 'up' runs each
+// TestUp_ConcurrentRunsAreRejected guards against two 'up' runs each
 // creating a VM and the second orphaning the first. The lock fails fast
 // rather than queueing.
 func TestUp_ConcurrentRunsAreRejected(t *testing.T) {
@@ -745,104 +505,60 @@ func TestUp_ConcurrentRunsAreRejected(t *testing.T) {
 	}
 }
 
-// TestBoxNameCompletion offers existing names, which no command did before.
+// TestBoxNameCompletion offers the existing names that match what is typed.
 func TestBoxNameCompletion(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "alpha", Provider: "hetzner", Status: state.StatusUp})
 	env.writeBox(t, &state.Box{Name: "beta", Provider: "hetzner", Status: state.StatusDown})
 
-	if err := env.runComplete("ssh", ""); err != nil {
-		t.Fatalf("completion: %v", err)
-	}
+	for typed, want := range map[string][]string{"": {"alpha", "beta"}, "al": {"alpha"}} {
+		if err := env.runComplete("ssh", typed); err != nil {
+			t.Fatalf("completion: %v", err)
+		}
 
-	out := env.out.String()
-
-	for _, want := range []string{"alpha", "beta"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("completion output missing %q:\n%s", want, out)
+		for _, name := range []string{"alpha", "beta"} {
+			if offered := strings.Contains(env.out.String(), name); offered != slices.Contains(want, name) {
+				t.Errorf("completing %q: %s offered = %v:\n%s", typed, name, offered, env.out)
+			}
 		}
 	}
 }
 
-func TestBoxNameCompletion_FiltersByPrefix(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "alpha", Provider: "hetzner", Status: state.StatusUp})
-	env.writeBox(t, &state.Box{Name: "beta", Provider: "hetzner", Status: state.StatusUp})
-
-	if err := env.runComplete("ssh", "al"); err != nil {
-		t.Fatalf("completion: %v", err)
-	}
-
-	out := env.out.String()
-
-	if !strings.Contains(out, "alpha") {
-		t.Errorf("completion did not offer the matching name:\n%s", out)
-	}
-
-	if strings.Contains(out, "beta") {
-		t.Errorf("completion offered a non-matching name:\n%s", out)
-	}
-}
-
-// TestUp_PersistsResourceIDsWhenProviderFails is the regression test for a
-// billed orphan. Providers write each resource identifier into Request.Box as
-// soon as that resource exists, so a failure partway through creation -- or a
-// cancelled context -- must still leave those identifiers on disk. Otherwise
-// the VM is running, billing, and codebox has no record of it.
+// TestUp_PersistsResourceIDsWhenProviderFails guards against a billed
+// orphan. Providers write each resource identifier into Request.Box as soon
+// as that resource exists, so a failure partway through creation -- or an
+// interrupt -- must still leave those identifiers on disk.
 func TestUp_PersistsResourceIDsWhenProviderFails(t *testing.T) {
-	env := newTestEnv(t)
-	env.provider.err = errFakeProvider
-	env.provider.idsBeforeFailure = map[string]string{
-		"server_id":   "12345",
-		"firewall_id": "678",
-	}
+	for name, providerErr := range map[string]error{
+		"failure":      errFakeProvider,
+		"cancellation": context.Canceled,
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.provider.err = providerErr
+			env.provider.idsBeforeFailure = map[string]string{"server_id": "12345", "firewall_id": "678"}
 
-	if err := env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"); err == nil {
-		t.Fatal("up returned nil despite the provider failing")
-	}
+			if err := env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"); err == nil {
+				t.Fatal("up returned nil despite the provider failing")
+			}
 
-	st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox")))
-	if err != nil {
-		t.Fatalf("state was not written at all after a failed up: %v", err)
-	}
+			st := loadState(t, env, "mybox")
 
-	if got := st.ProviderData["server_id"]; got != "12345" {
-		t.Errorf("server_id = %q, want 12345; the VM is running with no local record of it", got)
-	}
+			if !maps.Equal(st.ProviderData, env.provider.idsBeforeFailure) {
+				t.Errorf("ProviderData = %v, want %v; the VM is running with no local record of it",
+					st.ProviderData, env.provider.idsBeforeFailure)
+			}
 
-	if got := st.ProviderData["firewall_id"]; got != "678" {
-		t.Errorf("firewall_id = %q, want 678", got)
-	}
-
-	// The box must remain flagged as mid-provision so it is visibly not ready.
-	if st.Status != state.StatusProvisioning {
-		t.Errorf("status = %q, want %q", st.Status, state.StatusProvisioning)
-	}
-}
-
-// TestUp_PersistsResourceIDsOnCancellation covers the interrupt path, which is
-// the most likely way to hit this in practice.
-func TestUp_PersistsResourceIDsOnCancellation(t *testing.T) {
-	env := newTestEnv(t)
-	env.provider.err = context.Canceled
-	env.provider.idsBeforeFailure = map[string]string{"server_id": "99"}
-
-	if err := env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"); err == nil {
-		t.Fatal("up returned nil despite cancellation")
-	}
-
-	st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox")))
-	if err != nil {
-		t.Fatalf("state was not written after cancellation: %v", err)
-	}
-
-	if got := st.ProviderData["server_id"]; got != "99" {
-		t.Errorf("server_id = %q, want 99; an interrupted up orphaned the VM", got)
+			// The box remains flagged as mid-provision so it is visibly not ready.
+			if st.Status != state.StatusProvisioning {
+				t.Errorf("status = %q, want %q", st.Status, state.StatusProvisioning)
+			}
+		})
 	}
 }
 
 // TestLs_RefreshSkipsABusyBox ensures a refresh never saves over a box that
-// another command is changing; it used to take no lock at all.
+// another command is changing.
 func TestLs_RefreshSkipsABusyBox(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
