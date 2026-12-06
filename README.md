@@ -8,7 +8,7 @@ Supported on Linux and macOS.
 
 ## Prerequisites
 
-- Go 1.25+ (the build pins toolchain go1.26.7, which Go fetches automatically)
+- Go 1.26+ (the build pins toolchain go1.26.11, which Go fetches automatically)
 - A Hetzner API token (`HCLOUD_TOKEN`) or Azure credentials (`AZURE_SUBSCRIPTION_ID` + `az login`)
 - A Tailscale auth key (`TAILSCALE_AUTHKEY`) for creating boxes — see [Tailscale keys](#tailscale-keys)
 - This machine connected to the same tailnet, with MagicDNS enabled and the `tailscale` command available (it is how codebox finds its boxes)
