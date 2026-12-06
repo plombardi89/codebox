@@ -36,6 +36,13 @@ func newTestEnv(t *testing.T) *testEnv {
 	// suite never starts a mutagen daemon on the developer's machine.
 	t.Setenv("PATH", "")
 
+	// Never reach for a real box over the network: tests that care about
+	// leaving the tailnet stub this themselves.
+	origLogout := logoutTailnet
+	logoutTailnet = func(context.Context, *state.Box, string, *slog.Logger) error { return nil }
+
+	t.Cleanup(func() { logoutTailnet = origLogout })
+
 	dataDir := t.TempDir()
 
 	fake := &fakeProvider{name: "hetzner"}

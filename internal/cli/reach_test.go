@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,9 +25,24 @@ import (
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-// startSSHServer runs an SSH server on 127.0.0.1 that accepts the key pair in
-// sshDir, and returns its port.
-func startSSHServer(t *testing.T, sshDir string) int {
+// testSSHServer is an SSH server on 127.0.0.1 that accepts one key pair and
+// records the commands it is asked to run.
+type testSSHServer struct {
+	port int
+
+	mu       sync.Mutex
+	commands []string
+}
+
+func (s *testSSHServer) Commands() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.commands)
+}
+
+// startSSHServer runs an SSH server that accepts the key pair in sshDir.
+func startSSHServer(t *testing.T, sshDir string) *testSSHServer {
 	t.Helper()
 
 	pubBytes, err := os.ReadFile(sshkey.PublicKeyPath(sshDir))
@@ -68,6 +85,13 @@ func startSSHServer(t *testing.T, sshDir string) int {
 
 	t.Cleanup(func() { _ = ln.Close() })
 
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("unexpected listener address %v", ln.Addr())
+	}
+
+	srv := &testSSHServer{port: tcpAddr.Port}
+
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -75,28 +99,56 @@ func startSSHServer(t *testing.T, sshDir string) int {
 				return
 			}
 
-			go func() {
-				_, chans, reqs, err := ssh.NewServerConn(conn, cfg)
-				if err != nil {
-					_ = conn.Close()
-					return
-				}
-
-				go ssh.DiscardRequests(reqs)
-
-				for ch := range chans {
-					_ = ch.Reject(ssh.Prohibited, "probe only")
-				}
-			}()
+			go srv.serve(conn, cfg)
 		}
 	}()
 
-	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("unexpected listener address %v", ln.Addr())
+	return srv
+}
+
+// serve handles one connection: sessions may run one command, which always
+// succeeds.
+func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
+	_, chans, reqs, err := ssh.NewServerConn(conn, cfg)
+	if err != nil {
+		_ = conn.Close()
+		return
 	}
 
-	return tcpAddr.Port
+	go ssh.DiscardRequests(reqs)
+
+	for newCh := range chans {
+		if newCh.ChannelType() != "session" {
+			_ = newCh.Reject(ssh.UnknownChannelType, "sessions only")
+			continue
+		}
+
+		ch, requests, err := newCh.Accept()
+		if err != nil {
+			continue
+		}
+
+		go func() {
+			for req := range requests {
+				if req.Type != "exec" {
+					_ = req.Reply(false, nil)
+					continue
+				}
+
+				var payload struct{ Command string }
+
+				_ = ssh.Unmarshal(req.Payload, &payload)
+
+				s.mu.Lock()
+				s.commands = append(s.commands, payload.Command)
+				s.mu.Unlock()
+
+				_ = req.Reply(true, nil)
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+				_ = ch.Close()
+			}
+		}()
+	}
 }
 
 // stubTailnet replaces the Tailscale lookup for the duration of a test.
@@ -129,7 +181,7 @@ func newProbeBox(t *testing.T, env *testEnv) *state.Box {
 	box := tailnetBox(state.StatusUp)
 	writeExistingBox(t, env, box)
 
-	box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, box.Name))
+	box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, box.Name)).port
 	env.writeBox(t, box)
 
 	return box
@@ -385,5 +437,128 @@ func TestFirewallAllow_SuggestsPublicSSH(t *testing.T) {
 
 	if !strings.Contains(env.out.String(), "codebox ssh mybox --public") {
 		t.Errorf("output = %q, want it to say how to connect", env.out)
+	}
+}
+
+func TestLogoutTailnetOverSSH(t *testing.T) {
+	env := newTestEnvWithBox(t)
+	st := loadState(t, env, "mybox")
+
+	sshDir := datadir.SSHDir(env.dataDir, "mybox")
+	srv := startSSHServer(t, sshDir)
+	st.SSHPort = srv.port
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	})
+
+	if err := logoutTailnetOverSSH(context.Background(), st, sshkey.PrivateKeyPath(sshDir), discardLog()); err != nil {
+		t.Fatalf("logoutTailnetOverSSH: %v", err)
+	}
+
+	if got := srv.Commands(); len(got) != 1 || got[0] != "sudo tailscale logout" {
+		t.Errorf("commands run = %v, want a single 'sudo tailscale logout'", got)
+	}
+}
+
+// stubLogout records calls to logoutTailnet for the duration of a test.
+func stubLogout(t *testing.T, err error, onCall func()) *atomic.Int32 {
+	t.Helper()
+
+	var calls atomic.Int32
+
+	orig := logoutTailnet
+	logoutTailnet = func(context.Context, *state.Box, string, *slog.Logger) error {
+		calls.Add(1)
+
+		if onCall != nil {
+			onCall()
+		}
+
+		return err
+	}
+
+	t.Cleanup(func() { logoutTailnet = orig })
+
+	return &calls
+}
+
+// TestRm_LeavesTheTailnetFirst covers the stale machine a deleted box left on
+// the tailnet, which held its name so a new box of the same name joined as
+// codebox-<name>-1.
+func TestRm_LeavesTheTailnetFirst(t *testing.T) {
+	env := newTestEnvWithBox(t)
+
+	calls := stubLogout(t, nil, func() {
+		if env.provider.deleteCalls != 0 {
+			t.Error("the box was deleted before it left the tailnet")
+		}
+	})
+
+	if err := env.run("rm", "mybox", "--yes"); err != nil {
+		t.Fatalf("rm: %v", err)
+	}
+
+	if calls.Load() != 1 {
+		t.Errorf("logout called %d times, want once", calls.Load())
+	}
+}
+
+func TestRm_SkipsTheTailnetWhenItCannotApply(t *testing.T) {
+	for name, box := range map[string]func() *state.Box{
+		"stopped box": func() *state.Box { return tailnetBox(state.StatusDown) },
+		"public box": func() *state.Box {
+			b := tailnetBox(state.StatusUp)
+			b.Network = state.NetworkPublic
+
+			return b
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			writeExistingBox(t, env, box())
+
+			calls := stubLogout(t, nil, nil)
+
+			if err := env.run("rm", "mybox", "--yes"); err != nil {
+				t.Fatalf("rm: %v", err)
+			}
+
+			if calls.Load() != 0 {
+				t.Error("tried to log a box out of a tailnet it is not on")
+			}
+		})
+	}
+}
+
+func TestRm_LogoutFailureDoesNotBlockDeletion(t *testing.T) {
+	env := newTestEnvWithBox(t)
+	stubLogout(t, errors.New("connection refused"), nil)
+
+	if err := env.run("rm", "mybox", "--yes"); err != nil {
+		t.Fatalf("rm: %v", err)
+	}
+
+	if env.provider.deleteCalls != 1 {
+		t.Error("the box was not deleted")
+	}
+}
+
+func TestUp_RecreateLeavesTheTailnetFirst(t *testing.T) {
+	env := newTestEnvWithBox(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	calls := stubLogout(t, nil, func() {
+		if env.provider.destroyVMCalls != 0 {
+			t.Error("the VM was destroyed before it left the tailnet")
+		}
+	})
+
+	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
+		t.Fatalf("up --recreate: %v", err)
+	}
+
+	if calls.Load() != 1 {
+		t.Errorf("logout called %d times, want once", calls.Load())
 	}
 }

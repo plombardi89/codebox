@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -130,4 +132,57 @@ func addPublicFlag(cmd *cobra.Command) {
 	cmd.Flags().Bool("public", false,
 		"connect to the box's public IP instead of over the tailnet; open the firewall first "+
 			"with 'codebox firewall allow'")
+}
+
+// tailnetAdminURL is where stale machines are removed from a tailnet.
+const tailnetAdminURL = "https://login.tailscale.com/admin/machines"
+
+// logoutTailnet logs a box out of the tailnet before its VM is destroyed. It
+// is a variable so tests can observe it without a box to log out of.
+//
+//nolint:gochecknoglobals // Test seam.
+var logoutTailnet = logoutTailnetOverSSH
+
+// leaveTailnet logs a running tailnet box out of the tailnet, best effort,
+// before its VM is destroyed.
+//
+// A destroyed VM otherwise stays on the tailnet as an offline machine -- for
+// up to an hour if its key was ephemeral, indefinitely if not -- holding its
+// name, so its replacement joins as codebox-<name>-1. Logging out removes an
+// ephemeral machine at once; a regular one stays listed, logged out, until it
+// is removed in the admin console. Either way codebox finds the replacement
+// by lookup, so a failure here is reported but never blocks the deletion.
+func leaveTailnet(cmd *cobra.Command, st *state.Box, keyPath string, log *slog.Logger) {
+	if st.Network != state.NetworkTailscale || st.Status != state.StatusUp {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	defer cancel()
+
+	if err := logoutTailnet(ctx, st, keyPath, log); err != nil {
+		log.Warn("could not log the box out of the tailnet; remove it in the Tailscale admin console",
+			"name", st.Name, "admin_console", tailnetAdminURL, "error", err)
+
+		return
+	}
+
+	log.Info("logged the box out of the tailnet; if its key was not ephemeral, "+
+		"remove the machine in the Tailscale admin console to free its name",
+		"name", st.Name, "admin_console", tailnetAdminURL)
+}
+
+// logoutTailnetOverSSH runs 'tailscale logout' on the box.
+func logoutTailnetOverSSH(ctx context.Context, st *state.Box, keyPath string, log *slog.Logger) error {
+	host, err := boxAddress(ctx, st, log)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := sshClientConfig(keyPath)
+	if err != nil {
+		return err
+	}
+
+	return runRemote(ctx, net.JoinHostPort(host, strconv.Itoa(st.SSHPort)), cfg, "sudo tailscale logout")
 }

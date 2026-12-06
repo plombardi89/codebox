@@ -10,6 +10,7 @@ import (
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -90,6 +91,8 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	}
 
 	req := provider.Request{Box: st, Config: cfg}
+
+	leaveTailnet(cmd, st, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), log)
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
