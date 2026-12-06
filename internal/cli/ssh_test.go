@@ -41,6 +41,12 @@ func TestSSHBaseArgs_CheckThePinnedHostKey(t *testing.T) {
 		// Nor does ssh record the box's address, or other keys it offers.
 		"CheckHostIP=no",
 		"UpdateHostKeys=no",
+		// Nothing else vouches for a key -- a global known_hosts file with
+		// an entry under the alias -- and no shared connection, which makes
+		// no host key check of its own, skips the check.
+		"GlobalKnownHostsFile=/dev/null",
+		"ControlMaster=no",
+		"ControlPath=none",
 	} {
 		if i := slices.Index(args, want); i < 1 || args[i-1] != "-o" {
 			t.Errorf("ssh arguments %q do not include -o %s", args, want)
@@ -51,6 +57,62 @@ func TestSSHBaseArgs_CheckThePinnedHostKey(t *testing.T) {
 		if strings.Contains(arg, "UserKnownHostsFile=/dev/null") || strings.HasPrefix(arg, "StrictHostKeyChecking=") &&
 			arg != "StrictHostKeyChecking=yes" {
 			t.Errorf("ssh arguments %q do not check the host key strictly", args)
+		}
+	}
+}
+
+// TestSSHBaseArgs_OnlyThePinVouchesForTheBox runs ssh -G with the box's
+// options and a config file of settings the user or the system may make for
+// every host, which would let something other than the box's pin vouch for
+// it, skip the check, or have ssh record keys itself. None of them may apply.
+func TestSSHBaseArgs_OnlyThePinVouchesForTheBox(t *testing.T) {
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("ssh is not installed")
+	}
+
+	config := filepath.Join(t.TempDir(), "config")
+	ambient := "Host *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
+		"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n" +
+		"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n"
+
+	if err := os.WriteFile(config, []byte(ambient), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	base, err := sshBaseArgs(t.TempDir(), "mybox", 2222)
+	if err != nil {
+		t.Fatalf("sshBaseArgs: %v", err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), sshPath, slices.Concat([]string{"-G", "-F", config}, base,
+		[]string{"dev@192.0.2.1"})...)
+	cmd.Env = []string{"HOME=" + t.TempDir()}
+
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ssh -G: %v", err)
+	}
+
+	got := map[string]string{}
+
+	for line := range strings.Lines(string(out)) {
+		if keyword, value, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			got[keyword] = value
+		}
+	}
+
+	for keyword, want := range map[string]string{
+		"hostkeyalias":          "codebox-mybox",
+		"globalknownhostsfile":  "/dev/null",
+		"controlmaster":         "false",
+		"controlpath":           "",
+		"stricthostkeychecking": "true",
+		"checkhostip":           "no",
+		"updatehostkeys":        "false",
+	} {
+		if got[keyword] != want {
+			t.Errorf("ssh -G: %s = %q, want %q", keyword, got[keyword], want)
 		}
 	}
 }

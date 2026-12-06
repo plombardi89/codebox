@@ -142,6 +142,13 @@ func pinForManual(cmd *cobra.Command, dataDir string, st *state.Box, host string
 // well as a different key, and records nothing in the file, neither the key
 // nor the box's address nor other keys the box offers. codebox pins the key,
 // under the box's lock, before running ssh.
+//
+// Nor may anything else vouch for the key or skip the check, whatever the
+// user's or the system's configuration says for every host: there is no
+// global known_hosts file, where an entry under the alias would let another
+// key in, and no connection sharing, since a session over an existing master
+// connection makes no host key check of its own. These are the options the
+// box's ssh_config entry sets; see sshconfig.WriteBoxEntry.
 func sshBaseArgs(dataDir, name string, port int) ([]string, error) {
 	sshDir := datadir.SSHDir(dataDir, name)
 
@@ -161,6 +168,9 @@ func sshBaseArgs(dataDir, name string, port int) ([]string, error) {
 		"-o", "StrictHostKeyChecking=yes",
 		"-o", "CheckHostIP=no",
 		"-o", "UpdateHostKeys=no",
+		"-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "ControlMaster=no",
+		"-o", "ControlPath=none",
 	}, nil
 }
 
