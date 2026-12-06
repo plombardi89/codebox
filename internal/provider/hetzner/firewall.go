@@ -385,12 +385,12 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 	}
 
 	// Label a firewall created here with the box's key when it is known, so
-	// that 'up --recreate' can recognise it as the box's own by name.
-	var key string
-	if req.SSHPublicKey != "" {
-		if key, err = keyLabel(req.SSHPublicKey); err != nil {
-			return false, err
-		}
+	// that 'up --recreate' can recognise it as the box's own by name. An
+	// unreadable key file is no reason to refuse the allow: the firewall
+	// just goes unlabelled.
+	key, err := keyLabel(req.SSHPublicKey)
+	if err != nil {
+		key = ""
 	}
 
 	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), key)

@@ -618,13 +618,15 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 // left alone.
 func (h *hetznerProvider) findUnrecordedServer(ctx context.Context, client *hcloud.Client, req provider.Request) error {
 	st := req.Box
-	if st.ProviderData[KeyServerID] != "" || req.SSHPublicKey == "" {
+	if st.ProviderData[KeyServerID] != "" {
 		return nil
 	}
 
+	// Without a readable key no server can be shown to be the box's, so
+	// none is taken -- and that is no reason to stop the rest of the delete.
 	key, err := keyLabel(req.SSHPublicKey)
 	if err != nil {
-		return err
+		return nil
 	}
 
 	server, _, err := client.Server.GetByName(ctx, st.Name)

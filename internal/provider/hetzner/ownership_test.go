@@ -258,3 +258,33 @@ func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 		t.Error("another box's server was deleted")
 	}
 }
+
+// TestUnreadableKeyBlocksNothing covers a corrupt .pub file: it made an
+// allow on an existing firewall fail, and 'rm' fail before deleting anything.
+// An unknown key now just means nothing is labelled or adopted by name.
+func TestUnreadableKeyBlocksNothing(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+	req := existingBox(id)
+	req.SSHPublicKey = "not a key"
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	unrecorded := provider.Request{
+		Box:          &state.Box{Name: "other", ProviderData: map[string]string{}},
+		SSHPublicKey: "not a key",
+	}
+	otherID := api.addServer("other", "running", boxLabels("other", "some-key"))
+
+	if err := p.Delete(context.Background(), unrecorded); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if api.server(otherID).ID == 0 {
+		t.Error("a server was adopted and deleted without a key to prove it the box's")
+	}
+}
