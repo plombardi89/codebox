@@ -1,0 +1,331 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/sshkey"
+	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/tailnet"
+)
+
+// startSSHServer runs an SSH server on 127.0.0.1 that accepts the key pair in
+// sshDir, and returns its port.
+func startSSHServer(t *testing.T, sshDir string) int {
+	t.Helper()
+
+	pubBytes, err := os.ReadFile(sshkey.PublicKeyPath(sshDir))
+	if err != nil {
+		t.Fatalf("reading public key: %v", err)
+	}
+
+	authorized, _, _, _, err := ssh.ParseAuthorizedKey(pubBytes)
+	if err != nil {
+		t.Fatalf("parsing public key: %v", err)
+	}
+
+	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating host key: %v", err)
+	}
+
+	hostSigner, err := ssh.NewSignerFromKey(hostKey)
+	if err != nil {
+		t.Fatalf("host signer: %v", err)
+	}
+
+	cfg := &ssh.ServerConfig{
+		PublicKeyCallback: func(_ ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
+			if bytes.Equal(k.Marshal(), authorized.Marshal()) {
+				return &ssh.Permissions{}, nil
+			}
+
+			return nil, errors.New("unauthorized")
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	var lc net.ListenConfig
+
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening: %v", err)
+	}
+
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+
+			go func() {
+				_, chans, reqs, err := ssh.NewServerConn(conn, cfg)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+
+				go ssh.DiscardRequests(reqs)
+
+				for ch := range chans {
+					_ = ch.Reject(ssh.Prohibited, "probe only")
+				}
+			}()
+		}
+	}()
+
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("unexpected listener address %v", ln.Addr())
+	}
+
+	return tcpAddr.Port
+}
+
+// stubTailnet replaces the Tailscale lookup for the duration of a test.
+func stubTailnet(t *testing.T, fn func(ctx context.Context, hostname string) (tailnet.Peer, error)) {
+	t.Helper()
+
+	orig := resolveTailnet
+	resolveTailnet = fn
+
+	t.Cleanup(func() { resolveTailnet = orig })
+}
+
+// fastPolling makes waitForSSH retry quickly for the duration of a test.
+func fastPolling(t *testing.T) {
+	t.Helper()
+
+	orig := sshPollInterval
+	sshPollInterval = 10 * time.Millisecond
+
+	t.Cleanup(func() { sshPollInterval = orig })
+}
+
+func discardLog() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+// newProbeBox seeds a running tailnet box with a key pair and an SSH server
+// that accepts it.
+func newProbeBox(t *testing.T, env *testEnv) *state.Box {
+	t.Helper()
+
+	box := tailnetBox(state.StatusUp)
+	writeExistingBox(t, env, box)
+
+	box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, box.Name))
+	env.writeBox(t, box)
+
+	return box
+}
+
+func TestWaitForSSH_RetriesUntilTheBoxIsFound(t *testing.T) {
+	fastPolling(t)
+
+	env := newTestEnv(t)
+	box := newProbeBox(t, env)
+
+	var calls atomic.Int32
+
+	address := func(context.Context) (string, error) {
+		if calls.Add(1) < 3 {
+			return "", tailnet.ErrPeerNotOnline
+		}
+
+		return "127.0.0.1", nil
+	}
+
+	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, box.Name))
+
+	host, err := waitForSSH(context.Background(), io.Discard, keyPath, box.SSHPort, 5*time.Second, discardLog(), address)
+	if err != nil {
+		t.Fatalf("waitForSSH: %v", err)
+	}
+
+	if host != "127.0.0.1" || calls.Load() < 3 {
+		t.Errorf("host = %q after %d lookups, want 127.0.0.1 after retrying", host, calls.Load())
+	}
+}
+
+func TestWaitForSSH_ReportsTheLastFailure(t *testing.T) {
+	fastPolling(t)
+
+	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(newTestEnvWithBox(t).dataDir, "mybox"))
+
+	_, err := waitForSSH(context.Background(), io.Discard, keyPath, 2222, 50*time.Millisecond, discardLog(),
+		func(context.Context) (string, error) { return "", tailnet.ErrNotRunning })
+	if !errors.Is(err, tailnet.ErrNotRunning) {
+		t.Errorf("error = %v, want it to carry the lookup failure", err)
+	}
+}
+
+func TestWaitForSSH_StopsOnCancellation(t *testing.T) {
+	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(newTestEnvWithBox(t).dataDir, "mybox"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	_, err := waitForSSH(ctx, io.Discard, keyPath, 2222, time.Hour, discardLog(),
+		func(context.Context) (string, error) { return "", tailnet.ErrPeerNotOnline })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want the context's", err)
+	}
+
+	if time.Since(start) > 2*time.Second {
+		t.Error("waitForSSH did not stop promptly when its context ended")
+	}
+}
+
+// newTestEnvWithBox returns an environment with a box that has a key pair.
+func newTestEnvWithBox(t *testing.T) *testEnv {
+	t.Helper()
+
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+	return env
+}
+
+// TestUp_RecordsWhereTheBoxWasReached covers a recreated box that joined as
+// codebox-<name>-1: the resolved address is what later commands must use.
+// The wait also runs without the box lock, so break-glass commands work while
+// it is in progress.
+func TestUp_RecordsWhereTheBoxWasReached(t *testing.T) {
+	fastPolling(t)
+
+	env := newTestEnv(t)
+	newProbeBox(t, env)
+
+	var lockFree atomic.Bool
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		if unlock, err := state.LockBox(env.dataDir, "mybox"); err == nil {
+			lockFree.Store(true)
+
+			_ = unlock()
+		}
+
+		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	})
+
+	if err := env.run("up", "mybox", "--wait", "5s"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	if st := loadState(t, env, "mybox"); st.TailscaleHost != "127.0.0.1" {
+		t.Errorf("TailscaleHost = %q, want the resolved address recorded", st.TailscaleHost)
+	}
+
+	if !lockFree.Load() {
+		t.Error("the box lock was held while waiting for SSH")
+	}
+}
+
+// TestUp_InterruptedWaitKeepsTheTailnetName is the regression test for a box
+// made unreachable by Ctrl-C: a failed wait cleared the recorded tailnet name,
+// and every later command fell back to the public IP, which the firewall
+// denies.
+func TestUp_InterruptedWaitKeepsTheTailnetName(t *testing.T) {
+	fastPolling(t)
+
+	env := newTestEnv(t)
+
+	box := tailnetBox(state.StatusUp)
+	box.TailscaleHost = "codebox-mybox-1.tail.ts.net"
+	writeExistingBox(t, env, box)
+
+	looked := make(chan struct{}, 1)
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		select {
+		case looked <- struct{}{}:
+		default:
+		}
+
+		return tailnet.Peer{}, tailnet.ErrPeerNotOnline
+	})
+
+	cancel, done := env.runInBackground("up", "mybox", "--wait", "1h")
+
+	<-looked
+	cancel()
+
+	if err := <-done; err == nil {
+		t.Fatal("up succeeded although the wait was interrupted")
+	}
+
+	if st := loadState(t, env, "mybox"); st.TailscaleHost != "codebox-mybox-1.tail.ts.net" {
+		t.Errorf("TailscaleHost = %q after an interrupted wait, want it kept", st.TailscaleHost)
+	}
+}
+
+func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
+	fastPolling(t)
+
+	env := newTestEnvWithBox(t)
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		return tailnet.Peer{}, tailnet.ErrNotRunning
+	})
+
+	err := env.run("up", "mybox", "--wait", "50ms")
+	if err == nil {
+		t.Fatal("up succeeded although the box could not be reached")
+	}
+
+	for _, want := range []string{"connect this machine to the tailnet", "codebox firewall allow mybox"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
+func TestSSH_ManualUsesTheResolvedAddress(t *testing.T) {
+	env := newTestEnvWithBox(t)
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		return tailnet.Peer{Address: "codebox-mybox-1.tail.ts.net"}, nil
+	})
+
+	if err := env.run("ssh", "mybox", "--manual"); err != nil {
+		t.Fatalf("ssh --manual: %v", err)
+	}
+
+	if !strings.Contains(env.out.String(), "dev@codebox-mybox-1.tail.ts.net") {
+		t.Errorf("output = %q, want the resolved address", env.out)
+	}
+}
+
+func TestSSH_ManualFallsBackToTheRecordedAddress(t *testing.T) {
+	env := newTestEnvWithBox(t)
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		return tailnet.Peer{}, tailnet.ErrNotRunning
+	})
+
+	if err := env.run("ssh", "mybox", "--manual"); err != nil {
+		t.Fatalf("ssh --manual: %v", err)
+	}
+
+	if !strings.Contains(env.out.String(), "dev@codebox-mybox") {
+		t.Errorf("output = %q, want the recorded tailnet name", env.out)
+	}
+}

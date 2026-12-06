@@ -65,10 +65,9 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	if timeout > 0 {
-		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
-			return err
-		}
+	host, err := connectAddress(cmd, st, keyPath, timeout, log)
+	if err != nil {
+		return err
 	}
 
 	// Build the SSH tunnel command. The opencode server is managed by a
@@ -82,7 +81,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-N",
 		"-L", localForward,
-		fmt.Sprintf("%s@%s", state.DefaultUser, st.Host()),
+		fmt.Sprintf("%s@%s", state.DefaultUser, host),
 	}
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))

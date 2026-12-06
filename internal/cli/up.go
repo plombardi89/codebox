@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,11 +95,21 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	defer func() {
+	// The lock is released early, before waiting for SSH, so the deferred
+	// release must cope with having nothing left to do.
+	release := func() {
+		if unlock == nil {
+			return
+		}
+
 		if err := unlock(); err != nil {
 			log.Warn("releasing box lock", "error", err)
 		}
-	}()
+
+		unlock = nil
+	}
+
+	defer release()
 
 	recreate, err := getBoolFlag(cmd, "recreate")
 	if err != nil {
@@ -160,7 +171,13 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// the save completes while the box lock is still held. A failed save is
 	// returned: the command must not report success when its record of the
 	// box's resources was not written.
+	persisted := false
+
 	defer func() {
+		if persisted {
+			return
+		}
+
 		if saveErr := state.Save(stateFile, req.Box, log); saveErr != nil {
 			log.Error("could not persist box state; cloud resources may be unrecorded",
 				"name", name, "error", saveErr)
@@ -199,6 +216,16 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	if err != nil {
 		return fmt.Errorf("bringing up box: %w", err)
 	}
+
+	// Persist and release the lock before waiting for SSH, which can take
+	// minutes; finishUp re-takes it only to record what it learns.
+	if err := state.Save(stateFile, st, log); err != nil {
+		return fmt.Errorf("saving box state: %w", err)
+	}
+
+	persisted = true
+
+	release()
 
 	return finishUp(cmd, st, dataDir, name, log)
 }
@@ -550,7 +577,13 @@ func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (p
 	return p, provider.Request{Box: st, Config: cfg}, nil
 }
 
-// finishUp waits for SSH, refreshes the host alias, and prints a summary.
+// finishUp waits for SSH, records where the box was reached, refreshes the
+// host alias, and prints a summary.
+//
+// It runs without the box lock: the wait can take minutes, and holding the
+// lock blocked every other command on the box -- including 'firewall allow',
+// the way in when the tailnet is the problem. The lock is taken again only to
+// record the result.
 func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog.Logger) error {
 	timeout, err := waitTimeout(cmd)
 	if err != nil {
@@ -560,25 +593,27 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 	if timeout > 0 {
 		if !st.HasHost() {
 			return fmt.Errorf("box %s is up but has no reachable address: the provider reported no "+
-				"public IP and the box is not on a tailnet; re-run with --verbose, "+
-				"or pass --wait 0 to skip the readiness check", name)
+				"public IP; re-run with --verbose, or pass --wait 0 to skip the readiness check", name)
 		}
 
 		keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
-		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
-			// TailscaleHost is recorded optimistically, before the box has had
-			// a chance to join the tailnet. If it never did, keeping the name
-			// would make Host() prefer an address that never resolves, with no
-			// fallback, for the life of the box.
-			if st.TailscaleHost != "" {
-				log.Warn("box did not become reachable over the tailnet; "+
-					"falling back to its public address",
-					"name", name, "tailscale_host", st.TailscaleHost)
 
-				st.TailscaleHost = ""
+		addr, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, timeout, log,
+			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
+		if err != nil {
+			// The recorded tailnet name is left alone. It used to be cleared
+			// here -- on Ctrl-C, on a slow boot, whenever the probe failed --
+			// and the box then fell back to its public IP, which its firewall
+			// denies, leaving every later command unable to connect.
+			return explainUnreachable(st, err)
+		}
+
+		if st.Network == state.NetworkTailscale && addr != st.TailscaleHost {
+			if err := recordTailnetHost(cmd.Context(), dataDir, name, addr, log); err != nil {
+				log.Warn("could not record the box's tailnet name", "error", err)
 			}
 
-			return err
+			st.TailscaleHost = addr
 		}
 	}
 
@@ -602,20 +637,59 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 	return err
 }
 
-// waitForSSH polls the VM until an SSH connection with key auth succeeds.
-// It retries for up to timeout, using a 5-second poll interval.
+// recordTailnetHost saves the address a tailnet box was reached at, under the
+// box lock, onto freshly loaded state: another command may have changed the
+// box while the lock was released.
+func recordTailnetHost(ctx context.Context, dataDir, name, addr string, log *slog.Logger) error {
+	ctx, cancel := contextWithTimeoutDetached(ctx, 30*time.Second)
+	defer cancel()
+
+	unlock, err := state.LockBoxWait(ctx, dataDir, name)
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}()
+
+	stateFile := state.Path(datadir.BoxDir(dataDir, name))
+
+	st, err := state.Load(stateFile)
+	if err != nil {
+		return err
+	}
+
+	st.TailscaleHost = addr
+
+	return state.Save(stateFile, st, log)
+}
+
+// sshPollInterval is how often waitForSSH retries. A variable for tests.
+//
+//nolint:gochecknoglobals // Test seam.
+var sshPollInterval = 5 * time.Second
+
+// waitForSSH polls until an SSH connection with key auth succeeds, for up to
+// timeout, and returns the address that worked.
+//
+// The address is looked up again on every attempt: a box that has just been
+// created joins the tailnet some time into its boot, and only then can it be
+// found.
 func waitForSSH(
-	ctx context.Context, progress io.Writer, keyPath, host string, port int,
-	timeout time.Duration, log *slog.Logger,
-) error {
+	ctx context.Context, progress io.Writer, keyPath string, port int,
+	timeout time.Duration, log *slog.Logger, address func(context.Context) (string, error),
+) (string, error) {
 	keyData, err := os.ReadFile(keyPath) //nolint:gosec // G304: path is built from the data dir and a validated box name.
 	if err != nil {
-		return fmt.Errorf("reading private key: %w", err)
+		return "", fmt.Errorf("reading private key: %w", err)
 	}
 
 	signer, err := ssh.ParsePrivateKey(keyData)
 	if err != nil {
-		return fmt.Errorf("parsing private key: %w", err)
+		return "", fmt.Errorf("parsing private key: %w", err)
 	}
 
 	cfg := &ssh.ClientConfig{
@@ -627,49 +701,80 @@ func waitForSSH(
 		//
 		// The interactive paths (ssh, opencode, and the generated ssh_config)
 		// are likewise unverified, which matters most on the break-glass
-		// public path where the network is hostile by assumption. Tracked for
-		// trust-on-first-use pinning; see the Security notes in the README.
+		// public path where the network is hostile by assumption. See the
+		// Security notes in the README.
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // See note above.
 		Timeout:         5 * time.Second,
 	}
 
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-
-	const pollInterval = 5 * time.Second
-
 	deadline := time.Now().Add(timeout)
-	attempt := 0
+
+	var lastErr error
 
 	writeProgress(progress, "Waiting for SSH to become ready...")
+	defer writeProgress(progress, "\n")
 
-	for {
-		if time.Now().After(deadline) {
-			writeProgress(progress, "\n")
-			return fmt.Errorf("SSH not ready after %s", timeout)
+	for attempt := 1; ; attempt++ {
+		host, err := address(ctx)
+		if err == nil {
+			addr := net.JoinHostPort(host, strconv.Itoa(port))
+			log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
+
+			if err = probeSSH(ctx, addr, cfg); err == nil {
+				writeProgress(progress, " ready")
+
+				return host, nil
+			}
 		}
+
+		lastErr = err
 
 		if ctx.Err() != nil {
-			writeProgress(progress, "\n")
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 
-		attempt++
-		log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
-
-		conn, err := ssh.Dial("tcp", addr, cfg)
-		if err == nil {
-			if closeErr := conn.Close(); closeErr != nil {
-				log.Debug("closing SSH probe connection", "error", closeErr)
-			}
-
-			writeProgress(progress, " ready"+"\n")
-
-			return nil
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("SSH not ready after %s: %w", timeout, lastErr)
 		}
 
 		writeProgress(progress, ".")
-		time.Sleep(pollInterval)
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(min(sshPollInterval, time.Until(deadline)+time.Millisecond)):
+		}
 	}
+}
+
+// ignoreErr discards an error that cannot affect the outcome, explicitly.
+func ignoreErr(error) {}
+
+// probeSSH completes one SSH handshake with key authentication. Unlike
+// ssh.Dial it honours ctx, so an interrupt does not wait out the dial.
+func probeSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) error {
+	dialer := net.Dialer{Timeout: cfg.Timeout}
+
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+
+	// Closing the connection is how an interrupt aborts the handshake; its
+	// own error is irrelevant, since the caller reports ctx.Err().
+	stop := context.AfterFunc(ctx, func() { ignoreErr(conn.Close()) })
+	defer stop()
+
+	if err := conn.SetDeadline(time.Now().Add(cfg.Timeout)); err != nil {
+		return errors.Join(err, conn.Close())
+	}
+
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		return errors.Join(err, conn.Close())
+	}
+
+	return ssh.NewClient(c, chans, reqs).Close()
 }
 
 // resolveBootstrapCIDR determines which source range may reach a box created

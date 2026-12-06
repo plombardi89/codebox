@@ -54,10 +54,16 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		return err
 	}
 
-	if timeout > 0 && !manual {
-		if err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.Host(), st.SSHPort, timeout, log); err != nil {
-			return err
+	var host string
+
+	if manual {
+		// Printing a command must not fail just because the box cannot be
+		// looked up right now; the recorded address is the best answer.
+		if host, err = boxAddress(cmd.Context(), st, log); err != nil {
+			host = st.Host()
 		}
+	} else if host, err = connectAddress(cmd, st, keyPath, timeout, log); err != nil {
+		return err
 	}
 
 	sshArgs := []string{
@@ -66,14 +72,15 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		"-p", fmt.Sprintf("%d", st.SSHPort),
 		"-o", "StrictHostKeyChecking=no",
 		"-o", "UserKnownHostsFile=/dev/null",
-		fmt.Sprintf("%s@%s", state.DefaultUser, st.Host()),
+		fmt.Sprintf("%s@%s", state.DefaultUser, host),
 	}
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
 	if manual {
-		fmt.Println(strings.Join(sshArgs, " "))
-		return nil
+		_, err := fmt.Fprintln(cmd.OutOrStdout(), strings.Join(sshArgs, " "))
+
+		return err
 	}
 
 	sshPath, err := exec.LookPath("ssh")
