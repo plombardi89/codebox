@@ -30,7 +30,7 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 		"HostName 1.2.3.4",
 		"Port 2222",
 		"User dev",
-		"IdentityFile " + filepath.Join(dataDir, "mybox", "ssh", "id_ed25519"),
+		`IdentityFile "` + filepath.Join(dataDir, "mybox", "ssh", "id_ed25519") + `"`,
 		"IdentitiesOnly yes",
 		"StrictHostKeyChecking no",
 		"UserKnownHostsFile /dev/null",
@@ -137,7 +137,7 @@ func TestEnsureInclude_Idempotent(t *testing.T) {
 		t.Fatalf("reading ssh config: %v", err)
 	}
 
-	expected := "Include " + sshconfig.ConfigPath(dataDir)
+	expected := `Include "` + sshconfig.ConfigPath(dataDir) + `"`
 	count := strings.Count(string(content), expected)
 
 	if count != 1 {
@@ -171,6 +171,8 @@ func TestEnsureInclude_ToleratesFormattingVariants(t *testing.T) {
 		{"extra spaces", "Include    " + includePath},
 		{"tab separator", "Include\t" + includePath},
 		{"leading indent", "    Include " + includePath},
+		{"quoted", `Include "` + includePath + `"`},
+		{"equals sign", "Include=" + includePath},
 	}
 
 	for _, v := range variants {
@@ -236,7 +238,7 @@ func TestEnsureInclude_BacksUpUserConfig(t *testing.T) {
 	}
 
 	// OpenSSH requires Include before any Host block.
-	if include := "Include " + sshconfig.ConfigPath(dataDir); !strings.HasPrefix(string(live), include) {
+	if include := `Include "` + sshconfig.ConfigPath(dataDir) + `"`; !strings.HasPrefix(string(live), include) {
 		t.Errorf("Include should be at the top of the file, got:\n%s", live)
 	}
 
@@ -332,5 +334,77 @@ func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 		if alias := fmt.Sprintf("Host codebox-box%02d\n", i); !strings.Contains(string(content), alias) {
 			t.Errorf("entry %q was lost to a concurrent write", alias)
 		}
+	}
+}
+
+// TestPathsAreQuotedAndAbsolute covers data directories whose paths OpenSSH
+// would misread: one with a space, unquoted, is split into two arguments, and
+// a relative one is taken relative to ~/.ssh.
+func TestPathsAreQuotedAndAbsolute(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	base := t.TempDir()
+	t.Chdir(base)
+
+	for name, dataDir := range map[string]string{
+		"a space":         filepath.Join(base, "my data"),
+		"a relative path": "rel",
+	} {
+		t.Run(name, func(t *testing.T) {
+			abs := filepath.Join(base, filepath.Base(dataDir))
+
+			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "192.0.2.1", 2222); err != nil {
+				t.Fatalf("WriteBoxEntry: %v", err)
+			}
+
+			if err := sshconfig.EnsureInclude(dataDir); err != nil {
+				t.Fatalf("EnsureInclude: %v", err)
+			}
+
+			entry, err := os.ReadFile(sshconfig.ConfigPath(abs))
+			if err != nil {
+				t.Fatalf("reading ssh_config: %v", err)
+			}
+
+			if want := `IdentityFile "` + filepath.Join(abs, "mybox", "ssh", "id_ed25519") + `"`; !strings.Contains(string(entry), want) {
+				t.Errorf("ssh_config = %q, want it to contain %q", entry, want)
+			}
+
+			user, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+			if err != nil {
+				t.Fatalf("reading ~/.ssh/config: %v", err)
+			}
+
+			if want := `Include "` + filepath.Join(abs, "ssh_config") + `"`; !strings.Contains(string(user), want) {
+				t.Errorf("~/.ssh/config = %q, want it to contain %q", user, want)
+			}
+		})
+	}
+}
+
+// TestPathsOpenSSHWouldReinterpretAreRefused covers what quoting cannot
+// carry: a newline would end the directive and start another, and OpenSSH
+// expands %-tokens, ${VARIABLES} and globs in these paths. Nothing is written.
+func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	for _, bad := range []string{"bad\ndir", "tab\tdir", `quote"dir`, `back\\slash`, "pct%d", "env${HOME}", "glob*", "glob?", "glob["} {
+		t.Run(bad, func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), bad)
+
+			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "192.0.2.1", 2222); err == nil {
+				t.Error("WriteBoxEntry accepted the path")
+			}
+
+			if err := sshconfig.EnsureInclude(dataDir); err == nil {
+				t.Error("EnsureInclude accepted the path")
+			}
+
+			if _, err := os.Stat(filepath.Join(home, ".ssh", "config")); err == nil {
+				t.Error("~/.ssh/config was written")
+			}
+		})
 	}
 }

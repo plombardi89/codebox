@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
 	"github.com/plombardi89/codebox/internal/boxname"
@@ -56,6 +57,11 @@ func lock(dataDir string) (state.Unlock, error) {
 // WriteBoxEntry writes or updates a Host entry for the given box in the
 // codebox SSH config file at <dataDir>/ssh_config.
 func WriteBoxEntry(dataDir, name, ip string, port int) (err error) {
+	_, keyPath, err := configPathArg(sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)))
+	if err != nil {
+		return err
+	}
+
 	unlock, err := lock(dataDir)
 	if err != nil {
 		return err
@@ -66,7 +72,7 @@ func WriteBoxEntry(dataDir, name, ip string, port int) (err error) {
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
 
-	entry := formatEntry(alias, ip, port, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)))
+	entry := formatEntry(alias, ip, port, keyPath)
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -122,6 +128,11 @@ func RemoveBoxEntry(dataDir, name string) (err error) {
 // previous contents are backed up once before the first modification and the
 // rewrite itself is atomic.
 func EnsureInclude(dataDir string) (err error) {
+	configPath, includeArg, err := configPathArg(ConfigPath(dataDir))
+	if err != nil {
+		return err
+	}
+
 	unlock, err := lock(dataDir)
 	if err != nil {
 		return err
@@ -140,15 +151,14 @@ func EnsureInclude(dataDir string) (err error) {
 	}
 
 	sshConfigPath := filepath.Join(sshDir, "config")
-	configPath := ConfigPath(dataDir)
-	includeLine := "Include " + configPath
+	includeLine := "Include " + includeArg
 
 	existing, err := readIfExists(sshConfigPath)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", sshConfigPath, err)
 	}
 
-	if hasIncludeLine(string(existing), includeLine) {
+	if includes(string(existing), configPath) {
 		return nil
 	}
 
@@ -169,16 +179,15 @@ func EnsureInclude(dataDir string) (err error) {
 	return nil
 }
 
-// hasIncludeLine reports whether content already contains the Include
-// directive. OpenSSH keywords are case-insensitive and the separator may be
-// any run of whitespace, so matching normalises both before comparing;
-// a stricter comparison would append a duplicate Include on every run.
-func hasIncludeLine(content, includeLine string) bool {
-	want := normaliseDirective(includeLine)
-
+// includes reports whether content already has an Include directive for
+// path. OpenSSH keywords are case-insensitive, the separator may be
+// whitespace or an "=", and the path may be quoted -- as codebox writes it --
+// or not, as earlier versions did. A stricter comparison would append a
+// duplicate Include on every run.
+func includes(content, path string) bool {
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	for scanner.Scan() {
-		if normaliseDirective(scanner.Text()) == want {
+		if includeArgument(scanner.Text()) == path {
 			return true
 		}
 	}
@@ -186,18 +195,56 @@ func hasIncludeLine(content, includeLine string) bool {
 	return false
 }
 
-// normaliseDirective lowercases an SSH config keyword and collapses runs of
-// whitespace so that "Include  /p", "include /p" and "\tInclude /p" compare
-// equal.
-func normaliseDirective(line string) string {
-	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) == 0 {
+// includeArgument returns the argument of an Include line, unquoted, or ""
+// for any other line.
+func includeArgument(line string) string {
+	line = strings.TrimSpace(line)
+
+	end := strings.IndexAny(line, " \t=")
+	if end < 0 || !strings.EqualFold(line[:end], "include") {
 		return ""
 	}
 
-	fields[0] = strings.ToLower(strings.TrimSuffix(fields[0], "="))
+	arg := strings.TrimSpace(line[end:])
+	arg = strings.TrimSpace(strings.TrimPrefix(arg, "="))
 
-	return strings.Join(fields, " ")
+	if len(arg) >= 2 && strings.HasPrefix(arg, `"`) && strings.HasSuffix(arg, `"`) {
+		arg = arg[1 : len(arg)-1]
+	}
+
+	return arg
+}
+
+// configPathArg renders a path in the data directory as an argument in an
+// OpenSSH config file: absolute, since OpenSSH resolves a relative Include
+// against ~/.ssh, and quoted, since an unquoted space splits it in two. It
+// returns the absolute path and its quoted form.
+//
+// Some characters cannot be carried at all. A control character -- a
+// newline, above all -- would end the directive and begin another. OpenSSH
+// expands %-tokens, ${VARIABLES} and glob patterns in these paths, and a
+// double quote or backslash is parsed differently by different OpenSSH
+// versions; a data directory whose path holds any of them is refused rather
+// than escaped in a way some ssh would misread.
+func configPathArg(path string) (abs, quoted string, err error) {
+	abs, err = filepath.Abs(path)
+	if err != nil {
+		return "", "", fmt.Errorf("resolving %s: %w", path, err)
+	}
+
+	if strings.ContainsFunc(abs, unicode.IsControl) {
+		return "", "", fmt.Errorf("the path %q contains a control character, which an SSH config file cannot hold; "+
+			"choose another data directory with --data-dir or CODEBOX_DATA_DIR", abs)
+	}
+
+	for _, bad := range []string{`"`, `\`, "%", "${", "*", "?", "["} {
+		if strings.Contains(abs, bad) {
+			return "", "", fmt.Errorf("the path %q contains %q, which OpenSSH would interpret in an SSH config file; "+
+				"choose another data directory with --data-dir or CODEBOX_DATA_DIR", abs, bad)
+		}
+	}
+
+	return abs, `"` + abs + `"`, nil
 }
 
 // backupOnce copies the original file to <path>.codebox-backup the first time
@@ -240,7 +287,8 @@ func readIfExists(path string) ([]byte, error) {
 	return data, nil
 }
 
-// formatEntry renders a single Host block for the SSH config.
+// formatEntry renders a single Host block for the SSH config. keyPath is
+// already rendered as a config argument.
 //
 // IdentitiesOnly matters: without it ssh offers every key in the agent before
 // IdentityFile, and with six or more loaded -- common with 1Password or
