@@ -195,7 +195,7 @@ func runFileSyncStop(cmd *cobra.Command, args []string, dataDir string, log *slo
 		return fmt.Errorf("stopping sync sessions: %w", err)
 	}
 
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Stopped sync sessions for %s\\n", name)
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Stopped sync sessions for %s\n", name)
 
 	return err
 }
@@ -229,7 +229,7 @@ func runFileSyncPause(cmd *cobra.Command, args []string, dataDir string, log *sl
 		return fmt.Errorf("pausing sync sessions: %w", err)
 	}
 
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Paused sync sessions for %s\\n", name)
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Paused sync sessions for %s\n", name)
 
 	return err
 }
@@ -263,7 +263,7 @@ func runFileSyncResume(cmd *cobra.Command, args []string, dataDir string, log *s
 		return fmt.Errorf("resuming sync sessions: %w", err)
 	}
 
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Resumed sync sessions for %s\\n", name)
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Resumed sync sessions for %s\n", name)
 
 	return err
 }
