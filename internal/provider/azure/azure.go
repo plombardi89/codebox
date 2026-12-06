@@ -233,28 +233,20 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	pipResp, err := a.createPublicIP(ctx, c, rgName, location)
+	pipID, err := a.createPublicIP(ctx, c, rgName, location)
 	if err != nil {
 		return err
 	}
 
-	// These IDs are dereferenced by the calls below. A nil NSG ID in
-	// particular would silently produce a NIC with no security group, and
+	// A nil NSG ID would silently produce a NIC with no security group, and
 	// therefore a VM with no SSH firewall rule at all.
-	if err := requireID(nsg.ID, "network security group"); err != nil {
-		return err
-	}
-
-	if err := requireID(pipResp.ID, "public IP"); err != nil {
-		return err
-	}
-
-	nicResp, err := a.createNIC(ctx, c, rgName, location, nsg.ID, subnetID, pipResp.ID)
+	nsgID, err := requireID(nsg.ID, "network security group")
 	if err != nil {
 		return err
 	}
 
-	if err := requireID(nicResp.ID, "network interface"); err != nil {
+	nicID, err := a.createNIC(ctx, c, rgName, location, nsgID, subnetID, pipID)
+	if err != nil {
 		return err
 	}
 
@@ -270,7 +262,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	st.ProviderData[KeyKeyVaultName] = kvName
 
 	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
-	if err := a.createVM(ctx, c, st, rgName, location, vmSize, req.SSHPublicKey, userData, nicResp.ID); err != nil {
+	if err := a.createVM(ctx, c, st, rgName, location, vmSize, req.SSHPublicKey, userData, nicID); err != nil {
 		return err
 	}
 
@@ -337,15 +329,15 @@ func requireProviderData(st *state.Box, key, description string) (string, error)
 	return v, nil
 }
 
-// requireID validates that Azure returned an ID for a resource it reported as
+// requireID returns the ID Azure returned for a resource it reported as
 // created. The ARM SDK models every field as a pointer, so a partial response
 // would otherwise surface as a nil-pointer panic deep in a later call.
-func requireID(id *string, resource string) error {
+func requireID(id *string, resource string) (string, error) {
 	if id == nil || *id == "" {
-		return fmt.Errorf("the %s was reported as created but Azure returned no resource ID", resource)
+		return "", fmt.Errorf("the %s was reported as created but Azure returned no resource ID", resource)
 	}
 
-	return nil
+	return *id, nil
 }
 
 // resumeExistingVM handles the idempotent Up() path when a VM already exists.
@@ -638,8 +630,8 @@ func (a *azureProvider) createVNet(ctx context.Context, c *clients, rgName, loca
 	return "", fmt.Errorf("subnet not found in VNet response")
 }
 
-// createPublicIP creates a static public IP address.
-func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, location string) (armnetwork.PublicIPAddressesClientCreateOrUpdateResponse, error) {
+// createPublicIP creates a static public IP address and returns its ID.
+func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, location string) (string, error) {
 	a.log.Info("creating public IP", "name", "codebox", "resource_group", rgName)
 
 	pipPoller, err := c.pips.BeginCreateOrUpdate(ctx, rgName, "codebox", armnetwork.PublicIPAddress{
@@ -652,26 +644,31 @@ func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, 
 		},
 	}, nil)
 
-	return await(ctx, a, "creating public IP", pipPoller, err)
+	resp, err := await(ctx, a, "creating public IP", pipPoller, err)
+	if err != nil {
+		return "", err
+	}
+
+	return requireID(resp.ID, "public IP")
 }
 
-// createNIC creates a network interface attached to the given subnet, public IP, and NSG.
+// createNIC creates a network interface attached to the given subnet, public
+// IP, and NSG, and returns its ID.
 func (a *azureProvider) createNIC(
-	ctx context.Context, c *clients,
-	rgName, location string, nsgID *string, subnetID string, pipID *string,
-) (armnetwork.InterfacesClientCreateOrUpdateResponse, error) {
+	ctx context.Context, c *clients, rgName, location, nsgID, subnetID, pipID string,
+) (string, error) {
 	a.log.Info("creating NIC", "name", nicName, "resource_group", rgName)
 
 	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, nicName, armnetwork.Interface{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.InterfacePropertiesFormat{
-			NetworkSecurityGroup: &armnetwork.SecurityGroup{ID: nsgID},
+			NetworkSecurityGroup: &armnetwork.SecurityGroup{ID: to.Ptr(nsgID)},
 			IPConfigurations: []*armnetwork.InterfaceIPConfiguration{
 				{
 					Name: to.Ptr("ipconfig1"),
 					Properties: &armnetwork.InterfaceIPConfigurationPropertiesFormat{
 						Subnet:                    &armnetwork.Subnet{ID: to.Ptr(subnetID)},
-						PublicIPAddress:           &armnetwork.PublicIPAddress{ID: pipID},
+						PublicIPAddress:           &armnetwork.PublicIPAddress{ID: to.Ptr(pipID)},
 						PrivateIPAllocationMethod: to.Ptr(armnetwork.IPAllocationMethodDynamic),
 					},
 				},
@@ -679,7 +676,12 @@ func (a *azureProvider) createNIC(
 		},
 	}, nil)
 
-	return await(ctx, a, "creating NIC", nicPoller, err)
+	resp, err := await(ctx, a, "creating NIC", nicPoller, err)
+	if err != nil {
+		return "", err
+	}
+
+	return requireID(resp.ID, "network interface")
 }
 
 // createVM creates the virtual machine with the given configuration.
@@ -689,7 +691,7 @@ func (a *azureProvider) createNIC(
 // then resumes the VM on the next 'up' rather than trying to create it again.
 func (a *azureProvider) createVM(
 	ctx context.Context, c *clients, st *state.Box,
-	rgName, location, vmSize, pubKey, userData string, nicID *string,
+	rgName, location, vmSize, pubKey, userData, nicID string,
 ) error {
 	a.log.Info("creating VM", "name", boxVMName, "resource_group", rgName, "vm_size", vmSize)
 
@@ -736,7 +738,7 @@ func (a *azureProvider) createVM(
 			NetworkProfile: &armcompute.NetworkProfile{
 				NetworkInterfaces: []*armcompute.NetworkInterfaceReference{
 					{
-						ID: nicID,
+						ID: to.Ptr(nicID),
 						Properties: &armcompute.NetworkInterfaceReferenceProperties{
 							Primary: to.Ptr(true),
 						},

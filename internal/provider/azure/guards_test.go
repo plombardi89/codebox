@@ -98,7 +98,7 @@ func TestRequireID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := requireID(tt.id, "network security group")
+			_, err := requireID(tt.id, "network security group")
 
 			if tt.wantErr {
 				if err == nil {
