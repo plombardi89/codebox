@@ -11,26 +11,17 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
-	"syscall"
 
 	"github.com/plombardi89/codebox/internal/cli"
+	"github.com/plombardi89/codebox/internal/interrupt"
 	"github.com/plombardi89/codebox/internal/logging"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
-)
-
-// Exit codes. Distinguishing interruption from failure lets scripts and CI
-// tell "the user pressed Ctrl-C" apart from "the cloud API rejected this".
-const (
-	exitOK          = 0
-	exitFailure     = 1
-	exitInterrupted = 130 // 128 + SIGINT, the shell convention.
 )
 
 func main() {
@@ -48,59 +39,34 @@ func run() int {
 	// ctx.Err() check and exec.CommandContext in the tree is inert, and an
 	// interrupt during `up` kills the process between creating a VM and
 	// recording it, leaving a billed instance that codebox can no longer see.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 
-	// stop() also cancels ctx, so the watchdog cannot use ctx.Done() alone to
-	// detect a signal. finished is closed first (defers run last-in-first-out)
-	// and tells it that this was an ordinary exit.
+	// Registered before any work starts, with room for two signals, so a
+	// second Ctrl-C pressed in quick succession is never dropped.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, interrupt.Signals...)
+
+	defer signal.Stop(sigs)
+
 	finished := make(chan struct{})
 	defer close(finished)
 
-	// The first signal cancels the context so in-flight work can unwind and
-	// persist state. A second signal means the user wants out now.
-	go watchForForcedExit(ctx, finished, log)
+	go interrupt.Watch(sigs, cancel, finished, log, os.Exit)
 
 	reg := provider.NewRegistry()
 	reg.MustRegister(azure.New(log))
 	reg.MustRegister(hetzner.New(log))
 
-	if err := cli.Execute(ctx, reg, log, &levelVar); err != nil {
-		// A cancelled context means the user interrupted us; the signal
-		// handler has already explained what is happening.
-		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			return exitInterrupted
-		}
+	err := cli.Execute(ctx, reg, log, &levelVar)
 
+	// Print everything except a bare cancellation. The interrupt itself has
+	// already been announced, but work that deliberately runs after it --
+	// revoking a temporary firewall grant, saving state -- must be able to
+	// report a failure; it used to be swallowed along with the cancellation.
+	if interrupt.ShouldReport(err) {
 		fmt.Fprintln(os.Stderr, "Error:", err)
-
-		return exitFailure
 	}
 
-	return exitOK
-}
-
-// watchForForcedExit turns a second interrupt into an immediate exit, so a
-// user is never trapped waiting on a slow cloud API. It returns quietly when
-// the command finishes normally.
-func watchForForcedExit(ctx context.Context, finished <-chan struct{}, log *slog.Logger) {
-	select {
-	case <-finished:
-		return
-	case <-ctx.Done():
-	}
-
-	log.Warn("interrupted, cleaning up; press Ctrl-C again to exit immediately")
-
-	forced := make(chan os.Signal, 1)
-	signal.Notify(forced, os.Interrupt, syscall.SIGTERM)
-
-	select {
-	case <-finished:
-		return
-	case <-forced:
-	}
-
-	log.Warn("forced exit; cloud resources may have been left behind")
-	os.Exit(exitInterrupted)
+	return interrupt.ExitCode(ctx, err)
 }

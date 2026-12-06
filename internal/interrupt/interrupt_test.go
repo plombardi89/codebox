@@ -1,0 +1,169 @@
+package interrupt_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/plombardi89/codebox/internal/interrupt"
+)
+
+func discard() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+func TestWatch_FirstSignalCancelsWithItsCause(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	ch := make(chan os.Signal, 2)
+	done := make(chan struct{})
+
+	defer close(done)
+
+	go interrupt.Watch(ch, cancel, done, discard(), func(int) { t.Error("forced exit after one signal") })
+
+	ch <- syscall.SIGTERM
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("context was not cancelled by the signal")
+	}
+
+	var sig *interrupt.SignalError
+	if !errors.As(context.Cause(ctx), &sig) || sig.Signal != syscall.SIGTERM {
+		t.Errorf("cause = %v, want a SignalError for SIGTERM", context.Cause(ctx))
+	}
+}
+
+func TestWatch_SecondSignalForcesExit(t *testing.T) {
+	t.Parallel()
+
+	_, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	ch := make(chan os.Signal, 2)
+	done := make(chan struct{})
+	exited := make(chan int, 1)
+
+	defer close(done)
+
+	// Both signals are queued before the watcher runs, as when Ctrl-C is
+	// pressed twice in quick succession.
+	ch <- os.Interrupt
+
+	ch <- os.Interrupt
+
+	go interrupt.Watch(ch, cancel, done, discard(), func(code int) { exited <- code })
+
+	select {
+	case code := <-exited:
+		if code != 130 {
+			t.Errorf("forced exit code = %d, want 130", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second signal did not force an exit")
+	}
+}
+
+func TestWatch_ReturnsWhenTheCommandFinishes(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	done := make(chan struct{})
+	returned := make(chan struct{})
+
+	go func() {
+		interrupt.Watch(make(chan os.Signal), cancel, done, discard(), func(int) {})
+		close(returned)
+	}()
+
+	close(done)
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("Watch did not return after the command finished")
+	}
+
+	if ctx.Err() != nil {
+		t.Error("finishing normally cancelled the context")
+	}
+}
+
+func TestExitCode(t *testing.T) {
+	t.Parallel()
+
+	failure := errors.New("cloud API rejected the request")
+
+	cancelledBy := func(sig os.Signal) context.Context {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(&interrupt.SignalError{Signal: sig})
+
+		return ctx
+	}
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want int
+	}{
+		{"success", context.Background(), nil, 0},
+		{"failure", context.Background(), failure, 1},
+		{"SIGINT", cancelledBy(os.Interrupt), context.Canceled, 130},
+		{"SIGTERM", cancelledBy(syscall.SIGTERM), context.Canceled, 143},
+		{"SIGHUP", cancelledBy(syscall.SIGHUP), context.Canceled, 129},
+		{"failure after an interrupt", cancelledBy(os.Interrupt), failure, 130},
+		{"success after an interrupt", cancelledBy(os.Interrupt), nil, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := interrupt.ExitCode(tt.ctx, tt.err); got != tt.want {
+				t.Errorf("ExitCode = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestShouldReport guards the case that used to leave a box exposed without
+// a word: after Ctrl-C ended a 'firewall allow --ttl', a failed revoke was
+// swallowed because the context had been cancelled.
+func TestShouldReport(t *testing.T) {
+	t.Parallel()
+
+	revokeFailed := errors.New("could not revoke SSH access; the box is still exposed")
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"bare cancellation", context.Canceled, false},
+		{"wrapped cancellation", fmt.Errorf("bringing up box: %w", context.Canceled), false},
+		{"failure after an interrupt", revokeFailed, true},
+		{"timeout", context.DeadlineExceeded, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := interrupt.ShouldReport(tt.err); got != tt.want {
+				t.Errorf("ShouldReport(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
