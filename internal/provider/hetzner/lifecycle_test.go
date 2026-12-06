@@ -1,11 +1,14 @@
 package hetzner
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -424,23 +427,59 @@ func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
 	}
 }
 
-func TestDown_PowersOffTheServer(t *testing.T) {
+// TestDown_ShutsTheGuestDown covers stopping a running server. Its guest is
+// asked to shut down and given time to, because cutting the power loses
+// whatever it had not yet written to disk; only a guest that does not stop in
+// time has its power cut, and the log says so.
+func TestDown_ShutsTheGuestDown(t *testing.T) {
 	t.Parallel()
 
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
-	req := existingBox(id)
+	for _, tc := range []struct {
+		name          string
+		shutdownPolls int
+		wantActions   []string
+	}{
+		{"the guest shuts down", 2, []string{"shutdown"}},
+		{"the guest ignores the shutdown", -1, []string{"shutdown", "poweroff"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := p.Down(context.Background(), req); err != nil {
-		t.Fatalf("Down: %v", err)
-	}
+			p, api := newTestProvider(t)
+			api.shutdownPolls = tc.shutdownPolls
 
-	if got := api.server(id).Status; got != "off" {
-		t.Errorf("server status = %q, want off", got)
-	}
+			var logs bytes.Buffer
 
-	if req.Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", req.Box.Status)
+			p.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+			if tc.shutdownPolls < 0 {
+				p.timing.shutdownDeadline = 10 * time.Millisecond
+			}
+
+			id := api.addServer("mybox", "running", nil)
+			req := existingBox(id)
+
+			if err := p.Down(context.Background(), req); err != nil {
+				t.Fatalf("Down: %v", err)
+			}
+
+			if got := api.serverActions(); !slices.Equal(got, tc.wantActions) {
+				t.Errorf("server actions = %v, want %v", got, tc.wantActions)
+			}
+
+			if got := api.server(id).Status; got != "off" {
+				t.Errorf("server status = %q, want off", got)
+			}
+
+			if req.Box.Status != state.StatusDown {
+				t.Errorf("Status = %q, want down", req.Box.Status)
+			}
+
+			wantPowerCut := slices.Contains(tc.wantActions, "poweroff")
+			if got := strings.Contains(logs.String(), "powering it off"); got != wantPowerCut {
+				t.Errorf("log reports a power cut = %v, want %v:\n%s", got, wantPowerCut, logs.String())
+			}
+		})
 	}
 }
 
@@ -471,7 +510,7 @@ func TestDown_SurfacesAPIErrors(t *testing.T) {
 	api.failOn("POST /servers/{id}/actions/{action}", http.StatusLocked, "locked")
 
 	if err := p.Down(context.Background(), req); err == nil {
-		t.Fatal("Down succeeded although the power-off was refused")
+		t.Fatal("Down succeeded although the shutdown was refused")
 	}
 
 	if req.Box.Status == state.StatusDown {

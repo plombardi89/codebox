@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"strconv"
 	"sync"
@@ -60,11 +61,18 @@ type fakeAPI struct {
 	// before it disappears, mimicking asynchronous deletion.
 	lingerAfterDelete int
 	lingering         map[int64]int
+
+	// shutdownPolls is how many GETs a server sent an ACPI shutdown keeps
+	// its status before it is off, as a guest takes time to stop. A
+	// negative value is a guest that ignores the request.
+	shutdownPolls int
+	shuttingDown  map[int64]int
 }
 
 // fakeRequest is one request the fake received.
 type fakeRequest struct {
 	Pattern string
+	Path    string
 	Body    []byte
 }
 
@@ -72,14 +80,15 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	t.Helper()
 
 	f := &fakeAPI{
-		t:         t,
-		mux:       http.NewServeMux(),
-		nextID:    100,
-		servers:   map[int64]*schema.Server{},
-		sshKeys:   map[int64]*schema.SSHKey{},
-		firewalls: map[int64]*schema.Firewall{},
-		hooks:     map[string]func(http.ResponseWriter, *http.Request) bool{},
-		lingering: map[int64]int{},
+		t:            t,
+		mux:          http.NewServeMux(),
+		nextID:       100,
+		servers:      map[int64]*schema.Server{},
+		sshKeys:      map[int64]*schema.SSHKey{},
+		firewalls:    map[int64]*schema.Firewall{},
+		hooks:        map[string]func(http.ResponseWriter, *http.Request) bool{},
+		lingering:    map[int64]int{},
+		shuttingDown: map[int64]int{},
 	}
 
 	f.routes()
@@ -99,10 +108,11 @@ func newTestProvider(t *testing.T) (*hetznerProvider, *fakeAPI) {
 		log:       slog.New(slog.DiscardHandler),
 		newClient: func() (*hcloud.Client, error) { return api.client(), nil },
 		timing: timing{
-			statusPoll:     time.Millisecond,
-			statusDeadline: time.Second,
-			gonePoll:       time.Millisecond,
-			goneDeadline:   time.Second,
+			statusPoll:       time.Millisecond,
+			statusDeadline:   time.Second,
+			gonePoll:         time.Millisecond,
+			goneDeadline:     time.Second,
+			shutdownDeadline: time.Second,
 		},
 	}
 
@@ -162,6 +172,18 @@ func (f *fakeAPI) requestsFor(pattern string) []fakeRequest {
 	return out
 }
 
+// serverActions returns the actions requested of servers, such as
+// "shutdown", in the order they were requested.
+func (f *fakeAPI) serverActions() []string {
+	var out []string
+
+	for _, r := range f.requestsFor("POST /servers/{id}/actions/{action}") {
+		out = append(out, path.Base(r.Path))
+	}
+
+	return out
+}
+
 func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	_, pattern := f.mux.Handler(r)
 
@@ -174,7 +196,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	f.mu.Lock()
-	f.requests = append(f.requests, fakeRequest{Pattern: pattern, Body: body})
+	f.requests = append(f.requests, fakeRequest{Pattern: pattern, Path: r.URL.Path, Body: body})
 	hook := f.hooks[pattern]
 	f.mu.Unlock()
 
@@ -803,6 +825,17 @@ func (f *fakeAPI) getServer(w http.ResponseWriter, r *http.Request) {
 		f.lingering[id] = n - 1
 	}
 
+	if n, stopping := f.shuttingDown[id]; stopping {
+		switch {
+		case n == 0:
+			s.Status = "off"
+
+			delete(f.shuttingDown, id)
+		case n > 0:
+			f.shuttingDown[id] = n - 1
+		}
+	}
+
 	writeJSON(w, http.StatusOK, schema.ServerGetResponse{Server: *s})
 }
 
@@ -845,8 +878,18 @@ func (f *fakeAPI) serverAction(w http.ResponseWriter, r *http.Request) {
 	switch r.PathValue("action") {
 	case "poweron":
 		s.Status = "running"
-	case "poweroff", "shutdown":
+	case "poweroff":
 		s.Status = "off"
+
+		delete(f.shuttingDown, id)
+	case "shutdown":
+		// The action completes once the guest has been asked; the guest
+		// stops in its own time, or not at all.
+		if f.shutdownPolls == 0 {
+			s.Status = "off"
+		} else {
+			f.shuttingDown[id] = f.shutdownPolls
+		}
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_input", "unsupported action")
 		return
