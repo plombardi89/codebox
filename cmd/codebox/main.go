@@ -33,7 +33,7 @@ func run() int {
 
 	levelVar.Set(slog.LevelInfo)
 
-	log := logging.New(&levelVar)
+	log := logging.New(os.Stderr, &levelVar)
 
 	// A cancellable root context is what makes Ctrl-C safe. Without it every
 	// ctx.Err() check and exec.CommandContext in the tree is inert, and an
