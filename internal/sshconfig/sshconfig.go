@@ -159,7 +159,9 @@ func RemoveBoxEntry(dataDir, name string) (err error) {
 //
 // This modifies a file the user owns and that codebox did not create, so the
 // previous contents are backed up once before the first modification and the
-// rewrite itself is atomic.
+// rewrite itself is atomic. Every data directory edits it, so it is read,
+// backed up and written under a lock that every data directory takes, as well
+// as dataDir's own; see lockUserConfig.
 func EnsureInclude(dataDir string) (err error) {
 	configPath, includeArg, err := configPathArg(ConfigPath(dataDir))
 	if err != nil {
@@ -185,6 +187,16 @@ func EnsureInclude(dataDir string) (err error) {
 
 	sshConfigPath := filepath.Join(sshDir, "config")
 	includeLine := "Include " + includeArg
+
+	ctx, cancel := context.WithTimeout(context.Background(), lockTimeout)
+	defer cancel()
+
+	unlockUserConfig, err := lockUserConfig(ctx, sshConfigPath)
+	if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, unlockUserConfig()) }()
 
 	existing, err := readIfExists(sshConfigPath)
 	if err != nil {

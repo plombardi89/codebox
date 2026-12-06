@@ -2,6 +2,8 @@ package sshconfig_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/sshconfig"
@@ -309,6 +312,146 @@ func TestEnsureInclude_BackupNotOverwritten(t *testing.T) {
 
 	if string(backup) != "Host original\n" {
 		t.Errorf("backup = %q, want the pre-codebox contents", backup)
+	}
+}
+
+// TestEnsureInclude_ConcurrentDataDirectoriesKeepEveryInclude covers the
+// first runs of several data directories at once. Each locked only its own
+// ssh_config, so each could read ~/.ssh/config, add its Include, and a later
+// rename drop an earlier one's -- or back up a copy holding another's.
+func TestEnsureInclude_ConcurrentDataDirectoriesKeepEveryInclude(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	const original = "Host prod\n    HostName prod.example.com\n"
+
+	configPath := filepath.Join(home, ".ssh", "config")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
+		t.Fatalf("seeding config: %v", err)
+	}
+
+	dataDirs := make([]string, 20)
+	for i := range dataDirs {
+		dataDirs[i] = t.TempDir()
+	}
+
+	var wg sync.WaitGroup
+
+	for _, dataDir := range dataDirs {
+		wg.Go(func() {
+			if err := sshconfig.EnsureInclude(dataDir); err != nil {
+				t.Errorf("EnsureInclude: %v", err)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	content, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+
+	for _, dataDir := range dataDirs {
+		if include := `Include "` + sshconfig.ConfigPath(dataDir) + `"`; !strings.Contains(string(content), include) {
+			t.Errorf("%s was lost to a concurrent write", include)
+		}
+	}
+
+	if !strings.HasSuffix(string(content), original) {
+		t.Errorf("config = %q, want the user's own lines kept at the end", content)
+	}
+
+	if backup, err := os.ReadFile(configPath + ".codebox-backup"); err != nil || string(backup) != original {
+		t.Errorf("backup = (%q, %v), want the original contents", backup, err)
+	}
+}
+
+// TestEnsureInclude_WaitsForTheUserConfigLock holds the lock another data
+// directory's codebox would, and checks that ~/.ssh/config is left alone
+// until it is released.
+func TestEnsureInclude_WaitsForTheUserConfigLock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	configPath := filepath.Join(home, ".ssh", "config")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	unlock, err := sshconfig.LockUserConfig(t.Context(), configPath)
+	if err != nil {
+		t.Fatalf("LockUserConfig: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	done := make(chan error, 1)
+
+	go func() { done <- sshconfig.EnsureInclude(dataDir) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("EnsureInclude returned %v while the lock was held", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if _, err := os.Stat(configPath); err == nil {
+		t.Error("~/.ssh/config was written while the lock was held")
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("EnsureInclude: %v", err)
+	}
+
+	if content, _ := os.ReadFile(configPath); !strings.Contains(string(content), sshconfig.ConfigPath(dataDir)) {
+		t.Errorf("config = %q, want the Include once the lock was released", content)
+	}
+}
+
+// TestLockUserConfig covers a lock held past the wait, a release, which can
+// be repeated, and a config in a directory that does not exist.
+func TestLockUserConfig(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config")
+
+	unlock, err := sshconfig.LockUserConfig(t.Context(), configPath)
+	if err != nil {
+		t.Fatalf("LockUserConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	if _, err := sshconfig.LockUserConfig(ctx, configPath); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("second LockUserConfig = %v, want it to give up when its wait ends", err)
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+
+	if err := unlock(); err != nil {
+		t.Errorf("second unlock: %v", err)
+	}
+
+	relock, err := sshconfig.LockUserConfig(t.Context(), configPath)
+	if err != nil {
+		t.Fatalf("LockUserConfig after unlock: %v", err)
+	}
+
+	if err := relock(); err != nil {
+		t.Errorf("unlock: %v", err)
+	}
+
+	if _, err := sshconfig.LockUserConfig(t.Context(), filepath.Join(t.TempDir(), "missing", "config")); err == nil {
+		t.Error("LockUserConfig succeeded in a directory that does not exist")
 	}
 }
 
