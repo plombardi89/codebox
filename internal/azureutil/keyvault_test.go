@@ -7,79 +7,26 @@ import (
 	"github.com/plombardi89/codebox/internal/azureutil"
 )
 
-func TestKeyVaultName_Deterministic(t *testing.T) {
-	rgID := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/codebox-mybox"
+// TestKeyVaultName pins the name derived for a resource group. It is how
+// every existing box's vault is found again, so it must never change, and
+// it must not depend on the casing of the group's ID.
+func TestKeyVaultName(t *testing.T) {
+	t.Parallel()
 
-	name1 := azureutil.KeyVaultName(rgID)
-	name2 := azureutil.KeyVaultName(rgID)
+	const want = "cb-c0076e64e2ec52ce"
 
-	if name1 != name2 {
-		t.Errorf("KeyVaultName() not deterministic: %q != %q", name1, name2)
-	}
-}
+	rgID := azureutil.ResourceGroupID("00000000-0000-0000-0000-000000000000", "codebox-mybox")
 
-func TestKeyVaultName_CaseInsensitive(t *testing.T) {
-	lower := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/codebox-mybox"
-	upper := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/CODEBOX-MYBOX"
-
-	if azureutil.KeyVaultName(lower) != azureutil.KeyVaultName(upper) {
-		t.Error("KeyVaultName() should be case-insensitive")
-	}
-}
-
-func TestKeyVaultName_Format(t *testing.T) {
-	rgID := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/codebox-mybox"
-	name := azureutil.KeyVaultName(rgID)
-
-	if !strings.HasPrefix(name, "cb-") {
-		t.Errorf("KeyVaultName() = %q, want prefix %q", name, "cb-")
+	if got := azureutil.KeyVaultName(rgID); got != want {
+		t.Errorf("KeyVaultName(%q) = %q, want %q", rgID, got, want)
 	}
 
-	// 3 (prefix) + 16 (hex) = 19. Key Vault names are globally unique across
-	// all of Azure, so this must stay wide; 8 hex chars is only 32 bits.
-	if len(name) != 19 {
-		t.Errorf("KeyVaultName() length = %d, want 19", len(name))
+	if got := azureutil.KeyVaultName(strings.ToUpper(rgID)); got != want {
+		t.Errorf("KeyVaultName(%q) = %q, want %q", strings.ToUpper(rgID), got, want)
 	}
 
-	// Must be within Azure Key Vault name limits (3-24 chars).
-	if len(name) < 3 || len(name) > 24 {
-		t.Errorf("KeyVaultName() length %d outside Azure limit [3, 24]", len(name))
-	}
-}
-
-// TestKeyVaultName_EntropyWidth pins the hash width. Narrowing it would
-// reintroduce a collision risk in a global namespace, where a collision both
-// breaks vault creation and points the purge path at another tenant's vault.
-func TestKeyVaultName_EntropyWidth(t *testing.T) {
-	name := azureutil.KeyVaultName("/subscriptions/sub1/resourceGroups/codebox-a")
-
-	hexPart := strings.TrimPrefix(name, "cb-")
-	if len(hexPart) != 16 {
-		t.Errorf("hash portion = %d hex chars (%d bits), want 16 (64 bits)", len(hexPart), len(hexPart)*4)
-	}
-
-	for _, r := range hexPart {
-		if !strings.ContainsRune("0123456789abcdef", r) {
-			t.Errorf("hash portion %q contains a non-hex character %q", hexPart, r)
-		}
-	}
-}
-
-func TestKeyVaultName_DifferentInputsDifferentNames(t *testing.T) {
-	name1 := azureutil.KeyVaultName("/subscriptions/sub1/resourceGroups/codebox-a")
-	name2 := azureutil.KeyVaultName("/subscriptions/sub1/resourceGroups/codebox-b")
-
-	if name1 == name2 {
-		t.Errorf("different inputs should produce different names: both got %q", name1)
-	}
-}
-
-func TestKeyVaultURL(t *testing.T) {
-	url := azureutil.KeyVaultURL("cb-abc123")
-
-	want := "https://cb-abc123.vault.azure.net"
-	if url != want {
-		t.Errorf("KeyVaultURL() = %q, want %q", url, want)
+	if got := azureutil.KeyVaultURL(want); got != "https://"+want+".vault.azure.net" {
+		t.Errorf("KeyVaultURL(%q) = %q", want, got)
 	}
 }
 

@@ -1,58 +1,42 @@
 package azureutil_test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+
 	"github.com/plombardi89/codebox/internal/azureutil"
 )
 
-func TestIdentityFromCredential_InvalidJWTParts(t *testing.T) {
-	// IdentityFromCredential requires a real Azure credential so we can't
-	// fully test it in unit tests, but we can verify the exported types exist
-	// and the struct fields are accessible.
-	info := &azureutil.IdentityInfo{
-		ObjectID: "test-oid",
-		TenantID: "test-tid",
-	}
-	if info.ObjectID != "test-oid" {
-		t.Errorf("ObjectID = %q, want %q", info.ObjectID, "test-oid")
-	}
+// claimsCredential returns an unsigned JWT carrying the given claims.
+type claimsCredential map[string]string
 
-	if info.TenantID != "test-tid" {
-		t.Errorf("TenantID = %q, want %q", info.TenantID, "test-tid")
-	}
+func (c claimsCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	payload, err := json.Marshal(c)
+
+	return azcore.AccessToken{Token: "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"}, err
 }
 
-func TestJWTPayloadFormat(t *testing.T) {
-	claims := map[string]string{
-		"oid": "12345678-1234-1234-1234-123456789012",
-		"tid": "87654321-4321-4321-4321-210987654321",
-	}
+// TestIdentityFromCredential_RequiresBothIDs ensures a token missing either
+// ID is refused rather than read as "": ownership tags and checks compare
+// the object ID, and the Key Vault's access policy names the tenant.
+func TestIdentityFromCredential_RequiresBothIDs(t *testing.T) {
+	t.Parallel()
 
-	data, err := json.Marshal(claims)
-	if err != nil {
-		t.Fatalf("json.Marshal: %v", err)
-	}
+	for name, cred := range map[string]claimsCredential{
+		"no oid": {"tid": "tenant"},
+		"no tid": {"oid": "object"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	encoded := base64.RawURLEncoding.EncodeToString(data)
-
-	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		t.Fatalf("base64 decode: %v", err)
-	}
-
-	var result map[string]string
-	if err := json.Unmarshal(decoded, &result); err != nil {
-		t.Fatalf("json.Unmarshal: %v", err)
-	}
-
-	if result["oid"] != claims["oid"] {
-		t.Errorf("oid = %q, want %q", result["oid"], claims["oid"])
-	}
-
-	if result["tid"] != claims["tid"] {
-		t.Errorf("tid = %q, want %q", result["tid"], claims["tid"])
+			if _, err := azureutil.IdentityFromCredential(context.Background(), cred); err == nil {
+				t.Error("IdentityFromCredential accepted the token")
+			}
+		})
 	}
 }
