@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 
 	"github.com/plombardi89/codebox/internal/provider"
 )
@@ -97,6 +101,59 @@ func TestListSSHRules_ReportsADetachedFirewall(t *testing.T) {
 
 	if _, err := p.ListSSHRules(context.Background(), req); !errors.Is(err, provider.ErrNoFirewall) {
 		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall", err)
+	}
+}
+
+// TestFirewaller_LeavesAnOperatorsSSHPortRule covers a rule an operator added
+// to the box's firewall for inbound TCP to the SSH port, the shape of
+// codebox's own. Only the rule carrying codebox's description is codebox's:
+// the operator's must survive revoking every allowance and rebuilding the
+// box, which replaces codebox's.
+func TestFirewaller_LeavesAnOperatorsSSHPortRule(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	ctx := context.Background()
+
+	if err := p.Up(ctx, req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if _, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	fwID, _ := strconv.ParseInt(req.Box.ProviderData[KeyFirewallID], 10, 64)
+	operators := schema.FirewallRule{
+		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"198.51.100.0/24"},
+	}
+	api.addRule(fwID, operators)
+
+	removed, err := p.RevokeAllSSH(ctx, req)
+	if err != nil || !slices.Equal(removed, []string{"203.0.113.7/32"}) {
+		t.Errorf("RevokeAllSSH = (%v, %v), want only codebox's allowance removed", removed, err)
+	}
+
+	// Rebuild with an allowance, as 'up --recreate' of a --no-tailscale box
+	// does.
+	if err := p.DestroyVM(ctx, req); err != nil {
+		t.Fatalf("DestroyVM: %v", err)
+	}
+
+	req.AllowedSSHCIDRs = []string{"192.0.2.0/24"}
+
+	if err := p.Up(ctx, req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	codeboxs := schema.FirewallRule{
+		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"192.0.2.0/24"},
+		Description: hcloud.Ptr(sshRuleDescription),
+	}
+
+	if fw, _ := api.firewall(fwID); !reflect.DeepEqual(fw.Rules, []schema.FirewallRule{operators, codeboxs}) {
+		t.Errorf("rules = %+v, want the operator's followed by codebox's for the new range", fw.Rules)
 	}
 }
 

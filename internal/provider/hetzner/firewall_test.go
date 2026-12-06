@@ -40,13 +40,17 @@ func TestSSHRules(t *testing.T) {
 	if len(r.SourceIPs) != 1 || r.SourceIPs[0].String() != "203.0.113.0/24" {
 		t.Errorf("SourceIPs = %v, want only 203.0.113.0/24", r.SourceIPs)
 	}
+
+	if !isCodeboxSSHRule(r) {
+		t.Errorf("Description = %v, want the one marking codebox's rule", r.Description)
+	}
 }
 
-// TestMergeSSHRules_PreservesForeignRules checks that only the inbound TCP
-// rule to the SSH port is codebox's. An operator's rules -- including ones on
-// the same port in another direction or protocol -- must neither be deleted
-// nor have their sources read as SSH allowances, even when the last allowance
-// is revoked.
+// TestMergeSSHRules_PreservesForeignRules checks that only the rule carrying
+// codebox's description is codebox's. An operator's rules -- including one
+// for inbound TCP to the SSH port, the shape of codebox's own -- must neither
+// be deleted nor have their sources read as SSH allowances, even when the
+// last allowance is revoked.
 func TestMergeSSHRules_PreservesForeignRules(t *testing.T) {
 	t.Parallel()
 
@@ -63,6 +67,8 @@ func TestMergeSSHRules_PreservesForeignRules(t *testing.T) {
 		{Direction: hcloud.FirewallRuleDirectionOut, Protocol: tcp, Port: hcloud.Ptr("2222"), DestinationIPs: anywhere},
 		{Direction: in, Protocol: hcloud.FirewallRuleProtocolUDP, Port: hcloud.Ptr("2222"), SourceIPs: anywhere},
 		{Direction: in, Protocol: hcloud.FirewallRuleProtocolICMP, SourceIPs: anywhere},
+		{Direction: in, Protocol: tcp, Port: hcloud.Ptr("2222"), SourceIPs: anywhere},
+		{Direction: in, Protocol: tcp, Port: hcloud.Ptr("2222"), SourceIPs: anywhere, Description: hcloud.Ptr("bastion")},
 	}
 
 	fw := &hcloud.Firewall{Rules: append(slices.Clone(foreign), sshRules([]string{"198.51.100.0/24"})...)}

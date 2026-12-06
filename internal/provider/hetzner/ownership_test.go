@@ -202,6 +202,7 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 	p, api := newTestProvider(t)
 	rule := schema.FirewallRule{
 		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"198.51.100.0/24"},
+		Description: hcloud.Ptr(sshRuleDescription),
 	}
 	api.addFirewall("codebox-mybox", boxLabels("mybox", "other"), []schema.FirewallRule{rule})
 

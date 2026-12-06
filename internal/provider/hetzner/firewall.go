@@ -18,7 +18,8 @@ import (
 const KeyFirewallID = "firewall_id"
 
 // sshRuleDescription is applied to every SSH rule codebox creates so that
-// rules it owns can be told apart from any added out of band.
+// rules it owns can be told apart from any added out of band. Existing boxes'
+// rules carry it, so changing it would hand them to the operator.
 const sshRuleDescription = "codebox ssh"
 
 // recordedID returns the resource ID recorded under key, or 0 if none is.
@@ -283,22 +284,21 @@ func sshRules(allowed []string) []hcloud.FirewallRule {
 }
 
 // isCodeboxSSHRule reports whether a rule is the inbound SSH rule codebox
-// manages.
+// manages, which is the one carrying its description.
 //
-// Matching is on the rule's shape -- inbound TCP to the codebox SSH port --
-// rather than on its description, which an operator can edit. Any other rule
-// in the firewall belongs to someone else and must be left alone.
+// The rule's shape -- inbound TCP to the codebox SSH port -- would not do: an
+// operator may add a rule of that shape for their own reasons, and a rebuild
+// or a revoke must not replace or remove it. A rule whose description an
+// operator changes becomes theirs in turn.
 func isCodeboxSSHRule(rule hcloud.FirewallRule) bool {
-	return rule.Direction == hcloud.FirewallRuleDirectionIn &&
-		rule.Protocol == hcloud.FirewallRuleProtocolTCP &&
-		rule.Port != nil && *rule.Port == strconv.Itoa(provider.SSHPort)
+	return rule.Description != nil && *rule.Description == sshRuleDescription
 }
 
 // currentSSHCIDRs returns the source ranges currently permitted to reach SSH.
 //
-// Only the codebox SSH rule is read: an operator's rule on another port must
-// not contribute its ranges to the SSH allow list, where a rule rebuild would
-// turn them into SSH allowances.
+// Only the codebox SSH rule is read: an operator's rule, even one for the SSH
+// port, must not contribute its ranges to the SSH allow list, where a rule
+// rebuild would turn them into codebox's allowances.
 func currentSSHCIDRs(fw *hcloud.Firewall) []string {
 	if fw == nil {
 		return nil
