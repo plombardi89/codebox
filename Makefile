@@ -14,7 +14,7 @@ GOLINT=golangci-lint run -c .golangci.yaml
 
 # Minimum total statement coverage enforced by `make cover`. This is a ratchet:
 # it should only ever go up. Raise it as phases land.
-COVER_MIN=74
+COVER_MIN=75
 
 COVERPROFILE=tmp/cover.out
 
