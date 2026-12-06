@@ -82,8 +82,8 @@ func TestWrite_AppliesPermsToExistingFile(t *testing.T) {
 	}
 }
 
-// TestWrite_LeavesNoTempFiles guards against accumulating turds in the data
-// directory, which state.ListAll would otherwise try to interpret as boxes.
+// TestWrite_LeavesNoTempFiles guards against a temporary file being left
+// beside the destination -- in ~/.ssh or a box directory -- by every write.
 func TestWrite_LeavesNoTempFiles(t *testing.T) {
 	t.Parallel()
 

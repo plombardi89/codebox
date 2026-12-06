@@ -41,9 +41,8 @@ func Write(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 
 	// The temp file must share a directory with the destination: rename is
-	// only atomic within a single filesystem. The leading dot keeps a
-	// half-written file from being picked up by directory scans such as
-	// state.ListAll.
+	// only atomic within a single filesystem. The leading dot keeps one left
+	// behind by a crash out of ordinary directory listings.
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("creating temp file in %s: %w", dir, err)

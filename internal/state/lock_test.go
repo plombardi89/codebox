@@ -23,9 +23,9 @@ func TestLockBox_ExcludesSecondHolder(t *testing.T) {
 		t.Fatalf("first LockBox: %v", err)
 	}
 
-	// flock is per-process, so a same-process second acquisition of an
-	// already-held lock is what we can assert here: it must not succeed
-	// silently and must not block forever.
+	// flock locks belong to an open file description, and LockBox opens the
+	// lock file afresh, so a second acquisition conflicts even within one
+	// process. It must fail rather than succeed silently or block forever.
 	done := make(chan error, 1)
 
 	go func() {

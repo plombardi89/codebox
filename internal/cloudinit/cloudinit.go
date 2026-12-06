@@ -227,7 +227,7 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 
 	out := buf.String()
 
-	// Validate the rendered YAML (skip the #cloud-config directive line).
+	// Validate the rendered YAML. The #cloud-config line parses as a comment.
 	var check any
 	if err := yaml.Unmarshal([]byte(out), &check); err != nil {
 		return "", fmt.Errorf("rendered cloud-init is not valid YAML: %w", err)
