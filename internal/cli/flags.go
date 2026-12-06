@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/mutagen"
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // mustFlag returns a flag's value from one of pflag's typed getters, which
@@ -78,6 +79,14 @@ func addWaitFlag(cmd *cobra.Command, defaultValue string) {
 // exposed.
 func contextWithTimeoutDetached(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(parent), timeout)
+}
+
+// registerProviderFlags registers every provider's flags on cmd, so a command
+// that calls a box's provider can parse its configuration.
+func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {
+	for _, p := range reg.All() {
+		p.RegisterFlags(cmd.Flags())
+	}
 }
 
 // cmdStreams routes a child process's output through the command's writers,

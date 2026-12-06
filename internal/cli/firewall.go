@@ -88,6 +88,10 @@ func saveFirewallState(dataDir string, st *state.Box, log *slog.Logger) {
 	}
 }
 
+// nameAndCIDR is the number of arguments to 'firewall allow' or 'revoke'
+// when a CIDR is given.
+const nameAndCIDR = 2
+
 // containsCIDR reports whether a provider's list of sources includes cidr,
 // comparing normalised forms.
 func containsCIDR(sources []string, cidr string) bool {
@@ -98,13 +102,6 @@ func containsCIDR(sources []string, cidr string) bool {
 	}
 
 	return false
-}
-
-// registerProviderFlags lets provider config be parsed by firewall commands.
-func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {
-	for _, p := range reg.All() {
-		p.RegisterFlags(cmd.Flags())
-	}
 }
 
 func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -240,14 +237,8 @@ func runFirewallAllow(
 			return err
 		}
 
-		if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+		if err := reportAllowed(out, name, cidr, req.Box.Network); err != nil {
 			return err
-		}
-
-		if req.Box.Network == state.NetworkTailscale {
-			if _, err := fmt.Fprintf(out, "Connect with 'codebox ssh %s --public'.\n", name); err != nil {
-				return err
-			}
 		}
 
 		_, err := fmt.Fprintf(out, "Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr)
@@ -298,14 +289,8 @@ func runFirewallAllow(
 		return errors.Join(allowErr, revokeErr)
 	}
 
-	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+	if err := reportAllowed(out, name, cidr, req.Box.Network); err != nil {
 		return err
-	}
-
-	if req.Box.Network == state.NetworkTailscale {
-		if _, err := fmt.Fprintf(out, "Connect with 'codebox ssh %s --public'.\n", name); err != nil {
-			return err
-		}
 	}
 
 	// Holding the lock for the whole TTL locked the user out of every other
@@ -316,9 +301,25 @@ func runFirewallAllow(
 	return waitAndRevoke(cmd, fw, req.Config, dataDir, name, cidr, ttl, log)
 }
 
+// reportAllowed says that cidr may now reach a box, and how to connect to a
+// tailnet box over its public address.
+func reportAllowed(out io.Writer, name, cidr, network string) error {
+	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+		return err
+	}
+
+	if network != state.NetworkTailscale {
+		return nil
+	}
+
+	_, err := fmt.Fprintf(out, "Connect with 'codebox ssh %s --public'.\n", name)
+
+	return err
+}
+
 // ttlTick bounds how long a --ttl grant can outlive its deadline after the
 // machine wakes from sleep.
-var ttlTick = 15 * time.Second
+const ttlTick = 15 * time.Second
 
 // waitAndRevoke holds the allowance open for ttl and then removes it.
 //
@@ -465,8 +466,6 @@ func waitUntil(ctx context.Context, deadline time.Time, tick time.Duration) bool
 
 // resolveAllowCIDR determines which source range to permit.
 func resolveAllowCIDR(cmd *cobra.Command, args []string) (string, error) {
-	const nameAndCIDR = 2
-
 	if boolFlag(cmd, "allow-any") {
 		if len(args) == nameAndCIDR {
 			return "", fmt.Errorf("--allow-any cannot be combined with an explicit CIDR")
@@ -528,8 +527,6 @@ func runFirewallRevoke(
 	}
 
 	all := boolFlag(cmd, "all")
-
-	const nameAndCIDR = 2
 
 	out := cmd.OutOrStdout()
 
