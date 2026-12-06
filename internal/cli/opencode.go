@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -117,12 +117,10 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	// Ensure the tunnel process is cleaned up and reaped on exit.
 	defer func() {
-		if tunnelCmd.Process != nil {
-			log.Debug("killing SSH tunnel process")
+		log.Debug("killing SSH tunnel process")
 
-			if err := tunnelCmd.Process.Kill(); err != nil {
-				log.Debug("killing SSH tunnel process", "error", err)
-			}
+		if err := tunnelCmd.Process.Kill(); err != nil {
+			log.Debug("killing SSH tunnel process", "error", err)
 		}
 
 		<-tunnelDone
@@ -189,12 +187,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 // server. The server is managed by a systemd user service on the VM, so only
 // port forwarding (-N) is needed.
 func tunnelArgs(keyPath string, sshPort, localPort int, host string) []string {
-	return []string{
-		"-i", keyPath,
-		"-p", strconv.Itoa(sshPort),
-		"-o", "IdentitiesOnly=yes",
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
+	return append(sshBaseArgs(keyPath, sshPort),
 		// Without this, ssh only warns when it cannot bind the local port and
 		// keeps running; the health check then succeeds against whatever
 		// already listens there, and the TUI attaches to the wrong server.
@@ -202,7 +195,7 @@ func tunnelArgs(keyPath string, sshPort, localPort int, host string) []string {
 		"-N",
 		"-L", fmt.Sprintf("%d:127.0.0.1:%d", localPort, remoteOpenCodePort),
 		fmt.Sprintf("%s@%s", state.DefaultUser, host),
-	}
+	)
 }
 
 // freeLocalPort returns a loopback port that is free right now.
@@ -267,31 +260,26 @@ func waitForHealth(
 
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 3 * time.Second}
+	tunnelExited := errors.New("SSH tunnel exited before OpenCode server became ready")
 
 	writeProgress(progress, "Waiting for OpenCode server...")
+	defer writeProgress(progress, "\n")
 
 	for {
 		if time.Now().After(deadline) {
-			writeProgress(progress, "\n")
 			return fmt.Errorf("OpenCode server not ready after %s", timeout)
-		}
-
-		if ctx.Err() != nil {
-			writeProgress(progress, "\n")
-			return ctx.Err()
 		}
 
 		select {
 		case <-tunnelDone:
-			writeProgress(progress, "\n")
-			return fmt.Errorf("SSH tunnel exited before OpenCode server became ready")
+			return tunnelExited
 		default:
 		}
 
 		log.Debug("polling OpenCode health", "url", url)
 
 		if healthOK(ctx, client, url, log) {
-			writeProgress(progress, " ready"+"\n")
+			writeProgress(progress, " ready")
 			return nil
 		}
 
@@ -299,11 +287,9 @@ func waitForHealth(
 
 		select {
 		case <-ctx.Done():
-			writeProgress(progress, "\n")
 			return ctx.Err()
 		case <-tunnelDone:
-			writeProgress(progress, "\n")
-			return fmt.Errorf("SSH tunnel exited before OpenCode server became ready")
+			return tunnelExited
 		case <-time.After(pollInterval):
 		}
 	}

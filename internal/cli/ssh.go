@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -69,17 +70,8 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		}
 	}
 
-	sshArgs := []string{
-		"ssh",
-		"-i", keyPath,
-		"-p", fmt.Sprintf("%d", st.SSHPort),
-		// Only the box's key: offering every agent key first can exhaust
-		// sshd's MaxAuthTries before this one is tried.
-		"-o", "IdentitiesOnly=yes",
-		"-o", "StrictHostKeyChecking=no",
-		"-o", "UserKnownHostsFile=/dev/null",
-		fmt.Sprintf("%s@%s", state.DefaultUser, host),
-	}
+	sshArgs := append([]string{"ssh"}, sshBaseArgs(keyPath, st.SSHPort)...)
+	sshArgs = append(sshArgs, fmt.Sprintf("%s@%s", state.DefaultUser, host))
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
@@ -97,4 +89,19 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	// G204: sshPath comes from exec.LookPath and sshArgs are built from a
 	// validated box name; exec replaces this process without a shell.
 	return syscall.Exec(sshPath, sshArgs, os.Environ()) //nolint:gosec // See note above.
+}
+
+// sshBaseArgs are the ssh options for connecting to a box with its key.
+//
+// Only the box's key is offered: offering every agent key first can exhaust
+// sshd's MaxAuthTries before this one is tried. The host key is not checked;
+// see sshClientConfig.
+func sshBaseArgs(keyPath string, port int) []string {
+	return []string{
+		"-i", keyPath,
+		"-p", strconv.Itoa(port),
+		"-o", "IdentitiesOnly=yes",
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+	}
 }
