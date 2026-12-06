@@ -878,3 +878,13 @@ func (f *fakeAPI) serverAction(w http.ResponseWriter, r *http.Request) {
 		Action: f.newActionLocked(r.PathValue("action"), ""),
 	})
 }
+
+// attach applies a stored firewall to a stored server.
+func (f *fakeAPI) attach(firewallID, serverID int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if fw, ok := f.firewalls[firewallID]; ok {
+		f.attachLocked(fw, serverID)
+	}
+}

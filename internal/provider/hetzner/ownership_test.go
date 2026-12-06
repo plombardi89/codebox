@@ -1,0 +1,215 @@
+package hetzner
+
+import (
+	"context"
+	"strconv"
+	"testing"
+
+	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
+
+	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/state"
+)
+
+// ownLabels returns the labels the request's box would put on its resources.
+func ownLabels(t *testing.T, req provider.Request) map[string]string {
+	t.Helper()
+
+	key, err := keyLabel(req.SSHPublicKey)
+	if err != nil {
+		t.Fatalf("keyLabel: %v", err)
+	}
+
+	return boxLabels(req.Box.Name, key)
+}
+
+func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
+	t.Parallel()
+
+	key, err := keyLabel(testPublicKey(t))
+	if err != nil {
+		t.Fatalf("keyLabel: %v", err)
+	}
+
+	labels := map[string]any{}
+	for k, v := range boxLabels("a-55-character-box-name-is-the-longest-codebox-accepts", key) {
+		labels[k] = v
+	}
+
+	if ok, err := hcloud.ValidateResourceLabels(labels); !ok {
+		t.Errorf("labels rejected by Hetzner's rules: %v", err)
+	}
+}
+
+// TestUp_AdoptsItsOwnServer covers an interrupted create that made the server
+// but never saved its ID: the retry must pick it up rather than fail on the
+// duplicate name.
+func TestUp_AdoptsItsOwnServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	id := api.addServer("mybox", "running", ownLabels(t, req))
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if got := req.Box.ProviderData[KeyServerID]; got != strconv.FormatInt(id, 10) {
+		t.Errorf("server_id = %q, want the existing server %d", got, id)
+	}
+
+	if n := len(api.requestsFor("POST /servers")); n != 0 {
+		t.Errorf("created %d servers, want the existing one adopted", n)
+	}
+}
+
+// TestUp_RefusesAForeignServer covers two machines with a box of the same
+// name in one project: the second must not take over the first's server.
+func TestUp_RefusesAForeignServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	api.addServer("mybox", "running", boxLabels("mybox", "someone-elses-key"))
+
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up adopted a server created for a different key pair")
+	}
+
+	if req.Box.ProviderData[KeyServerID] != "" {
+		t.Error("the foreign server was recorded as this box's")
+	}
+
+	if api.sshKeyCount() != 0 || api.firewallCount() != 0 {
+		t.Error("resources were created despite the name conflict")
+	}
+}
+
+func TestUp_ReusesItsOwnSSHKeyByFingerprint(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	existing := api.addSSHKey("renamed-in-the-console", req.SSHPublicKey, nil)
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if got := req.Box.ProviderData[KeySSHKeyID]; got != strconv.FormatInt(existing.ID, 10) {
+		t.Errorf("ssh_key_id = %q, want the existing key %d", got, existing.ID)
+	}
+
+	if api.sshKeyCount() != 1 {
+		t.Errorf("SSH keys = %d, want the existing one reused", api.sshKeyCount())
+	}
+}
+
+// TestUp_RefusesAnSSHKeyWithADifferentPublicKey covers a key named like the
+// box but holding another public key. Reusing it would install a key this
+// machine cannot log in with.
+func TestUp_RefusesAnSSHKeyWithADifferentPublicKey(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	api.addSSHKey("codebox-mybox", testPublicKey(t), boxLabels("mybox", "other"))
+
+	if err := p.Up(context.Background(), createRequest(t, "mybox")); err == nil {
+		t.Fatal("Up reused an SSH key holding a different public key")
+	}
+
+	if api.serverCount() != 0 {
+		t.Error("a server was created")
+	}
+}
+
+func TestUp_RefusesAForeignFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	api.addFirewall("codebox-mybox", boxLabels("mybox", "other"), nil)
+
+	if err := p.Up(context.Background(), createRequest(t, "mybox")); err == nil {
+		t.Fatal("Up adopted a firewall created for a different key pair")
+	}
+
+	if n := len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 0 {
+		t.Error("the foreign firewall's rules were rewritten")
+	}
+}
+
+// TestUp_RefusesAFirewallAttachedElsewhere guards against rewriting the rules
+// of a firewall that protects a server belonging to something else.
+func TestUp_RefusesAFirewallAttachedElsewhere(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	other := api.addServer("unrelated", "running", nil)
+	fwID := api.addFirewall("codebox-mybox", ownLabels(t, req), nil)
+	api.attach(fwID, other)
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up rewrote a firewall attached to another server")
+	}
+}
+
+// TestDelete_LeavesAFirewallSharedWithAnotherServer ensures deleting a box
+// never detaches its firewall from a server that is not the box's own.
+func TestDelete_LeavesAFirewallSharedWithAnotherServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	other := api.addServer("unrelated", "running", nil)
+	fwID := api.addFirewall("codebox-mybox", boxLabels("mybox", ""), nil)
+	api.attach(fwID, other)
+
+	req := provider.Request{Box: &state.Box{
+		Name:         "mybox",
+		ProviderData: map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)},
+	}}
+
+	if err := p.Delete(context.Background(), req); err == nil {
+		t.Fatal("Delete succeeded while the firewall protects another server")
+	}
+
+	fw, ok := api.firewall(fwID)
+	if !ok || len(fw.AppliedTo) != 1 {
+		t.Errorf("firewall present=%v applied_to=%v, want it left attached to the other server", ok, fw.AppliedTo)
+	}
+}
+
+// TestFirewallOps_IgnoreAFirewallFoundOnlyByName ensures break-glass changes
+// act only on the firewall recorded for the box, never on another machine's
+// firewall that happens to share the name.
+func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	rule := schema.FirewallRule{
+		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"198.51.100.0/24"},
+	}
+	api.addFirewall("codebox-mybox", boxLabels("mybox", "other"), []schema.FirewallRule{rule})
+
+	req := provider.Request{Box: &state.Box{Name: "mybox", ProviderData: map[string]string{}}}
+
+	rules, err := p.ListSSHRules(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ListSSHRules: %v", err)
+	}
+
+	if len(rules) != 0 {
+		t.Errorf("ListSSHRules reported another box's rules: %v", rules)
+	}
+
+	if err := p.RevokeSSH(context.Background(), req, "198.51.100.0/24"); err != nil {
+		t.Fatalf("RevokeSSH: %v", err)
+	}
+
+	if n := len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 0 {
+		t.Error("RevokeSSH rewrote another box's firewall")
+	}
+}

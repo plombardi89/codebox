@@ -246,29 +246,28 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	// No existing server -- create from scratch.
 	st.EnsureProviderData()
 
-	// Create or reuse SSH key in Hetzner.
-	sshKeyName := boxname.HostPrefix + st.Name
-
-	sshKey, _, err := client.SSHKey.GetByName(ctx, sshKeyName)
+	key, err := keyLabel(req.SSHPublicKey)
 	if err != nil {
-		return fmt.Errorf("looking up SSH key: %w", err)
+		return err
 	}
 
-	if sshKey == nil {
-		h.log.Info("creating SSH key", "name", sshKeyName)
-
-		sshKey, _, err = client.SSHKey.Create(ctx, hcloud.SSHKeyCreateOpts{
-			Name:      sshKeyName,
-			PublicKey: req.SSHPublicKey,
-		})
-		if err != nil {
-			return fmt.Errorf("creating SSH key: %w", err)
-		}
-	} else {
-		h.log.Debug("SSH key already exists", "name", sshKeyName)
+	// A server with this name may already exist if an earlier create was
+	// interrupted after the server was made but before its ID was saved.
+	adopted, err := h.adoptServer(ctx, client, st, key)
+	if err != nil {
+		return err
 	}
 
-	st.ProviderData[KeySSHKeyID] = fmt.Sprintf("%d", sshKey.ID)
+	if adopted {
+		return h.resumeServer(ctx, client, st)
+	}
+
+	sshKey, err := h.ensureSSHKey(ctx, client, st, req.SSHPublicKey, key)
+	if err != nil {
+		return err
+	}
+
+	st.ProviderData[KeySSHKeyID] = strconv.FormatInt(sshKey.ID, 10)
 
 	// Create server.
 	h.log.Info("creating server", "name", st.Name, "type", serverType, "location", location, "image", image)
@@ -278,7 +277,12 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	// req.AllowedSSHCIDRs is empty by default, which produces a firewall with
 	// no inbound rules: Hetzner then denies all inbound traffic and the box is
 	// reached over Tailscale.
-	fw, err := h.ensureFirewall(ctx, client, st, req.AllowedSSHCIDRs)
+	fw, err := h.findFirewall(ctx, client, st, key)
+	if err != nil {
+		return err
+	}
+
+	fw, err = h.ensureFirewall(ctx, client, st, fw, req.AllowedSSHCIDRs, key)
 	if err != nil {
 		return err
 	}
@@ -299,6 +303,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		SSHKeys:   []*hcloud.SSHKey{sshKey},
 		Firewalls: []*hcloud.ServerCreateFirewall{{Firewall: hcloud.Firewall{ID: fw.ID}}},
 		UserData:  req.UserData.Reveal(),
+		Labels:    boxLabels(st.Name, key),
 	})
 	if err != nil {
 		return fmt.Errorf("creating server: %w", err)
@@ -337,6 +342,87 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	h.log.Debug("server created", "server_id", result.Server.ID, "ip", st.IP)
 
 	return nil
+}
+
+// adoptServer looks for an existing server named after the box and records
+// it if its labels show it was created for this box's key pair.
+//
+// Server names are unique per project, so creating one while a server of the
+// same name exists fails. Adopting our own covers an interrupted create; a
+// server of the same name that is not ours is reported rather than touched.
+func (h *hetznerProvider) adoptServer(ctx context.Context, client *hcloud.Client, st *state.Box, key string) (bool, error) {
+	server, _, err := client.Server.GetByName(ctx, st.Name)
+	if err != nil {
+		return false, fmt.Errorf("checking for an existing server named %q: %w", st.Name, err)
+	}
+
+	if server == nil {
+		return false, nil
+	}
+
+	if !ownedByName(server.Labels, st.Name, key) {
+		return false, fmt.Errorf(
+			"a server named %q already exists in this Hetzner project but was not created for this box; "+
+				"it may belong to another machine's box of the same name. Choose a different box name", st.Name)
+	}
+
+	h.log.Warn("adopting an existing server created for this box", "name", st.Name, "server_id", server.ID)
+	st.ProviderData[KeyServerID] = strconv.FormatInt(server.ID, 10)
+
+	return true, nil
+}
+
+// ensureSSHKey returns the project SSH key holding the box's public key,
+// creating it if needed.
+//
+// Hetzner keeps public keys unique per project, so a key with a matching
+// fingerprint is this box's own key. A key that merely has the expected name
+// holds some other public key, and is never reused: the server would then
+// trust a key this machine does not have.
+func (h *hetznerProvider) ensureSSHKey(
+	ctx context.Context, client *hcloud.Client, st *state.Box, publicKey, key string,
+) (*hcloud.SSHKey, error) {
+	fingerprint, err := md5Fingerprint(publicKey)
+	if err != nil {
+		return nil, err
+	}
+
+	sshKey, _, err := client.SSHKey.GetByFingerprint(ctx, fingerprint)
+	if err != nil {
+		return nil, fmt.Errorf("looking up SSH key: %w", err)
+	}
+
+	if sshKey != nil {
+		h.log.Debug("reusing SSH key", "name", sshKey.Name, "ssh_key_id", sshKey.ID)
+		return sshKey, nil
+	}
+
+	name := boxname.HostPrefix + st.Name
+
+	existing, _, err := client.SSHKey.GetByName(ctx, name)
+	if err != nil {
+		return nil, fmt.Errorf("looking up SSH key %s: %w", name, err)
+	}
+
+	if existing != nil {
+		return nil, fmt.Errorf(
+			"an SSH key named %q already exists in this Hetzner project with a different public key; "+
+				"it belongs to another box of the same name or is left over from a deleted one. "+
+				"Delete it in the Hetzner console if it is unused, or choose a different box name", name)
+	}
+
+	h.log.Info("creating SSH key", "name", name)
+
+	sshKey, _, err = client.SSHKey.Create(ctx, hcloud.SSHKeyCreateOpts{
+		Name:      name,
+		PublicKey: publicKey,
+		Labels:    boxLabels(st.Name, key),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("creating SSH key: %w", err)
+	}
+
+	return sshKey, nil
 }
 
 func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
@@ -429,6 +515,7 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
+	serverID := recordedServerID(st)
 	server, err := getServer(ctx, client, st)
 
 	switch {
@@ -473,12 +560,12 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		errs = append(errs, err)
 	}
 
-	if err := h.deleteFirewall(ctx, client, st); err != nil {
+	if err := h.deleteFirewall(ctx, client, st, serverID); err != nil {
 		errs = append(errs, err)
 	}
 
 	if len(errs) > 0 {
-		return fmt.Errorf("the server was deleted but cleanup is incomplete: %w", errors.Join(errs...))
+		return fmt.Errorf("cleaning up the box's remaining resources: %w", errors.Join(errs...))
 	}
 
 	return nil

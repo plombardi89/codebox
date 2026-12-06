@@ -269,8 +269,8 @@ func TestDelete_CleansUpWithoutAServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	key := api.addSSHKey("codebox-mybox", testPublicKey(t), nil)
-	fwID := api.addFirewall("codebox-mybox", nil, nil)
+	key := api.addSSHKey("codebox-mybox", testPublicKey(t), boxLabels("mybox", ""))
+	fwID := api.addFirewall("codebox-mybox", boxLabels("mybox", ""), nil)
 
 	req := provider.Request{Box: &state.Box{
 		Name: "mybox",
