@@ -75,7 +75,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		}
 	}()
 
-	if err := p.Down(cmd.Context(), provider.Request{Box: st, Config: cfg}); err != nil {
+	if err := p.Down(cmd.Context(), existingBoxRequest(dataDir, st, cfg)); err != nil {
 		return fmt.Errorf("stopping box: %w", err)
 	}
 

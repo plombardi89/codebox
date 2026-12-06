@@ -15,7 +15,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -636,5 +638,66 @@ func TestDown_RefusesADeletedBox(t *testing.T) {
 
 	if env.provider.downCalls != 0 || env.provider.statusCalls != 0 {
 		t.Error("the provider was called for a box with no cloud resources")
+	}
+}
+
+// TestProviderRequestsCarryThePublicKey: a provider checks an existing box's
+// resources against the box's key before acting on them, and refuses to
+// change or expose them without it. Every request for an existing box
+// carries the key, whichever command builds it.
+func TestProviderRequestsCarryThePublicKey(t *testing.T) {
+	for name, tt := range map[string]struct {
+		args     []string
+		requests func(f *fakeProvider) []provider.Request
+	}{
+		"down": {
+			args:     []string{"down", "mybox"},
+			requests: func(f *fakeProvider) []provider.Request { return f.downRequests },
+		},
+		"up resuming a box": {
+			args:     []string{"up", "mybox", "--wait", "0"},
+			requests: func(f *fakeProvider) []provider.Request { return f.upRequests },
+		},
+		"ls --refresh": {
+			args:     []string{"ls", "--refresh"},
+			requests: func(f *fakeProvider) []provider.Request { return f.statusRequests },
+		},
+		"up --recreate": {
+			args: []string{"up", "mybox", "--recreate", "--yes", "--wait", "0"},
+			requests: func(f *fakeProvider) []provider.Request {
+				return slices.Concat(f.statusRequests, f.destroyRequests, f.upRequests)
+			},
+		},
+		"rm": {
+			args: []string{"rm", "mybox", "--yes"},
+			requests: func(f *fakeProvider) []provider.Request {
+				return slices.Concat(f.statusRequests, f.deleteRequests)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnvWithBox(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+			pub, err := sshkey.ReadPublicKey(datadir.SSHDir(env.dataDir, "mybox"))
+			if err != nil {
+				t.Fatalf("reading public key: %v", err)
+			}
+
+			if err := env.run(tt.args...); err != nil {
+				t.Fatalf("%v: %v", tt.args, err)
+			}
+
+			reqs := tt.requests(env.provider)
+			if len(reqs) == 0 {
+				t.Fatalf("%v made no provider request", tt.args)
+			}
+
+			for i, req := range reqs {
+				if req.SSHPublicKey != pub {
+					t.Errorf("request %d carries public key %q, want the box's", i, req.SSHPublicKey)
+				}
+			}
+		})
 	}
 }

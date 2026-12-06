@@ -37,8 +37,13 @@ type fakeProvider struct {
 	// provider.ErrNeedsCreate unless the request can create one.
 	vmMissing bool
 
-	// upRequests records every request passed to Up.
-	upRequests []provider.Request
+	// upRequests records every request passed to Up, and the others every
+	// request passed to the method they are named for.
+	upRequests      []provider.Request
+	downRequests    []provider.Request
+	deleteRequests  []provider.Request
+	destroyRequests []provider.Request
+	statusRequests  []provider.Request
 
 	// liveStatus, when set, is the status Status reports.
 	liveStatus string
@@ -107,6 +112,7 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 
 func (f *fakeProvider) Down(_ context.Context, req provider.Request) error {
 	f.downCalls++
+	f.downRequests = append(f.downRequests, req)
 
 	if f.err != nil {
 		return f.err
@@ -119,6 +125,7 @@ func (f *fakeProvider) Down(_ context.Context, req provider.Request) error {
 
 func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 	f.deleteCalls++
+	f.deleteRequests = append(f.deleteRequests, req)
 
 	for _, k := range f.deleteClears {
 		delete(req.Box.ProviderData, k)
@@ -129,6 +136,7 @@ func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 
 func (f *fakeProvider) DestroyVM(_ context.Context, req provider.Request) error {
 	f.destroyVMCalls++
+	f.destroyRequests = append(f.destroyRequests, req)
 
 	for _, k := range f.destroyClears {
 		delete(req.Box.ProviderData, k)
@@ -143,6 +151,7 @@ func (f *fakeProvider) DestroyVM(_ context.Context, req provider.Request) error 
 
 func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
 	f.statusCalls++
+	f.statusRequests = append(f.statusRequests, req)
 
 	if f.liveStatus != "" {
 		req.Box.Status = f.liveStatus
@@ -188,6 +197,25 @@ type fakeFirewaller struct {
 	// recordOnAllow is written into the box's ProviderData by AllowSSH, as a
 	// provider does when it has to create a firewall.
 	recordOnAllow map[string]string
+
+	// requests records every request passed to a Firewaller method.
+	requests []provider.Request
+}
+
+// record notes a request passed to a Firewaller method.
+func (f *fakeFirewaller) record(req provider.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.requests = append(f.requests, req)
+}
+
+// Requests returns a copy of the requests passed to Firewaller methods.
+func (f *fakeFirewaller) Requests() []provider.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.requests)
 }
 
 // Rules returns a copy of the current rule set.
@@ -207,6 +235,8 @@ func (f *fakeFirewaller) SetRules(rules ...string) {
 }
 
 func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
+	f.record(req)
+
 	if f.err != nil {
 		return false, f.err
 	}
@@ -238,7 +268,9 @@ func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr 
 	return added, nil
 }
 
-func (f *fakeFirewaller) RevokeSSH(_ context.Context, _ provider.Request, cidr string) (bool, error) {
+func (f *fakeFirewaller) RevokeSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
+	f.record(req)
+
 	if f.err != nil {
 		return false, f.err
 	}
@@ -252,7 +284,9 @@ func (f *fakeFirewaller) RevokeSSH(_ context.Context, _ provider.Request, cidr s
 	return len(f.rules) != before, nil
 }
 
-func (f *fakeFirewaller) RevokeAllSSH(context.Context, provider.Request) ([]string, error) {
+func (f *fakeFirewaller) RevokeAllSSH(_ context.Context, req provider.Request) ([]string, error) {
+	f.record(req)
+
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -266,7 +300,9 @@ func (f *fakeFirewaller) RevokeAllSSH(context.Context, provider.Request) ([]stri
 	return removed, nil
 }
 
-func (f *fakeFirewaller) ListSSHRules(context.Context, provider.Request) ([]string, error) {
+func (f *fakeFirewaller) ListSSHRules(_ context.Context, req provider.Request) ([]string, error) {
+	f.record(req)
+
 	if f.err != nil {
 		return nil, f.err
 	}

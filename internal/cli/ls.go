@@ -182,7 +182,7 @@ func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string
 		return nil, err
 	}
 
-	if err := p.Status(cmd.Context(), provider.Request{Box: st, Config: cfg}); err != nil {
+	if err := p.Status(cmd.Context(), existingBoxRequest(dataDir, st, cfg)); err != nil {
 		return nil, err
 	}
 

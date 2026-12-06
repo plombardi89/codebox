@@ -121,7 +121,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	default:
 		creating = false
-		p, req, err = prepareResume(cmd, reg, st)
+		p, req, err = prepareResume(cmd, reg, dataDir, st)
 	}
 
 	// The user declined, and confirm said so.
@@ -520,7 +520,7 @@ func prepareRecreate(
 		return nil, provider.Request{}, errAborted
 	}
 
-	leaveTailnet(cmd, p, provider.Request{Box: &prevState, Config: req.Config},
+	leaveTailnet(cmd, p, existingBoxRequest(dataDir, &prevState, req.Config),
 		sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, st.Name)), log)
 
 	log.Info("recreate: deleting VM", "name", st.Name)
@@ -594,7 +594,9 @@ func requireSameProvider(cmd *cobra.Command, st *state.Box, hint string) error {
 // prepareResume builds the request for starting an existing box. It needs no
 // auth key, profile or cloud-init: those apply only to creating a VM, and a
 // provider that finds the VM gone asks for them with ErrNeedsCreate.
-func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (provider.Provider, provider.Request, error) {
+func prepareResume(
+	cmd *cobra.Command, reg *provider.Registry, dataDir string, st *state.Box,
+) (provider.Provider, provider.Request, error) {
 	for _, flag := range createOnlyFlags {
 		if !cmd.Flags().Changed(flag) {
 			continue
@@ -622,7 +624,7 @@ func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (p
 		return nil, provider.Request{}, err
 	}
 
-	return p, provider.Request{Box: st, Config: cfg}, nil
+	return p, existingBoxRequest(dataDir, st, cfg), nil
 }
 
 // matchesCreateSetting reports whether a create-only flag asks for what the

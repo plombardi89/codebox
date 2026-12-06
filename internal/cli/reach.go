@@ -199,13 +199,15 @@ func runningPerProvider(ctx context.Context, p provider.Provider, req provider.R
 	return status == state.StatusUp
 }
 
-// liveStatus asks the provider for a box's status. It checks a copy, leaving
-// the box's record alone.
+// liveStatus asks the provider for a box's status. It checks a copy of the
+// box, leaving its record alone, with the rest of req as given.
 func liveStatus(ctx context.Context, p provider.Provider, req provider.Request) (string, error) {
 	live := *req.Box
 	live.ProviderData = maps.Clone(req.Box.ProviderData)
 
-	err := p.Status(ctx, provider.Request{Box: &live, Config: req.Config})
+	req.Box = &live
+
+	err := p.Status(ctx, req)
 
 	return live.Status, err
 }

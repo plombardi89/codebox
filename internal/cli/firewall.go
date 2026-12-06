@@ -13,7 +13,6 @@ import (
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/publicip"
-	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -66,15 +65,7 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 		return nil, req, fmt.Errorf("provider %q does not support firewall management", st.Provider)
 	}
 
-	req = provider.Request{Box: st, Config: cfg}
-
-	// The public key lets a provider label a firewall it has to create as
-	// this box's, so the box's own later commands recognise it.
-	if pub, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, name)); err == nil {
-		req.SSHPublicKey = pub
-	}
-
-	return fw, req, nil
+	return fw, existingBoxRequest(dataDir, st, cfg), nil
 }
 
 // saveFirewallState persists what a firewall change recorded in the box --
@@ -434,7 +425,7 @@ func revokeHeldGrant(
 		return err
 	}
 
-	req := provider.Request{Box: st, Config: held.Config, SSHPublicKey: held.SSHPublicKey}
+	req := existingBoxRequest(dataDir, st, held.Config)
 
 	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
 

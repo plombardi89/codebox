@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/interrupt"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -233,6 +235,48 @@ func TestFirewallAllow_TTLRevokesWhenOutputFails(t *testing.T) {
 
 	if len(fw.Rules()) != 0 {
 		t.Error("the allowance was left open when writing to stdout failed")
+	}
+}
+
+// TestFirewallAllow_TTLRequestsCarryThePublicKey covers the revoke at the end
+// of a --ttl wait, made from state reloaded then: a provider refuses to
+// change a box's firewall without the box's key, which would leave the grant
+// open.
+func TestFirewallAllow_TTLRequestsCarryThePublicKey(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	sshDir := datadir.SSHDir(env.dataDir, "mybox")
+	if err := sshkey.Generate(sshDir, discardLog()); err != nil {
+		t.Fatalf("generating keys: %v", err)
+	}
+
+	pub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		t.Fatalf("reading public key: %v", err)
+	}
+
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+
+	// The revoke finds nothing, so the rules are listed as well.
+	fw.SetRules()
+	cancel()
+
+	if err := <-done; !interruptedCleanly(err) {
+		t.Fatalf("allow --ttl: %v", err)
+	}
+
+	// The list and allow before the wait, then the revoke and list after.
+	reqs := fw.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("got %d firewall requests, want 4", len(reqs))
+	}
+
+	for i, req := range reqs {
+		if req.SSHPublicKey != pub {
+			t.Errorf("request %d carries public key %q, want the box's", i, req.SSHPublicKey)
+		}
 	}
 }
 

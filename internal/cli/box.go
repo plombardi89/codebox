@@ -12,6 +12,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -90,6 +91,25 @@ func releaser(unlock state.Unlock, log *slog.Logger) func() {
 			log.Warn("releasing box lock", "error", err)
 		}
 	})
+}
+
+// existingBoxRequest builds the request for a provider call on a box that
+// already exists: the box, the provider's configuration, and the box's public
+// key.
+//
+// A provider checks the box's cloud resources against the key before acting
+// on them -- box names are unique only per data directory, so another
+// machine's box can share the name -- and refuses to change or expose them
+// without it. The key is read best effort: a box whose key file is missing
+// still gets a request, and the provider decides what it can do without it.
+func existingBoxRequest(dataDir string, st *state.Box, cfg provider.Config) provider.Request {
+	req := provider.Request{Box: st, Config: cfg}
+
+	if pub, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, st.Name)); err == nil {
+		req.SSHPublicKey = pub
+	}
+
+	return req
 }
 
 // boxProvider returns a box's provider, and its configuration as given by the
