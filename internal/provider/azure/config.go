@@ -24,6 +24,12 @@ type Config struct {
 	VMSize         string
 	Location       string
 	SubscriptionID string
+
+	// VMSizeSet and LocationSet record whether the values were given
+	// explicitly rather than defaulted, so an existing box's recorded
+	// settings win over defaults but not over a deliberate choice.
+	VMSizeSet   bool
+	LocationSet bool
 }
 
 // EscrowsPrivateKey implements provider.KeyEscrower. Azure stores the key in
@@ -59,6 +65,9 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 
 		*f.dest = v
 	}
+
+	cfg.VMSizeSet = fs.Changed("azure-vm-size")
+	cfg.LocationSet = fs.Changed("azure-location")
 
 	return cfg, nil
 }

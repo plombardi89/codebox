@@ -61,7 +61,7 @@ func TestUp_CreatesBox(t *testing.T) {
 		t.Errorf("box = %+v, want up with an IP", st)
 	}
 
-	if power, ok := f.vm(rg, "codebox"); !ok || power != "running" {
+	if power, ok := f.vm(rg); !ok || power != "running" {
 		t.Errorf("VM present=%v power=%q, want running", ok, power)
 	}
 
@@ -86,7 +86,7 @@ func TestUp_StartsDeallocatedVM(t *testing.T) {
 	rg := rgPrefix + "mybox"
 
 	f.addResourceGroup(rg, nil)
-	f.addVM(rg, "codebox", "deallocated")
+	f.addVM(rg, "deallocated")
 
 	req := createRequest("mybox")
 	req.Box.ProviderData = map[string]string{
@@ -104,7 +104,7 @@ func TestUp_StartsDeallocatedVM(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if power, _ := f.vm(rg, "codebox"); power != "running" {
+	if power, _ := f.vm(rg); power != "running" {
 		t.Errorf("power state = %q, want running", power)
 	}
 
@@ -180,7 +180,7 @@ func TestStatus_MapsPowerState(t *testing.T) {
 	req := upBox(t, p)
 	rg := req.Box.ProviderData[KeyResourceGroup]
 
-	f.setPowerState(rg, "codebox", "deallocated")
+	f.setPowerState(rg, "deallocated")
 
 	if err := p.Status(context.Background(), req); err != nil {
 		t.Fatalf("Status: %v", err)
@@ -202,11 +202,11 @@ func TestDestroyVM_RemovesVMAndDisk(t *testing.T) {
 		t.Fatalf("DestroyVM: %v", err)
 	}
 
-	if _, ok := f.vm(rg, "codebox"); ok {
+	if _, ok := f.vm(rg); ok {
 		t.Error("VM still exists")
 	}
 
-	if f.hasDisk(rg, "codebox_OsDisk_1") {
+	if f.hasOSDisk(rg) {
 		t.Error("OS disk still exists")
 	}
 
@@ -261,7 +261,7 @@ func TestDiscover_RecoversBoxAndKey(t *testing.T) {
 		"codebox-user-id": to.Ptr(testObjectID),
 	})
 	f.addResourceGroup("unrelated", nil)
-	f.addVM(rg, "codebox", "deallocated")
+	f.addVM(rg, "deallocated")
 	f.setSecret(kv, azureutil.SSHPrivateKeySecretName, testED25519PrivateKey(t))
 
 	dataDir := t.TempDir()
@@ -374,7 +374,7 @@ func TestUp_RecordsVMOnceAccepted(t *testing.T) {
 
 	// Provisioning finishes in the background; the next 'up' resumes it.
 	f.vmCreateFailsWhilePolling = false
-	f.setPowerState(rgPrefix+"mybox", boxVMName, "running")
+	f.setPowerState(rgPrefix+"mybox", "running")
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up after an interrupted create: %v", err)
@@ -475,5 +475,109 @@ func TestDelete_RefusesAConflictingSubscription(t *testing.T) {
 
 	if !f.hasResourceGroup(rgPrefix + "mybox") {
 		t.Error("the resource group was deleted")
+	}
+}
+
+// TestUp_StartsAStoppedVM covers a VM stopped from the guest or with
+// 'az vm stop'. "stopped" was treated as transient, so 'up' waited out its
+// full timeout and then failed.
+func TestUp_StartsAStoppedVM(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	f.setPowerState(rg, "stopped")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if power, _ := f.vm(rg); power != "running" {
+		t.Errorf("power state = %q, want running", power)
+	}
+}
+
+func TestStatus_StoppedIsDown(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+
+	f.setPowerState(req.Box.ProviderData[KeyResourceGroup], "stopped")
+
+	if err := p.Status(context.Background(), req); err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+
+	if req.Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
+// TestUp_RebuildKeepsRecordedSettings covers rebuilding a VM inside its
+// existing group without repeating the flags it was created with: the
+// region must not change, and the size must not silently revert.
+func TestUp_RebuildKeepsRecordedSettings(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := createRequest("mybox")
+	req.Config = &Config{
+		VMSize: "standard_d4ads_v6", VMSizeSet: true,
+		Location: "westus2", LocationSet: true,
+		SubscriptionID: testSubscription,
+	}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	rg := req.Box.ProviderData[KeyResourceGroup]
+	f.deleteVM(rg)
+
+	req.Config = &Config{VMSize: DefaultVMSize, Location: DefaultLocation}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("rebuilding Up: %v", err)
+	}
+
+	location, size := f.vmSettings(rg)
+	if location != "westus2" || size != "standard_d4ads_v6" {
+		t.Errorf("rebuilt VM location=%q size=%q, want westus2 and standard_d4ads_v6", location, size)
+	}
+}
+
+func TestUp_ExplicitSizeChangesARebuiltVM(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	f.deleteVM(rg)
+
+	req.Config = &Config{VMSize: "standard_d8ads_v6", VMSizeSet: true, Location: DefaultLocation}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if _, size := f.vmSettings(rg); size != "standard_d8ads_v6" {
+		t.Errorf("rebuilt VM size = %q, want the explicitly requested one", size)
+	}
+}
+
+func TestUp_RefusesToMoveABox(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newTestProvider(t)
+	req := upBox(t, p)
+
+	req.Config = &Config{VMSize: DefaultVMSize, Location: "eastus", LocationSet: true}
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up accepted a location different from the box's")
 	}
 }

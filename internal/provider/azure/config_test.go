@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/pflag"
+
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -48,5 +50,33 @@ func TestResolveSubscriptionID(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
+	p := &azureProvider{}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	p.RegisterFlags(fs)
+
+	if err := fs.Parse([]string{"--azure-vm-size", "standard_d4ads_v6"}); err != nil {
+		t.Fatalf("parsing flags: %v", err)
+	}
+
+	raw, err := p.ParseConfig(fs)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+
+	cfg, ok := raw.(*Config)
+	if !ok {
+		t.Fatalf("ParseConfig returned %T", raw)
+	}
+
+	if !cfg.VMSizeSet || cfg.LocationSet {
+		t.Errorf("VMSizeSet=%v LocationSet=%v, want true and false", cfg.VMSizeSet, cfg.LocationSet)
+	}
+
+	if cfg.Location != DefaultLocation {
+		t.Errorf("Location = %q, want the default", cfg.Location)
 	}
 }

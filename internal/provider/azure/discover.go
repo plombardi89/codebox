@@ -181,7 +181,7 @@ func (a *azureProvider) syncBox(
 		switch powerState {
 		case "running":
 			status = state.StatusUp
-		case "deallocated":
+		case "deallocated", "stopped":
 			status = state.StatusDown
 		}
 	}

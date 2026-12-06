@@ -44,6 +44,8 @@ const (
 	KeyVMName         = "vm_name"
 	KeyKeyVaultName   = "key_vault_name"
 	KeySubscriptionID = "subscription_id"
+	KeyLocation       = "location"
+	KeyVMSize         = "vm_size"
 )
 
 // Name is the identifier under which this provider is registered and the
@@ -121,7 +123,11 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	vmSize, location := cfg.VMSize, cfg.Location
+	vmSize, location, err := settingsFor(cfg, st)
+	if err != nil {
+		return err
+	}
+
 	rgName := rgPrefix + st.Name
 
 	// Idempotency: if we already have a VM, check its state.
@@ -151,6 +157,8 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// interrupted or failed create can always be cleaned up by 'rm'.
 	st.ProviderData[KeySubscriptionID] = subID
 	st.ProviderData[KeyResourceGroup] = rgName
+	st.ProviderData[KeyLocation] = location
+	st.ProviderData[KeyVMSize] = vmSize
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
@@ -218,6 +226,38 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	return nil
 }
 
+// settingsFor resolves the VM size and location for creating a box's VM.
+//
+// A box rebuilt inside its existing resource group -- by --recreate, or after
+// its VM was deleted out of band -- must stay in the group's region: Azure
+// rejects resources whose location differs from an existing group's. Those
+// settings were not recorded, so rebuilding a box created with
+// --azure-location used to fail unless the flag was repeated, and its VM size
+// silently reverted to the default.
+//
+// The recorded location therefore always applies, and choosing a different
+// one explicitly is an error. The recorded size applies unless a size is
+// given explicitly, which is how a box is resized on --recreate.
+func settingsFor(cfg *Config, st *state.Box) (vmSize, location string, err error) {
+	vmSize, location = cfg.VMSize, cfg.Location
+
+	if rec := st.ProviderData[KeyLocation]; rec != "" {
+		if cfg.LocationSet && !strings.EqualFold(cfg.Location, rec) {
+			return "", "", fmt.Errorf(
+				"box %q lives in %s and cannot be moved to %s; delete it with 'codebox rm' and create it again "+
+					"to change region", st.Name, rec, cfg.Location)
+		}
+
+		location = rec
+	}
+
+	if rec := st.ProviderData[KeyVMSize]; rec != "" && !cfg.VMSizeSet {
+		vmSize = rec
+	}
+
+	return vmSize, location, nil
+}
+
 // requireProviderData reads a required entry from Box.ProviderData.
 //
 // The ARM SDK rejects empty resource names with messages like "parameter
@@ -267,21 +307,31 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 	}
 
 	powerState := azureutil.ExtractPowerState(resp.Statuses)
+
+	switch powerState {
+	case "starting", "stopping", "deallocating", "unknown":
+		// Transient states settle on their own. Failing here turned an
+		// 'up' issued shortly after a 'down' into a hard error the user
+		// would simply retry. "unknown" is what a VM still being
+		// provisioned reports -- the case after an interrupted create.
+		a.log.Info("waiting for VM to settle", "name", st.Name, "power_state", powerState)
+
+		powerState, err = a.waitForStablePowerState(ctx, vmClient, rg, vmName)
+		if err != nil {
+			return err
+		}
+	}
+
 	switch powerState {
 	case "running":
-		a.log.Debug("VM already running", "name", st.Name)
+		a.log.Debug("VM running", "name", st.Name)
 
-		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
-		if err != nil {
-			return fmt.Errorf("fetching public IP: %w", err)
-		}
-
-		st.SetUp(ip)
-
-		return nil
-
-	case "deallocated":
-		a.log.Info("starting deallocated VM", "name", st.Name)
+	case "deallocated", "stopped":
+		// "stopped" is a stable state, not a transient one: it is what a
+		// guest 'poweroff' or 'az vm stop' leaves behind, and the VM is
+		// still allocated and billed. Waiting for it to change used to
+		// burn the full timeout and then fail.
+		a.log.Info("starting VM", "name", st.Name, "power_state", powerState)
 
 		poller, err := vmClient.BeginStart(ctx, rg, vmName, nil)
 		if err != nil {
@@ -292,52 +342,18 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 			return fmt.Errorf("waiting for VM start: %w", err)
 		}
 
-		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
-		if err != nil {
-			return fmt.Errorf("fetching public IP: %w", err)
-		}
-
-		st.SetUp(ip)
-
-		return nil
-
-	case "starting", "stopping", "deallocating", "stopped", "unknown":
-		// Transient states settle on their own. Failing here turned an
-		// 'up' issued shortly after a 'down' into a hard error the user
-		// would simply retry. "unknown" is what a VM still being
-		// provisioned reports -- the case after an interrupted create.
-		a.log.Info("waiting for VM to settle", "name", st.Name, "power_state", powerState)
-
-		settled, err := a.waitForStablePowerState(ctx, vmClient, rg, vmName)
-		if err != nil {
-			return err
-		}
-
-		if settled == "deallocated" {
-			a.log.Info("starting deallocated VM", "name", st.Name)
-
-			poller, err := vmClient.BeginStart(ctx, rg, vmName, nil)
-			if err != nil {
-				return fmt.Errorf("starting VM: %w", err)
-			}
-
-			if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
-				return fmt.Errorf("waiting for VM start: %w", err)
-			}
-		}
-
-		ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
-		if err != nil {
-			return fmt.Errorf("fetching public IP: %w", err)
-		}
-
-		st.SetUp(ip)
-
-		return nil
-
 	default:
 		return fmt.Errorf("VM is in unexpected power state: %s", powerState)
 	}
+
+	ip, err := a.fetchPublicIP(ctx, subID, cred, rg)
+	if err != nil {
+		return fmt.Errorf("fetching public IP: %w", err)
+	}
+
+	st.SetUp(ip)
+
+	return nil
 }
 
 // waitForStablePowerState polls until a VM leaves a transient power state,
@@ -361,7 +377,7 @@ func (a *azureProvider) waitForStablePowerState(
 		}
 
 		switch powerState := azureutil.ExtractPowerState(resp.Statuses); powerState {
-		case "running", "deallocated":
+		case "running", "deallocated", "stopped":
 			return powerState, nil
 		}
 
@@ -407,8 +423,8 @@ func (a *azureProvider) createNetworkPrereqs(
 		return nil, nsgResp, fmt.Errorf("creating resource group: %w", err)
 	}
 
-	// Create NSG with SSH rule. For Microsoft users, restrict inbound SSH to
-	// the CorpNetPublic service tag.
+	// The NSG permits inbound SSH only from allowedSSH, which is empty by
+	// default: boxes are reached over Tailscale.
 	a.log.Info("creating NSG", "name", nsgName, "resource_group", rgName, "allowed_ssh", allowedSSH)
 
 	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, a.clientOptions)
@@ -960,6 +976,11 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 		st.Status = state.StatusUp
 	case "deallocated":
 		st.Status = state.StatusDown
+	case "stopped":
+		st.Status = state.StatusDown
+
+		a.log.Warn("VM is stopped but still allocated, so it is still billed; "+
+			"'codebox down' deallocates it", "name", st.Name)
 	default:
 		st.Status = state.StatusUnknown
 	}

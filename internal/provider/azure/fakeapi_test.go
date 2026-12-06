@@ -518,8 +518,10 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 
 // --- compute ---------------------------------------------------------------
 
-// addVM seeds a VM in a power state.
-func (f *fakeAzure) addVM(rg, name, powerState string) {
+// addVM seeds the box's VM in a power state.
+func (f *fakeAzure) addVM(rg, powerState string) {
+	name := boxVMName
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -539,12 +541,12 @@ func (f *fakeAzure) addVM(rg, name, powerState string) {
 	f.disks[key(rg, name+"_OsDisk_1")] = true
 }
 
-// vm reports whether a VM exists and its power state.
-func (f *fakeAzure) vm(rg, name string) (string, bool) {
+// vm reports whether the box's VM exists and its power state.
+func (f *fakeAzure) vm(rg string) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	v, ok := f.vms[key(rg, name)]
+	v, ok := f.vms[key(rg, boxVMName)]
 	if !ok {
 		return "", false
 	}
@@ -552,11 +554,11 @@ func (f *fakeAzure) vm(rg, name string) (string, bool) {
 	return v.powerState, true
 }
 
-func (f *fakeAzure) setPowerState(rg, name, powerState string) {
+func (f *fakeAzure) setPowerState(rg, powerState string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, name)]; ok {
+	if v, ok := f.vms[key(rg, boxVMName)]; ok {
 		v.powerState = powerState
 	}
 }
@@ -697,11 +699,12 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 	}
 }
 
-func (f *fakeAzure) hasDisk(rg, name string) bool {
+// hasOSDisk reports whether the box's VM's OS disk exists.
+func (f *fakeAzure) hasOSDisk(rg string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.disks[key(rg, name)]
+	return f.disks[key(rg, boxVMName+"_OsDisk_1")]
 }
 
 func (f *fakeAzure) diskServer() computefake.DisksServer {
@@ -864,4 +867,33 @@ func (f *fakeAzure) secretsServer() *secretsfake.Server {
 			return resp, errResp
 		},
 	}
+}
+
+// vmSettings returns the box's VM's location and size.
+func (f *fakeAzure) vmSettings(rg string) (location, size string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	v, ok := f.vms[key(rg, boxVMName)]
+	if !ok {
+		return "", ""
+	}
+
+	if v.vm.Location != nil {
+		location = *v.vm.Location
+	}
+
+	if p := v.vm.Properties; p != nil && p.HardwareProfile != nil && p.HardwareProfile.VMSize != nil {
+		size = string(*p.HardwareProfile.VMSize)
+	}
+
+	return location, size
+}
+
+// deleteVM removes the box's VM, as if deleted out of band.
+func (f *fakeAzure) deleteVM(rg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	delete(f.vms, key(rg, boxVMName))
 }
