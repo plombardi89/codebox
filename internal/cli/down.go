@@ -60,7 +60,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	// stopped from inside the guest stays allocated. Down is idempotent.
 	log.Info("stopping box", "name", name)
 
-	stopSyncSessions(cmd, name, log)
+	stopSyncSessions(cmd, dataDir, name, log)
 
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(),
 		"Stopping %s; this can take a minute...\n", name); err != nil {

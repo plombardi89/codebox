@@ -140,7 +140,7 @@ func deleteRemote(
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
-	stopSyncSessions(cmd, name, log)
+	stopSyncSessions(cmd, dataDir, name, log)
 
 	log.Info("deleting remote resources", "name", name)
 
@@ -194,7 +194,7 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 		return err
 	}
 
-	stopSyncSessions(cmd, name, log)
+	stopSyncSessions(cmd, dataDir, name, log)
 
 	if err := sshconfig.RemoveBoxEntry(dataDir, name); err != nil {
 		log.Warn("could not remove SSH config entry", "error", err)

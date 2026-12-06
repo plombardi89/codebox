@@ -74,6 +74,17 @@ written by a newer codebox is rejected rather than silently downgraded.
 version.** Older versions read these files without understanding them and can
 lose the recorded cloud resource IDs on their next write.
 
+## File sync
+
+File sync sessions are now labelled with the ID of their box's key pair as
+well as its name, and every `codebox filesync` command selects them by both,
+so boxes of the same name in different data directories no longer share
+sessions. Sessions created by an earlier version carry no such label and are
+not matched: list them with
+`mutagen sync list --label-selector codebox=true`, terminate them with
+`mutagen sync terminate --label-selector codebox=true`, and start them again
+with `codebox filesync start`.
+
 ## Provider interface
 
 If you have written code against `internal/provider`, the interface changed

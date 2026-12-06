@@ -32,9 +32,22 @@ const configPerm = 0o600
 // a user-owned SSH config.
 const backupSuffix = ".codebox-backup"
 
-// HostAlias returns the SSH config host alias for a box name.
+// HostAlias returns the SSH config host alias for a box name: the one to type,
+// as in 'ssh codebox-<name>'.
 func HostAlias(name string) string {
 	return boxname.HostPrefix + name
+}
+
+// InternalAlias returns the box's other SSH config host alias, which carries
+// the ID of its key pair, keyID.
+//
+// Box names are unique only within a data directory, and every data
+// directory's ssh_config is included in ~/.ssh/config, where the first entry
+// for a host wins. HostAlias can thus lead to another data directory's box of
+// the same name; this alias cannot, so it is the one codebox's own tools, such
+// as file sync, connect through.
+func InternalAlias(name, keyID string) string {
+	return HostAlias(name) + "-" + keyID
 }
 
 // ConfigPath returns the path to the codebox SSH config file.
@@ -55,8 +68,9 @@ func lock(dataDir string) (state.Unlock, error) {
 }
 
 // WriteBoxEntry writes or updates a Host entry for the given box in the
-// codebox SSH config file at <dataDir>/ssh_config.
-func WriteBoxEntry(dataDir, name, ip string, port int) (err error) {
+// codebox SSH config file at <dataDir>/ssh_config. The entry is for both of
+// the box's aliases; with an empty keyID, only for HostAlias.
+func WriteBoxEntry(dataDir, name, keyID, ip string, port int) (err error) {
 	_, keyPath, err := configPathArg(sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)))
 	if err != nil {
 		return err
@@ -72,7 +86,12 @@ func WriteBoxEntry(dataDir, name, ip string, port int) (err error) {
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
 
-	entry := formatEntry(alias, ip, port, keyPath)
+	patterns := alias
+	if keyID != "" {
+		patterns += " " + InternalAlias(name, keyID)
+	}
+
+	entry := formatEntry(patterns, ip, port, keyPath)
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -295,10 +314,10 @@ func readIfExists(path string) ([]byte, error) {
 // Secretive -- sshd's MaxAuthTries ends the connection with "Too many
 // authentication failures" before the box's key is tried, and fail2ban on the
 // box may then ban the address.
-func formatEntry(alias, ip string, port int, keyPath string) string {
+func formatEntry(patterns, ip string, port int, keyPath string) string {
 	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
 		"    IdentitiesOnly yes\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n",
-		alias, ip, port, state.DefaultUser, keyPath)
+		patterns, ip, port, state.DefaultUser, keyPath)
 }
 
 // hostBlockPattern matches a "Host <alias>" line.
@@ -339,17 +358,17 @@ func removeEntry(content, alias string) string {
 	return result
 }
 
-// findEntryBounds locates the start and end byte offsets of a Host block
-// for the given alias within the SSH config content.
+// findEntryBounds locates the start and end byte offsets of the Host block
+// whose first pattern is alias within the SSH config content.
 func findEntryBounds(content, alias string) (start, end int, found bool) {
-	hostLine := "Host " + alias
 	offset := 0
 
 	for line := range strings.Lines(content) {
 		trimmed := strings.TrimSpace(line)
+		fields := strings.Fields(trimmed)
 
 		switch {
-		case trimmed == hostLine:
+		case !found && len(fields) >= 2 && fields[0] == "Host" && fields[1] == alias:
 			start, found = offset, true
 		case found && hostBlockPattern.MatchString(trimmed):
 			// The next Host block: ours ends where it starts.

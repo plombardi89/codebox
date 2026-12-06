@@ -48,7 +48,7 @@ func TestRm_ForgetListsWhatWasRecorded(t *testing.T) {
 		ProviderData: map[string]string{"server_id": "4242", "firewall_id": "17"},
 	})
 
-	if err := sshconfig.WriteBoxEntry(env.dataDir, "mybox", "192.0.2.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(env.dataDir, "mybox", "0123456789abcdef", "192.0.2.1", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 

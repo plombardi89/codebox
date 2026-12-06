@@ -11,10 +11,14 @@ import (
 	"github.com/plombardi89/codebox/internal/sshconfig"
 )
 
+// testKeyID is the ID of a box's key pair, which tells its internal alias
+// apart from that of a box of the same name in another data directory.
+const testKeyID = "0123456789abcdef"
+
 func TestWriteBoxEntry_NewFile(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "1.2.3.4", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 
@@ -26,7 +30,7 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 	s := string(content)
 
 	for _, want := range []string{
-		"Host codebox-mybox",
+		"Host codebox-mybox codebox-mybox-0123456789abcdef\n",
 		"HostName 1.2.3.4",
 		"Port 2222",
 		"User dev",
@@ -45,12 +49,12 @@ func TestWriteBoxEntry_UpdateExisting(t *testing.T) {
 	dataDir := t.TempDir()
 
 	// Write initial entry.
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "1.2.3.4", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry (initial): %v", err)
 	}
 
 	// Update with new IP.
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "5.6.7.8", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "5.6.7.8", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry (update): %v", err)
 	}
 
@@ -78,11 +82,11 @@ func TestWriteBoxEntry_UpdateExisting(t *testing.T) {
 func TestRemoveBoxEntry(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box1", "1.1.1.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.1.1.1", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry box1: %v", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box2", "2.2.2.2", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "box2", testKeyID, "2.2.2.2", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry box2: %v", err)
 	}
 
@@ -291,7 +295,7 @@ func TestEnsureInclude_BackupNotOverwritten(t *testing.T) {
 func TestWriteBoxEntry_Permissions(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box1", "1.2.3.4", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.2.3.4", 2222); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 
@@ -317,7 +321,7 @@ func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 
 	for i := range boxes {
 		wg.Go(func() {
-			if err := sshconfig.WriteBoxEntry(dataDir, fmt.Sprintf("box%02d", i), "192.0.2.1", 2222); err != nil {
+			if err := sshconfig.WriteBoxEntry(dataDir, fmt.Sprintf("box%02d", i), testKeyID, "192.0.2.1", 2222); err != nil {
 				t.Errorf("WriteBoxEntry: %v", err)
 			}
 		})
@@ -331,7 +335,7 @@ func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 	}
 
 	for i := range boxes {
-		if alias := fmt.Sprintf("Host codebox-box%02d\n", i); !strings.Contains(string(content), alias) {
+		if alias := fmt.Sprintf("Host codebox-box%02d ", i); !strings.Contains(string(content), alias) {
 			t.Errorf("entry %q was lost to a concurrent write", alias)
 		}
 	}
@@ -354,7 +358,7 @@ func TestPathsAreQuotedAndAbsolute(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			abs := filepath.Join(base, filepath.Base(dataDir))
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "192.0.2.1", 2222); err != nil {
+			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
 				t.Fatalf("WriteBoxEntry: %v", err)
 			}
 
@@ -394,7 +398,7 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 		t.Run(bad, func(t *testing.T) {
 			dataDir := filepath.Join(t.TempDir(), bad)
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "192.0.2.1", 2222); err == nil {
+			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err == nil {
 				t.Error("WriteBoxEntry accepted the path")
 			}
 
@@ -406,5 +410,46 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 				t.Error("~/.ssh/config was written")
 			}
 		})
+	}
+}
+
+func TestInternalAlias(t *testing.T) {
+	if got := sshconfig.InternalAlias("mybox", testKeyID); got != "codebox-mybox-0123456789abcdef" {
+		t.Errorf("InternalAlias = %q", got)
+	}
+}
+
+// TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias covers an entry
+// written before boxes had one: it is replaced, not duplicated.
+func TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias(t *testing.T) {
+	dataDir := t.TempDir()
+
+	const old = "Host codebox-mybox\n    HostName 1.2.3.4\n\nHost codebox-other\n    HostName 5.6.7.8\n"
+
+	if err := os.WriteFile(sshconfig.ConfigPath(dataDir), []byte(old), 0o600); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+
+	s := string(content)
+
+	if strings.Count(s, "Host codebox-mybox") != 1 || strings.Contains(s, "1.2.3.4") || !strings.Contains(s, "Host codebox-other") {
+		t.Errorf("config = %q, want the old entry replaced and the other kept", s)
+	}
+
+	if err := sshconfig.RemoveBoxEntry(dataDir, "mybox"); err != nil {
+		t.Fatalf("RemoveBoxEntry: %v", err)
+	}
+
+	if content, _ := os.ReadFile(sshconfig.ConfigPath(dataDir)); strings.Contains(string(content), "codebox-mybox") {
+		t.Errorf("config = %q, want the entry removed", content)
 	}
 }

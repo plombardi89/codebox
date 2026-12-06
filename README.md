@@ -220,7 +220,9 @@ codebox filesync stop mybox
 
 `start` accepts `--mode` (one of `two-way-safe`, `two-way-resolved`, `one-way-safe`, `one-way-replica`). Every path pair is parsed before any session is created, and remote paths must be absolute. A local path that does not exist is reported by mutagen; sessions for the pairs before it will already have been started.
 
-`ls` shows each session and its status, for the named box or, with no name, for every box. `status` is another name for it.
+`start` looks up where the box can be reached now, as `codebox ssh` does, and points the box's SSH config entry there before creating sessions. Sessions connect through the box's own alias, `codebox-<name>-<keyid>`, where `<keyid>` identifies the box's key pair, and are labelled with both the box's name and that ID. Every `filesync` command selects sessions by both, so two data directories that each have a box called `dev` never sync to, stop or list each other's.
+
+`ls` shows each session and its status, for the named box or, with no name, for every box in the data directory. `status` is another name for it.
 
 ### `codebox sync`
 
@@ -303,7 +305,7 @@ The rendered document is size-checked against the 32 KiB provider limit before a
 │       ├── id_ed25519      # 0600
 │       └── id_ed25519.pub  # 0644
 ├── profiles/<name>.yaml
-├── ssh_config              # 0600, Include-d from ~/.ssh/config
+├── ssh_config              # 0600, Include-d from ~/.ssh/config: Host codebox-<name> codebox-<name>-<keyid>
 └── .locks/                 # advisory locks: <box>.lock, ssh_config.lock
 ```
 

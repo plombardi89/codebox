@@ -30,6 +30,20 @@ const LabelManaged = "codebox=true"
 // LabelBoxKey is the label key used to tag sessions with their box name.
 const LabelBoxKey = "codebox-box"
 
+// LabelKeyKey is the label key used to tag sessions with the ID of their box's
+// key pair.
+const LabelKeyKey = "codebox-key"
+
+// Box identifies the box a session syncs with.
+//
+// A name alone does not: box names are unique only within a data directory,
+// and the mutagen daemon is shared by every data directory on the machine.
+// The ID of the box's key pair tells two boxes of the same name apart.
+type Box struct {
+	Name  string
+	KeyID string
+}
+
 // DefaultSyncMode is the mode 'filesync start' creates sessions with unless
 // --mode chooses another.
 const DefaultSyncMode = "two-way-safe"
@@ -49,17 +63,27 @@ func EnsureInstalled() error {
 }
 
 // SessionName returns a deterministic session name for a box + path pair.
-// Format: codebox-<boxName>-<hash8> where hash8 is derived from the paths.
-func SessionName(boxName, localPath, remotePath string) string {
-	h := sha256.Sum256([]byte(localPath + "\x00" + remotePath))
+// Format: codebox-<name>-<hash8> where hash8 is derived from the box's key and
+// the paths.
+func SessionName(box Box, localPath, remotePath string) string {
+	h := sha256.Sum256([]byte(box.KeyID + "\x00" + localPath + "\x00" + remotePath))
 
-	return fmt.Sprintf("%s%s-%x", boxname.HostPrefix, boxName, h[:4])
+	return fmt.Sprintf("%s%s-%x", boxname.HostPrefix, box.Name, h[:4])
 }
 
-// BoxLabelSelector returns the label sessions for a box are created with,
-// which is also the label selector that matches them.
-func BoxLabelSelector(boxName string) string {
-	return fmt.Sprintf("%s=%s", LabelBoxKey, boxName)
+// Selector returns the label selector that matches the sessions of the given
+// boxes: by name and key for one box, by key for several.
+func Selector(boxes ...Box) string {
+	if len(boxes) == 1 {
+		return fmt.Sprintf("%s=%s,%s=%s", LabelBoxKey, boxes[0].Name, LabelKeyKey, boxes[0].KeyID)
+	}
+
+	keys := make([]string, 0, len(boxes))
+	for _, b := range boxes {
+		keys = append(keys, b.KeyID)
+	}
+
+	return fmt.Sprintf("%s,%s in (%s)", LabelManaged, LabelKeyKey, strings.Join(keys, ","))
 }
 
 // ParsePathPair splits a "<local>:<remote>" argument into its two components.
@@ -90,10 +114,10 @@ func ParsePathPair(arg string) (local, remote string, err error) {
 
 // CreateOpts holds the parameters for creating a sync session.
 type CreateOpts struct {
-	BoxName    string
+	Box        Box
 	LocalPath  string
 	RemotePath string
-	HostAlias  string // SSH config host alias (e.g. "codebox-mybox")
+	HostAlias  string // SSH config host alias (e.g. "codebox-mybox-<keyid>")
 	SyncMode   string // e.g. "two-way-safe"
 }
 
@@ -113,44 +137,40 @@ func CreateSession(ctx context.Context, streams Streams, opts CreateOpts, log *s
 func createArgs(opts CreateOpts) []string {
 	return []string{
 		"sync", "create",
-		"--name", SessionName(opts.BoxName, opts.LocalPath, opts.RemotePath),
+		"--name", SessionName(opts.Box, opts.LocalPath, opts.RemotePath),
 		"--sync-mode", opts.SyncMode,
 		"--label", LabelManaged,
-		"--label", BoxLabelSelector(opts.BoxName),
+		"--label", LabelBoxKey + "=" + opts.Box.Name,
+		"--label", LabelKeyKey + "=" + opts.Box.KeyID,
 		opts.LocalPath,
 		opts.HostAlias + ":" + opts.RemotePath,
 	}
 }
 
 // StopSessions terminates all mutagen sync sessions for a box.
-func StopSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	return runForBox(ctx, streams, "terminate", boxName, log)
+func StopSessions(ctx context.Context, streams Streams, box Box, log *slog.Logger) error {
+	return runForBoxes(ctx, streams, "terminate", log, box)
 }
 
 // PauseSessions pauses all mutagen sync sessions for a box.
-func PauseSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	return runForBox(ctx, streams, "pause", boxName, log)
+func PauseSessions(ctx context.Context, streams Streams, box Box, log *slog.Logger) error {
+	return runForBoxes(ctx, streams, "pause", log, box)
 }
 
 // ResumeSessions resumes all mutagen sync sessions for a box.
-func ResumeSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	return runForBox(ctx, streams, "resume", boxName, log)
+func ResumeSessions(ctx context.Context, streams Streams, box Box, log *slog.Logger) error {
+	return runForBoxes(ctx, streams, "resume", log, box)
 }
 
-// ListSessions lists codebox's mutagen sync sessions, only those for boxName
-// if it is not empty.
-func ListSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	selector := LabelManaged
-	if boxName != "" {
-		selector = BoxLabelSelector(boxName)
-	}
-
-	return run(ctx, streams, []string{"sync", "list", "--label-selector", selector}, log)
+// ListSessions lists the mutagen sync sessions of the given boxes, of which
+// there must be at least one.
+func ListSessions(ctx context.Context, streams Streams, log *slog.Logger, boxes ...Box) error {
+	return runForBoxes(ctx, streams, "list", log, boxes...)
 }
 
-// runForBox runs a "mutagen sync" subcommand on every session of a box.
-func runForBox(ctx context.Context, streams Streams, subcommand, boxName string, log *slog.Logger) error {
-	return run(ctx, streams, []string{"sync", subcommand, "--label-selector", BoxLabelSelector(boxName)}, log)
+// runForBoxes runs a "mutagen sync" subcommand on every session of boxes.
+func runForBoxes(ctx context.Context, streams Streams, subcommand string, log *slog.Logger, boxes ...Box) error {
+	return run(ctx, streams, []string{"sync", subcommand, "--label-selector", Selector(boxes...)}, log)
 }
 
 // run executes a mutagen command, sending its output to the given streams.

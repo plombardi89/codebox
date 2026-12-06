@@ -759,7 +759,14 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, log *slo
 		return nil
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, name, st.Host(), st.SSHPort); err != nil {
+	// Without the key, the entry has only the friendly alias.
+	keyID, err := boxKeyID(dataDir, name)
+	if err != nil {
+		log.Warn("could not read the box's key; its SSH config entry has no alias for file sync",
+			"name", name, "error", err)
+	}
+
+	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), st.SSHPort); err != nil {
 		return fmt.Errorf("updating the SSH config entry: %w", err)
 	}
 
