@@ -16,7 +16,10 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/cloudinit"
+	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
@@ -58,6 +61,12 @@ func boxAddress(ctx context.Context, st *state.Box, log *slog.Logger) (string, e
 
 // explainUnreachable adds what to do next to an error about reaching a box.
 func explainUnreachable(st *state.Box, err error) error {
+	// A box that presents another host key was reached, and the advice
+	// about reaching it does not apply: the error explains itself.
+	if errors.Is(err, hostkey.ErrMismatch) {
+		return err
+	}
+
 	var hint string
 
 	switch {
@@ -90,11 +99,13 @@ func explainUnreachable(st *state.Box, err error) error {
 }
 
 // connectAddress returns the address to connect to a box at. With wait > 0 it
-// first waits for SSH to accept a connection. With public, the box's public
-// IP is used whatever its network mode: the break-glass path for a tailnet box
+// first waits for SSH to accept a connection, checking the box's host key,
+// and pins the key if none was pinned; it takes the box's lock to do so, so a
+// command holding the lock must not wait. With public, the box's public IP is
+// used whatever its network mode: the break-glass path for a tailnet box
 // whose firewall has been opened with 'codebox firewall allow'.
 func connectAddress(
-	cmd *cobra.Command, st *state.Box, keyPath string, wait time.Duration, public bool, log *slog.Logger,
+	cmd *cobra.Command, dataDir string, st *state.Box, wait time.Duration, public bool, log *slog.Logger,
 ) (string, error) {
 	address := func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) }
 
@@ -107,14 +118,22 @@ func connectAddress(
 	}
 
 	if wait > 0 {
-		host, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, wait, log, address)
+		sshDir := datadir.SSHDir(dataDir, st.Name)
+		hostKeys := hostkey.NewVerifier(sshDir, st.Name)
+
+		host, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
+			st.SSHPort, wait, log, address)
 		if err != nil {
-			if public {
+			if public && !errors.Is(err, hostkey.ErrMismatch) {
 				return "", fmt.Errorf("%w; check that the firewall allows this machine with 'codebox firewall ls %s'",
 					err, st.Name)
 			}
 
 			return "", explainUnreachable(st, err)
+		}
+
+		if err := pinProbedHostKey(dataDir, st, hostKeys.Unpinned(), log); err != nil {
+			return "", err
 		}
 
 		return host, nil
@@ -128,6 +147,72 @@ func connectAddress(
 	return host, nil
 }
 
+// pinProbedHostKey pins key, which a box presented when it was first reached,
+// as the box's host key. A nil key, for a box whose key was already pinned,
+// is nothing to do.
+//
+// The key is pinned under the box's lock, which is waited for a while, and
+// only if the box is still the VM probed describes: one rebuilt meanwhile has
+// had its pin reset, and key may be its predecessor's. A key that cannot be
+// pinned is not an error, since the next connection, by codebox or ssh, pins
+// it; a different key pinned meanwhile is.
+func pinProbedHostKey(dataDir string, probed *state.Box, key ssh.PublicKey, log *slog.Logger) error {
+	if key == nil {
+		return nil
+	}
+
+	name := probed.Name
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	release, err := lockBoxWait(ctx, dataDir, name, log)
+	if err != nil {
+		log.Warn("could not pin the box's host key; the next connection pins it", "name", name, "error", err)
+
+		return nil
+	}
+
+	defer release()
+
+	st, err := state.LoadBox(dataDir, name)
+	if err != nil || !sameVM(st, probed) {
+		log.Info("the box changed while waiting for SSH; not pinning its host key", "name", name)
+
+		return nil
+	}
+
+	return pinHostKey(dataDir, name, key, log)
+}
+
+// pinHostKey pins key as a box's host key, if none is pinned. The caller
+// holds the box's lock. A key that cannot be written is only reported, as the
+// next connection pins it; a different key already pinned is returned.
+func pinHostKey(dataDir, name string, key ssh.PublicKey, log *slog.Logger) error {
+	err := hostkey.Pin(datadir.SSHDir(dataDir, name), name, key)
+
+	switch {
+	case err == nil:
+		log.Debug("pinned the box's host key", "name", name, "fingerprint", ssh.FingerprintSHA256(key))
+
+		return nil
+
+	case errors.Is(err, hostkey.ErrMismatch):
+		return err
+
+	default:
+		log.Warn("could not pin the box's host key; the next connection pins it", "name", name, "error", err)
+
+		return nil
+	}
+}
+
+// sameVM reports whether the box st is still the VM was describes: the same
+// status, and the same recorded cloud resources.
+func sameVM(st, was *state.Box) bool {
+	return st.Status == was.Status && maps.Equal(st.ProviderData, was.ProviderData)
+}
+
 // addPublicFlag registers --public on a command that connects to a box.
 func addPublicFlag(cmd *cobra.Command) {
 	cmd.Flags().Bool("public", false,
@@ -138,12 +223,13 @@ func addPublicFlag(cmd *cobra.Command) {
 // tailnetAdminURL is where stale machines are removed from a tailnet.
 const tailnetAdminURL = "https://login.tailscale.com/admin/machines"
 
-// logoutTailnet logs a box out of the tailnet before its VM is destroyed. It
-// is a variable so tests can observe it without a box to log out of.
+// logoutTailnet logs a box out of the tailnet before its VM is destroyed,
+// connecting with the key pair in the box's ssh directory. It is a variable
+// so tests can observe it without a box to log out of.
 var logoutTailnet = logoutTailnetOverSSH
 
 // leaveTailnet logs a running tailnet box out of the tailnet, best effort,
-// before its VM is destroyed.
+// before its VM is destroyed. sshDir is the box's ssh directory.
 //
 // A destroyed VM otherwise stays on the tailnet as an offline machine -- for
 // up to an hour if its key was ephemeral, indefinitely if not -- holding its
@@ -155,7 +241,7 @@ var logoutTailnet = logoutTailnetOverSSH
 // The provider is asked for the box's status first. If it cannot be reached,
 // the deletion that follows will fail too, and logging out first would leave
 // a running box that nothing can reach.
-func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request, keyPath string, log *slog.Logger) {
+func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request, sshDir string, log *slog.Logger) {
 	st := req.Box
 	if st.Network != state.NetworkTailscale || st.Status != state.StatusUp {
 		return
@@ -170,7 +256,7 @@ func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request,
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
-	if err := logoutTailnet(ctx, st, keyPath, log); err != nil {
+	if err := logoutTailnet(ctx, st, sshDir, log); err != nil {
 		log.Warn("could not log the box out of the tailnet; remove it in the Tailscale admin console",
 			"name", st.Name, "admin_console", tailnetAdminURL, "error", err)
 
@@ -233,16 +319,21 @@ var (
 // usually has no route back. An exit status is used when it does arrive;
 // otherwise the local Tailscale client is asked whether the box is still
 // online.
-func logoutTailnetOverSSH(ctx context.Context, st *state.Box, keyPath string, log *slog.Logger) error {
+//
+// The box's host key is checked against the pinned one, but a key seen for
+// the first time is not pinned: the VM is about to be destroyed.
+func logoutTailnetOverSSH(ctx context.Context, st *state.Box, sshDir string, log *slog.Logger) error {
 	host, err := boxAddress(ctx, st, log)
 	if err != nil {
 		return err
 	}
 
-	cfg, err := sshClientConfig(keyPath)
+	signer, err := loadSigner(sshkey.PrivateKeyPath(sshDir))
 	if err != nil {
 		return err
 	}
+
+	cfg := sshClientConfig(signer, hostkey.NewVerifier(sshDir, st.Name))
 
 	client, stop, err := dialSSH(ctx, net.JoinHostPort(host, strconv.Itoa(st.SSHPort)), cfg)
 	if err != nil {
@@ -325,12 +416,14 @@ var sshPollInterval = 5 * time.Second
 //
 // The address is looked up again on every attempt: a box that has just been
 // created joins the tailnet some time into its boot, and only then can it be
-// found.
+// found. The box's host key is checked with hostKeys on every attempt, and a
+// box that presents another key than the one pinned ends the wait at once:
+// it will go on doing so.
 func waitForSSH(
-	ctx context.Context, progress io.Writer, keyPath string, port int,
+	ctx context.Context, progress io.Writer, keyPath string, hostKeys *hostkey.Verifier, port int,
 	timeout time.Duration, log *slog.Logger, address func(context.Context) (string, error),
 ) (string, error) {
-	cfg, err := sshClientConfig(keyPath)
+	signer, err := loadSigner(keyPath)
 	if err != nil {
 		return "", err
 	}
@@ -348,10 +441,16 @@ func waitForSSH(
 			addr := net.JoinHostPort(host, strconv.Itoa(port))
 			log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
 
-			if err = probeSSH(ctx, addr, cfg); err == nil {
+			// The configuration is built afresh too: ssh, run meanwhile,
+			// may have pinned a key, which decides the key asked for.
+			if err = probeSSH(ctx, addr, sshClientConfig(signer, hostKeys)); err == nil {
 				writeProgress(progress, " ready")
 
 				return host, nil
+			}
+
+			if mismatch, ok := errors.AsType[*hostkey.MismatchError](err); ok {
+				return "", mismatch
 			}
 		}
 
@@ -376,8 +475,20 @@ func waitForSSH(
 }
 
 // sshClientConfig returns the client configuration for codebox's own SSH
-// connections to a box, authenticating with the key at keyPath.
-func sshClientConfig(keyPath string) (*ssh.ClientConfig, error) {
+// connections to a box: authenticating with signer, the box's key, and
+// checking its host key with hostKeys.
+func sshClientConfig(signer ssh.Signer, hostKeys *hostkey.Verifier) *ssh.ClientConfig {
+	return &ssh.ClientConfig{
+		User:              state.DefaultUser,
+		Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback:   hostKeys.Check,
+		HostKeyAlgorithms: hostKeys.HostKeyAlgorithms(),
+		Timeout:           5 * time.Second,
+	}
+}
+
+// loadSigner reads the private key at keyPath.
+func loadSigner(keyPath string) (ssh.Signer, error) {
 	keyData, err := os.ReadFile(keyPath) //nolint:gosec // G304: path is built from the data dir and a validated box name.
 	if err != nil {
 		return nil, fmt.Errorf("reading private key: %w", err)
@@ -388,21 +499,7 @@ func sshClientConfig(keyPath string) (*ssh.ClientConfig, error) {
 		return nil, fmt.Errorf("parsing private key: %w", err)
 	}
 
-	return &ssh.ClientConfig{
-		User: state.DefaultUser,
-		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		// G106: host key verification is not implemented. These connections
-		// go to a VM whose host key codebox has never seen; the readiness
-		// probe carries no payload, and logging out of the tailnet sends
-		// nothing secret.
-		//
-		// The interactive paths (ssh, opencode, and the generated ssh_config)
-		// are likewise unverified, which matters most on the break-glass
-		// public path where the network is hostile by assumption. See the
-		// Security notes in the README.
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // See note above.
-		Timeout:         5 * time.Second,
-	}, nil
+	return signer, nil
 }
 
 // ignoreErr discards an error that cannot affect the outcome, explicitly.

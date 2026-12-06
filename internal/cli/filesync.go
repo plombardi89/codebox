@@ -193,7 +193,7 @@ func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger)
 		return mutagen.Box{}, "", fmt.Errorf("identifying the box by its key: %w", err)
 	}
 
-	host, err := connectAddress(cmd, st, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), 0, false, log)
+	host, err := connectAddress(cmd, dataDir, st, 0, false, log)
 	if err != nil {
 		return mutagen.Box{}, "", err
 	}

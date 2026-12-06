@@ -13,9 +13,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -102,6 +102,12 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	}
 
 	if keepLocal {
+		// Whichever VM 'up' creates for the box next has a key of its own.
+		// 'up' forgets this one too, so a failure here is not fatal.
+		if err := hostkey.Reset(datadir.SSHDir(dataDir, name)); err != nil {
+			log.Warn("could not forget the box's pinned host key", "name", name, "error", err)
+		}
+
 		st.SetDeleted()
 
 		if err := state.Save(stateFile, st, log); err != nil {
@@ -136,7 +142,7 @@ func deleteRemote(
 ) error {
 	name := req.Box.Name
 
-	leaveTailnet(cmd, p, req, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), log)
+	leaveTailnet(cmd, p, req, datadir.SSHDir(dataDir, name), log)
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.

@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -31,6 +32,9 @@ import (
 // records the commands it is asked to run.
 type testSSHServer struct {
 	port int
+
+	// hostKey is the host key the server presents.
+	hostKey ssh.PublicKey
 
 	// exitStatus is reported for every command; hang makes the server never
 	// reply, as when the command cuts off the connection it runs over.
@@ -48,8 +52,35 @@ func (s *testSSHServer) Commands() []string {
 	return slices.Clone(s.commands)
 }
 
-// startSSHServer runs an SSH server that accepts the key pair in sshDir.
+// newHostKey generates a host key for a test SSH server.
+func newHostKey(t *testing.T) ssh.Signer {
+	t.Helper()
+
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generating host key: %v", err)
+	}
+
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatalf("host signer: %v", err)
+	}
+
+	return signer
+}
+
+// startSSHServer runs an SSH server that accepts the key pair in sshDir and
+// presents a host key of its own.
 func startSSHServer(t *testing.T, sshDir string) *testSSHServer {
+	t.Helper()
+
+	return startSSHServerWithHostKey(t, sshDir, newHostKey(t))
+}
+
+// startSSHServerWithHostKey runs an SSH server that accepts the key pair in
+// sshDir and presents hostKey: another VM with the same key, as after a
+// rebuild, or something else answering in the box's place.
+func startSSHServerWithHostKey(t *testing.T, sshDir string, hostKey ssh.Signer) *testSSHServer {
 	t.Helper()
 
 	pubBytes, err := os.ReadFile(sshkey.PublicKeyPath(sshDir))
@@ -62,16 +93,6 @@ func startSSHServer(t *testing.T, sshDir string) *testSSHServer {
 		t.Fatalf("parsing public key: %v", err)
 	}
 
-	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generating host key: %v", err)
-	}
-
-	hostSigner, err := ssh.NewSignerFromKey(hostKey)
-	if err != nil {
-		t.Fatalf("host signer: %v", err)
-	}
-
 	cfg := &ssh.ServerConfig{
 		PublicKeyCallback: func(_ ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
 			if bytes.Equal(k.Marshal(), authorized.Marshal()) {
@@ -81,7 +102,7 @@ func startSSHServer(t *testing.T, sshDir string) *testSSHServer {
 			return nil, errors.New("unauthorized")
 		},
 	}
-	cfg.AddHostKey(hostSigner)
+	cfg.AddHostKey(hostKey)
 
 	var lc net.ListenConfig
 
@@ -97,7 +118,7 @@ func startSSHServer(t *testing.T, sshDir string) *testSSHServer {
 		t.Fatalf("unexpected listener address %v", ln.Addr())
 	}
 
-	srv := &testSSHServer{port: tcpAddr.Port}
+	srv := &testSSHServer{port: tcpAddr.Port, hostKey: hostKey.PublicKey()}
 
 	go func() {
 		for {
@@ -191,10 +212,18 @@ func discardLog() *slog.Logger { return slog.New(slog.DiscardHandler) }
 func newProbeBox(t *testing.T, env *testEnv) *state.Box {
 	t.Helper()
 
+	return newProbeBoxWithHostKey(t, env, newHostKey(t))
+}
+
+// newProbeBoxWithHostKey is newProbeBox with an SSH server that presents
+// hostKey.
+func newProbeBoxWithHostKey(t *testing.T, env *testEnv, hostKey ssh.Signer) *state.Box {
+	t.Helper()
+
 	box := tailnetBox(state.StatusUp)
 	writeExistingBox(t, env, box)
 
-	box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, box.Name)).port
+	box.SSHPort = startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, box.Name), hostKey).port
 	env.writeBox(t, box)
 
 	return box
@@ -217,8 +246,10 @@ func TestWaitForSSH_RetriesUntilTheBoxIsFound(t *testing.T) {
 	}
 
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, box.Name))
+	hostKeys := hostkey.NewVerifier(datadir.SSHDir(env.dataDir, box.Name), box.Name)
 
-	host, err := waitForSSH(context.Background(), io.Discard, keyPath, box.SSHPort, 5*time.Second, discardLog(), address)
+	host, err := waitForSSH(context.Background(), io.Discard, keyPath, hostKeys, box.SSHPort, 5*time.Second,
+		discardLog(), address)
 	if err != nil {
 		t.Fatalf("waitForSSH: %v", err)
 	}
@@ -229,15 +260,15 @@ func TestWaitForSSH_RetriesUntilTheBoxIsFound(t *testing.T) {
 }
 
 func TestWaitForSSH_StopsOnCancellation(t *testing.T) {
-	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(newTestEnvWithBox(t).dataDir, "mybox"))
+	sshDir := datadir.SSHDir(newTestEnvWithBox(t).dataDir, "mybox")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
 
-	_, err := waitForSSH(ctx, io.Discard, keyPath, 2222, time.Hour, discardLog(),
-		func(context.Context) (string, error) { return "", tailnet.ErrPeerNotOnline })
+	_, err := waitForSSH(ctx, io.Discard, sshkey.PrivateKeyPath(sshDir), hostkey.NewVerifier(sshDir, "mybox"), 2222,
+		time.Hour, discardLog(), func(context.Context) (string, error) { return "", tailnet.ErrPeerNotOnline })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error = %v, want the context's", err)
 	}
@@ -349,6 +380,12 @@ func TestUp_ReadinessDoesNotUndoAConcurrentChange(t *testing.T) {
 
 			if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); strings.Contains(string(config), "Host ") {
 				t.Errorf("ssh_config = %q, written for a box that changed during the wait", config)
+			}
+
+			// The key seen may be the old VM's; a rebuilt box has had its
+			// pin reset, and its own key must not be refused.
+			if _, err := os.Stat(hostkey.Path(datadir.SSHDir(env.dataDir, "mybox"))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a host key was pinned for a box that changed during the wait (stat error %v)", err)
 			}
 		})
 	}
@@ -464,11 +501,10 @@ func TestSSH_PublicWaitsOnTheIP(t *testing.T) {
 	box.IP = "127.0.0.1"
 	env.writeBox(t, box)
 
-	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, box.Name))
 	cmd := env.root
 	cmd.SetContext(context.Background())
 
-	host, err := connectAddress(cmd, box, keyPath, 5*time.Second, true, discardLog())
+	host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, true, discardLog())
 	if err != nil {
 		t.Fatalf("connectAddress: %v", err)
 	}
@@ -562,7 +598,7 @@ func fastLogout(t *testing.T) {
 }
 
 // logoutBox seeds a running tailnet box with an SSH server and returns the
-// box, its key path and the server.
+// box, its ssh directory and the server.
 func logoutBox(t *testing.T) (*state.Box, string, *testSSHServer) {
 	t.Helper()
 
@@ -572,7 +608,7 @@ func logoutBox(t *testing.T) (*state.Box, string, *testSSHServer) {
 	srv := startSSHServer(t, sshDir)
 	st.SSHPort = srv.port
 
-	return st, sshkey.PrivateKeyPath(sshDir), srv
+	return st, sshDir, srv
 }
 
 // TestLogoutTailnetOverSSH runs 'tailscale logout' on the box. Logging out
@@ -594,7 +630,7 @@ func TestLogoutTailnetOverSSH(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fastLogout(t)
 
-			st, keyPath, srv := logoutBox(t)
+			st, sshDir, srv := logoutBox(t)
 			srv.hang, srv.exitStatus = tt.hang, tt.exitStatus
 
 			var lookups atomic.Int32
@@ -607,7 +643,7 @@ func TestLogoutTailnetOverSSH(t *testing.T) {
 				return "127.0.0.1", nil
 			})
 
-			err := logoutTailnetOverSSH(context.Background(), st, keyPath, discardLog())
+			err := logoutTailnetOverSSH(context.Background(), st, sshDir, discardLog())
 
 			switch {
 			case tt.wantErr == "" && err != nil:

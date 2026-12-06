@@ -65,7 +65,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 			host = st.Host()
 		}
 	default:
-		if host, err = connectAddress(cmd, st, keyPath, timeout, public, log); err != nil {
+		if host, err = connectAddress(cmd, dataDir, st, timeout, public, log); err != nil {
 			return err
 		}
 	}
@@ -94,8 +94,8 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 // sshBaseArgs are the ssh options for connecting to a box with its key.
 //
 // Only the box's key is offered: offering every agent key first can exhaust
-// sshd's MaxAuthTries before this one is tried. The host key is not checked;
-// see sshClientConfig.
+// sshd's MaxAuthTries before this one is tried. ssh does not yet check the
+// box's host key against the one codebox pins.
 func sshBaseArgs(keyPath string, port int) []string {
 	return []string{
 		"-i", keyPath,

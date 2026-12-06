@@ -79,7 +79,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	host, err := connectAddress(cmd, st, keyPath, timeout, boolFlag(cmd, "public"), log)
+	host, err := connectAddress(cmd, dataDir, st, timeout, boolFlag(cmd, "public"), log)
 	if err != nil {
 		return err
 	}

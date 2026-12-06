@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
@@ -144,6 +146,10 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		if err := state.Save(stateFile, st, log); err != nil {
 			return fmt.Errorf("recording provisioning state: %w", err)
 		}
+
+		if err := resetHostKey(dataDir, name); err != nil {
+			return err
+		}
 	}
 
 	// The provider records each resource identifier into req.Box as soon as
@@ -200,6 +206,10 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 			return fmt.Errorf("recording provisioning state: %w", err)
 		}
 
+		if err := resetHostKey(dataDir, name); err != nil {
+			return err
+		}
+
 		err = p.Up(cmd.Context(), req)
 	}
 
@@ -237,6 +247,15 @@ func loadExistingBox(dataDir, name string) (*state.Box, error) {
 	}
 
 	return st, err
+}
+
+// resetHostKey forgets the host key pinned for a box that is about to get a
+// new VM, whose key is its own: a new box, one deleted with 'rm
+// --keep-local', one rebuilt with --recreate once its old VM is destroyed,
+// or one whose VM was deleted outside codebox. The caller holds the box's
+// lock.
+func resetHostKey(dataDir, name string) error {
+	return hostkey.Reset(datadir.SSHDir(dataDir, name))
 }
 
 // createInputs are the settings a box is created with.
@@ -528,8 +547,7 @@ func prepareRecreate(
 		return nil, provider.Request{}, errAborted
 	}
 
-	leaveTailnet(cmd, p, existingBoxRequest(dataDir, &prevState, req.Config),
-		sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, st.Name)), log)
+	leaveTailnet(cmd, p, existingBoxRequest(dataDir, &prevState, req.Config), datadir.SSHDir(dataDir, st.Name), log)
 
 	log.Info("recreate: deleting VM", "name", st.Name)
 
@@ -658,8 +676,9 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 	}
 }
 
-// finishUp waits up to timeout for SSH, records where the box was reached,
-// refreshes the host alias, and prints a summary.
+// finishUp waits up to timeout for SSH, records where the box was reached and
+// the host key it presented if none was pinned, refreshes the host alias, and
+// prints a summary.
 //
 // It runs without the box lock: the wait can take minutes, and holding the
 // lock would block every other command on the box -- including 'firewall
@@ -671,7 +690,10 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 	broughtUp := *st
 	broughtUp.ProviderData = maps.Clone(st.ProviderData)
 
-	var addr string
+	var (
+		addr    string
+		hostKey ssh.PublicKey
+	)
 
 	if timeout > 0 {
 		if !st.HasHost() {
@@ -679,9 +701,11 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 				"public IP; re-run with --verbose, or pass --wait 0 to skip the readiness check", name)
 		}
 
-		keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
+		sshDir := datadir.SSHDir(dataDir, name)
+		hostKeys := hostkey.NewVerifier(sshDir, name)
 
-		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, timeout, log,
+		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
+			st.SSHPort, timeout, log,
 			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
 		if err != nil {
 			// The recorded tailnet name is kept: without it, later commands
@@ -689,10 +713,14 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 			return explainUnreachable(st, err)
 		}
 
-		addr = reached
+		addr, hostKey = reached, hostKeys.Unpinned()
 	}
 
-	if err := recordReachable(dataDir, &broughtUp, addr, log); err != nil {
+	if err := recordReachable(dataDir, &broughtUp, addr, hostKey, log); err != nil {
+		if errors.Is(err, hostkey.ErrMismatch) {
+			return err
+		}
+
 		log.Warn("could not record where the box was reached", "name", name, "error", err)
 	}
 
@@ -707,15 +735,16 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 }
 
 // recordReachable records addr, where a tailnet box was reached ("" if it
-// was not probed), and points the box's host alias at it, making sure
-// ~/.ssh/config includes the alias so 'ssh codebox-<name>' works.
+// was not probed), pins hostKey, the key it presented there, if it is not nil,
+// and points the box's host alias at it, making sure ~/.ssh/config includes
+// the alias so 'ssh codebox-<name>' works.
 //
 // It works under the box lock, on freshly loaded state. The lock was
 // released while waiting for SSH, and another command may have deleted the
 // box or rebuilt its VM meanwhile; what this 'up' learnt is then about a VM
 // that is gone. So it is recorded only if the box is still the one broughtUp
 // describes: the same status, and the same recorded cloud resources.
-func recordReachable(dataDir string, broughtUp *state.Box, addr string, log *slog.Logger) error {
+func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey ssh.PublicKey, log *slog.Logger) error {
 	name := broughtUp.Name
 
 	// The box was reached, so where is worth recording even if the command
@@ -741,10 +770,18 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, log *slo
 	case err != nil:
 		return err
 
-	case st.Status != broughtUp.Status || !maps.Equal(st.ProviderData, broughtUp.ProviderData):
+	case !sameVM(st, broughtUp):
 		log.Info("the box changed while waiting for SSH; not recording where it was reached", "name", name)
 
 		return nil
+	}
+
+	// First: if another key was pinned meanwhile, by ssh in another
+	// terminal, whatever answered is not to be pointed at.
+	if hostKey != nil {
+		if err := pinHostKey(dataDir, name, hostKey, log); err != nil {
+			return err
+		}
 	}
 
 	if addr != "" && st.Network == state.NetworkTailscale && addr != st.TailscaleHost {
