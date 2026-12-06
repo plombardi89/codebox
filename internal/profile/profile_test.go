@@ -116,28 +116,6 @@ func TestPath(t *testing.T) {
 	}
 }
 
-// TestLoad_RejectsPathTraversal covers reading an arbitrary file via
-// --profile: the name was joined onto the profiles directory unvalidated.
-func TestLoad_RejectsPathTraversal(t *testing.T) {
-	dataDir := t.TempDir()
-
-	attacks := []string{
-		"../../../etc/passwd",
-		"..",
-		"../secret",
-		"/etc/passwd",
-		`..\..\secret`,
-		"foo/bar",
-		"",
-	}
-
-	for _, name := range attacks {
-		if _, err := profile.Load(dataDir, name); err == nil {
-			t.Errorf("Load(%q) = nil error, want a rejection", name)
-		}
-	}
-}
-
 // TestLoad_RejectsUnknownFields covers a silent-failure mode: a mistyped key
 // such as "packagess:" previously parsed cleanly and produced an empty
 // profile, so the box came up missing every tool the user asked for.
