@@ -119,42 +119,47 @@ func currentSSHCIDRs(nsg *armnetwork.SecurityGroup) []string {
 	return nil
 }
 
-// setSSHRules rewrites the box's NSG so that inbound SSH is permitted only
-// from allowed.
-func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, allowed []string) error {
+// writeSSHRules writes the box's NSG with codebox's SSH rule permitting only
+// allowed, keeping every other rule in existing, which is nil for a group not
+// yet created.
+func (a *azureProvider) writeSSHRules(
+	ctx context.Context, c *clients, rg string, location *string, existing *armnetwork.SecurityGroup, allowed []string,
+) (*armnetwork.SecurityGroup, error) {
+	poller, err := c.nsgs.BeginCreateOrUpdate(ctx, rg, nsgName, armnetwork.SecurityGroup{
+		Location: location,
+		Properties: &armnetwork.SecurityGroupPropertiesFormat{
+			SecurityRules: mergeSSHRules(existing, allowed),
+		},
+	}, nil)
+
+	resp, err := await(ctx, a, "writing network security group", poller, err)
+	if err != nil {
+		return nil, err
+	}
+
+	return &resp.SecurityGroup, nil
+}
+
+// boxFirewall is a box's network security group, as read at the start of a
+// firewall operation, with what changing it needs.
+type boxFirewall struct {
+	c   *clients
+	rg  string
+	nsg *armnetwork.SecurityGroup
+}
+
+// boxNSG reads the box's network security group.
+func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*boxFirewall, error) {
 	c, err := a.clientsFor(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	existing, err := c.nsgs.Get(ctx, rg, nsgName, nil)
-	if err != nil {
-		return fmt.Errorf("getting network security group: %w", err)
-	}
-
-	location := ""
-	if existing.Location != nil {
-		location = *existing.Location
-	}
-
-	poller, err := c.nsgs.BeginCreateOrUpdate(ctx, rg, nsgName, armnetwork.SecurityGroup{
-		Location: to.Ptr(location),
-		Properties: &armnetwork.SecurityGroupPropertiesFormat{
-			SecurityRules: mergeSSHRules(&existing.SecurityGroup, allowed),
-		},
-	}, nil)
-	_, err = await(ctx, a, "updating network security group", poller, err)
-
-	return err
-}
-
-// fetchNSG reads the box's network security group.
-func (a *azureProvider) fetchNSG(ctx context.Context, c *clients, rg string) (*armnetwork.SecurityGroup, error) {
 	resp, err := c.nsgs.Get(ctx, rg, nsgName, nil)
 	if err != nil {
 		if isNotFound(err) {
@@ -164,7 +169,15 @@ func (a *azureProvider) fetchNSG(ctx context.Context, c *clients, rg string) (*a
 		return nil, fmt.Errorf("getting network security group: %w", err)
 	}
 
-	return &resp.SecurityGroup, nil
+	return &boxFirewall{c: c, rg: rg, nsg: &resp.SecurityGroup}, nil
+}
+
+// setSSHRules rewrites the box's NSG so that inbound SSH is permitted only
+// from allowed.
+func (a *azureProvider) setSSHRules(ctx context.Context, fw *boxFirewall, allowed []string) error {
+	_, err := a.writeSSHRules(ctx, fw.c, fw.rg, fw.nsg.Location, fw.nsg, allowed)
+
+	return err
 }
 
 // AllowSSH implements provider.Firewaller.
@@ -174,53 +187,33 @@ func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, cidr
 		return false, err
 	}
 
-	current, err := a.currentRules(ctx, req)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return false, err
 	}
 
-	added := false
+	current := currentSSHCIDRs(fw.nsg)
 
-	if !slices.ContainsFunc(current, func(existing string) bool { return sameSource(existing, cidr) }) {
-		if err := a.setSSHRules(ctx, req, append(current, cidr)); err != nil {
+	added := !slices.ContainsFunc(current, func(existing string) bool { return sameSource(existing, cidr) })
+	if added {
+		if err := a.setSSHRules(ctx, fw, append(current, cidr)); err != nil {
 			return false, err
 		}
-
-		added = true
 	}
 
 	// An allowance in a group protecting nothing restricts nothing, and
 	// 'firewall ls' tells the user this command attaches one.
-	if err := a.attachNSG(ctx, req); err != nil {
-		return added, err
-	}
-
-	return added, nil
+	return added, a.attachNSG(ctx, fw)
 }
 
 // attachNSG attaches the box's security group to its network interface if
 // the group protects nothing, as after it was detached in the portal.
-func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) error {
-	nsg, err := a.boxNSG(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	if nsgAttached(nsg) {
+func (a *azureProvider) attachNSG(ctx context.Context, fw *boxFirewall) error {
+	if nsgAttached(fw.nsg) {
 		return nil
 	}
 
-	c, err := a.clientsFor(req)
-	if err != nil {
-		return err
-	}
-
-	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
-	if err != nil {
-		return err
-	}
-
-	nic, err := c.nics.Get(ctx, rg, nicName, nil)
+	nic, err := fw.c.nics.Get(ctx, fw.rg, nicName, nil)
 	if err != nil {
 		return fmt.Errorf("getting the box's network interface: %w", err)
 	}
@@ -229,11 +222,11 @@ func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) err
 		nic.Properties = &armnetwork.InterfacePropertiesFormat{}
 	}
 
-	nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: nsg.ID}
+	nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: fw.nsg.ID}
 
-	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", rg)
+	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", fw.rg)
 
-	poller, err := c.nics.BeginCreateOrUpdate(ctx, rg, nicName, nic.Interface, nil)
+	poller, err := fw.c.nics.BeginCreateOrUpdate(ctx, fw.rg, nicName, nic.Interface, nil)
 	_, err = await(ctx, a, "attaching the network security group", poller, err)
 
 	return err
@@ -253,10 +246,12 @@ func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cid
 		return false, err
 	}
 
-	current, err := a.currentRules(ctx, req)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return false, err
 	}
+
+	current := currentSSHCIDRs(fw.nsg)
 
 	remaining := slices.DeleteFunc(slices.Clone(current), func(existing string) bool {
 		return sameSource(existing, target)
@@ -266,7 +261,7 @@ func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cid
 		return false, nil
 	}
 
-	if err := a.setSSHRules(ctx, req, remaining); err != nil {
+	if err := a.setSSHRules(ctx, fw, remaining); err != nil {
 		return false, err
 	}
 
@@ -279,16 +274,17 @@ func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cid
 // are -- including forms such as "*" or a service tag, which RevokeSSH cannot
 // name because they are not CIDRs.
 func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) ([]string, error) {
-	current, err := a.currentRules(ctx, req)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
+	current := currentSSHCIDRs(fw.nsg)
 	if len(current) == 0 {
 		return nil, nil
 	}
 
-	if err := a.setSSHRules(ctx, req, nil); err != nil {
+	if err := a.setSSHRules(ctx, fw, nil); err != nil {
 		return nil, err
 	}
 
@@ -302,42 +298,17 @@ func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) 
 // the user the box was reachable over Tailscale only while every port was
 // open, so that is reported as no firewall at all.
 func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
-	nsg, err := a.boxNSG(ctx, req)
+	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
 		return nil, err
 	}
 
-	if !nsgAttached(nsg) {
+	if !nsgAttached(fw.nsg) {
 		return nil, fmt.Errorf("network security group %s is not attached to the box's network interface: %w",
 			nsgName, provider.ErrNoFirewall)
 	}
 
-	return currentSSHCIDRs(nsg), nil
-}
-
-// currentRules reads the source prefixes of the box's SSH rule.
-func (a *azureProvider) currentRules(ctx context.Context, req provider.Request) ([]string, error) {
-	nsg, err := a.boxNSG(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-
-	return currentSSHCIDRs(nsg), nil
-}
-
-// boxNSG reads the box's network security group.
-func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*armnetwork.SecurityGroup, error) {
-	c, err := a.clientsFor(req)
-	if err != nil {
-		return nil, err
-	}
-
-	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
-	if err != nil {
-		return nil, err
-	}
-
-	return a.fetchNSG(ctx, c, rg)
+	return currentSSHCIDRs(fw.nsg), nil
 }
 
 // sameSource reports whether an NSG source prefix denotes the normalised CIDR.

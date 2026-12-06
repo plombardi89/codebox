@@ -216,7 +216,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	identity, nsgResp, err := a.createNetworkPrereqs(ctx, c, st, rgName, location, keyID, req.AllowedSSHCIDRs)
+	identity, nsg, err := a.createNetworkPrereqs(ctx, c, st, rgName, location, keyID, req.AllowedSSHCIDRs)
 	if err != nil {
 		return err
 	}
@@ -240,7 +240,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// These IDs are dereferenced by the calls below. A nil NSG ID in
 	// particular would silently produce a NIC with no security group, and
 	// therefore a VM with no SSH firewall rule at all.
-	if err := requireID(nsgResp.ID, "network security group"); err != nil {
+	if err := requireID(nsg.ID, "network security group"); err != nil {
 		return err
 	}
 
@@ -248,7 +248,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	nicResp, err := a.createNIC(ctx, c, rgName, location, nsgResp.ID, subnetID, pipResp.ID)
+	nicResp, err := a.createNIC(ctx, c, rgName, location, nsg.ID, subnetID, pipResp.ID)
 	if err != nil {
 		return err
 	}
@@ -560,16 +560,14 @@ func taggedWithKey(tags map[string]*string, keyID string) bool {
 }
 
 // createNetworkPrereqs creates the resource group, resolves the user identity,
-// and creates the NSG. It returns the identity info and NSG response.
+// and creates the NSG. It returns the identity info and the NSG.
 func (a *azureProvider) createNetworkPrereqs(
 	ctx context.Context, c *clients, st *state.Box,
 	rgName, location, keyID string, allowedSSH []string,
-) (*identityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
-	var nsgResp armnetwork.SecurityGroupsClientCreateOrUpdateResponse
-
+) (*identityInfo, *armnetwork.SecurityGroup, error) {
 	identity, err := identityFromCredential(ctx, c.cred)
 	if err != nil {
-		return nil, nsgResp, fmt.Errorf("resolving Azure identity: %w", err)
+		return nil, nil, fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
 	// The tags are what 'codebox sync' rebuilds a box's local state from on
@@ -592,7 +590,7 @@ func (a *azureProvider) createNetworkPrereqs(
 		Tags:     tags,
 	}, nil)
 	if err != nil {
-		return nil, nsgResp, fmt.Errorf("creating resource group: %w", err)
+		return nil, nil, fmt.Errorf("creating resource group: %w", err)
 	}
 
 	// The NSG permits inbound SSH only from allowedSSH, which is empty by
@@ -609,22 +607,15 @@ func (a *azureProvider) createNetworkPrereqs(
 	case err == nil:
 		existing = &resp.SecurityGroup
 	case !isNotFound(err):
-		return nil, nsgResp, fmt.Errorf("reading network security group: %w", err)
+		return nil, nil, fmt.Errorf("reading network security group: %w", err)
 	}
 
-	nsgPoller, err := c.nsgs.BeginCreateOrUpdate(ctx, rgName, nsgName, armnetwork.SecurityGroup{
-		Location: to.Ptr(location),
-		Properties: &armnetwork.SecurityGroupPropertiesFormat{
-			SecurityRules: mergeSSHRules(existing, allowedSSH),
-		},
-	}, nil)
-
-	nsgResp, err = await(ctx, a, "creating NSG", nsgPoller, err)
+	nsg, err := a.writeSSHRules(ctx, c, rgName, to.Ptr(location), existing, allowedSSH)
 	if err != nil {
-		return nil, nsgResp, err
+		return nil, nil, err
 	}
 
-	return identity, nsgResp, nil
+	return identity, nsg, nil
 }
 
 // createVNet creates a virtual network with a default subnet and returns the subnet ID.
