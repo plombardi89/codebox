@@ -362,7 +362,7 @@ func holdGrant(
 	deadline := time.Now().Round(0).Add(ttl)
 
 	defer func() {
-		if revokeErr := revokeHeldGrant(cmd, fw, req.Config, dataDir, name, cidr, log); revokeErr != nil {
+		if revokeErr := revokeHeldGrant(cmd, fw, req, dataDir, name, cidr, log); revokeErr != nil {
 			err = errors.Join(err, revokeErr)
 		}
 	}()
@@ -397,9 +397,10 @@ func announceGrant(out io.Writer, name, cidr, network string, deadline time.Time
 }
 
 // revokeHeldGrant removes the allowance holdGrant held open, under the box
-// lock, from the box as it is now.
+// lock, from the box as it is now. held is the request the grant was made
+// with, used if the box's local state has since been removed.
 func revokeHeldGrant(
-	cmd *cobra.Command, fw provider.Firewaller, cfg provider.Config,
+	cmd *cobra.Command, fw provider.Firewaller, held provider.Request,
 	dataDir, name, cidr string, log *slog.Logger,
 ) error {
 	out := cmd.OutOrStdout()
@@ -418,13 +419,11 @@ func revokeHeldGrant(
 
 	// Reload: another command may have changed or removed the box meanwhile.
 	st, err := loadBoxByName(dataDir, name)
-	if err != nil {
-		if errors.Is(err, errNoSuchBox) {
-			_, err := fmt.Fprintf(out, "%s was deleted while the allowance was open; nothing to revoke.\n", name)
 
-			return err
-		}
-
+	switch {
+	case errors.Is(err, errNoSuchBox):
+		return revokeForgottenGrant(ctx, fw, held, name, cidr, out)
+	case err != nil:
 		return stillExposed(name, cidr, err)
 	}
 
@@ -435,7 +434,7 @@ func revokeHeldGrant(
 		return err
 	}
 
-	req := provider.Request{Box: st, Config: cfg}
+	req := provider.Request{Box: st, Config: held.Config, SSHPublicKey: held.SSHPublicKey}
 
 	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
 
@@ -446,6 +445,35 @@ func revokeHeldGrant(
 	}
 
 	return explainMissingGrant(ctx, fw, req, name, cidr, out)
+}
+
+// revokeForgottenGrant revokes a --ttl grant on a box whose local state was
+// removed while the grant was open, using the record the grant was made with.
+//
+// 'rm' deleted the box's cloud resources, and the grant with them, so the
+// revoke finds nothing. 'rm --forget' left them running, grant included, and
+// nothing but this command knows to close it.
+func revokeForgottenGrant(
+	ctx context.Context, fw provider.Firewaller, held provider.Request, name, cidr string, out io.Writer,
+) error {
+	removed, err := fw.RevokeSSH(ctx, held, cidr)
+
+	switch {
+	case err != nil && !errors.Is(err, provider.ErrNoFirewall):
+		return fmt.Errorf("the local state of %s was removed while the allowance from %s was open, and revoking "+
+			"it failed; if the box's cloud resources still exist ('rm --forget' leaves them), remove the rule "+
+			"in the provider's console: %w", name, cidr, err)
+
+	case removed:
+		_, err := fmt.Fprintf(out, "Revoked public SSH from %s, although codebox no longer tracks %s.\n", cidr, name)
+
+		return err
+
+	default:
+		_, err := fmt.Fprintf(out, "%s was deleted while the allowance was open; nothing was left to revoke.\n", name)
+
+		return err
+	}
 }
 
 // explainMissingGrant handles a --ttl revoke that found nothing to remove.

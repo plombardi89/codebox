@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -581,6 +582,67 @@ func TestFirewallAllow_TTLAcceptsAnAllowanceAlreadyRevoked(t *testing.T) {
 
 	if err := <-done; !interruptedCleanly(err) {
 		t.Errorf("allow --ttl error = %v, want the grant reported as already closed", err)
+	}
+}
+
+// TestFirewallAllow_TTLAfterTheStateWasRemoved covers the box's local state
+// disappearing during the wait. 'rm --forget' leaves the cloud resources --
+// and the grant -- in place, so the grant is revoked with the record the
+// command started with. A full 'rm' deleted the firewall too, and the revoke
+// finds nothing; that is not an error.
+func TestFirewallAllow_TTLAfterTheStateWasRemoved(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cloudDeleted bool
+		revokeErr    error
+		want         string
+	}{
+		"rm --forget":                  {want: "Revoked public SSH from 203.0.113.7/32"},
+		"rm":                           {cloudDeleted: true, want: "nothing was left to revoke"},
+		"rm --forget, revoke fails":    {revokeErr: errFakeProvider, want: "provider's console"},
+		"rm, firewall reported absent": {cloudDeleted: true, revokeErr: provider.ErrNoFirewall, want: "nothing was left"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, fw := newFirewallEnv(t)
+
+			cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+
+			waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+
+			if err := os.RemoveAll(filepath.Join(env.dataDir, "mybox")); err != nil {
+				t.Fatalf("removing the box's state: %v", err)
+			}
+
+			if tt.cloudDeleted {
+				fw.SetRules()
+			}
+
+			// Ordered before the command reads it by the cancellation.
+			env.provider.err = tt.revokeErr
+
+			cancel()
+
+			err := <-done
+
+			if tt.revokeErr != nil && !errors.Is(tt.revokeErr, provider.ErrNoFirewall) {
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("error = %v, want it to mention %q", err, tt.want)
+				}
+
+				return
+			}
+
+			if !interruptedCleanly(err) {
+				t.Errorf("allow --ttl: %v", err)
+			}
+
+			if !strings.Contains(env.out.String(), tt.want) {
+				t.Errorf("output = %q, want %q", env.out, tt.want)
+			}
+
+			if len(fw.Rules()) != 0 {
+				t.Error("the allowance was left open")
+			}
+		})
 	}
 }
 
