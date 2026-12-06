@@ -206,14 +206,15 @@ Manage bidirectional file sync between local and remote paths using [mutagen](ht
 
 ```sh
 codebox filesync start mybox ./src:/home/dev/project/src ./config:/home/dev/project/config
-codebox filesync status mybox
+codebox filesync ls mybox
 codebox filesync pause mybox
 codebox filesync resume mybox
-codebox filesync ls mybox
 codebox filesync stop mybox
 ```
 
 `start` accepts `--mode` (one of `two-way-safe`, `two-way-resolved`, `one-way-safe`, `one-way-replica`). Every path pair is parsed before any session is created, and remote paths must be absolute. A local path that does not exist is reported by mutagen; sessions for the pairs before it will already have been started.
+
+`ls` shows each session and its status, for the named box or, with no name, for every box. `status` is another name for it.
 
 ### `codebox sync`
 

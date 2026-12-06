@@ -30,7 +30,8 @@ const LabelManaged = "codebox=true"
 // LabelBoxKey is the label key used to tag sessions with their box name.
 const LabelBoxKey = "codebox-box"
 
-// DefaultSyncMode is the default mutagen sync mode.
+// DefaultSyncMode is the mode 'filesync start' creates sessions with unless
+// --mode chooses another.
 const DefaultSyncMode = "two-way-safe"
 
 // EnsureInstalled checks that a mutagen binary is available in PATH.
@@ -55,8 +56,8 @@ func SessionName(boxName, localPath, remotePath string) string {
 	return fmt.Sprintf("%s%s-%x", boxname.HostPrefix, boxName, h[:4])
 }
 
-// BoxLabelSelector returns a mutagen label selector that matches all sessions
-// for the given box name.
+// BoxLabelSelector returns the label sessions for a box are created with,
+// which is also the label selector that matches them.
 func BoxLabelSelector(boxName string) string {
 	return fmt.Sprintf("%s=%s", LabelBoxKey, boxName)
 }
@@ -87,13 +88,6 @@ func ParsePathPair(arg string) (local, remote string, err error) {
 	return local, remote, nil
 }
 
-// RemoteEndpoint formats a mutagen remote endpoint using an SSH host alias.
-// The alias must be configured in the SSH config (see sshconfig package)
-// so that ssh knows the hostname, port, user, and identity file.
-func RemoteEndpoint(hostAlias, path string) string {
-	return hostAlias + ":" + path
-}
-
 // CreateOpts holds the parameters for creating a sync session.
 type CreateOpts struct {
 	BoxName    string
@@ -105,11 +99,7 @@ type CreateOpts struct {
 
 // CreateSession creates a new mutagen sync session.
 func CreateSession(ctx context.Context, streams Streams, opts CreateOpts, log *slog.Logger) error {
-	args := createArgs(opts)
-
-	log.Debug("creating mutagen session", "args", args)
-
-	return run(ctx, streams.Out, streams.ErrOut, args, log)
+	return run(ctx, streams, createArgs(opts), log)
 }
 
 // createArgs builds the argument list for "mutagen sync create".
@@ -117,127 +107,67 @@ func CreateSession(ctx context.Context, streams Streams, opts CreateOpts, log *s
 // It is separated from CreateSession so the argument construction, which
 // encodes the labels codebox relies on to find its own sessions later, can be
 // asserted without a mutagen binary.
+//
+// The remote endpoint is the box's SSH host alias, which the SSH config maps
+// to the box's address, port, user and identity file.
 func createArgs(opts CreateOpts) []string {
-	mode := opts.SyncMode
-	if mode == "" {
-		mode = DefaultSyncMode
-	}
-
 	return []string{
 		"sync", "create",
 		"--name", SessionName(opts.BoxName, opts.LocalPath, opts.RemotePath),
-		"--sync-mode", mode,
+		"--sync-mode", opts.SyncMode,
 		"--label", LabelManaged,
-		"--label", fmt.Sprintf("%s=%s", LabelBoxKey, opts.BoxName),
+		"--label", BoxLabelSelector(opts.BoxName),
 		opts.LocalPath,
-		RemoteEndpoint(opts.HostAlias, opts.RemotePath),
+		opts.HostAlias + ":" + opts.RemotePath,
 	}
 }
 
 // StopSessions terminates all mutagen sync sessions for a box.
 func StopSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	args := []string{
-		"sync", "terminate",
-		"--label-selector", BoxLabelSelector(boxName),
-	}
-
-	log.Debug("terminating mutagen sessions", "box", boxName)
-
-	return run(ctx, streams.Out, streams.ErrOut, args, log)
+	return runForBox(ctx, streams, "terminate", boxName, log)
 }
 
 // PauseSessions pauses all mutagen sync sessions for a box.
 func PauseSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	args := []string{
-		"sync", "pause",
-		"--label-selector", BoxLabelSelector(boxName),
-	}
-
-	log.Debug("pausing mutagen sessions", "box", boxName)
-
-	return run(ctx, streams.Out, streams.ErrOut, args, log)
+	return runForBox(ctx, streams, "pause", boxName, log)
 }
 
 // ResumeSessions resumes all mutagen sync sessions for a box.
 func ResumeSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
-	args := []string{
-		"sync", "resume",
-		"--label-selector", BoxLabelSelector(boxName),
-	}
-
-	log.Debug("resuming mutagen sessions", "box", boxName)
-
-	return run(ctx, streams.Out, streams.ErrOut, args, log)
+	return runForBox(ctx, streams, "resume", boxName, log)
 }
 
-// ListSessions lists mutagen sync sessions. If boxName is non-empty, only
-// sessions for that box are shown. Returns the raw mutagen output.
-func ListSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) (string, error) {
-	args := []string{"sync", "list"}
+// ListSessions lists codebox's mutagen sync sessions, only those for boxName
+// if it is not empty.
+func ListSessions(ctx context.Context, streams Streams, boxName string, log *slog.Logger) error {
+	selector := LabelManaged
 	if boxName != "" {
-		args = append(args, "--label-selector", BoxLabelSelector(boxName))
-	} else {
-		args = append(args, "--label-selector", LabelManaged)
+		selector = BoxLabelSelector(boxName)
 	}
 
-	log.Debug("listing mutagen sessions", "box", boxName)
-
-	return runOutput(ctx, streams.ErrOut, args, log)
+	return run(ctx, streams, []string{"sync", "list", "--label-selector", selector}, log)
 }
 
-// StatusSession shows the status of sync sessions for a box.
-func StatusSession(ctx context.Context, streams Streams, boxName string, log *slog.Logger) (string, error) {
-	args := []string{
-		"sync", "list",
-		"--label-selector", BoxLabelSelector(boxName),
-	}
-
-	log.Debug("getting mutagen session status", "box", boxName)
-
-	return runOutput(ctx, streams.ErrOut, args, log)
-}
-
-// describe renders a mutagen subcommand for use in log and error messages.
-// It tolerates short argument slices so that error formatting can never panic.
-func describe(args []string) string {
-	const maxParts = 2
-
-	if len(args) > maxParts {
-		args = args[:maxParts]
-	}
-
-	return strings.Join(args, " ")
+// runForBox runs a "mutagen sync" subcommand on every session of a box.
+func runForBox(ctx context.Context, streams Streams, subcommand, boxName string, log *slog.Logger) error {
+	return run(ctx, streams, []string{"sync", subcommand, "--label-selector", BoxLabelSelector(boxName)}, log)
 }
 
 // run executes a mutagen command, sending its output to the given streams.
-func run(ctx context.Context, out, errOut io.Writer, args []string, log *slog.Logger) error {
+// args always start with "sync" and a subcommand, which name the command in
+// an error.
+func run(ctx context.Context, streams Streams, args []string, log *slog.Logger) error {
 	log.Debug("running mutagen", "args", args)
 
 	// G204: mutagen is resolved from PATH and args are built internally from
 	// validated box names and user-supplied sync paths, never a shell string.
 	cmd := exec.CommandContext(ctx, "mutagen", args...) //nolint:gosec // See note above.
-	cmd.Stdout = out
-	cmd.Stderr = errOut
+	cmd.Stdout = streams.Out
+	cmd.Stderr = streams.ErrOut
 
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("mutagen %s: %w", describe(args), err)
+		return fmt.Errorf("mutagen %s: %w", strings.Join(args[:2], " "), err)
 	}
 
 	return nil
-}
-
-// runOutput executes a mutagen command and captures its stdout.
-func runOutput(ctx context.Context, errOut io.Writer, args []string, log *slog.Logger) (string, error) {
-	log.Debug("running mutagen", "args", args)
-
-	// G204: see the note in run; args are built internally, not shell-parsed.
-	cmd := exec.CommandContext(ctx, "mutagen", args...) //nolint:gosec // See note above.
-	cmd.Stderr = errOut
-
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("mutagen %s: %w", describe(args), err)
-	}
-
-	return string(out), nil
 }

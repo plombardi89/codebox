@@ -7,59 +7,26 @@ import (
 	"github.com/plombardi89/codebox/internal/mutagen"
 )
 
-func TestSessionName_Deterministic(t *testing.T) {
-	a := mutagen.SessionName("mybox", "./src", "~/src")
-	b := mutagen.SessionName("mybox", "./src", "~/src")
+func TestSessionName(t *testing.T) {
+	t.Parallel()
 
-	if a != b {
-		t.Errorf("same inputs should produce same name: %q != %q", a, b)
-	}
-}
-
-func TestSessionName_DifferentInputs(t *testing.T) {
-	a := mutagen.SessionName("mybox", "./src", "~/src")
-	b := mutagen.SessionName("mybox", "./config", "~/config")
-
-	if a == b {
-		t.Errorf("different inputs should produce different names: both %q", a)
-	}
-}
-
-func TestSessionName_DifferentBoxes(t *testing.T) {
-	a := mutagen.SessionName("box1", "./src", "~/src")
-	b := mutagen.SessionName("box2", "./src", "~/src")
-
-	if a == b {
-		t.Errorf("different box names should produce different names: both %q", a)
-	}
-}
-
-func TestSessionName_Format(t *testing.T) {
 	name := mutagen.SessionName("mybox", "./src", "~/src")
 
-	if len(name) == 0 {
-		t.Fatal("session name should not be empty")
+	if again := mutagen.SessionName("mybox", "./src", "~/src"); again != name {
+		t.Errorf("same inputs gave %q and %q, want one name", name, again)
 	}
 
-	// Should start with codebox-<boxname>-
-	prefix := "codebox-mybox-"
-	if name[:len(prefix)] != prefix {
-		t.Errorf("session name should start with %q, got %q", prefix, name)
+	if other := mutagen.SessionName("mybox", "./config", "~/config"); other == name {
+		t.Errorf("different paths both gave %q", name)
 	}
 
-	// Hash suffix should be 8 hex chars.
-	suffix := name[len(prefix):]
-	if len(suffix) != 8 {
-		t.Errorf("hash suffix should be 8 chars, got %d: %q", len(suffix), suffix)
+	if other := mutagen.SessionName("box2", "./src", "~/src"); other == name {
+		t.Errorf("different boxes both gave %q", name)
 	}
-}
 
-func TestBoxLabelSelector(t *testing.T) {
-	got := mutagen.BoxLabelSelector("mybox")
-	want := "codebox-box=mybox"
-
-	if got != want {
-		t.Errorf("BoxLabelSelector() = %q, want %q", got, want)
+	suffix, ok := strings.CutPrefix(name, "codebox-mybox-")
+	if !ok || len(suffix) != 8 {
+		t.Errorf("name = %q, want codebox-mybox- and an 8-character hash", name)
 	}
 }
 
@@ -91,33 +58,13 @@ func TestParsePathPair_Valid(t *testing.T) {
 	}
 }
 
-func TestParsePathPair_NoColon(t *testing.T) {
-	_, _, err := mutagen.ParsePathPair("nocolon")
-	if err == nil {
-		t.Fatal("expected error for input without colon")
-	}
-}
+func TestParsePathPair_RejectsAnIncompletePair(t *testing.T) {
+	t.Parallel()
 
-func TestParsePathPair_EmptyLocal(t *testing.T) {
-	_, _, err := mutagen.ParsePathPair(":~/remote")
-	if err == nil {
-		t.Fatal("expected error for empty local path")
-	}
-}
-
-func TestParsePathPair_EmptyRemote(t *testing.T) {
-	_, _, err := mutagen.ParsePathPair("./local:")
-	if err == nil {
-		t.Fatal("expected error for empty remote path")
-	}
-}
-
-func TestRemoteEndpoint(t *testing.T) {
-	got := mutagen.RemoteEndpoint("codebox-mybox", "~/project")
-	want := "codebox-mybox:~/project"
-
-	if got != want {
-		t.Errorf("RemoteEndpoint() = %q, want %q", got, want)
+	for _, arg := range []string{"nocolon", ":~/remote", "./local:"} {
+		if _, _, err := mutagen.ParsePathPair(arg); err == nil {
+			t.Errorf("ParsePathPair(%q) accepted an incomplete pair", arg)
+		}
 	}
 }
 
@@ -156,41 +103,5 @@ func TestCreateArgs(t *testing.T) {
 
 	if !strings.Contains(joined, "/home/me/project") {
 		t.Errorf("args missing the local path: %v", args)
-	}
-}
-
-// TestCreateArgs_DefaultsSyncMode covers the empty-mode path.
-func TestCreateArgs_DefaultsSyncMode(t *testing.T) {
-	t.Parallel()
-
-	args := mutagen.CreateArgsForTest(mutagen.CreateOpts{
-		BoxName: "mybox", LocalPath: "/l", RemotePath: "/r", HostAlias: "h",
-	})
-
-	if !strings.Contains(strings.Join(args, " "), mutagen.DefaultSyncMode) {
-		t.Errorf("args did not fall back to the default sync mode: %v", args)
-	}
-}
-
-// TestCreateArgs_SessionNameIsStable lets a repeated filesync start be
-// recognised as the same session rather than a duplicate.
-func TestCreateArgs_SessionNameIsStable(t *testing.T) {
-	t.Parallel()
-
-	opts := mutagen.CreateOpts{BoxName: "mybox", LocalPath: "/l", RemotePath: "/r", HostAlias: "h"}
-
-	first := strings.Join(mutagen.CreateArgsForTest(opts), " ")
-	second := strings.Join(mutagen.CreateArgsForTest(opts), " ")
-
-	if first != second {
-		t.Error("createArgs is not deterministic for identical inputs")
-	}
-
-	// Different paths must not collide.
-	other := opts
-	other.RemotePath = "/different"
-
-	if strings.Join(mutagen.CreateArgsForTest(other), " ") == first {
-		t.Error("different path pairs produced identical session arguments")
 	}
 }
