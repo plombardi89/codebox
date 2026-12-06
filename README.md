@@ -307,11 +307,12 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 
 The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
 
-A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages, the firewalld, SELinux, sshd and fail2ban setup, and the OpenCode install and service. If any of them fails, cloud-init finishes with an error and names it, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
+A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages, the firewalld, SELinux, sshd and fail2ban setup, and the OpenCode install and service. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
 
 ```sh
-cloud-init status --long     # "done", or "error" with the failing step
+cloud-init status --long     # "done", or "error" naming the scripts_user module
 cloud-init status --wait     # wait for setup to finish; non-zero if it failed
+sudo grep 'codebox setup failed' /var/log/cloud-init-output.log   # the failed steps
 ```
 
 ## Data directory
