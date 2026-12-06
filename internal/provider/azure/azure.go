@@ -432,10 +432,23 @@ func (a *azureProvider) createNetworkPrereqs(
 		return nil, nsgResp, fmt.Errorf("creating NSG client: %w", err)
 	}
 
+	// When the VM is rebuilt inside an existing group, the NSG already
+	// exists. Writing only the SSH rule replaced the whole rule collection,
+	// deleting every rule an operator had added. Keep those, and reset only
+	// codebox's own SSH rule to what this box's network mode calls for.
+	var existing *armnetwork.SecurityGroup
+
+	switch resp, err := nsgClient.Get(ctx, rgName, nsgName, nil); {
+	case err == nil:
+		existing = &resp.SecurityGroup
+	case !isNotFound(err):
+		return nil, nsgResp, fmt.Errorf("reading network security group: %w", err)
+	}
+
 	nsgPoller, err := nsgClient.BeginCreateOrUpdate(ctx, rgName, nsgName, armnetwork.SecurityGroup{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.SecurityGroupPropertiesFormat{
-			SecurityRules: sshSecurityRules(allowedSSH),
+			SecurityRules: mergeSSHRules(existing, allowedSSH),
 		},
 	}, nil)
 	if err != nil {

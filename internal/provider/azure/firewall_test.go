@@ -327,3 +327,60 @@ func setNSGSources(t *testing.T, f *fakeAzure, rg string, sources ...string) {
 
 	nsg.Properties.SecurityRules = sshSecurityRules(sources)
 }
+
+// TestUp_RebuildKeepsRulesCodeboxDoesNotOwn covers rebuilding the VM inside
+// its existing group: the NSG was rewritten with only the SSH rule, which
+// deleted every rule an operator had added.
+func TestUp_RebuildKeepsRulesCodeboxDoesNotOwn(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	addNSGRule(t, f, rg, &armnetwork.SecurityRule{
+		Name: to.Ptr("operator-https"),
+		Properties: &armnetwork.SecurityRulePropertiesFormat{
+			Priority:             to.Ptr(int32(200)),
+			DestinationPortRange: to.Ptr("443"),
+			SourceAddressPrefix:  to.Ptr("*"),
+		},
+	})
+
+	f.deleteVM(rg)
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("rebuilding Up: %v", err)
+	}
+
+	nsg, _ := f.nsg(rg)
+
+	var names []string
+	for _, r := range nsg.Properties.SecurityRules {
+		names = append(names, *r.Name)
+	}
+
+	if len(names) != 1 || names[0] != "operator-https" {
+		t.Errorf("rules after rebuild = %v, want only the operator's rule: "+
+			"it must survive, and codebox's SSH rule must be reset to the default", names)
+	}
+}
+
+// addNSGRule adds a rule to the box's NSG, as an operator would in the portal.
+func addNSGRule(t *testing.T, f *fakeAzure, rg string, rule *armnetwork.SecurityRule) {
+	t.Helper()
+
+	nsg, ok := f.nsg(rg)
+	if !ok {
+		t.Fatal("NSG not found")
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	nsg.Properties.SecurityRules = append(nsg.Properties.SecurityRules, rule)
+}
