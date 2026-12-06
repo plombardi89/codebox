@@ -19,9 +19,9 @@ const AllowAnyCIDR = "0.0.0.0/0"
 // CoversEverything reports whether a CIDR spans an entire address family,
 // such as 0.0.0.0/0 or ::/0.
 //
-// Matching only the literal AllowAnyCIDR let '::/0' open a box to every IPv6
-// address -- and Hetzner gives every server a public IPv6 address -- without
-// the confirmation that guards 0.0.0.0/0.
+// Matching only the literal AllowAnyCIDR would let '::/0' open a box to every
+// IPv6 address -- and Hetzner gives every server a public IPv6 address --
+// without the confirmation that guards 0.0.0.0/0.
 func CoversEverything(cidr string) bool {
 	p, err := netip.ParsePrefix(cidr)
 

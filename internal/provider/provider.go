@@ -25,12 +25,10 @@ var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created
 
 // Secret wraps a credential so it cannot be logged by accident.
 //
-// The previous option map was a plain map[string]string holding the SSH
-// private key and the cloud-init document, and a single log call printed all
-// of it. Secret implements fmt.Formatter, fmt.Stringer and slog.LogValuer so
-// that even a direct interpolation renders as a placeholder, whatever the
-// verb; the value is only reachable through Reveal, which reads as deliberate
-// at the call site.
+// Secret implements fmt.Formatter, fmt.Stringer and slog.LogValuer so that
+// even a direct interpolation renders as a placeholder, whatever the verb;
+// the value is only reachable through Reveal, which reads as deliberate at
+// the call site.
 type Secret struct {
 	value string
 }
@@ -178,10 +176,10 @@ type DiscoveredBox struct {
 // KeyEscrower is implemented by providers that store a box's SSH private key
 // in a managed secret store, so the box can be adopted from another machine.
 //
-// This is deliberately separate from Discoverer. The two happen to coincide in
-// Azure today, but "can enumerate a user's boxes" and "wants the private key"
-// are different capabilities, and using one as a proxy for the other would
-// silently do the wrong thing for a provider that supports only one of them.
+// It is separate from Discoverer: "can enumerate a user's boxes" and "wants
+// the private key" are different capabilities, and using one as a proxy for
+// the other would silently do the wrong thing for a provider that supports
+// only one of them.
 type KeyEscrower interface {
 	// EscrowsPrivateKey reports whether Request.SSHPrivateKey must be
 	// populated for this provider.
