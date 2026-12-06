@@ -13,7 +13,8 @@ import (
 	"golang.org/x/term"
 )
 
-// confirm asks the user to approve a destructive action.
+// confirm asks the user to approve a destructive action, and prints
+// "Aborted." if they decline.
 //
 // It returns true when --yes was passed, and refuses to proceed when stdin is
 // not a terminal, so a script that forgets --yes fails loudly instead of
@@ -31,7 +32,14 @@ func confirm(cmd *cobra.Command, prompt string) (bool, error) {
 		)
 	}
 
-	return askYesNo(cmd.Context(), in, cmd.ErrOrStderr(), prompt)
+	ok, err := askYesNo(cmd.Context(), in, cmd.ErrOrStderr(), prompt)
+	if err != nil || ok {
+		return ok, err
+	}
+
+	_, err = fmt.Fprintln(cmd.ErrOrStderr(), "Aborted.")
+
+	return false, err
 }
 
 // askYesNo prompts on errOut and reads one answer from in.
