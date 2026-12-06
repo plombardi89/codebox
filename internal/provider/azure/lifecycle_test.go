@@ -440,9 +440,9 @@ func TestUp_RecordsVMOnceAccepted(t *testing.T) {
 		t.Fatal("Up succeeded despite provisioning failing")
 	}
 
-	if req.Box.ProviderData[KeyVMName] != boxVMName {
+	if req.Box.ProviderData[KeyVMName] != resourceName {
 		t.Errorf("vm_name = %q, want %q recorded once the create was accepted",
-			req.Box.ProviderData[KeyVMName], boxVMName)
+			req.Box.ProviderData[KeyVMName], resourceName)
 	}
 
 	// Provisioning finishes in the background; the next 'up' resumes it.

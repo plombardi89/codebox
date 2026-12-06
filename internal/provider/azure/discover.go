@@ -127,7 +127,7 @@ func (a *azureProvider) syncBox(
 		return provider.DiscoveredBox{}, err
 	}
 
-	vm, err := c.vms.Get(ctx, rgName, boxVMName, &armcompute.VirtualMachinesClientGetOptions{
+	vm, err := c.vms.Get(ctx, rgName, resourceName, &armcompute.VirtualMachinesClientGetOptions{
 		Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView),
 	})
 	if err != nil {
@@ -185,7 +185,7 @@ func (a *azureProvider) syncBox(
 		Network:  network,
 		ProviderData: map[string]string{
 			KeyResourceGroup:  rgName,
-			KeyVMName:         boxVMName,
+			KeyVMName:         resourceName,
 			KeyKeyVaultName:   kvName,
 			KeySubscriptionID: c.subID,
 		},

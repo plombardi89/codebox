@@ -11,12 +11,6 @@ import (
 	"github.com/plombardi89/codebox/internal/provider"
 )
 
-// nsgName is the name of the network security group codebox creates per box.
-const nsgName = "codebox"
-
-// nicName is the name of the box's network interface.
-const nicName = "codebox"
-
 // sshRuleName is the NSG rule permitting inbound SSH.
 const sshRuleName = "allow-ssh"
 
@@ -125,7 +119,7 @@ func currentSSHCIDRs(nsg *armnetwork.SecurityGroup) []string {
 func (a *azureProvider) writeSSHRules(
 	ctx context.Context, c *clients, rg string, location *string, existing *armnetwork.SecurityGroup, allowed []string,
 ) (*armnetwork.SecurityGroup, error) {
-	poller, err := c.nsgs.BeginCreateOrUpdate(ctx, rg, nsgName, armnetwork.SecurityGroup{
+	poller, err := c.nsgs.BeginCreateOrUpdate(ctx, rg, resourceName, armnetwork.SecurityGroup{
 		Location: location,
 		Properties: &armnetwork.SecurityGroupPropertiesFormat{
 			SecurityRules: mergeSSHRules(existing, allowed),
@@ -160,10 +154,10 @@ func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*boxF
 		return nil, err
 	}
 
-	resp, err := c.nsgs.Get(ctx, rg, nsgName, nil)
+	resp, err := c.nsgs.Get(ctx, rg, resourceName, nil)
 	if err != nil {
 		if isNotFound(err) {
-			return nil, fmt.Errorf("network security group %s/%s: %w", rg, nsgName, provider.ErrNoFirewall)
+			return nil, fmt.Errorf("network security group %s/%s: %w", rg, resourceName, provider.ErrNoFirewall)
 		}
 
 		return nil, fmt.Errorf("getting network security group: %w", err)
@@ -213,7 +207,7 @@ func (a *azureProvider) attachNSG(ctx context.Context, fw *boxFirewall) error {
 		return nil
 	}
 
-	nic, err := fw.c.nics.Get(ctx, fw.rg, nicName, nil)
+	nic, err := fw.c.nics.Get(ctx, fw.rg, resourceName, nil)
 	if err != nil {
 		return fmt.Errorf("getting the box's network interface: %w", err)
 	}
@@ -226,7 +220,7 @@ func (a *azureProvider) attachNSG(ctx context.Context, fw *boxFirewall) error {
 
 	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", fw.rg)
 
-	poller, err := fw.c.nics.BeginCreateOrUpdate(ctx, fw.rg, nicName, nic.Interface, nil)
+	poller, err := fw.c.nics.BeginCreateOrUpdate(ctx, fw.rg, resourceName, nic.Interface, nil)
 	_, err = await(ctx, a, "attaching the network security group", poller, err)
 
 	return err
@@ -305,7 +299,7 @@ func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) 
 
 	if !nsgAttached(fw.nsg) {
 		return nil, fmt.Errorf("network security group %s is not attached to the box's network interface: %w",
-			nsgName, provider.ErrNoFirewall)
+			resourceName, provider.ErrNoFirewall)
 	}
 
 	return currentSSHCIDRs(fw.nsg), nil

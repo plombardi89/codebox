@@ -55,8 +55,12 @@ const Name = "azure"
 // rgPrefix is prepended to a box name to form its resource group name.
 const rgPrefix = boxname.HostPrefix
 
-// boxVMName is the name of the single VM in each box's resource group.
-const boxVMName = "codebox"
+// resourceName names each of a box's resources -- its VM, NIC, NSG, VNet and
+// public IP -- within the box's resource group.
+const resourceName = "codebox"
+
+// fedoraImage is the community gallery image every box is created from.
+const fedoraImage = "Fedora-Cloud-43-x64"
 
 // Resource group tags codebox reads and writes.
 const (
@@ -199,8 +203,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// An existing group's region is the one its resources must use.
 	if groupLocation != "" && !strings.EqualFold(groupLocation, location) {
 		if cfg.LocationSet {
-			return fmt.Errorf("box %q lives in %s and cannot be moved to %s; delete it with 'codebox rm' "+
-				"and create it again to change region", st.Name, groupLocation, cfg.Location)
+			return errCannotMove(st.Name, groupLocation, cfg.Location)
 		}
 
 		location = groupLocation
@@ -273,7 +276,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	}
 
 	st.SetUp(ip)
-	st.Image = "Fedora-Cloud-43-x64"
+	st.Image = fedoraImage
 	a.log.Debug("VM created", "resource_group", rgName, "ip", st.IP)
 
 	return nil
@@ -296,9 +299,7 @@ func settingsFor(cfg *Config, st *state.Box) (vmSize, location string, err error
 
 	if rec := st.ProviderData[KeyLocation]; rec != "" {
 		if cfg.LocationSet && !strings.EqualFold(cfg.Location, rec) {
-			return "", "", fmt.Errorf(
-				"box %q lives in %s and cannot be moved to %s; delete it with 'codebox rm' and create it again "+
-					"to change region", st.Name, rec, cfg.Location)
+			return "", "", errCannotMove(st.Name, rec, cfg.Location)
 		}
 
 		location = rec
@@ -309,6 +310,13 @@ func settingsFor(cfg *Config, st *state.Box) (vmSize, location string, err error
 	}
 
 	return vmSize, location, nil
+}
+
+// errCannotMove refuses to create a box's resources in a region other than
+// the one it lives in.
+func errCannotMove(name, region, requested string) error {
+	return fmt.Errorf("box %q lives in %s and cannot be moved to %s; delete it with 'codebox rm' and create it again "+
+		"to change region", name, region, requested)
 }
 
 // requireProviderData reads a required entry from Box.ProviderData.
@@ -582,7 +590,7 @@ func (a *azureProvider) createNetworkPrereqs(
 
 	// The NSG permits inbound SSH only from allowedSSH, which is empty by
 	// default: boxes are reached over Tailscale.
-	a.log.Info("creating NSG", "name", nsgName, "resource_group", rgName, "allowed_ssh", allowedSSH)
+	a.log.Info("creating NSG", "name", resourceName, "resource_group", rgName, "allowed_ssh", allowedSSH)
 
 	// When the VM is rebuilt inside an existing group, the NSG already
 	// exists. Writing only the SSH rule replaced the whole rule collection,
@@ -590,7 +598,7 @@ func (a *azureProvider) createNetworkPrereqs(
 	// codebox's own SSH rule to what this box's network mode calls for.
 	var existing *armnetwork.SecurityGroup
 
-	switch resp, err := c.nsgs.Get(ctx, rgName, nsgName, nil); {
+	switch resp, err := c.nsgs.Get(ctx, rgName, resourceName, nil); {
 	case err == nil:
 		existing = &resp.SecurityGroup
 	case !isNotFound(err):
@@ -607,9 +615,9 @@ func (a *azureProvider) createNetworkPrereqs(
 
 // createVNet creates a virtual network with a default subnet and returns the subnet ID.
 func (a *azureProvider) createVNet(ctx context.Context, c *clients, rgName, location string) (string, error) {
-	a.log.Info("creating VNet", "name", "codebox", "resource_group", rgName)
+	a.log.Info("creating VNet", "name", resourceName, "resource_group", rgName)
 
-	vnetPoller, err := c.vnets.BeginCreateOrUpdate(ctx, rgName, "codebox", armnetwork.VirtualNetwork{
+	vnetPoller, err := c.vnets.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.VirtualNetwork{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.VirtualNetworkPropertiesFormat{
 			AddressSpace: &armnetwork.AddressSpace{
@@ -644,9 +652,9 @@ func (a *azureProvider) createVNet(ctx context.Context, c *clients, rgName, loca
 
 // createPublicIP creates a static public IP address and returns its ID.
 func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, location string) (string, error) {
-	a.log.Info("creating public IP", "name", "codebox", "resource_group", rgName)
+	a.log.Info("creating public IP", "name", resourceName, "resource_group", rgName)
 
-	pipPoller, err := c.pips.BeginCreateOrUpdate(ctx, rgName, "codebox", armnetwork.PublicIPAddress{
+	pipPoller, err := c.pips.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.PublicIPAddress{
 		Location: to.Ptr(location),
 		SKU: &armnetwork.PublicIPAddressSKU{
 			Name: to.Ptr(armnetwork.PublicIPAddressSKUNameStandard),
@@ -669,9 +677,9 @@ func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, 
 func (a *azureProvider) createNIC(
 	ctx context.Context, c *clients, rgName, location, nsgID, subnetID, pipID string,
 ) (string, error) {
-	a.log.Info("creating NIC", "name", nicName, "resource_group", rgName)
+	a.log.Info("creating NIC", "name", resourceName, "resource_group", rgName)
 
-	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, nicName, armnetwork.Interface{
+	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.Interface{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.InterfacePropertiesFormat{
 			NetworkSecurityGroup: &armnetwork.SecurityGroup{ID: to.Ptr(nsgID)},
@@ -705,9 +713,9 @@ func (a *azureProvider) createVM(
 	ctx context.Context, c *clients, st *state.Box,
 	rgName, location, vmSize, pubKey, userData, nicID string,
 ) error {
-	a.log.Info("creating VM", "name", boxVMName, "resource_group", rgName, "vm_size", vmSize)
+	a.log.Info("creating VM", "name", resourceName, "resource_group", rgName, "vm_size", vmSize)
 
-	vmPoller, err := c.vms.BeginCreateOrUpdate(ctx, rgName, boxVMName, armcompute.VirtualMachine{
+	vmPoller, err := c.vms.BeginCreateOrUpdate(ctx, rgName, resourceName, armcompute.VirtualMachine{
 		Location: to.Ptr(location),
 		Properties: &armcompute.VirtualMachineProperties{
 			HardwareProfile: &armcompute.HardwareProfile{
@@ -720,7 +728,7 @@ func (a *azureProvider) createVM(
 			},
 			StorageProfile: &armcompute.StorageProfile{
 				ImageReference: &armcompute.ImageReference{
-					CommunityGalleryImageID: to.Ptr("/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f/Images/Fedora-Cloud-43-x64/Versions/latest"),
+					CommunityGalleryImageID: to.Ptr("/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f/Images/" + fedoraImage + "/Versions/latest"),
 				},
 				OSDisk: &armcompute.OSDisk{
 					CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage),
@@ -764,7 +772,7 @@ func (a *azureProvider) createVM(
 		return fmt.Errorf("creating VM: %w", err)
 	}
 
-	st.ProviderData[KeyVMName] = boxVMName
+	st.ProviderData[KeyVMName] = resourceName
 
 	if _, err := vmPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
 		return fmt.Errorf("waiting for VM creation: %w", err)
@@ -1057,10 +1065,10 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 	return nil
 }
 
-// fetchPublicIP retrieves the current IP address of the "codebox" public IP
+// fetchPublicIP retrieves the current IP address of the box's public IP
 // resource in the given resource group.
 func (a *azureProvider) fetchPublicIP(ctx context.Context, c *clients, rg string) (string, error) {
-	pipResp, err := c.pips.Get(ctx, rg, "codebox", nil)
+	pipResp, err := c.pips.Get(ctx, rg, resourceName, nil)
 	if err != nil {
 		return "", fmt.Errorf("getting public IP: %w", err)
 	}

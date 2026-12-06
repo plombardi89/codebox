@@ -413,7 +413,7 @@ func (f *fakeAzure) detachNSG(rg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if nsg, ok := f.nsgs[key(rg, nsgName)]; ok && nsg.Properties != nil {
+	if nsg, ok := f.nsgs[key(rg, resourceName)]; ok && nsg.Properties != nil {
 		nsg.Properties.NetworkInterfaces = nil
 		nsg.Properties.Subnets = nil
 	}
@@ -423,7 +423,7 @@ func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	nsg, ok := f.nsgs[key(rg, nsgName)]
+	nsg, ok := f.nsgs[key(rg, resourceName)]
 
 	return nsg, ok
 }
@@ -597,7 +597,7 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 
 // addVM seeds the box's VM in a power state.
 func (f *fakeAzure) addVM(rg, powerState string) {
-	name := boxVMName
+	name := resourceName
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -626,7 +626,7 @@ func (f *fakeAzure) vm(rg string) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	v, ok := f.vms[key(rg, boxVMName)]
+	v, ok := f.vms[key(rg, resourceName)]
 	if !ok {
 		return "", false
 	}
@@ -640,7 +640,7 @@ func (f *fakeAzure) setTransientPowerState(rg, transient, settled string, after 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+	if v, ok := f.vms[key(rg, resourceName)]; ok {
 		v.powerState, v.settlesTo, v.settleAfter = transient, settled, after
 	}
 }
@@ -649,7 +649,7 @@ func (f *fakeAzure) setPowerState(rg, powerState string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+	if v, ok := f.vms[key(rg, resourceName)]; ok {
 		v.powerState = powerState
 	}
 }
@@ -660,7 +660,7 @@ func (f *fakeAzure) setProvisioningFailed(rg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+	if v, ok := f.vms[key(rg, resourceName)]; ok {
 		v.provisioning = "failed/AllocationFailed"
 	}
 }
@@ -671,7 +671,7 @@ func (f *fakeAzure) setStartFailed(rg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+	if v, ok := f.vms[key(rg, resourceName)]; ok {
 		v.provisioning = "failed/AllocationFailed"
 		v.keepPowerState = true
 	}
@@ -841,7 +841,7 @@ func (f *fakeAzure) hasOSDisk(rg string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.disks[key(rg, boxVMName+"_OsDisk_1")]
+	return f.disks[key(rg, resourceName+"_OsDisk_1")]
 }
 
 func (f *fakeAzure) diskServer() computefake.DisksServer {
@@ -1011,7 +1011,7 @@ func (f *fakeAzure) vmSettings(rg string) (location, size string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	v, ok := f.vms[key(rg, boxVMName)]
+	v, ok := f.vms[key(rg, resourceName)]
 	if !ok {
 		return "", ""
 	}
@@ -1033,7 +1033,7 @@ func (f *fakeAzure) osDiskDeleteOption(rg string) armcompute.DiskDeleteOptionTyp
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	v, ok := f.vms[key(rg, boxVMName)]
+	v, ok := f.vms[key(rg, resourceName)]
 	if !ok || v.vm.Properties == nil || v.vm.Properties.StorageProfile == nil ||
 		v.vm.Properties.StorageProfile.OSDisk == nil || v.vm.Properties.StorageProfile.OSDisk.DeleteOption == nil {
 		return ""
@@ -1047,7 +1047,7 @@ func (f *fakeAzure) deleteVM(rg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	delete(f.vms, key(rg, boxVMName))
+	delete(f.vms, key(rg, resourceName))
 }
 
 // resourceGroupTags returns a stored group's tags as plain strings.
