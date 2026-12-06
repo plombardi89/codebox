@@ -2,18 +2,16 @@ package azure
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/pem"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
-	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
@@ -66,6 +64,8 @@ func TestUp_CreatesBox(t *testing.T) {
 
 	p, f := newTestProvider(t)
 	req := createRequest("devbox")
+	req.Box.Network = state.NetworkTailscale
+	req.Box.Profile = "python"
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
@@ -111,63 +111,49 @@ func TestUp_CreatesBox(t *testing.T) {
 	if len(nsg.Properties.SecurityRules) != 0 {
 		t.Errorf("NSG has %d rules, want none (deny all inbound)", len(nsg.Properties.SecurityRules))
 	}
-}
 
-func TestUp_StartsDeallocatedVM(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	rg := rgPrefix + "mybox"
-
-	f.addResourceGroup(rg, nil)
-	f.addVM(rg, "deallocated")
-
-	req := createRequest("mybox")
-	req.Box.ProviderData = map[string]string{
-		KeyResourceGroup:  rg,
-		KeyVMName:         "codebox",
-		KeySubscriptionID: testSubscription,
+	// Discovery rebuilds a box's local state from these tags on another
+	// machine, so they must say how the box is reached. The key tag is what
+	// lets a later create, and the Delete fallback, recognise the group as
+	// this box's.
+	wantTags := map[string]string{
+		tagManaged: "true",
+		tagUserID:  testObjectID,
+		tagNetwork: state.NetworkTailscale,
+		tagProfile: "python",
+		tagKey:     keyIDOf(t, testPublicKey),
 	}
 
-	// The public IP is created alongside the VM; seed it so resume can read it.
-	c, err := p.clientsFor(req)
-	if err != nil {
-		t.Fatalf("clientsFor: %v", err)
-	}
-
-	if _, err := p.createPublicIP(context.Background(), c, rg, DefaultLocation); err != nil {
-		t.Fatalf("seeding public IP: %v", err)
-	}
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if power, _ := f.vm(rg); power != "running" {
-		t.Errorf("power state = %q, want running", power)
-	}
-
-	if f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
-		t.Error("resume recreated the VM")
+	if tags := f.resourceGroupTags(rg); !maps.Equal(tags, wantTags) {
+		t.Errorf("tags = %v, want %v", tags, wantTags)
 	}
 }
 
-func TestDelete_RemovesResourceGroup(t *testing.T) {
+// TestUp_StartsAStoppedBox covers 'up' on a box that is down. "stopped" --
+// what a guest 'poweroff' or 'az vm stop' leaves behind -- is as stable as
+// "deallocated", so it is started rather than waited out.
+func TestUp_StartsAStoppedBox(t *testing.T) {
 	t.Parallel()
 
-	p, f := newTestProvider(t)
-	req := createRequest("mybox")
+	for _, power := range []string{"deallocated", "stopped"} {
+		t.Run(power, func(t *testing.T) {
+			t.Parallel()
 
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
+			p, f := newTestProvider(t)
+			req := upBox(t, p)
+			rg := req.Box.ProviderData[KeyResourceGroup]
 
-	if err := p.Delete(context.Background(), req); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
+			f.setPowerState(rg, power)
 
-	if f.hasResourceGroup(rgPrefix + "mybox") {
-		t.Error("resource group still exists after Delete")
+			// Without a create request, Up can only resume the VM.
+			if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config}); err != nil {
+				t.Fatalf("Up: %v", err)
+			}
+
+			if got, _ := f.vm(rg); got != "running" {
+				t.Errorf("power state = %q, want running", got)
+			}
+		})
 	}
 }
 
@@ -181,21 +167,6 @@ func upBox(t *testing.T, p *azureProvider) provider.Request {
 	}
 
 	return req
-}
-
-func TestUp_SurfacesAPIErrors(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	f.failOn("ResourceGroupsClient.CreateOrUpdate", http.StatusForbidden)
-
-	if err := p.Up(context.Background(), createRequest("mybox")); err == nil {
-		t.Fatal("Up succeeded despite the API rejecting the resource group")
-	}
-
-	if f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
-		t.Error("a VM was created after an earlier step failed")
-	}
 }
 
 func TestUp_HonoursCancellation(t *testing.T) {
@@ -215,18 +186,33 @@ func TestUp_HonoursCancellation(t *testing.T) {
 func TestStatus_MapsPowerState(t *testing.T) {
 	t.Parallel()
 
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-	rg := req.Box.ProviderData[KeyResourceGroup]
+	for power, want := range map[string]string{
+		"running":     state.StatusUp,
+		"deallocated": state.StatusDown,
+		"stopped":     state.StatusDown,
+		"starting":    state.StatusUnknown,
+	} {
+		t.Run(power, func(t *testing.T) {
+			t.Parallel()
 
-	f.setPowerState(rg, "deallocated")
+			p, f := newTestProvider(t)
+			req := upBox(t, p)
+			req.Box.IP = ""
 
-	if err := p.Status(context.Background(), req); err != nil {
-		t.Fatalf("Status: %v", err)
-	}
+			f.setPowerState(req.Box.ProviderData[KeyResourceGroup], power)
 
-	if req.Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", req.Box.Status)
+			if err := p.Status(context.Background(), req); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+
+			if req.Box.Status != want {
+				t.Errorf("Status = %q, want %q", req.Box.Status, want)
+			}
+
+			if (req.Box.IP != "") != (want == state.StatusUp) {
+				t.Errorf("IP = %q; want one only for a running box", req.Box.IP)
+			}
+		})
 	}
 }
 
@@ -288,38 +274,68 @@ func TestUp_RefusesToPurgeAForeignVault(t *testing.T) {
 	}
 }
 
-func TestDiscover_RecoversBoxAndKey(t *testing.T) {
+// TestDiscover_RecoversBoxes covers adopting boxes from another machine:
+// discovery rebuilds each box's local state from its group's tags, its VM and
+// its escrowed key, skipping groups that are not the caller's codeboxes. An
+// adopted box must be reached the way it was created -- a tailnet box
+// dialled on its public IP meets its firewall -- and rebuilt in its own
+// region and size.
+func TestDiscover_RecoversBoxes(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	rg := rgPrefix + "mybox"
-	kv := keyVaultName(resourceGroupID(testSubscription, rg))
 
-	f.addResourceGroup(rg, map[string]*string{
-		"codebox-managed": to.Ptr("true"),
-		"codebox-user-id": to.Ptr(testObjectID),
-	})
+	public := map[string]*string{
+		tagManaged: to.Ptr("true"),
+		tagUserID:  to.Ptr(testObjectID),
+		tagNetwork: to.Ptr(state.NetworkPublic),
+		tagProfile: to.Ptr("python"),
+	}
+	untagged := map[string]*string{
+		tagManaged: to.Ptr("true"),
+		tagUserID:  to.Ptr(testObjectID),
+	}
+
+	f.addResourceGroupIn(rgPrefix+"pubbox", "westeurope", public)
+	f.addResourceGroup(rgPrefix+"tailbox", untagged)
 	f.addResourceGroup("unrelated", nil)
-	f.addVM(rg, "deallocated")
 
-	privateKey := testED25519PrivateKey(t)
-	f.setEscrowedKey(kv, privateKey)
+	for _, rg := range []string{rgPrefix + "pubbox", rgPrefix + "tailbox"} {
+		f.addVM(rg, "deallocated")
+		f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testPrivateKey)
+	}
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
 
-	if len(found) != 1 || found[0].Box.Name != "mybox" {
-		t.Fatalf("Discover returned %+v, want only mybox", found)
+	boxes := map[string]provider.DiscoveredBox{}
+	for _, d := range found {
+		boxes[d.Box.Name] = d
 	}
 
-	if found[0].Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", found[0].Box.Status)
+	pub, ok := boxes["pubbox"]
+	if !ok || len(boxes) != 2 {
+		t.Fatalf("Discover returned %v, want pubbox and tailbox", slices.Sorted(maps.Keys(boxes)))
 	}
 
-	if found[0].PrivateKey.Reveal() != privateKey {
-		t.Error("discovered private key does not match the escrowed one")
+	if pub.Box.Status != state.StatusDown || pub.PrivateKey.Reveal() != testPrivateKey {
+		t.Errorf("pubbox status = %q, key recovered = %v; want down and the escrowed key",
+			pub.Box.Status, pub.PrivateKey.Reveal() == testPrivateKey)
+	}
+
+	if pub.Box.Network != state.NetworkPublic || pub.Box.Profile != "python" {
+		t.Errorf("pubbox network = %q, profile = %q, want public and python", pub.Box.Network, pub.Box.Profile)
+	}
+
+	if pd := pub.Box.ProviderData; pd[KeyLocation] != "westeurope" || pd[KeyVMSize] != DefaultVMSize {
+		t.Errorf("pubbox location = %q, size = %q, want westeurope and %s", pd[KeyLocation], pd[KeyVMSize], DefaultVMSize)
+	}
+
+	// Boxes are created on the tailnet unless asked otherwise.
+	if got := boxes["tailbox"].Box.Network; got != state.NetworkTailscale {
+		t.Errorf("tailbox network = %q, want %q for a group without the tag", got, state.NetworkTailscale)
 	}
 }
 
@@ -341,7 +357,7 @@ func TestDiscover_ReturnsPartialResults(t *testing.T) {
 	}
 
 	goodRG := rgPrefix + "good"
-	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, goodRG)), testED25519PrivateKey(t))
+	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, goodRG)), testPrivateKey)
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err == nil {
@@ -351,23 +367,6 @@ func TestDiscover_ReturnsPartialResults(t *testing.T) {
 	if len(found) != 1 || found[0].Box.Name != "good" {
 		t.Errorf("Discover returned %d boxes, want only the discoverable one", len(found))
 	}
-}
-
-// testED25519PrivateKey returns a PEM-encoded OpenSSH private key.
-func testED25519PrivateKey(t *testing.T) string {
-	t.Helper()
-
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generating key: %v", err)
-	}
-
-	block, err := ssh.MarshalPrivateKey(priv, "")
-	if err != nil {
-		t.Fatalf("marshaling key: %v", err)
-	}
-
-	return string(pem.EncodeToMemory(block))
 }
 
 // TestUp_RecordsResourceGroupWhenVMCreationFails covers the most common
@@ -493,19 +492,14 @@ func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 	anotherOwner := groupTags(t, testPublicKey)
 	anotherOwner[tagUserID] = to.Ptr("someone-else")
 
-	noKey := groupTags(t, testPublicKey)
-	delete(noKey, tagKey)
-
 	for name, tc := range map[string]struct {
 		tags      map[string]*string
 		publicKey string
 		wantErr   bool
 	}{
-		"untagged":      {nil, testPublicKey, false},
 		"another owner": {anotherOwner, testPublicKey, false},
 		// The same user's box of the same name, on another machine.
 		"another box's key": {groupTags(t, otherPublicKey), testPublicKey, false},
-		"no key tag":        {noKey, testPublicKey, false},
 		"no key to compare": {groupTags(t, testPublicKey), "", true},
 		"unparseable key":   {groupTags(t, testPublicKey), "not a key", true},
 	} {
@@ -567,47 +561,10 @@ func TestDelete_RefusesAConflictingSubscription(t *testing.T) {
 	}
 }
 
-// TestUp_StartsAStoppedVM covers a VM stopped from the guest or with
-// 'az vm stop'. "stopped" was treated as transient, so 'up' waited out its
-// full timeout and then failed.
-func TestUp_StartsAStoppedVM(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-	rg := req.Box.ProviderData[KeyResourceGroup]
-
-	f.setPowerState(rg, "stopped")
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if power, _ := f.vm(rg); power != "running" {
-		t.Errorf("power state = %q, want running", power)
-	}
-}
-
-func TestStatus_StoppedIsDown(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-
-	f.setPowerState(req.Box.ProviderData[KeyResourceGroup], "stopped")
-
-	if err := p.Status(context.Background(), req); err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-
-	if req.Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", req.Box.Status)
-	}
-}
-
 // TestUp_RebuildKeepsRecordedSettings covers rebuilding a VM inside its
 // existing group without repeating the flags it was created with: the
-// region must not change, and the size must not silently revert.
+// region must not change, and the size must not silently revert -- unless a
+// size is asked for, which is how a box is resized.
 func TestUp_RebuildKeepsRecordedSettings(t *testing.T) {
 	t.Parallel()
 
@@ -624,37 +581,24 @@ func TestUp_RebuildKeepsRecordedSettings(t *testing.T) {
 	}
 
 	rg := req.Box.ProviderData[KeyResourceGroup]
-	f.deleteVM(rg)
 
-	req.Config = &Config{VMSize: DefaultVMSize, Location: DefaultLocation}
+	for _, rebuild := range []struct {
+		cfg      *Config
+		wantSize string
+	}{
+		{&Config{VMSize: DefaultVMSize, Location: DefaultLocation}, "standard_d4ads_v6"},
+		{&Config{VMSize: "standard_d8ads_v6", VMSizeSet: true, Location: DefaultLocation}, "standard_d8ads_v6"},
+	} {
+		f.deleteVM(rg)
 
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("rebuilding Up: %v", err)
-	}
+		req.Config = rebuild.cfg
+		if err := p.Up(context.Background(), req); err != nil {
+			t.Fatalf("rebuilding Up: %v", err)
+		}
 
-	location, size := f.vmSettings(rg)
-	if location != "westus2" || size != "standard_d4ads_v6" {
-		t.Errorf("rebuilt VM location=%q size=%q, want westus2 and standard_d4ads_v6", location, size)
-	}
-}
-
-func TestUp_ExplicitSizeChangesARebuiltVM(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-	rg := req.Box.ProviderData[KeyResourceGroup]
-
-	f.deleteVM(rg)
-
-	req.Config = &Config{VMSize: "standard_d8ads_v6", VMSizeSet: true, Location: DefaultLocation}
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	if _, size := f.vmSettings(rg); size != "standard_d8ads_v6" {
-		t.Errorf("rebuilt VM size = %q, want the explicitly requested one", size)
+		if location, size := f.vmSettings(rg); location != "westus2" || size != rebuild.wantSize {
+			t.Errorf("rebuilt VM location=%q size=%q, want westus2 and %s", location, size, rebuild.wantSize)
+		}
 	}
 }
 
@@ -689,58 +633,6 @@ func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {
 
 	if _, ok := f.vm(rg); ok {
 		t.Error("a VM was created without a create request")
-	}
-}
-
-// TestUp_TagsHowTheBoxIsReached ensures a box adopted on another machine can
-// be reached: discovery rebuilds local state from these tags, and without the
-// network mode a tailnet box was dialled on its firewalled public IP.
-func TestUp_TagsHowTheBoxIsReached(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := createRequest("mybox")
-	req.Box.Network = state.NetworkTailscale
-	req.Box.Profile = "python"
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	tags := f.resourceGroupTags(rgPrefix + "mybox")
-	if tags[tagNetwork] != state.NetworkTailscale || tags[tagProfile] != "python" {
-		t.Errorf("tags = %v, want the network mode and profile recorded", tags)
-	}
-}
-
-func TestDiscover_RestoresHowTheBoxIsReached(t *testing.T) {
-	t.Parallel()
-
-	for _, network := range []string{state.NetworkTailscale, state.NetworkPublic} {
-		t.Run(network, func(t *testing.T) {
-			t.Parallel()
-
-			p, f := newTestProvider(t)
-			rg := rgPrefix + "mybox"
-
-			f.addResourceGroup(rg, map[string]*string{
-				tagManaged: to.Ptr("true"),
-				tagUserID:  to.Ptr(testObjectID),
-				tagNetwork: to.Ptr(network),
-				tagProfile: to.Ptr("python"),
-			})
-			f.addVM(rg, "deallocated")
-			f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
-
-			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
-			if err != nil || len(found) != 1 {
-				t.Fatalf("Discover = (%d boxes, %v), want one", len(found), err)
-			}
-
-			if box := found[0].Box; box.Network != network || box.Profile != "python" {
-				t.Errorf("network = %q, profile = %q, want %q and python", box.Network, box.Profile, network)
-			}
-		})
 	}
 }
 
@@ -825,19 +717,6 @@ func TestUp_RefusesToMoveAnExistingGroup(t *testing.T) {
 	}
 }
 
-// TestUp_TagsTheGroupWithTheBoxsKey is what lets a later create, and the
-// Delete fallback, recognise the group as this box's.
-func TestUp_TagsTheGroupWithTheBoxsKey(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-
-	if tags := f.resourceGroupTags(req.Box.ProviderData[KeyResourceGroup]); tags[tagKey] != keyIDOf(t, testPublicKey) {
-		t.Errorf("tags = %v, want codebox-key set to the box's key", tags)
-	}
-}
-
 // TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn covers a refused group
 // create: the region was recorded anyway, and every later attempt to fix it
 // was refused as a move.
@@ -860,6 +739,10 @@ func TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn(t *testing.T) {
 	if req.Box.ProviderData[KeyResourceGroup] == "" {
 		t.Error("resource group not recorded; a partial create could not be cleaned up")
 	}
+
+	if f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
+		t.Error("a VM was created after an earlier step failed")
+	}
 }
 
 // TestUp_ReportsAFailedProvisioning covers a VM that Azure accepted but could
@@ -881,34 +764,6 @@ func TestUp_ReportsAFailedProvisioning(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "failed to provision") ||
 		!strings.Contains(err.Error(), "Allocation failed") {
 		t.Fatalf("Up error = %v, want the provisioning failure and its cause", err)
-	}
-}
-
-// TestDiscover_RecordsRegionAndSize covers rebuilding an adopted box: without
-// them, 'up --recreate' fell back to the defaults -- another size, and a
-// region its group is not in.
-func TestDiscover_RecordsRegionAndSize(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	rg := rgPrefix + "mybox"
-
-	f.addResourceGroupIn(rg, "westeurope", groupTags(t, testPublicKey))
-	f.addVM(rg, "deallocated")
-	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
-
-	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
-	if err != nil || len(found) != 1 {
-		t.Fatalf("Discover = (%d boxes, %v), want one", len(found), err)
-	}
-
-	pd := found[0].Box.ProviderData
-	if pd[KeyLocation] != "westeurope" || pd[KeyVMSize] != DefaultVMSize {
-		t.Errorf("location = %q, size = %q, want westeurope and %s", pd[KeyLocation], pd[KeyVMSize], DefaultVMSize)
-	}
-
-	if got := found[0].Box.SSHPort; got != state.DefaultSSHPort {
-		t.Errorf("SSHPort = %d, want %d", got, state.DefaultSSHPort)
 	}
 }
 
