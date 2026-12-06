@@ -2,13 +2,17 @@ package azure
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // TestFirewaller_ReportsWhatChanged drives the firewall as 'codebox firewall'
@@ -34,7 +38,7 @@ func TestFirewaller_ReportsWhatChanged(t *testing.T) {
 		},
 	})
 
-	added, err := p.AllowSSH(ctx, req, "203.0.113.7")
+	added, err := provider.AllowSSH(ctx, p, req, "203.0.113.7")
 	if err != nil || !added {
 		t.Fatalf("first AllowSSH = (%v, %v), want added", added, err)
 	}
@@ -60,12 +64,12 @@ func TestFirewaller_ReportsWhatChanged(t *testing.T) {
 		t.Error("the operator's rule was changed or deleted")
 	}
 
-	added, err = p.AllowSSH(ctx, req, rangeA)
+	added, err = provider.AllowSSH(ctx, p, req, rangeA)
 	if err != nil || added {
 		t.Errorf("repeated AllowSSH = (%v, %v), want not added", added, err)
 	}
 
-	if _, err := p.AllowSSH(ctx, req, rangeB); err != nil {
+	if _, err := provider.AllowSSH(ctx, p, req, rangeB); err != nil {
 		t.Fatalf("second AllowSSH: %v", err)
 	}
 
@@ -75,16 +79,16 @@ func TestFirewaller_ReportsWhatChanged(t *testing.T) {
 		t.Errorf("SSH rule sources = %v, want %v", got, want)
 	}
 
-	if listed, err := p.ListSSHRules(ctx, req); err != nil || !slices.Equal(listed, []string{rangeA, rangeB}) {
-		t.Errorf("ListSSHRules = (%v, %v), want [%s %s]", listed, err, rangeA, rangeB)
+	if fw, err := provider.ListSSHRules(ctx, p, req); err != nil || !slices.Equal(fw.Sources, []string{rangeA, rangeB}) {
+		t.Errorf("ListSSHRules = (%+v, %v), want [%s %s]", fw, err, rangeA, rangeB)
 	}
 
-	removed, err := p.RevokeSSH(ctx, req, "192.0.2.1")
+	removed, err := provider.RevokeSSH(ctx, p, req, "192.0.2.1")
 	if err != nil || removed {
 		t.Errorf("RevokeSSH of an absent range = (%v, %v), want not removed", removed, err)
 	}
 
-	if revoked, err := p.RevokeAllSSH(ctx, req); err != nil || len(revoked) != 2 {
+	if revoked, err := provider.RevokeAllSSH(ctx, p, req); err != nil || len(revoked) != 2 {
 		t.Errorf("RevokeAllSSH = (%v, %v), want both ranges revoked", revoked, err)
 	}
 
@@ -142,7 +146,7 @@ func TestRevokeSSH_MatchesNonCanonicalEntries(t *testing.T) {
 
 	setNSGSources(t, f, rg, "203.0.113.7")
 
-	removed, err := p.RevokeSSH(context.Background(), req, "203.0.113.7/32")
+	removed, err := provider.RevokeSSH(context.Background(), p, req, "203.0.113.7/32")
 	if err != nil || !removed {
 		t.Fatalf("RevokeSSH = (%v, %v), want the non-canonical entry removed", removed, err)
 	}
@@ -163,7 +167,7 @@ func TestRevokeAllSSH_RemovesSourcesThatAreNotCIDRs(t *testing.T) {
 
 	setNSGSources(t, f, rg, "*")
 
-	removed, err := p.RevokeAllSSH(context.Background(), req)
+	removed, err := provider.RevokeAllSSH(context.Background(), p, req)
 	if err != nil {
 		t.Fatalf("RevokeAllSSH: %v", err)
 	}
@@ -203,7 +207,7 @@ func TestUp_RebuildKeepsRulesCodeboxDoesNotOwn(t *testing.T) {
 	req := upBox(t, p)
 	rg := req.Box.ProviderData[KeyResourceGroup]
 
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+	if _, err := provider.AllowSSH(context.Background(), p, req, "203.0.113.7"); err != nil {
 		t.Fatalf("AllowSSH: %v", err)
 	}
 
@@ -250,70 +254,68 @@ func addNSGRule(t *testing.T, f *fakeAzure, rg string, rule *armnetwork.Security
 	nsg.Properties.SecurityRules = append(nsg.Properties.SecurityRules, rule)
 }
 
-// TestFirewaller_DetachedNSG covers a security group removed from the box's
-// NIC. The box's public IP is Standard SKU, which admits no inbound traffic
-// that no attached group allows, so the group's rules no longer apply and
-// listing must report no allowances -- neither those rules, nor no firewall,
-// which would read as every port being reachable. Allowing a range must
-// attach the group again, even when the range is already allowed.
-func TestFirewaller_DetachedNSG(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-	rg := req.Box.ProviderData[KeyResourceGroup]
-	ctx := context.Background()
-
-	f.detachNSG(rg)
-
-	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 0 {
-		t.Errorf("ListSSHRules = (%v, %v), want no allowances for a detached group", rules, err)
-	}
-
-	if _, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil {
-		t.Fatalf("AllowSSH: %v", err)
-	}
-
-	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 1 {
-		t.Fatalf("ListSSHRules after allow = (%v, %v), want the new allowance on an attached group", rules, err)
-	}
-
-	f.detachNSG(rg)
-
-	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 0 {
-		t.Errorf("ListSSHRules = (%v, %v), want none: the detached group's rule does not apply", rules, err)
-	}
-
-	if added, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil || added {
-		t.Fatalf("AllowSSH again = (%v, %v), want nothing added", added, err)
-	}
-
-	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 1 {
-		t.Errorf("ListSSHRules = (%v, %v), want the allowance: the group was not attached", rules, err)
-	}
-}
-
-// TestListSSHRules_MissingNSG covers a box whose security group was deleted.
-// With no group, its Standard SKU public IP admits no inbound traffic at all,
-// so it has no allowances -- not no firewall, which would read as every port
-// being reachable. A group that cannot be read is another matter: what it
-// allows is unknown, and that is an error.
+// TestListSSHRules_MissingNSG covers a box whose security group cannot be
+// read: what it allows is unknown, and that is an error, not a missing group.
 func TestListSSHRules_MissingNSG(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
 	req := upBox(t, p)
-	ctx := context.Background()
-
-	f.deleteNSG(req.Box.ProviderData[KeyResourceGroup])
-
-	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 0 {
-		t.Errorf("ListSSHRules = (%v, %v), want no allowances", rules, err)
-	}
 
 	f.failOn("SecurityGroupsClient.Get", http.StatusForbidden)
 
-	if rules, err := p.ListSSHRules(ctx, req); err == nil {
-		t.Errorf("ListSSHRules = (%v, nil) for a group that cannot be read, want an error", rules)
+	if fw, err := provider.ListSSHRules(context.Background(), p, req); err == nil {
+		t.Errorf("ListSSHRules = (%+v, nil) for a group that cannot be read, want an error", fw)
+	}
+}
+
+// TestFirewall_SharedNSG covers configurations in which the box's security
+// group is not the box's alone: attached to another VM's interface or to a
+// subnet, or replaced on the box's interface by another group. Changing its
+// rules would change who can reach something else, and attaching it would
+// replace that other group, so it is reported shared, and not changed.
+func TestFirewall_SharedNSG(t *testing.T) {
+	t.Parallel()
+
+	for name, share := range map[string]func(f *fakeAzure, rg string){
+		"another VM's interface": func(f *fakeAzure, rg string) {
+			f.attachNSGTo(rg, armID("other", "Microsoft.Network/networkInterfaces", "other"), "")
+		},
+		"a subnet": func(f *fakeAzure, rg string) {
+			f.attachNSGTo(rg, "", armID(rg, "Microsoft.Network/virtualNetworks", resourceName)+"/subnets/default")
+		},
+		"another group in its place": func(f *fakeAzure, rg string) {
+			f.pointNICAt(rg, armID(rg, "Microsoft.Network/networkSecurityGroups", "operators"))
+		},
+		"another group in place of a deleted one": func(f *fakeAzure, rg string) {
+			f.deleteNSG(rg)
+			f.pointNICAt(rg, armID(rg, "Microsoft.Network/networkSecurityGroups", "operators"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			req := upBox(t, p)
+			ctx := context.Background()
+
+			share(f, req.Box.ProviderData[KeyResourceGroup])
+
+			calls := f.callCount()
+
+			if fw, err := provider.ListSSHRules(ctx, p, req); err != nil || fw.Attachment != provider.FirewallShared {
+				t.Errorf("ListSSHRules = (%+v, %v), want the group reported shared", fw, err)
+			}
+
+			if _, err := provider.AllowSSH(ctx, p, req, "203.0.113.7"); !errors.Is(err, provider.ErrSharedFirewall) {
+				t.Errorf("AllowSSH = %v, want ErrSharedFirewall", err)
+			}
+
+			for _, call := range f.callsSince(calls) {
+				if strings.HasSuffix(call, "CreateOrUpdate") {
+					t.Errorf("%s was called on a shared group", call)
+				}
+			}
+		})
 	}
 }

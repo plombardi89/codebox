@@ -19,6 +19,9 @@ var errFakeProvider = errors.New("fake provider failure")
 type fakeProvider struct {
 	name string
 
+	// fakeFirewall is the box's cloud firewall.
+	fakeFirewall
+
 	upCalls        int
 	downCalls      int
 	deleteCalls    int
@@ -194,55 +197,42 @@ func (f *fakeProvider) CheckRebuild(_ context.Context, req provider.Request) err
 	return f.rebuildErr
 }
 
-// fakeFirewaller adds provider.Firewaller to fakeProvider, recording the rule
-// set so command behaviour can be asserted without a cloud.
+// fakeFirewall is a fakeProvider's in-memory cloud firewall, whose rule set
+// is recorded so command behaviour can be asserted without a cloud.
 //
-// Guarded by a mutex: the --ttl path mutates rules from the command goroutine
-// while a test observes them from another.
-type fakeFirewaller struct {
-	*fakeProvider
-
+// Guarded by a mutex: the --ttl path changes the rules from the command
+// goroutine while a test observes them from another.
+type fakeFirewall struct {
 	mu    sync.Mutex
 	rules []string
 
-	// allowFailsAfterApplying makes AllowSSH add the rule if it is missing
-	// and then report this error, as a provider does when a later step --
-	// attaching the firewall, say -- fails. It reports whether it wrote the
-	// rule, as the Firewaller contract requires.
-	allowFailsAfterApplying error
+	// detached, missing and shared set what the firewall is attached to;
+	// by default, the box's VM and nothing else. openWhenUnprotected is
+	// whether the VM accepts all traffic while it is not attached.
+	detached, missing, shared bool
+	openWhenUnprotected       bool
 
-	// allowOutcomeUnknown makes AllowSSH add the rule and then report this
-	// error without saying it did, as when a request is cut off and the
-	// provider cannot tell whether it landed.
-	allowOutcomeUnknown error
+	// openErr fails OpenFirewall, as when the firewall cannot be read.
+	openErr error
 
-	// listErr, when set, is returned by ListSSHRules.
-	listErr error
+	// writeErr fails a change to the rules, which changes nothing;
+	// writeAppliesThenFails makes it change them and then fail, as when
+	// the reply to a request that was carried out is lost.
+	writeErr, writeAppliesThenFails error
 
-	// allowErr, when set, makes AllowSSH fail without changing anything.
-	allowErr error
+	// attachErr fails attaching the firewall.
+	attachErr error
 
-	// recordOnAllow is written into the box's ProviderData by AllowSSH, as a
-	// provider does when it has to create a firewall.
-	recordOnAllow map[string]string
+	// recordOnWrite is written into the box's ProviderData by a change to
+	// the rules, as a provider does when it has to create a firewall.
+	recordOnWrite map[string]string
 
-	// requests records every request passed to a Firewaller method.
+	// requests records every request passed to OpenFirewall.
 	requests []provider.Request
 }
 
-// record notes a request passed to a Firewaller method, and refuses one
-// without the box's key ID.
-func (f *fakeFirewaller) record(req provider.Request) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.requests = append(f.requests, req)
-
-	return checkKeyID(req)
-}
-
-// Requests returns a copy of the requests passed to Firewaller methods.
-func (f *fakeFirewaller) Requests() []provider.Request {
+// Requests returns a copy of the requests passed to OpenFirewall.
+func (f *fakeFirewall) Requests() []provider.Request {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -250,7 +240,7 @@ func (f *fakeFirewaller) Requests() []provider.Request {
 }
 
 // Rules returns a copy of the current rule set.
-func (f *fakeFirewaller) Rules() []string {
+func (f *fakeFirewall) Rules() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -258,110 +248,101 @@ func (f *fakeFirewaller) Rules() []string {
 }
 
 // SetRules replaces the rule set.
-func (f *fakeFirewaller) SetRules(rules ...string) {
+func (f *fakeFirewall) SetRules(rules ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.rules = rules
 }
 
-func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
-	if err := f.record(req); err != nil {
-		return false, err
-	}
-
-	if f.err != nil {
-		return false, f.err
-	}
-
-	if f.allowErr != nil {
-		return false, f.allowErr
-	}
-
-	for k, v := range f.recordOnAllow {
-		req.Box.EnsureProviderData()
-		req.Box.ProviderData[k] = v
-	}
-
+// SetOpenErr changes the error OpenFirewall returns, safely while a command
+// runs.
+func (f *fakeFirewall) SetOpenErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	added := !slices.Contains(f.rules, cidr)
-	if added {
-		f.rules = append(f.rules, cidr)
+	f.openErr = err
+}
+
+func (f *fakeProvider) OpenFirewall(_ context.Context, req provider.Request) (provider.BoxFirewall, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.requests = append(f.requests, req)
+
+	if err := checkKeyID(req); err != nil {
+		return nil, err
+	}
+
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
+
+	st := provider.FirewallState{
+		Name: "fake firewall", Sources: slices.Clone(f.rules),
+		Attachment: provider.FirewallAttached, OpenWhenUnprotected: f.openWhenUnprotected,
 	}
 
 	switch {
-	case f.allowFailsAfterApplying != nil:
-		return added, f.allowFailsAfterApplying
-	case f.allowOutcomeUnknown != nil:
-		return false, f.allowOutcomeUnknown
+	case f.missing:
+		st.Attachment, st.Sources = provider.FirewallMissing, nil
+	case f.shared:
+		st.Attachment = provider.FirewallShared
+	case f.detached:
+		st.Attachment = provider.FirewallDetached
 	}
 
-	return added, nil
+	return &fakeBoxFirewall{f: f, req: req, state: st}, nil
 }
 
-func (f *fakeFirewaller) RevokeSSH(_ context.Context, req provider.Request, cidr string) (bool, error) {
-	if err := f.record(req); err != nil {
-		return false, err
-	}
+// fakeBoxFirewall is a fakeFirewall as OpenFirewall read it.
+type fakeBoxFirewall struct {
+	f     *fakeProvider
+	req   provider.Request
+	state provider.FirewallState
+}
 
-	if f.err != nil {
-		return false, f.err
-	}
+func (b *fakeBoxFirewall) State() provider.FirewallState { return b.state }
+
+func (b *fakeBoxFirewall) WriteSources(_ context.Context, sources []string) error {
+	f := b.f
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	before := len(f.rules)
-	f.rules = slices.DeleteFunc(f.rules, func(r string) bool { return r == cidr })
+	if f.writeErr != nil {
+		return f.writeErr
+	}
 
-	return len(f.rules) != before, nil
+	f.rules = slices.Clone(sources)
+
+	if f.missing {
+		f.missing, f.detached = false, true
+	}
+
+	for k, v := range f.recordOnWrite {
+		b.req.Box.EnsureProviderData()
+		b.req.Box.ProviderData[k] = v
+	}
+
+	return f.writeAppliesThenFails
 }
 
-func (f *fakeFirewaller) RevokeAllSSH(_ context.Context, req provider.Request) ([]string, error) {
-	if err := f.record(req); err != nil {
-		return nil, err
-	}
-
-	if f.err != nil {
-		return nil, f.err
-	}
+func (b *fakeBoxFirewall) Attach(context.Context) error {
+	f := b.f
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	removed := f.rules
-	f.rules = nil
-
-	return removed, nil
-}
-
-func (f *fakeFirewaller) ListSSHRules(_ context.Context, req provider.Request) ([]string, error) {
-	if err := f.record(req); err != nil {
-		return nil, err
+	if f.attachErr != nil {
+		return f.attachErr
 	}
 
-	if f.err != nil {
-		return nil, f.err
-	}
+	f.detached = false
 
-	f.mu.Lock()
-	listErr := f.listErr
-	f.mu.Unlock()
-
-	if listErr != nil {
-		return nil, listErr
-	}
-
-	return f.Rules(), nil
-}
-
-// SetListErr changes the error ListSSHRules returns, safely while a command
-// runs.
-func (f *fakeFirewaller) SetListErr(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.listErr = err
+	return nil
 }

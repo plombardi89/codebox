@@ -184,6 +184,14 @@ func (f *fakeAzure) callCount() int {
 	return len(f.calls)
 }
 
+// callsSince returns the SDK operations invoked after the first n.
+func (f *fakeAzure) callsSince(n int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.calls[n:])
+}
+
 // routingTransport sends each request to the fake for its SDK module.
 type routingTransport struct {
 	f        *fakeAzure
@@ -422,15 +430,54 @@ func (f *fakeAzure) detachNSG(rg string) {
 		nsg.Properties.NetworkInterfaces = nil
 		nsg.Properties.Subnets = nil
 	}
+
+	if nic, ok := f.nics[key(rg, resourceName)]; ok && nic.Properties != nil {
+		nic.Properties.NetworkSecurityGroup = nil
+	}
 }
 
 // deleteNSG removes the box's security group, as someone who first detached
 // it in the portal could; Azure refuses to delete a group still in use.
 func (f *fakeAzure) deleteNSG(rg string) {
+	f.detachNSG(rg)
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	delete(f.nsgs, key(rg, resourceName))
+}
+
+// attachNSGTo attaches the box's security group to something besides the
+// box's network interface, such as another VM's interface or a subnet.
+func (f *fakeAzure) attachNSGTo(rg, nicID, subnetID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	nsg, ok := f.nsgs[key(rg, resourceName)]
+	if !ok || nsg.Properties == nil {
+		return
+	}
+
+	if nicID != "" {
+		nsg.Properties.NetworkInterfaces = append(nsg.Properties.NetworkInterfaces, &armnetwork.Interface{ID: to.Ptr(nicID)})
+	}
+
+	if subnetID != "" {
+		nsg.Properties.Subnets = append(nsg.Properties.Subnets, &armnetwork.Subnet{ID: to.Ptr(subnetID)})
+	}
+}
+
+// pointNICAt makes the box's network interface go through the security group
+// nsgID instead of the box's own, as someone editing it in the portal could.
+func (f *fakeAzure) pointNICAt(rg, nsgID string) {
+	f.detachNSG(rg)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if nic, ok := f.nics[key(rg, resourceName)]; ok && nic.Properties != nil {
+		nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: to.Ptr(nsgID)}
+	}
 }
 
 func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {

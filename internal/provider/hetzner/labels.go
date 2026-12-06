@@ -3,7 +3,6 @@ package hetzner
 import (
 	"fmt"
 
-	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/provider"
@@ -29,17 +28,4 @@ func ownedByFingerprint(labels map[string]string, box, key string) bool {
 	}
 
 	return provider.OwnedBy(labels, box, key)
-}
-
-// appliedToOtherServer reports whether a firewall is attached to any server
-// other than serverID. A serverID of 0 means the box has no server, so any
-// attachment belongs to someone else.
-func appliedToOtherServer(fw *hcloud.Firewall, serverID int64) bool {
-	for _, applied := range fw.AppliedTo {
-		if applied.Server != nil && applied.Server.ID != serverID {
-			return true
-		}
-	}
-
-	return false
 }

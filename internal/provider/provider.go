@@ -192,6 +192,10 @@ type Provider interface {
 	// Status refreshes the box's status and network details from the cloud.
 	// For a box with no VM it returns an error wrapping ErrNeedsCreate.
 	Status(ctx context.Context, req Request) error
+
+	// FirewallStore gives AllowSSH, RevokeSSH, RevokeAllSSH and
+	// ListSSHRules access to the box's cloud firewall.
+	FirewallStore
 }
 
 // Discoverer is implemented by providers that can enumerate a user's existing

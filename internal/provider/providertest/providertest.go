@@ -72,6 +72,17 @@ type Cloud interface {
 	// protects, leaving the firewall itself.
 	DetachFirewall(t *testing.T, box *state.Box)
 
+	// ShareFirewall attaches the box's firewall to something besides the
+	// box's VM, such as another VM.
+	ShareFirewall(t *testing.T, box *state.Box)
+
+	// DeleteFirewall deletes the box's firewall.
+	DeleteFirewall(t *testing.T, box *state.Box)
+
+	// FailFirewallWrites makes every later change to a firewall's rules
+	// fail.
+	FailFirewallWrites(t *testing.T)
+
 	// FailFirewallAttach makes every later attempt to attach a firewall
 	// fail.
 	FailFirewallAttach(t *testing.T)
@@ -136,18 +147,9 @@ var scenarios = []scenario{
 	{name: "a box without a VM", run: testBoxWithoutVM},
 	{name: "a box whose create made nothing", run: testNothingCreated},
 	{name: "a box of the same name on another machine is left alone", run: testSameNameElsewhere},
-	{
-		name:    "firewall state is reported the same way by every provider",
-		pending: "step D: one firewall layer over a store each provider implements",
-	},
-	{
-		name:    "a firewall shared with something else is not changed",
-		pending: "step D: one firewall layer over a store each provider implements",
-	},
-	{
-		name:    "firewall allow reports a write that failed",
-		pending: "step D: one firewall layer over a store each provider implements",
-	},
+	{name: "a box whose firewall is gone", run: testFirewallMissing},
+	{name: "a firewall shared with something else is not changed", run: testFirewallShared},
+	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite},
 	{
 		name:    "rebuild settings are checked before anything is destroyed",
 		pending: "step E: CheckRebuild is part of every provider",
@@ -335,22 +337,22 @@ var operations = []operation{
 	{"Delete", func(e *env, req provider.Request) error { return e.p.Delete(e.ctx, req) }},
 	{"Status", func(e *env, req provider.Request) error { return e.p.Status(e.ctx, req) }},
 	{"AllowSSH", func(e *env, req provider.Request) error {
-		_, err := e.firewaller().AllowSSH(e.ctx, req, "192.0.2.1")
+		_, err := provider.AllowSSH(e.ctx, e.p, req, "192.0.2.1")
 
 		return err
 	}},
 	{"RevokeSSH", func(e *env, req provider.Request) error {
-		_, err := e.firewaller().RevokeSSH(e.ctx, req, rangeA)
+		_, err := provider.RevokeSSH(e.ctx, e.p, req, rangeA)
 
 		return err
 	}},
 	{"RevokeAllSSH", func(e *env, req provider.Request) error {
-		_, err := e.firewaller().RevokeAllSSH(e.ctx, req)
+		_, err := provider.RevokeAllSSH(e.ctx, e.p, req)
 
 		return err
 	}},
 	{"ListSSHRules", func(e *env, req provider.Request) error {
-		_, err := e.firewaller().ListSSHRules(e.ctx, req)
+		_, err := provider.ListSSHRules(e.ctx, e.p, req)
 
 		return err
 	}},
@@ -730,20 +732,8 @@ const (
 	rangeB = "198.51.100.0/24"
 )
 
-// firewaller returns the provider's firewall operations.
-func (e *env) firewaller() provider.Firewaller {
-	e.t.Helper()
-
-	fw, ok := e.p.(provider.Firewaller)
-	if !ok {
-		e.t.Fatalf("provider %s has no firewall operations", e.p.Name())
-	}
-
-	return fw
-}
-
 func (e *env) allow(b *box, cidr string) (bool, error) {
-	return e.firewaller().AllowSSH(e.ctx, b.existing(e), cidr)
+	return provider.AllowSSH(e.ctx, e.p, b.existing(e), cidr)
 }
 
 func (e *env) mustAllow(b *box, cidr string, wantAdded bool) {
@@ -755,29 +745,49 @@ func (e *env) mustAllow(b *box, cidr string, wantAdded bool) {
 	}
 }
 
+func (e *env) revoke(b *box, cidr string) (bool, error) {
+	return provider.RevokeSSH(e.ctx, e.p, b.existing(e), cidr)
+}
+
 func (e *env) mustRevoke(b *box, cidr string, wantRemoved bool) {
 	e.t.Helper()
 
-	removed, err := e.firewaller().RevokeSSH(e.ctx, b.existing(e), cidr)
+	removed, err := e.revoke(b, cidr)
 	if err != nil || removed != wantRemoved {
 		e.t.Fatalf("RevokeSSH(%s) = (%v, %v), want removed %v", cidr, removed, err, wantRemoved)
 	}
 }
 
-func (e *env) mustList(b *box, want ...string) {
+func (e *env) revokeAll(b *box) ([]string, error) {
+	removed, err := provider.RevokeAllSSH(e.ctx, e.p, b.existing(e))
+	slices.Sort(removed)
+
+	return removed, err
+}
+
+// expectFirewall checks what ListSSHRules reports for the box's firewall.
+func (e *env) expectFirewall(b *box, attachment provider.Attachment, sources ...string) {
 	e.t.Helper()
 
-	got, err := e.firewaller().ListSSHRules(e.ctx, b.existing(e))
+	st, err := provider.ListSSHRules(e.ctx, e.p, b.existing(e))
 	if err != nil {
 		e.t.Fatalf("ListSSHRules: %v", err)
 	}
 
-	slices.Sort(got)
-	slices.Sort(want)
+	slices.Sort(st.Sources)
+	slices.Sort(sources)
 
-	if !slices.Equal(got, want) {
-		e.t.Errorf("ListSSHRules = %v, want %v", got, want)
+	if st.Attachment != attachment || !slices.Equal(st.Sources, sources) {
+		e.t.Errorf("ListSSHRules = attachment %v, sources %v; want %v, %v", st.Attachment, st.Sources, attachment, sources)
 	}
+}
+
+// mustList checks that the box's firewall is attached to it, and that
+// codebox's rule admits exactly want.
+func (e *env) mustList(b *box, want ...string) {
+	e.t.Helper()
+
+	e.expectFirewall(b, provider.FirewallAttached, want...)
 }
 
 // testFirewallAllowRevokeList drives the firewall as 'codebox firewall' does.
@@ -800,31 +810,116 @@ func testFirewallAllowRevokeList(e *env) {
 
 	e.mustAllow(b, rangeA, true)
 
-	removed, err := e.firewaller().RevokeAllSSH(e.ctx, b.existing(e))
-	slices.Sort(removed)
-
-	if err != nil || !slices.Equal(removed, []string{rangeB, rangeA}) {
+	if removed, err := e.revokeAll(b); err != nil || !slices.Equal(removed, []string{rangeB, rangeA}) {
 		e.t.Errorf("RevokeAllSSH = (%v, %v), want both ranges removed", removed, err)
 	}
 
-	if removed, err := e.firewaller().RevokeAllSSH(e.ctx, b.existing(e)); err != nil || len(removed) != 0 {
+	if removed, err := e.revokeAll(b); err != nil || len(removed) != 0 {
 		e.t.Errorf("RevokeAllSSH again = (%v, %v), want nothing removed", removed, err)
 	}
 
 	e.mustList(b)
 }
 
-// testFirewallReattach covers a firewall detached from the box out of band:
-// allowing a range it already holds adds nothing, but attaches it, since an
-// allowance in a firewall that protects nothing restricts nothing.
+// testFirewallReattach covers a firewall detached from the box out of band.
+// It is listed as detached, with its rules, which apply to nothing. Allowing
+// a range it already holds adds nothing, but attaches it, since an allowance
+// in a firewall that protects nothing restricts nothing.
 func testFirewallReattach(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
 	e.c.DetachFirewall(e.t, b.st)
 
+	e.expectFirewall(b, provider.FirewallDetached, rangeA)
+
 	e.mustAllow(b, rangeA, false)
 	e.mustList(b, rangeA)
+}
+
+// testFirewallMissing covers a box whose firewall was deleted out of band.
+// It is listed as missing, there is nothing to revoke, and allowing a range
+// creates a firewall that admits only it, attached to the box.
+func testFirewallMissing(e *env) {
+	b := e.createdBox()
+
+	e.mustAllow(b, rangeA, true)
+	e.c.DetachFirewall(e.t, b.st)
+	e.c.DeleteFirewall(e.t, b.st)
+
+	e.expectFirewall(b, provider.FirewallMissing)
+
+	e.mustRevoke(b, rangeA, false)
+
+	if removed, err := e.revokeAll(b); err != nil || len(removed) != 0 {
+		e.t.Errorf("RevokeAllSSH = (%v, %v), want nothing removed", removed, err)
+	}
+
+	e.mustAllow(b, rangeB, true)
+	e.mustList(b, rangeB)
+
+	// The new firewall is the box's, recorded as such.
+	e.mustRevoke(b, rangeB, true)
+	e.mustDelete(b.existing(e))
+
+	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("Delete left the new firewall")
+	}
+}
+
+// testFirewallShared covers the box's firewall attached to something else
+// too, out of band. Its rules decide who can reach that other thing, so no
+// operation changes them, nor attaches it; it is listed as shared.
+func testFirewallShared(e *env) {
+	b := e.createdBox()
+
+	e.mustAllow(b, rangeA, true)
+	e.c.ShareFirewall(e.t, b.st)
+
+	writes := e.c.Writes()
+
+	for _, cidr := range []string{rangeA, rangeB} {
+		if added, err := e.allow(b, cidr); !errors.Is(err, provider.ErrSharedFirewall) || added {
+			e.t.Errorf("AllowSSH(%s) = (%v, %v), want ErrSharedFirewall", cidr, added, err)
+		}
+	}
+
+	if removed, err := e.revoke(b, rangeA); !errors.Is(err, provider.ErrSharedFirewall) || removed {
+		e.t.Errorf("RevokeSSH = (%v, %v), want ErrSharedFirewall", removed, err)
+	}
+
+	if removed, err := e.revokeAll(b); !errors.Is(err, provider.ErrSharedFirewall) || len(removed) != 0 {
+		e.t.Errorf("RevokeAllSSH = (%v, %v), want ErrSharedFirewall", removed, err)
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("a shared firewall was changed")
+	}
+
+	e.expectFirewall(b, provider.FirewallShared, rangeA)
+}
+
+// testFirewallFailedWrite covers a change to the firewall's rules that
+// fails. It may have taken effect anyway -- the request may have been
+// carried out, and only the reply lost -- so it is reported as made, for a
+// caller granting access for a while to roll back.
+func testFirewallFailedWrite(e *env) {
+	b := e.createdBox()
+
+	e.mustAllow(b, rangeA, true)
+	e.c.FailFirewallWrites(e.t)
+
+	if added, err := e.allow(b, rangeB); err == nil || !added {
+		e.t.Errorf("AllowSSH = (%v, %v), want it reported added, with the failure", added, err)
+	}
+
+	if removed, err := e.revoke(b, rangeA); err == nil || !removed {
+		e.t.Errorf("RevokeSSH = (%v, %v), want it reported removed, with the failure", removed, err)
+	}
+
+	if added, err := e.allow(b, rangeA); err != nil || added {
+		e.t.Errorf("AllowSSH of a range already allowed = (%v, %v), want nothing to write", added, err)
+	}
 }
 
 // testFirewallFailedAttach covers an allow that fails once it has written the

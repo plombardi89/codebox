@@ -2,9 +2,8 @@ package azure
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"slices"
+	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
@@ -128,17 +127,8 @@ func (a *azureProvider) writeSSHRules(
 	return &resp.SecurityGroup, nil
 }
 
-// boxFirewall is a box's network security group, as read at the start of a
-// firewall operation, with what changing it needs.
-type boxFirewall struct {
-	c   *clients
-	rg  string
-	nsg *armnetwork.SecurityGroup
-}
-
-// boxNSG reads the box's network security group, once resolve has found the
-// box's resources. A box without a VM has nothing for a firewall to protect.
-func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*boxFirewall, error) {
+// OpenFirewall implements provider.FirewallStore.
+func (a *azureProvider) OpenFirewall(ctx context.Context, req provider.Request) (provider.BoxFirewall, error) {
 	b, err := a.resolve(ctx, req)
 	if err != nil {
 		return nil, err
@@ -148,179 +138,143 @@ func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*boxF
 		return nil, fmt.Errorf("box %q has no VM for a firewall to protect: %w", req.Box.Name, provider.ErrNeedsCreate)
 	}
 
-	resp, err := b.c.nsgs.Get(ctx, b.name, resourceName, nil)
-	if err != nil {
-		if isNotFound(err) {
-			return nil, fmt.Errorf("network security group %s/%s: %w", b.name, resourceName, provider.ErrNoFirewall)
-		}
+	fw := &boxFirewall{a: a, b: b}
 
+	switch resp, err := b.c.nsgs.Get(ctx, b.name, resourceName, nil); {
+	case err == nil:
+		fw.nsg = &resp.SecurityGroup
+	case !isNotFound(err):
 		return nil, fmt.Errorf("getting network security group: %w", err)
 	}
 
-	return &boxFirewall{c: b.c, rg: b.name, nsg: &resp.SecurityGroup}, nil
-}
-
-// setSSHRules rewrites the box's NSG so that inbound SSH is permitted only
-// from allowed.
-func (a *azureProvider) setSSHRules(ctx context.Context, fw *boxFirewall, allowed []string) error {
-	_, err := a.writeSSHRules(ctx, fw.c, fw.rg, fw.nsg.Location, fw.nsg, allowed)
-
-	return err
-}
-
-// AllowSSH implements provider.Firewaller.
-func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
-	cidr, err := provider.NormaliseCIDR(cidr)
-	if err != nil {
-		return false, err
+	switch resp, err := b.c.nics.Get(ctx, b.name, resourceName, nil); {
+	case err == nil:
+		fw.nic = &resp.Interface
+	case !isNotFound(err):
+		return nil, fmt.Errorf("getting the box's network interface: %w", err)
 	}
 
-	fw, err := a.boxNSG(ctx, req)
-	if err != nil {
-		return false, err
+	return fw, nil
+}
+
+// boxFirewall is the box's network security group, as OpenFirewall read it.
+type boxFirewall struct {
+	a *azureProvider
+	b *boxGroup
+
+	// nsg is the box's security group, and nic the box's network interface,
+	// which it protects the VM through; either is nil if the box has none.
+	nsg *armnetwork.SecurityGroup
+	nic *armnetwork.Interface
+}
+
+// State implements provider.BoxFirewall.
+//
+// The box's public IP is Standard SKU, which admits no inbound traffic that
+// no security group allows.
+func (f *boxFirewall) State() provider.FirewallState {
+	st := provider.FirewallState{Name: "network security group " + f.b.name + "/" + resourceName}
+
+	if f.nsg != nil {
+		st.Sources = currentSSHCIDRs(f.nsg)
 	}
 
-	current := currentSSHCIDRs(fw.nsg)
+	st.Attachment = f.attachment()
 
-	added := !slices.ContainsFunc(current, func(existing string) bool { return sameSource(existing, cidr) })
-	if added {
-		if err := a.setSSHRules(ctx, fw, append(current, cidr)); err != nil {
-			return false, err
+	return st
+}
+
+// attachment tells what the box's security group is attached to. The box's
+// network interface going through another group in its place is as much a
+// group of someone else's as ours being attached to anything but the box's
+// interface: attaching ours would replace it.
+func (f *boxFirewall) attachment() provider.Attachment {
+	var viaNIC string
+
+	if f.nic != nil && f.nic.Properties != nil && f.nic.Properties.NetworkSecurityGroup != nil &&
+		f.nic.Properties.NetworkSecurityGroup.ID != nil {
+		viaNIC = *f.nic.Properties.NetworkSecurityGroup.ID
+	}
+
+	if f.nsg == nil {
+		if viaNIC != "" {
+			return provider.FirewallShared
+		}
+
+		return provider.FirewallMissing
+	}
+
+	ours := ""
+	if f.nsg.ID != nil {
+		ours = *f.nsg.ID
+	}
+
+	if viaNIC != "" && !strings.EqualFold(viaNIC, ours) {
+		return provider.FirewallShared
+	}
+
+	if p := f.nsg.Properties; p != nil {
+		if len(p.Subnets) > 0 {
+			return provider.FirewallShared
+		}
+
+		for _, nic := range p.NetworkInterfaces {
+			if f.nic == nil || nic == nil || nic.ID == nil || f.nic.ID == nil || !strings.EqualFold(*nic.ID, *f.nic.ID) {
+				return provider.FirewallShared
+			}
 		}
 	}
 
-	// An allowance in a group attached to nothing allows nothing, and
-	// 'firewall ls' tells the user this command attaches the group.
-	return added, a.attachNSG(ctx, fw)
+	if viaNIC != "" {
+		return provider.FirewallAttached
+	}
+
+	return provider.FirewallDetached
 }
 
-// attachNSG attaches the box's security group to its network interface if
-// the group is attached to nothing, as after it was detached in the portal.
-func (a *azureProvider) attachNSG(ctx context.Context, fw *boxFirewall) error {
-	if nsgAttached(fw.nsg) {
-		return nil
+// WriteSources implements provider.BoxFirewall.
+func (f *boxFirewall) WriteSources(ctx context.Context, sources []string) error {
+	location := f.b.group.Location
+	if f.nsg != nil && f.nsg.Location != nil {
+		location = f.nsg.Location
 	}
 
-	nic, err := fw.c.nics.Get(ctx, fw.rg, resourceName, nil)
+	nsg, err := f.a.writeSSHRules(ctx, f.b.c, f.b.name, location, f.nsg, sources)
 	if err != nil {
-		return fmt.Errorf("getting the box's network interface: %w", err)
+		return err
 	}
 
+	f.nsg = nsg
+
+	return nil
+}
+
+// Attach implements provider.BoxFirewall, attaching the box's security group
+// to its network interface.
+func (f *boxFirewall) Attach(ctx context.Context) error {
+	if f.nsg == nil {
+		return fmt.Errorf("box %q has no network security group to attach", f.b.name)
+	}
+
+	if f.nic == nil {
+		return fmt.Errorf("box %q has no network interface to attach its network security group to", f.b.name)
+	}
+
+	nic := *f.nic
 	if nic.Properties == nil {
 		nic.Properties = &armnetwork.InterfacePropertiesFormat{}
+	} else {
+		props := *nic.Properties
+		nic.Properties = &props
 	}
 
-	nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: fw.nsg.ID}
+	nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: f.nsg.ID}
 
-	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", fw.rg)
+	f.a.log.Warn("attaching the box's network security group, which was not attached to its network interface",
+		"resource_group", f.b.name)
 
-	poller, err := fw.c.nics.BeginCreateOrUpdate(ctx, fw.rg, resourceName, nic.Interface, nil)
-	_, err = await(ctx, a, "attaching the network security group", poller, err)
+	poller, err := f.b.c.nics.BeginCreateOrUpdate(ctx, f.b.name, resourceName, nic, nil)
+	_, err = await(ctx, f.a, "attaching the network security group", poller, err)
 
 	return err
-}
-
-// nsgAttached reports whether a security group protects anything.
-func nsgAttached(nsg *armnetwork.SecurityGroup) bool {
-	p := nsg.Properties
-
-	return p != nil && (len(p.NetworkInterfaces) > 0 || len(p.Subnets) > 0)
-}
-
-// RevokeSSH implements provider.Firewaller.
-func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
-	target, err := provider.NormaliseCIDR(cidr)
-	if err != nil {
-		return false, err
-	}
-
-	fw, err := a.boxNSG(ctx, req)
-	if err != nil {
-		return false, err
-	}
-
-	current := currentSSHCIDRs(fw.nsg)
-
-	remaining := slices.DeleteFunc(slices.Clone(current), func(existing string) bool {
-		return sameSource(existing, target)
-	})
-
-	if len(remaining) == len(current) {
-		return false, nil
-	}
-
-	if err := a.setSSHRules(ctx, fw, remaining); err != nil {
-		return false, err
-	}
-
-	return true, nil
-}
-
-// RevokeAllSSH implements provider.Firewaller.
-//
-// The codebox rule is removed outright, so this works whatever its sources
-// are -- including forms such as "*" or a service tag, which RevokeSSH cannot
-// name because they are not CIDRs.
-func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) ([]string, error) {
-	fw, err := a.boxNSG(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-
-	current := currentSSHCIDRs(fw.nsg)
-	if len(current) == 0 {
-		return nil, nil
-	}
-
-	if err := a.setSSHRules(ctx, fw, nil); err != nil {
-		return nil, err
-	}
-
-	return current, nil
-}
-
-// ListSSHRules implements provider.Firewaller.
-//
-// The box's public IP is Standard SKU, which admits no inbound traffic that
-// no security group allows. A group attached to nothing allows nothing, so
-// its rules are not listed; and a box with no group at all has no allowances
-// either, rather than no firewall -- which would tell the user every port was
-// reachable when none is.
-func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
-	fw, err := a.boxNSG(ctx, req)
-	if errors.Is(err, provider.ErrNoFirewall) {
-		a.log.Warn("the box's network security group does not exist, so its public IP admits no inbound traffic; "+
-			"'codebox up --recreate' creates it again", "name", req.Box.Name)
-
-		return nil, nil
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if !nsgAttached(fw.nsg) {
-		a.log.Warn("the box's network security group is detached, so its rules do not apply and, unless another "+
-			"group was attached in its place, its public IP admits no inbound traffic; "+
-			"'codebox firewall allow' attaches it again", "name", req.Box.Name, "resource_group", fw.rg)
-
-		return nil, nil
-	}
-
-	return currentSSHCIDRs(fw.nsg), nil
-}
-
-// sameSource reports whether an NSG source prefix denotes the normalised CIDR.
-//
-// Prefixes added in the portal need not be in canonical form -- "203.0.113.7"
-// rather than "203.0.113.7/32" -- and comparing raw strings would make
-// revoking such an entry silently do nothing.
-func sameSource(existing, cidr string) bool {
-	if existing == cidr {
-		return true
-	}
-
-	norm, err := provider.NormaliseCIDR(existing)
-
-	return err == nil && norm == cidr
 }

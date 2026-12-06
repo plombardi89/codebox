@@ -15,25 +15,6 @@ import (
 	"github.com/plombardi89/codebox/internal/provider"
 )
 
-func TestListSSHRules_ReportsADetachedFirewall(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
-
-	if err := p.Up(context.Background(), req); err != nil {
-		t.Fatalf("Up: %v", err)
-	}
-
-	fwID, _ := strconv.ParseInt(req.Box.ProviderData[KeyFirewallID], 10, 64)
-	serverID, _ := strconv.ParseInt(req.Box.ProviderData[KeyServerID], 10, 64)
-	api.detach(fwID, serverID)
-
-	if _, err := p.ListSSHRules(context.Background(), req); !errors.Is(err, provider.ErrNoFirewall) {
-		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall", err)
-	}
-}
-
 // TestFirewaller_LeavesAnOperatorsSSHPortRule covers a rule an operator added
 // to the box's firewall for inbound TCP to the SSH port, the shape of
 // codebox's own. Only the rule carrying codebox's description is codebox's:
@@ -50,7 +31,7 @@ func TestFirewaller_LeavesAnOperatorsSSHPortRule(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if _, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil {
+	if _, err := provider.AllowSSH(ctx, p, req, "203.0.113.7"); err != nil {
 		t.Fatalf("AllowSSH: %v", err)
 	}
 
@@ -60,7 +41,7 @@ func TestFirewaller_LeavesAnOperatorsSSHPortRule(t *testing.T) {
 	}
 	api.addRule(fwID, operators)
 
-	removed, err := p.RevokeAllSSH(ctx, req)
+	removed, err := provider.RevokeAllSSH(ctx, p, req)
 	if err != nil || !slices.Equal(removed, []string{"203.0.113.7/32"}) {
 		t.Errorf("RevokeAllSSH = (%v, %v), want only codebox's allowance removed", removed, err)
 	}
@@ -99,17 +80,17 @@ func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 	req := existingBox(id)
 	req.SSHPublicKey = testPublicKey(t)
 
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+	if _, err := provider.AllowSSH(context.Background(), p, req, "203.0.113.7"); err != nil {
 		t.Fatalf("AllowSSH: %v", err)
 	}
 
-	rules, err := p.ListSSHRules(context.Background(), req)
+	fw, err := provider.ListSSHRules(context.Background(), p, req)
 	if err != nil {
 		t.Fatalf("ListSSHRules: %v", err)
 	}
 
-	if len(rules) != 1 || rules[0] != "203.0.113.7/32" {
-		t.Errorf("rules = %v, want only the allowed range", rules)
+	if fw.Attachment != provider.FirewallAttached || !slices.Equal(fw.Sources, []string{"203.0.113.7/32"}) {
+		t.Errorf("firewall = %+v, want one attached, allowing only the range", fw)
 	}
 
 	if fw, _ := api.firewallByName("codebox-mybox"); !maps.Equal(fw.Labels, ownLabels(t, req)) {
@@ -130,7 +111,7 @@ func TestAllowSSH_RecordsANewFirewallBeforeWaiting(t *testing.T) {
 
 	api.createActionStatus = "error"
 
-	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err == nil {
+	if _, err := provider.AllowSSH(context.Background(), p, req, "203.0.113.7"); err == nil {
 		t.Fatal("AllowSSH succeeded although the firewall's action failed")
 	}
 
@@ -141,5 +122,41 @@ func TestAllowSSH_RecordsANewFirewallBeforeWaiting(t *testing.T) {
 
 	if got := req.Box.ProviderData[KeyFirewallID]; got != strconv.FormatInt(fw.ID, 10) {
 		t.Errorf("firewall_id = %q, want the created firewall %d recorded", got, fw.ID)
+	}
+}
+
+// TestFirewall_AttachedByLabelSelector covers a firewall applied to servers
+// by a label selector as well as directly. Whatever the selector matches --
+// the box's own server included -- the firewall decides who can reach those
+// servers too, so it is reported shared and not changed.
+func TestFirewall_AttachedByLabelSelector(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	ctx := context.Background()
+
+	if err := p.Up(ctx, req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	fwID, serverID := recorded(t, req.Box, KeyFirewallID), recorded(t, req.Box, KeyServerID)
+
+	api.mu.Lock()
+	api.firewalls[fwID].AppliedTo = append(api.firewalls[fwID].AppliedTo, schema.FirewallResource{
+		Type:          "label_selector",
+		LabelSelector: &schema.FirewallResourceLabelSelector{Selector: "env=dev"},
+		AppliedToResources: []schema.FirewallResource{
+			{Type: "server", Server: &schema.FirewallResourceServer{ID: serverID}},
+		},
+	})
+	api.mu.Unlock()
+
+	if fw, err := provider.ListSSHRules(ctx, p, req); err != nil || fw.Attachment != provider.FirewallShared {
+		t.Errorf("ListSSHRules = (%+v, %v), want the firewall reported shared", fw, err)
+	}
+
+	if _, err := provider.AllowSSH(ctx, p, req, "203.0.113.7"); !errors.Is(err, provider.ErrSharedFirewall) {
+		t.Errorf("AllowSSH = %v, want ErrSharedFirewall", err)
 	}
 }

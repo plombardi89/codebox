@@ -1,8 +1,6 @@
 package provider
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"net/netip"
 
@@ -55,39 +53,6 @@ func unmapPrefix(p netip.Prefix) (netip.Prefix, bool) {
 	}
 
 	return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-mappedPrefixBits), true
-}
-
-// ErrNoFirewall is returned by Firewaller.ListSSHRules when no cloud firewall
-// protects the box. That is not the same as a firewall with no SSH
-// allowances: without a firewall, every port on the public address is open.
-var ErrNoFirewall = errors.New("no cloud firewall is attached to the box")
-
-// Firewaller is implemented by providers whose SSH exposure can be adjusted
-// after a box is created.
-//
-// Codeboxes are reachable over Tailscale, so the cloud firewall denies inbound
-// SSH by default. These methods exist as a break-glass path for when the
-// tailnet is unavailable and the box must be reached over its public address.
-type Firewaller interface {
-	// AllowSSH permits inbound SSH from a CIDR. added reports whether this
-	// call wrote the rule: false when the range was already permitted, so a
-	// caller that grants access temporarily knows not to revoke an allowance
-	// it did not create. It is true whenever the rule was written, even if a
-	// later step, such as attaching the firewall, then fails, so that caller
-	// can roll back what this call did.
-	AllowSSH(ctx context.Context, req Request, cidr string) (added bool, err error)
-
-	// RevokeSSH removes an allowance. removed is false when the range was not
-	// permitted, which is not an error.
-	RevokeSSH(ctx context.Context, req Request, cidr string) (removed bool, err error)
-
-	// RevokeAllSSH removes every public SSH allowance, whatever form its
-	// sources take, and returns what was removed.
-	RevokeAllSSH(ctx context.Context, req Request) (removed []string, err error)
-
-	// ListSSHRules returns the source ranges currently permitted to reach SSH,
-	// or ErrNoFirewall if no firewall protects the box.
-	ListSSHRules(ctx context.Context, req Request) ([]string, error)
 }
 
 // NormaliseCIDR validates a CIDR or bare IP address and returns it in

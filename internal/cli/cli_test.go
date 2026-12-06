@@ -779,9 +779,8 @@ func TestCommands_RefuseABoxWithoutAUsableKeyPair(t *testing.T) {
 		{"firewall", "revoke", "mybox", "--all"},
 	} {
 		t.Run(strings.Join(args[:len(args)-1], " "), func(t *testing.T) {
-			fw := &fakeFirewaller{fakeProvider: &fakeProvider{name: "hetzner"}}
-			env := newTestEnvWith(t, fw)
-			env.provider = fw.fakeProvider
+			env := newTestEnv(t)
+			fw := env.provider
 
 			writeExistingBox(t, env, tailnetBox(state.StatusUp))
 			removeKeyPair(t, env, "mybox")

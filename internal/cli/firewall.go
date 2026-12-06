@@ -40,36 +40,30 @@ func newFirewallCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *
 	return cmd
 }
 
-// firewallerFor resolves the box and its provider, requiring firewall support.
-func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name string) (
-	provider.Firewaller, provider.Request, error,
+// firewallBox resolves the box and its provider for a firewall command.
+func firewallBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string) (
+	provider.Provider, provider.Request, error,
 ) {
-	var req provider.Request
-
 	st, err := loadBoxByName(dataDir, name)
 	if err != nil {
-		return nil, req, err
+		return nil, provider.Request{}, err
 	}
 
 	if st.Status == state.StatusDeleted {
-		return nil, req, errDeletedBox(name)
+		return nil, provider.Request{}, errDeletedBox(name)
 	}
 
 	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
-		return nil, req, err
+		return nil, provider.Request{}, err
 	}
 
-	fw, ok := p.(provider.Firewaller)
-	if !ok {
-		return nil, req, fmt.Errorf("provider %q does not support firewall management", st.Provider)
+	req, err := existingBoxRequest(dataDir, st, cfg)
+	if err != nil {
+		return nil, provider.Request{}, err
 	}
 
-	if req, err = existingBoxRequest(dataDir, st, cfg); err != nil {
-		return nil, req, err
-	}
-
-	return fw, req, nil
+	return p, req, nil
 }
 
 // saveFirewallState persists what a firewall change recorded in the box --
@@ -88,76 +82,116 @@ func saveFirewallState(dataDir string, st *state.Box, log *slog.Logger) error {
 // when a CIDR is given.
 const nameAndCIDR = 2
 
-// containsCIDR reports whether a provider's list of sources includes cidr,
-// comparing normalised forms.
-func containsCIDR(sources []string, cidr string) bool {
-	for _, s := range sources {
-		if n, err := provider.NormaliseCIDR(s); s == cidr || (err == nil && n == cidr) {
-			return true
-		}
-	}
-
-	return false
-}
-
 func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ls <name>",
 		Short: "List the public SSH allowances codebox manages for a codebox",
 		Long: "List the source ranges codebox's own firewall rules allow to reach SSH on the\n" +
-			"box's public address.\n\n" +
+			"box's public address, and say if the firewall codebox made for the box is not\n" +
+			"attached to it, is gone, or is shared with something else.\n\n" +
 			"Only codebox's rules are listed: rules made outside codebox, and anything else\n" +
 			"between the box and the internet, are not checked, so an empty list does not\n" +
 			"prove the box is unreachable.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			fw, req, err := firewallerFor(cmd, reg, *dataDir, args[0])
+			p, req, err := firewallBox(cmd, reg, *dataDir, args[0])
 			if err != nil {
 				return err
 			}
 
-			rules, err := fw.ListSSHRules(cmd.Context(), req)
-			if errors.Is(err, provider.ErrNoFirewall) {
-				_, err := fmt.Fprintf(cmd.ErrOrStderr(),
-					"No cloud firewall protects %s: every port on its public address is reachable.\n"+
-						"Run 'codebox firewall allow %s' to attach one that permits SSH only from this machine.\n",
-					args[0], args[0])
-
-				return err
-			}
-
+			fw, err := provider.ListSSHRules(cmd.Context(), p, req)
 			if err != nil {
 				return fmt.Errorf("listing firewall rules: %w", explainRefusal(args[0], err))
 			}
 
-			// What is listed is what codebox's own rules allow. Rules made
-			// outside codebox, and anything in front of the box, are not
-			// checked, so this says nothing about how the box can actually
-			// be reached.
-			if len(rules) == 0 {
-				_, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox allows no public SSH to %s.\n", args[0])
-
-				return err
-			}
-
-			if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox allows public SSH to %s from:\n", args[0]); err != nil {
-				return err
-			}
-
-			for _, cidr := range rules {
-				if _, err := fmt.Fprintln(cmd.OutOrStdout(), describeRule(req.Box, cidr, time.Now())); err != nil {
-					return err
-				}
-			}
-
-			return nil
+			return reportFirewall(cmd.OutOrStdout(), cmd.ErrOrStderr(), req.Box, fw, time.Now())
 		},
 	}
 
 	registerProviderFlags(cmd, reg)
 
 	return cmd
+}
+
+// reportFirewall says what codebox's rule in a box's firewall allows, and
+// what the firewall is attached to, without which the rule says nothing
+// about who can reach the box.
+//
+// That is all it says. Rules made outside codebox, and anything else between
+// the box and the internet, are not checked, so it is no verdict on how the
+// box can actually be reached.
+func reportFirewall(out, errOut io.Writer, st *state.Box, fw provider.FirewallState, now time.Time) error {
+	name := st.Name
+
+	var header string
+
+	switch fw.Attachment {
+	case provider.FirewallAttached:
+		if len(fw.Sources) == 0 {
+			_, err := fmt.Fprintf(errOut, "codebox allows no public SSH to %s.\n", name)
+
+			return err
+		}
+
+		header = fmt.Sprintf("codebox allows public SSH to %s from:\n", name)
+
+	case provider.FirewallShared:
+		if _, err := fmt.Fprintf(errOut, "codebox's firewall for %s, %s, is attached to something besides the box, "+
+			"or the box goes through another firewall in its place, so codebox will not change it.\n",
+			name, fw.Name); err != nil {
+			return err
+		}
+
+		header = "Its rule for codebox allows SSH from:\n"
+
+	default:
+		if err := reportUnprotected(errOut, name, fw); err != nil {
+			return err
+		}
+
+		header = "Its rule for codebox, which applies to nothing, allows SSH from:\n"
+	}
+
+	if len(fw.Sources) == 0 {
+		return nil
+	}
+
+	if _, err := io.WriteString(errOut, header); err != nil {
+		return err
+	}
+
+	for _, cidr := range fw.Sources {
+		if _, err := fmt.Fprintln(out, describeRule(st, cidr, now)); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// reportUnprotected says that a box's firewall is not attached to it, or
+// gone, and what that means on its provider.
+func reportUnprotected(errOut io.Writer, name string, fw provider.FirewallState) error {
+	what, fix := "is not attached to it", "attaches it again"
+	if fw.Attachment == provider.FirewallMissing {
+		what, fix = "no longer exists", "creates one and attaches it"
+	}
+
+	if fw.OpenWhenUnprotected {
+		_, err := fmt.Fprintf(errOut, "codebox's firewall for %s %s, so codebox's rules protect nothing, and on this "+
+			"provider a VM with no firewall attached accepts inbound traffic on every port. codebox did not check "+
+			"what can actually reach %s.\nRun 'codebox firewall allow %s' to attach one that permits SSH only from "+
+			"this machine.\n", name, what, name, name)
+
+		return err
+	}
+
+	_, err := fmt.Fprintf(errOut, "codebox's firewall for %s %s, so codebox's rules apply to nothing, and on this "+
+		"provider a VM with no firewall attached admits no inbound traffic unless something else allows it. codebox "+
+		"did not check what can actually reach %s.\n'codebox firewall allow %s' %s.\n", name, what, name, name, fix)
+
+	return err
 }
 
 // describeRule renders a listed range, with the expiry of a --ttl grant that
@@ -234,7 +268,7 @@ func runFirewallAllow(
 	// The lock is released early on the --ttl path.
 	defer release()
 
-	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
+	p, req, err := firewallBox(cmd, reg, dataDir, name)
 	if err != nil {
 		return err
 	}
@@ -254,16 +288,9 @@ func runFirewallAllow(
 		}
 	}
 
-	// Whether the range was already allowed decides what --ttl may revoke
-	// if the allow fails partway. Only a successful list says: a failed one
-	// says nothing, and neither does ErrNoFirewall, which a firewall that
-	// exists but has come detached from the box also reports -- the range
-	// may be in it already.
-	before, listErr := fw.ListSSHRules(cmd.Context(), req)
-
 	log.Info("permitting public SSH", "box", name, "cidr", cidr)
 
-	added, allowErr := fw.AllowSSH(cmd.Context(), req, cidr)
+	added, allowErr := provider.AllowSSH(cmd.Context(), p, req, cidr)
 
 	// Round(0) strips the monotonic reading, so comparisons against the
 	// deadline use wall-clock time: monotonic time stops while a laptop
@@ -320,34 +347,22 @@ func runFirewallAllow(
 
 	// A failed or interrupted allow may still have taken effect: the rule
 	// can be written before a later step fails, or before the call is cut
-	// off. It is this command's to revoke if the provider says it wrote it,
-	// or if that is unknown but the range was positively absent before.
-	// Anything else would risk removing a grant someone else made, such as
-	// the only way into a --no-tailscale box.
+	// off. The allow reports whether it sent the rule, and only then is it
+	// this command's to revoke: otherwise the range, if it is allowed at all,
+	// was allowed by someone else, perhaps as the only way into a
+	// --no-tailscale box.
 	if allowErr != nil {
 		allowErr = fmt.Errorf("allowing SSH from %s: %w", cidr, explainRefusal(name, allowErr))
 
-		if !added && (listErr != nil || containsCIDR(before, cidr)) {
-			// It was allowed before, and still is.
-			if listErr == nil {
-				return allowErr
-			}
-
-			// The warning is an error of its own, not a wrapper: after
-			// Ctrl-C an error made only of cancellations is not printed, and
-			// this one must be -- the grant may be open with nothing set to
-			// close it.
-			return errors.Join(allowErr, fmt.Errorf(
-				"it is not known whether a rule for %s was written, nor whether %s was allowed before (%v), "+
-					"so nothing was revoked automatically: check with 'codebox firewall ls %s'",
-				cidr, cidr, listErr, name))
+		if !added {
+			return errors.Join(allowErr, saveErr)
 		}
 
 		// Detached: an interrupt may be what failed the allow.
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 2*time.Minute)
 		defer cancel()
 
-		_, revokeErr := revokeGrant(ctx, fw, req, name, cidr, out)
+		_, revokeErr := revokeGrant(ctx, p, req, name, cidr, out)
 
 		return errors.Join(allowErr, revokeErr, saveFirewallState(dataDir, req.Box, log))
 	}
@@ -357,7 +372,7 @@ func runFirewallAllow(
 	// suggests.
 	release()
 
-	return holdGrant(cmd, fw, req, dataDir, name, cidr, grantID, deadline, log)
+	return holdGrant(cmd, p, req, dataDir, name, cidr, grantID, deadline, log)
 }
 
 // reportPermanent reports a permanent grant of cidr. takenOver are the --ttl
@@ -428,11 +443,11 @@ const ttlTick = 15 * time.Second
 // succeeds, so Ctrl-C exits with 130, as it does for any other command, and
 // a script can tell it from a grant that ran its course.
 func holdGrant(
-	cmd *cobra.Command, fw provider.Firewaller, req provider.Request,
+	cmd *cobra.Command, p provider.Provider, req provider.Request,
 	dataDir, name, cidr, grantID string, deadline time.Time, log *slog.Logger,
 ) (err error) {
 	defer func() {
-		if revokeErr := revokeHeldGrant(cmd, fw, req, dataDir, name, cidr, grantID, log); revokeErr != nil {
+		if revokeErr := revokeHeldGrant(cmd, p, req, dataDir, name, cidr, grantID, log); revokeErr != nil {
 			err = errors.Join(err, revokeErr)
 		}
 	}()
@@ -471,7 +486,7 @@ func announceGrant(out io.Writer, name, cidr, network string, deadline time.Time
 // record. held is the request the grant was made with, used if the box's
 // local state has since been removed.
 func revokeHeldGrant(
-	cmd *cobra.Command, fw provider.Firewaller, held provider.Request,
+	cmd *cobra.Command, p provider.Provider, held provider.Request,
 	dataDir, name, cidr, grantID string, log *slog.Logger,
 ) error {
 	out := cmd.OutOrStdout()
@@ -493,7 +508,7 @@ func revokeHeldGrant(
 
 	switch {
 	case errors.Is(err, errNoSuchBox):
-		return revokeForgottenGrant(ctx, fw, held, name, cidr, out)
+		return revokeForgottenGrant(ctx, p, held, name, cidr, out)
 	case err != nil:
 		return stillExposed(name, cidr, err)
 	}
@@ -519,9 +534,18 @@ func revokeHeldGrant(
 	req := held
 	req.Box = st
 
-	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
-	if err == nil && !removed {
-		err = explainMissingGrant(ctx, fw, req, name, cidr, out)
+	removed, err := revokeGrant(ctx, p, req, name, cidr, out)
+
+	switch {
+	// Someone closed it already: 'firewall revoke' during the wait, say.
+	case err == nil && !removed:
+		_, err = fmt.Fprintf(out, "The allowance from %s had already been removed.\n", cidr)
+
+	// Without a VM nothing is exposed, and a VM created for the box gets a
+	// firewall that admits only what it is created with.
+	case errors.Is(err, provider.ErrNeedsCreate):
+		_, err = fmt.Fprintf(out, "%s has no VM, so the allowance from %s exposes nothing; a VM created for it "+
+			"starts with its firewall reset.\n", name, cidr)
 	}
 
 	// A grant that may still be open stays on record, for 'firewall ls' to
@@ -540,12 +564,12 @@ func revokeHeldGrant(
 // revoke finds none of them. 'rm --forget' left them running, grant
 // included, and nothing but this command knows to close it.
 func revokeForgottenGrant(
-	ctx context.Context, fw provider.Firewaller, held provider.Request, name, cidr string, out io.Writer,
+	ctx context.Context, p provider.Provider, held provider.Request, name, cidr string, out io.Writer,
 ) error {
-	removed, err := fw.RevokeSSH(ctx, held, cidr)
+	removed, err := provider.RevokeSSH(ctx, p, held, cidr)
 
 	switch {
-	case err != nil && !errors.Is(err, provider.ErrNoFirewall) && !errors.Is(err, provider.ErrNothingFound):
+	case err != nil && !errors.Is(err, provider.ErrNothingFound) && !errors.Is(err, provider.ErrNeedsCreate):
 		return fmt.Errorf("the local state of %s was removed while the allowance from %s was open, and revoking "+
 			"it failed; if the box's cloud resources still exist ('rm --forget' leaves them), remove the rule "+
 			"in the provider's console: %w", name, cidr, err)
@@ -562,38 +586,13 @@ func revokeForgottenGrant(
 	}
 }
 
-// explainMissingGrant handles a --ttl revoke that found nothing to remove.
-//
-// Someone may have closed the grant already -- 'firewall revoke' during the
-// wait, or a --recreate that reset the rules -- and that is reported as
-// such. But if the box's rules cannot be read, codebox may be looking at the
-// wrong firewall while the grant is still open, and that is an error.
-func explainMissingGrant(
-	ctx context.Context, fw provider.Firewaller, req provider.Request, name, cidr string, out io.Writer,
-) error {
-	rules, err := fw.ListSSHRules(ctx, req)
-	if err == nil && !containsCIDR(rules, cidr) {
-		_, err := fmt.Fprintf(out, "The allowance from %s had already been removed.\n", cidr)
-
-		return err
-	}
-
-	reason := "it is still listed"
-	if err != nil {
-		reason = err.Error()
-	}
-
-	return fmt.Errorf("the allowance from %s was not found when revoking it (%s), so it may still be open; "+
-		"check with 'codebox firewall ls %s'", cidr, reason, name)
-}
-
 // revokeGrant removes an allowance this command created, reporting whether it
 // was there. ctx must not be the command's own context, which is cancelled by
 // the very interrupt that should trigger the revoke.
 func revokeGrant(
-	ctx context.Context, fw provider.Firewaller, req provider.Request, name, cidr string, out io.Writer,
+	ctx context.Context, p provider.Provider, req provider.Request, name, cidr string, out io.Writer,
 ) (bool, error) {
-	removed, err := fw.RevokeSSH(ctx, req, cidr)
+	removed, err := provider.RevokeSSH(ctx, p, req, cidr)
 	if err != nil {
 		return false, stillExposed(name, cidr, err)
 	}
@@ -692,7 +691,7 @@ func runFirewallRevoke(
 
 	defer release()
 
-	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
+	p, req, err := firewallBox(cmd, reg, dataDir, name)
 	if err != nil {
 		return err
 	}
@@ -735,7 +734,7 @@ func runFirewallRevoke(
 	if all {
 		log.Info("revoking all public SSH", "box", name)
 
-		removed, err := fw.RevokeAllSSH(cmd.Context(), req)
+		removed, err := provider.RevokeAllSSH(cmd.Context(), p, req)
 		if err != nil {
 			return fmt.Errorf("revoking public SSH: %w", explainRefusal(name, err))
 		}
@@ -759,7 +758,7 @@ func runFirewallRevoke(
 
 	log.Info("revoking public SSH", "box", name, "cidr", cidr)
 
-	removed, err := fw.RevokeSSH(cmd.Context(), req, cidr)
+	removed, err := provider.RevokeSSH(cmd.Context(), p, req, cidr)
 	if err != nil {
 		return fmt.Errorf("revoking SSH from %s: %w", cidr, explainRefusal(name, err))
 	}
