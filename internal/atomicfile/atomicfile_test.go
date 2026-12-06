@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
@@ -290,5 +291,91 @@ func TestWrite_FollowsSymlinks(t *testing.T) {
 
 	if string(got) != "updated" {
 		t.Errorf("target contents = %q, want %q", got, "updated")
+	}
+}
+
+// TestWrite_PreservesADanglingSymlink covers a dotfile-managed config whose
+// target does not exist yet: EvalSymlinks failed on the dangling link, and the
+// write then replaced the link with a regular file.
+func TestWrite_PreservesADanglingSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	link := filepath.Join(dir, "config")
+
+	if err := os.Symlink("dotfiles-config", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	if err := atomicfile.Write(link, []byte("created"), 0o600); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("lstat: %v", err)
+	}
+
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the symlink was replaced by a regular file")
+	}
+
+	got, err := os.ReadFile(filepath.Join(dir, "dotfiles-config"))
+	if err != nil {
+		t.Fatalf("reading target: %v", err)
+	}
+
+	if string(got) != "created" {
+		t.Errorf("target contents = %q, want %q", got, "created")
+	}
+}
+
+func TestWrite_RejectsASymlinkLoop(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+
+	if err := os.Symlink(b, a); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	if err := os.Symlink(a, b); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := atomicfile.Write(a, []byte("x"), 0o600); err == nil {
+		t.Error("Write followed a symlink loop")
+	}
+}
+
+// TestWrite_PreservesOwnershipAsRoot covers 'sudo codebox': replacing a
+// user's ~/.ssh/config left it owned by root, and ssh then refused it.
+func TestWrite_PreservesOwnershipAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root")
+	}
+
+	path := filepath.Join(t.TempDir(), "config")
+
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+
+	if err := os.Chown(path, 65534, 65534); err != nil {
+		t.Fatalf("chown: %v", err)
+	}
+
+	if err := atomicfile.Write(path, []byte("new"), 0o600); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 65534 || st.Gid != 65534 {
+		t.Errorf("owner changed: %+v", info.Sys())
 	}
 }
