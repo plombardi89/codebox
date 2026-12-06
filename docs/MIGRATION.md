@@ -114,6 +114,21 @@ not matched: list them with
 `mutagen sync terminate --label-selector codebox=true`, and start them again
 with `codebox filesync start`.
 
+## Host keys
+
+codebox now pins each box's SSH host key the first time it reaches the box,
+and refuses a different key from then on; see the README's
+[Security notes](README.md#security-notes). Previously no host key was ever
+checked, so nothing is pinned for a box created before this change: its key
+is pinned on its next connection, by codebox or by ssh, and that connection,
+like every one before it, is not verified.
+
+The SSH config entry for such a box still tells ssh not to check host keys
+until codebox rewrites it, which `codebox up <name>` and
+`codebox filesync start <name>` do. Until then, `ssh codebox-<name>` and the
+box's file sync sessions check nothing. Running `codebox up <name>` on each
+running box rewrites its entry and pins its key.
+
 ## Provider interface
 
 If you have written code against `internal/provider`, the interface changed

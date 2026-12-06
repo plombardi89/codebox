@@ -61,7 +61,7 @@ codebox rm mybox
 
 Every box joins your tailnet asking for the hostname `codebox-<name>`, and its cloud firewall permits no inbound SSH at all, so the box has no publicly reachable SSH port. There is no bootstrap window either: readiness is probed over the tailnet, so no public path is ever opened, not even temporarily.
 
-codebox finds a box by asking the local Tailscale client which online machine reports that hostname, and connects to its MagicDNS name. This matters because the name a box asks for is not always the name it gets: a machine that has gone away keeps its name for a while (indefinitely, unless removed), so a box recreated under the same name typically joins as `codebox-<name>-1`. codebox follows it either way, and records the name it was reached at.
+codebox finds a box by asking the local Tailscale client which online machine reports that hostname, and connects to its MagicDNS name. This matters because the name a box asks for is not always the name it gets: a machine that has gone away keeps its name for a while (indefinitely, unless removed), so a box recreated under the same name typically joins as `codebox-<name>-1`. codebox follows it either way, and records the name it was reached at. Any machine can report the hostname, so what identifies the box is its SSH host key, pinned when it is first reached (see [Security notes](#security-notes)).
 
 **Without Tailscale.** `codebox up --no-tailscale` creates a box reachable over its public IP. The firewall is then scoped to your machine's detected public IPv4 address, or to `--ssh-allow-cidr` if you pass one. It is never opened to the internet implicitly: an `--ssh-allow-cidr` that covers an entire address family (`0.0.0.0/0`, `::/0`) asks for confirmation whenever a VM is created with it, as `firewall allow` does; pass `--yes` in scripts. A box keeps the network mode it was created with; `--recreate --no-tailscale` changes it.
 
@@ -117,9 +117,9 @@ codebox up mybox --wait 0                # skip waiting for SSH
 
 Starting an existing box needs only the provider's credentials: its network mode, profile, an explicit `--ssh-allow-cidr`, region and size were recorded when it was created, and are reused whenever its VM is rebuilt. `--no-tailscale`, `--ssh-allow-cidr` and `--profile` apply only when a box is created: for an existing box they are accepted if they match what it was created with, so a failed `up` can simply be re-run, and refused otherwise; use `--recreate` to change them.
 
-`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Everything the new VM needs is checked first — the flags, including `--wait`, the box's key pair, and what the provider can check up front, such as an Azure region the box cannot move to — then it asks for confirmation; pass `--yes` in scripts.
+`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Everything the new VM needs is checked first — the flags, including `--wait`, the box's key pair, and what the provider can check up front, such as an Azure region the box cannot move to — then it asks for confirmation; pass `--yes` in scripts. Once the old VM is destroyed, its pinned host key is forgotten, and the new VM's is pinned when it is first reached.
 
-If a box's VM has been deleted outside codebox, `up` creates a new one, and only then needs `TAILSCALE_AUTHKEY`.
+If a box's VM has been deleted outside codebox, `up` creates a new one, and only then needs `TAILSCALE_AUTHKEY`. It forgets the old VM's pinned host key too. Starting a stopped box keeps it.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -156,7 +156,7 @@ codebox rm mybox --forget        # remove local state only, for a box codebox ca
 
 Remote and local deletion happen together by default. Removing only the local state would leave a running, billed VM with no record of it — unrecoverable on providers that cannot enumerate boxes. If the cloud deletion fails partway, the local state is kept and records what is left, so `rm` can be retried.
 
-`--keep-local` marks the box `deleted`; `codebox up` creates it again with the same key pair.
+`--keep-local` marks the box `deleted` and forgets its pinned host key; `codebox up` creates it again with the same key pair.
 
 `--forget` is the escape hatch for a box whose state is unreadable, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state.
 
@@ -175,6 +175,8 @@ codebox ssh mybox --wait 10m               # wait up to 10m for SSH to be ready
 codebox ssh mybox --manual                 # print the ssh command instead of running it
 codebox ssh mybox --public                 # connect to the public IP (break-glass)
 ```
+
+ssh checks the box's host key against the one pinned for it, whichever address it connects to, and pins it if none is pinned yet; the command `--manual` prints does the same. See [Security notes](#security-notes).
 
 ### `codebox opencode <name>`
 
@@ -320,7 +322,8 @@ cloud-init status --wait     # wait for setup to finish; non-zero if it failed
 │   ├── state.json          # 0600, atomic + fsync writes, schema-versioned
 │   └── ssh/
 │       ├── id_ed25519      # 0600
-│       └── id_ed25519.pub  # 0644
+│       ├── id_ed25519.pub  # 0644
+│       └── known_hosts     # 0600, the box's pinned SSH host key, as codebox-<name>
 ├── profiles/<name>.yaml
 ├── ssh_config              # 0600, Include-d from ~/.ssh/config: Host codebox-<name> codebox-<name>-<keyid>
 └── .locks/                 # advisory locks: <box>.lock, ssh_config.lock
@@ -330,7 +333,9 @@ Box names are restricted to lowercase letters, digits and hyphens, starting and 
 
 A box's `state.json` must record the name of the directory it is in. One that names another box — a box directory copied under a new name, say — is refused, since commands on one box would otherwise act on the other's keys and state; `codebox rm <name> --forget` removes it.
 
-Concurrent operations on a box are rejected with an advisory lock: a second command fails at once rather than queueing. `codebox up` records each cloud resource's ID as soon as the resource exists, so an interrupted or failed creation still leaves what is needed to clean up with `codebox rm`. It waits for SSH without the lock, so other commands keep working meanwhile, and then records where it reached the box, and updates its SSH alias, only if the box is still the VM it brought up: not if it was deleted, stopped or rebuilt during the wait. Edits to the shared `ssh_config` take a lock of their own.
+Concurrent operations on a box are rejected with an advisory lock: a second command fails at once rather than queueing. `codebox up` records each cloud resource's ID as soon as the resource exists, so an interrupted or failed creation still leaves what is needed to clean up with `codebox rm`. It waits for SSH without the lock, so other commands keep working meanwhile, and then pins the box's host key, records where it reached the box, and updates its SSH alias, only if the box is still the VM it brought up: not if it was deleted, stopped or rebuilt during the wait. `ssh --wait` and `opencode --wait` pin the key the same way. Edits to the shared `ssh_config` take a lock of their own.
+
+A box's `known_hosts` file is its own, read by codebox and, through `UserKnownHostsFile` and `HostKeyAlias codebox-<name>`, by ssh, which adds the key itself if it reaches the box first. Your `~/.ssh/known_hosts` is not used for boxes.
 
 The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. All config writes are atomic, follow symlinks (including dangling ones), and keep the file's owner. Paths into the data directory are written absolute and quoted, so a data directory with spaces works; one whose path contains a control character or something OpenSSH would expand in a config file (`%`, `${`, `*`, `?`, `[`, `"`, `\`) is refused.
 
@@ -342,13 +347,13 @@ Do not run an older codebox against a data directory used by this one: older ver
 - SSH private keys are per-box, ed25519, mode 0600, and never leave the machine except to Azure Key Vault, which exists so a box can be adopted from another machine.
 - Cloud firewalls deny inbound SSH by default on both providers, and `codebox firewall` merges rather than replaces, so rules codebox did not create are left alone.
 - codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent.
+- A box's SSH host key is pinned the first time it is reached, by codebox or by ssh, in the box's own `known_hosts` file, under the alias `codebox-<name>` rather than an address: tailnet names and IPs change, and `--public` connects to the public IP. From then on every connection checks it — the readiness probe in `up`, the probes of `ssh --wait` and `opencode --wait`, the tailnet logout before a box is deleted or rebuilt, and ssh as `codebox ssh`, the OpenCode tunnel, file sync and `ssh codebox-<name>` run it — and a box presenting a different key is refused.
 
-**Known gap.** Host key verification is not implemented: the readiness probe,
-`codebox ssh`, `codebox opencode` and the generated `ssh_config` all accept any
-host key. Inside the tailnet the exposure is small; on the break-glass public
-path it is not. Relatedly, codebox connects to whichever online machine on the
-tailnet reports a box's hostname, so a member of your tailnet could stand in
-for a box that is offline.
+**Host keys are trusted on first use.** The first connection to a box is not verified: whatever answers then is pinned. For a tailnet box, that first connection relies on the tailnet. codebox connects to whichever online machine on the tailnet reports the box's hostname, so until a key is pinned, a member of your tailnet could stand in for a box that is offline; once one is, it cannot. For a box created with `--no-tailscale`, the first connection crosses the internet. `codebox up` reaches a new box as soon as it is ready, which keeps the window short; with `--wait 0` the key is pinned by the first `codebox ssh`, `codebox opencode` or file sync instead.
+
+The pinned key is forgotten whenever the box gets a new VM: `up --recreate` once the old VM is destroyed, `up` when it creates a VM that was deleted outside codebox, and `rm --keep-local`. Stopping and starting a box keeps it.
+
+If a box presents a different key, codebox stops with an error naming the box and its `known_hosts` file, and ssh with `REMOTE HOST IDENTIFICATION HAS CHANGED`. Either the box's VM was rebuilt outside codebox — from the cloud console, say — or someone is intercepting the connection; codebox does not connect either way. If you trust the change, `codebox up <name> --recreate` rebuilds the box, destroying its disk, and resets the key; or delete `~/.codebox/<name>/ssh/known_hosts` to accept the box's new key the next time it is reached.
 
 **Known gap.** `TAILSCALE_AUTHKEY` travels in cloud-init user-data. On both providers any process on the box can read it, unauthenticated, from the instance metadata service: Hetzner's metadata service, and Azure's IMDS, which serves the VM's `userData`. cloud-init also keeps a root-only copy under `/var/lib/cloud` on the box, and both providers return user-data through their APIs to anyone with access to the account. Use single-use keys, so a key read from user-data after the box has joined cannot add another machine to your tailnet.
 
