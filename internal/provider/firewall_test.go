@@ -98,3 +98,22 @@ func TestAllowAnyCIDR_IsTheFullInternet(t *testing.T) {
 		t.Errorf("AllowAnyCIDR normalised to %q, want it unchanged", got)
 	}
 }
+
+func TestCoversEverything(t *testing.T) {
+	t.Parallel()
+
+	for cidr, want := range map[string]bool{
+		"0.0.0.0/0":        true,
+		"::/0":             true,
+		"0.0.0.0/1":        false,
+		"203.0.113.0/24":   false,
+		"2001:db8::/32":    false,
+		"not-a-cidr":       false,
+		"203.0.113.7/32":   false,
+		"::ffff:0.0.0.0/0": true,
+	} {
+		if got := provider.CoversEverything(cidr); got != want {
+			t.Errorf("CoversEverything(%q) = %v, want %v", cidr, got, want)
+		}
+	}
+}

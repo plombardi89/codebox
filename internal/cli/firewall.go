@@ -183,7 +183,7 @@ func runFirewallAllow(
 
 	// Opening a box to the entire internet is as consequential as deleting
 	// one, so it gets the same confirmation.
-	if cidr == provider.AllowAnyCIDR {
+	if provider.CoversEverything(cidr) {
 		ok, err := confirm(cmd, fmt.Sprintf(
 			"Allow SSH to %q from the entire internet (%s)?", name, cidr))
 		if err != nil {

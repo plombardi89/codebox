@@ -405,3 +405,22 @@ func TestFirewallRevoke_ReportsAnAbsentRange(t *testing.T) {
 		t.Error("the existing allowance was removed")
 	}
 }
+
+// TestFirewallAllow_IPv6AnyRequiresConfirmation closes the gap where only the
+// literal 0.0.0.0/0 was confirmed, so ::/0 opened a box to all of IPv6
+// without a prompt.
+func TestFirewallAllow_IPv6AnyRequiresConfirmation(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	if err := env.run("firewall", "allow", "mybox", "::/0"); err == nil {
+		t.Fatal("allow ::/0 proceeded without confirmation")
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("a rule was created despite the confirmation being refused")
+	}
+
+	if err := env.run("firewall", "allow", "mybox", "::/0", "--yes"); err != nil {
+		t.Fatalf("allow ::/0 --yes: %v", err)
+	}
+}
