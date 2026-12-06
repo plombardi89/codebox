@@ -14,10 +14,6 @@ import (
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-// ErrUnknownProvider is returned by Registry.Get for an unregistered name.
-// It is a sentinel so callers can distinguish it with errors.Is.
-var ErrUnknownProvider = errors.New("unknown provider")
-
 // ErrNeedsCreate is returned by Provider.Up when it finds no VM to resume and
 // the request carries no cloud-init document to create one with.
 //
@@ -205,37 +201,23 @@ func NewRegistry() *Registry {
 	return &Registry{providers: make(map[string]Provider)}
 }
 
-// Register adds a provider, returning an error if the name is already taken.
-// A silent overwrite would make a duplicate registration impossible to notice.
-func (r *Registry) Register(p Provider) error {
+// MustRegister adds a provider. A duplicate name is a programming error in
+// start-up wiring, so it panics: a silent overwrite would make a duplicate
+// registration impossible to notice.
+func (r *Registry) MustRegister(p Provider) {
 	name := p.Name()
-
-	if name == "" {
-		return errors.New("provider name must not be empty")
-	}
-
 	if _, exists := r.providers[name]; exists {
-		return fmt.Errorf("provider %q is already registered", name)
+		panic(fmt.Sprintf("provider %q is already registered", name))
 	}
 
 	r.providers[name] = p
-
-	return nil
-}
-
-// MustRegister is Register for start-up wiring, where a duplicate name is a
-// programming error.
-func (r *Registry) MustRegister(p Provider) {
-	if err := r.Register(p); err != nil {
-		panic(err)
-	}
 }
 
 // Get returns a registered provider by name.
 func (r *Registry) Get(name string) (Provider, error) {
 	p, ok := r.providers[name]
 	if !ok {
-		return nil, fmt.Errorf("%w %q: valid providers are %v", ErrUnknownProvider, name, r.Names())
+		return nil, fmt.Errorf("unknown provider %q: valid providers are %v", name, r.Names())
 	}
 
 	return p, nil

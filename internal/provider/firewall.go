@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 // SSHPort is the port codebox runs sshd on inside every VM.
-const SSHPort = 2222
+const SSHPort = state.DefaultSSHPort
 
 // AllowAnyCIDR opens a rule to the entire internet. It exists so that
 // deliberately doing so is greppable and reads as alarming at the call site.

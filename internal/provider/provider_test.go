@@ -3,9 +3,9 @@ package provider_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,109 +92,34 @@ func TestSecret_ZeroValue(t *testing.T) {
 	}
 }
 
-func TestRegistry_RegisterAndGet(t *testing.T) {
+func TestRegistry(t *testing.T) {
 	t.Parallel()
 
 	reg := provider.NewRegistry()
-
-	if err := reg.Register(fakeProvider{name: "alpha"}); err != nil {
-		t.Fatalf("Register: %v", err)
-	}
-
-	got, err := reg.Get("alpha")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-
-	if got.Name() != "alpha" {
-		t.Errorf("Name() = %q, want alpha", got.Name())
-	}
-}
-
-// TestRegistry_RejectsDuplicate covers a silent-overwrite hazard: a second
-// registration under the same name previously replaced the first with no
-// indication.
-func TestRegistry_RejectsDuplicate(t *testing.T) {
-	t.Parallel()
-
-	reg := provider.NewRegistry()
-
-	if err := reg.Register(fakeProvider{name: "alpha"}); err != nil {
-		t.Fatalf("first Register: %v", err)
-	}
-
-	if err := reg.Register(fakeProvider{name: "alpha"}); err == nil {
-		t.Error("duplicate Register returned nil, want an error")
-	}
-}
-
-func TestRegistry_RejectsEmptyName(t *testing.T) {
-	t.Parallel()
-
-	if err := provider.NewRegistry().Register(fakeProvider{name: ""}); err == nil {
-		t.Error("Register with an empty name returned nil, want an error")
-	}
-}
-
-// TestRegistry_GetUnknownIsIdentifiableAndHelpful checks both that callers can
-// branch on the failure and that the user is told what the valid values are.
-func TestRegistry_GetUnknownIsIdentifiableAndHelpful(t *testing.T) {
-	t.Parallel()
-
-	reg := provider.NewRegistry()
-	reg.MustRegister(fakeProvider{name: "azure"})
 	reg.MustRegister(fakeProvider{name: "hetzner"})
+	reg.MustRegister(fakeProvider{name: "azure"})
 
+	if got, want := reg.Names(), []string{"azure", "hetzner"}; !slices.Equal(got, want) {
+		t.Errorf("Names() = %v, want %v (sorted)", got, want)
+	}
+
+	if all := reg.All(); len(all) != 2 || all[0].Name() != "azure" || all[1].Name() != "hetzner" {
+		t.Errorf("All() = %v, want azure then hetzner", all)
+	}
+
+	if p, err := reg.Get("azure"); err != nil || p.Name() != "azure" {
+		t.Errorf("Get(azure) = (%v, %v), want the azure provider", p, err)
+	}
+
+	// The user is told what the valid values are.
 	_, err := reg.Get("gcp")
 	if err == nil {
 		t.Fatal("Get on an unknown provider returned nil error")
 	}
 
-	if !errors.Is(err, provider.ErrUnknownProvider) {
-		t.Errorf("error does not wrap ErrUnknownProvider: %v", err)
-	}
-
-	for _, want := range []string{"azure", "hetzner"} {
+	for _, want := range []string{"gcp", "azure", "hetzner"} {
 		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not list the valid provider %q", err, want)
+			t.Errorf("error %q does not mention %q", err, want)
 		}
-	}
-}
-
-func TestRegistry_NamesAreSorted(t *testing.T) {
-	t.Parallel()
-
-	reg := provider.NewRegistry()
-	reg.MustRegister(fakeProvider{name: "hetzner"})
-	reg.MustRegister(fakeProvider{name: "azure"})
-
-	names := reg.Names()
-
-	want := []string{"azure", "hetzner"}
-	if len(names) != len(want) {
-		t.Fatalf("Names() = %v, want %v", names, want)
-	}
-
-	for i := range want {
-		if names[i] != want[i] {
-			t.Errorf("Names() = %v, want %v (sorted)", names, want)
-		}
-	}
-}
-
-func TestRegistry_AllIsSorted(t *testing.T) {
-	t.Parallel()
-
-	reg := provider.NewRegistry()
-	reg.MustRegister(fakeProvider{name: "hetzner"})
-	reg.MustRegister(fakeProvider{name: "azure"})
-
-	all := reg.All()
-	if len(all) != 2 {
-		t.Fatalf("All() returned %d providers, want 2", len(all))
-	}
-
-	if all[0].Name() != "azure" || all[1].Name() != "hetzner" {
-		t.Errorf("All() = [%s %s], want [azure hetzner]", all[0].Name(), all[1].Name())
 	}
 }
