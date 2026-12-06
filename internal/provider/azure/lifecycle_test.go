@@ -138,34 +138,6 @@ func TestUp_CreatesBox(t *testing.T) {
 	}
 }
 
-// TestUp_StartsAStoppedBox covers 'up' on a box that is down. "stopped" --
-// what a guest 'poweroff' or 'az vm stop' leaves behind -- is as stable as
-// "deallocated", so it is started rather than waited out.
-func TestUp_StartsAStoppedBox(t *testing.T) {
-	t.Parallel()
-
-	for _, power := range []string{"deallocated", "stopped"} {
-		t.Run(power, func(t *testing.T) {
-			t.Parallel()
-
-			p, f := newTestProvider(t)
-			req := upBox(t, p)
-			rg := req.Box.ProviderData[KeyResourceGroup]
-
-			f.setPowerState(rg, power)
-
-			// Without a create request, Up can only resume the VM.
-			if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config}); err != nil {
-				t.Fatalf("Up: %v", err)
-			}
-
-			if got, _ := f.vm(rg); got != "running" {
-				t.Errorf("power state = %q, want running", got)
-			}
-		})
-	}
-}
-
 // upBox creates the box "mybox" through Up and returns its request.
 func upBox(t *testing.T, p *azureProvider) provider.Request {
 	t.Helper()
@@ -539,31 +511,6 @@ func TestUp_RecordsVMOnceAccepted(t *testing.T) {
 	}
 }
 
-// TestDelete_FallsBackToTheConventionalGroup covers a box whose state was
-// never saved after creation began -- a forced exit, for example.
-func TestDelete_FallsBackToTheConventionalGroup(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	rg := rgPrefix + "mybox"
-
-	f.addResourceGroup(rg, groupTags(t, testPublicKey))
-
-	req := provider.Request{
-		Box:          &state.Box{Name: "mybox", Provider: Name},
-		Config:       &Config{SubscriptionID: testSubscription},
-		SSHPublicKey: testPublicKey,
-	}
-
-	if err := p.Delete(context.Background(), req); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-
-	if f.hasResourceGroup(rg) {
-		t.Error("the box's resource group survived Delete")
-	}
-}
-
 // TestDelete_RefusesAnUnownedGroup ensures the fallback never deletes a group
 // merely because its name matches. A group that is provably not the box's
 // is left alone without failing: a box that recorded no group created
@@ -824,28 +771,6 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 	}
 }
 
-// TestUp_ResumeOfAMissingVMAsksForACreate covers resuming a box whose VM is
-// gone: without a create request, Up must ask for one rather than create a VM.
-func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-	rg := req.Box.ProviderData[KeyResourceGroup]
-
-	f.deleteVM(rg)
-
-	resume := provider.Request{Box: req.Box, Config: req.Config}
-
-	if err := p.Up(context.Background(), resume); !errors.Is(err, provider.ErrNeedsCreate) {
-		t.Fatalf("Up error = %v, want ErrNeedsCreate", err)
-	}
-
-	if _, ok := f.vm(rg); ok {
-		t.Error("a VM was created without a create request")
-	}
-}
-
 // TestUp_RefusesAnotherBoxsResourceGroup covers a box created under a name a
 // box on another machine already uses: the create must not overwrite that
 // box's tags, firewall rule and escrowed key, nor record its group, which
@@ -1039,24 +964,6 @@ func TestDown_DeallocatesTheVM(t *testing.T) {
 
 	if power, _ := f.vm(req.Box.ProviderData[KeyResourceGroup]); power != "deallocated" {
 		t.Errorf("power state = %q, want deallocated: a stopped but allocated VM is still billed", power)
-	}
-
-	if req.Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", req.Box.Status)
-	}
-}
-
-// TestDown_VMAlreadyGone covers a VM deleted out of band: there is nothing
-// to stop, which is not an error.
-func TestDown_VMAlreadyGone(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	req := upBox(t, p)
-	f.deleteVM(req.Box.ProviderData[KeyResourceGroup])
-
-	if err := p.Down(context.Background(), req); err != nil {
-		t.Fatalf("Down: %v", err)
 	}
 
 	if req.Box.Status != state.StatusDown {

@@ -60,6 +60,9 @@ type fakeAzure struct {
 	failures      map[string]int
 	blocks        map[string]bool
 
+	// writes counts the requests received that change something.
+	writes int
+
 	// vmCreateFailsWhilePolling makes VM creation accepted but then fail
 	// while the client waits for it, like a provisioning failure.
 	vmCreateFailsWhilePolling bool
@@ -237,6 +240,11 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 
 	rt.f.mu.Lock()
 	rt.f.calls = append(rt.f.calls, method)
+
+	if req.Method != http.MethodGet {
+		rt.f.writes++
+	}
+
 	status, fail := rt.f.failures[method]
 	block := rt.f.blocks[method]
 	rt.f.mu.Unlock()

@@ -249,32 +249,6 @@ func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
 	}
 }
 
-// TestDelete_FindsAnUnrecordedServer covers a create cut short by a forced
-// exit, which saves none of the IDs: Delete must still delete the VM, its
-// firewall, which is attached to it, and its SSH key. Left behind, the key
-// and firewall would block creating a box of the same name again.
-func TestDelete_FindsAnUnrecordedServer(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
-	labels := ownLabels(t, req)
-
-	serverID := api.addServer("mybox", "running", labels)
-	api.addSSHKey("codebox-mybox", req.SSHPublicKey, labels)
-	fwID := api.addFirewall("codebox-mybox", labels, nil)
-	api.attach(fwID, serverID)
-
-	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
-		t.Fatalf("Delete: %v", err)
-	}
-
-	if api.serverCount() != 0 || api.sshKeyCount() != 0 || api.firewallCount() != 0 {
-		t.Errorf("servers=%d keys=%d firewalls=%d after Delete, want none of the box's left",
-			api.serverCount(), api.sshKeyCount(), api.firewallCount())
-	}
-}
-
 // TestDelete_FindsAnUnrecordedKeyAndFirewall covers a create cut short before
 // the server was made. An SSH key holding the box's public key is the box's
 // even if it was uploaded by hand without labels.

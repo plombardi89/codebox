@@ -1,0 +1,563 @@
+// Package providertest is a conformance suite for provider.Provider
+// implementations.
+//
+// Every provider must behave the same way in the situations the suite sets
+// up: what a box's lifecycle does, which resources an operation may act on,
+// and what the firewall operations report. Each provider runs the suite
+// against its own fake cloud, through a Harness its tests implement, so a
+// policy is written down once and a provider that drifts from it fails.
+package providertest
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/state"
+)
+
+// Harness adapts a provider and its fake cloud to the suite.
+type Harness interface {
+	// New returns a provider wired to a fresh fake cloud, and that cloud.
+	New(t *testing.T) (provider.Provider, Cloud)
+}
+
+// VMState is what the fake cloud holds for a box's VM.
+type VMState string
+
+// The states of a box's VM.
+const (
+	VMAbsent  VMState = "absent"
+	VMRunning VMState = "running"
+	VMStopped VMState = "stopped"
+)
+
+// Cloud is a provider's fake cloud, as the suite drives and observes it.
+//
+// The methods that set up a situation act out of band, as someone using the
+// cloud's console would, never through the provider.
+type Cloud interface {
+	// Config returns the provider configuration a box is created with.
+	Config() provider.Config
+
+	// Writes returns how many requests that change something the provider
+	// has sent so far.
+	Writes() int
+
+	// VM reports the state of the box's VM.
+	VM(t *testing.T, box *state.Box) VMState
+
+	// HasResources reports whether any cloud resource marked as created for
+	// the box called name, with the key pair keyID, exists.
+	HasResources(t *testing.T, name, keyID string) bool
+
+	// StopVM stops the box's VM, as from the cloud's console.
+	StopVM(t *testing.T, box *state.Box)
+
+	// DeleteVM deletes the box's VM, leaving the rest of its resources.
+	DeleteVM(t *testing.T, box *state.Box)
+
+	// DetachFirewall detaches the box's firewall from everything it
+	// protects, leaving the firewall itself.
+	DetachFirewall(t *testing.T, box *state.Box)
+
+	// FailFirewallAttach makes every later attempt to attach a firewall
+	// fail.
+	FailFirewallAttach(t *testing.T)
+}
+
+// Run runs the suite against the provider h builds.
+func Run(t *testing.T, h Harness) {
+	t.Helper()
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+
+			if sc.pending != "" {
+				t.Skip("TODO(" + sc.pending + ")")
+			}
+
+			p, c := h.New(t)
+			sc.run(&env{t: t, ctx: context.Background(), p: p, c: c})
+		})
+	}
+}
+
+// scenario is one situation the suite sets up, and what every provider must
+// do in it.
+type scenario struct {
+	name string
+	run  func(e *env)
+
+	// pending names the change that makes the providers agree on this
+	// scenario, for one they do not pass yet.
+	pending string
+}
+
+var scenarios = []scenario{
+	{name: "create", run: testCreate},
+	{name: "create again resumes", run: testCreateAgain},
+	{name: "down and resume", run: testDownAndResume},
+	{name: "a VM stopped out of band", run: testStoppedOutOfBand},
+	{name: "a VM deleted out of band", run: testVMDeletedOutOfBand},
+	{name: "destroy the VM and rebuild it", run: testDestroyAndRebuild},
+	{name: "delete", run: testDelete},
+	{name: "delete finds unrecorded resources", run: testDeleteFindsUnrecorded},
+	{name: "firewall allow, revoke and list", run: testFirewallAllowRevokeList},
+	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach},
+	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach},
+
+	{
+		name:    "a request without the box's key identity is refused",
+		pending: "step A: the CLI passes every request the box's key ID; providers require it",
+	},
+	{
+		name:    "resources recorded for the box that another box owns are refused",
+		pending: "step C: every operation verifies the box's recorded resources before acting",
+	},
+	{
+		name:    "none of the box's recorded resources found is refused",
+		pending: "step C: every operation verifies the box's recorded resources before acting",
+	},
+	{
+		name:    "down, destroy and up find unrecorded resources",
+		pending: "step C: every operation recovers resources a forced exit left unrecorded",
+	},
+	{
+		name:    "status of a box without a VM asks for a create",
+		pending: "step C: every operation verifies the box's recorded resources before acting",
+	},
+	{
+		name:    "firewall state is reported the same way by every provider",
+		pending: "step D: one firewall layer over a store each provider implements",
+	},
+	{
+		name:    "a firewall shared with something else is not changed",
+		pending: "step D: one firewall layer over a store each provider implements",
+	},
+	{
+		name:    "firewall allow reports a write that failed",
+		pending: "step D: one firewall layer over a store each provider implements",
+	},
+	{
+		name:    "rebuild settings are checked before anything is destroyed",
+		pending: "step E: CheckRebuild is part of every provider",
+	},
+	{
+		name:    "the VM's identity changes when it is rebuilt",
+		pending: "step F: providers record the VM's identity",
+	},
+}
+
+// env is one scenario's provider and cloud.
+type env struct {
+	t   *testing.T
+	ctx context.Context
+	p   provider.Provider
+	c   Cloud
+}
+
+// box is a box under test, with its own key pair.
+type box struct {
+	st      *state.Box
+	pub     string
+	private string
+	keyID   string
+}
+
+// newBox returns a box called name, with a fresh key pair, that has not been
+// created yet.
+func (e *env) newBox(name string) *box {
+	e.t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		e.t.Fatalf("generating key: %v", err)
+	}
+
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		e.t.Fatalf("converting key: %v", err)
+	}
+
+	block, err := ssh.MarshalPrivateKey(priv, "")
+	if err != nil {
+		e.t.Fatalf("marshalling key: %v", err)
+	}
+
+	b := &box{
+		st: &state.Box{
+			Name: name, Provider: e.p.Name(), Status: state.StatusProvisioning,
+			SSHPort: state.DefaultSSHPort, Network: state.NetworkTailscale,
+			CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		},
+		pub:     strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
+		private: string(pem.EncodeToMemory(block)),
+	}
+
+	if b.keyID, err = provider.KeyID(b.pub); err != nil {
+		e.t.Fatalf("KeyID: %v", err)
+	}
+
+	return b
+}
+
+// createdBox returns a box called "mybox" whose VM has been created.
+func (e *env) createdBox() *box {
+	e.t.Helper()
+
+	b := e.newBox("mybox")
+	e.mustUp(b.create(e))
+
+	return b
+}
+
+// existing returns the request for acting on the box as it exists.
+func (b *box) existing(e *env) provider.Request {
+	return provider.Request{Box: b.st, Config: e.c.Config(), SSHPublicKey: b.pub}
+}
+
+// create returns the request for creating the box's VM.
+func (b *box) create(e *env) provider.Request {
+	req := b.existing(e)
+	req.SSHPrivateKey = provider.NewSecret(b.private)
+	req.UserData = provider.NewSecret("#cloud-config\n")
+
+	return req
+}
+
+func (e *env) mustUp(req provider.Request) {
+	e.t.Helper()
+
+	if err := e.p.Up(e.ctx, req); err != nil {
+		e.t.Fatalf("Up: %v", err)
+	}
+}
+
+func (e *env) mustDown(req provider.Request) {
+	e.t.Helper()
+
+	if err := e.p.Down(e.ctx, req); err != nil {
+		e.t.Fatalf("Down: %v", err)
+	}
+}
+
+func (e *env) mustDestroyVM(req provider.Request) {
+	e.t.Helper()
+
+	if err := e.p.DestroyVM(e.ctx, req); err != nil {
+		e.t.Fatalf("DestroyVM: %v", err)
+	}
+}
+
+func (e *env) mustDelete(req provider.Request) {
+	e.t.Helper()
+
+	if err := e.p.Delete(e.ctx, req); err != nil {
+		e.t.Fatalf("Delete: %v", err)
+	}
+}
+
+// expectVM checks the state of the box's VM in the cloud and as recorded.
+func (e *env) expectVM(b *box, want VMState) {
+	e.t.Helper()
+
+	if got := e.c.VM(e.t, b.st); got != want {
+		e.t.Errorf("VM is %s, want %s", got, want)
+	}
+
+	switch want {
+	case VMRunning:
+		if b.st.Status != state.StatusUp || b.st.IP == "" {
+			e.t.Errorf("box recorded as %q at %q, want up with an address", b.st.Status, b.st.IP)
+		}
+	case VMStopped:
+		if b.st.Status != state.StatusDown {
+			e.t.Errorf("box recorded as %q, want down", b.st.Status)
+		}
+	}
+}
+
+// expectStatus checks what Status reports for the box.
+func (e *env) expectStatus(b *box, want string) {
+	e.t.Helper()
+
+	if err := e.p.Status(e.ctx, b.existing(e)); err != nil {
+		e.t.Fatalf("Status: %v", err)
+	}
+
+	if b.st.Status != want {
+		e.t.Errorf("Status reported %q, want %q", b.st.Status, want)
+	}
+}
+
+func testCreate(e *env) {
+	b := e.createdBox()
+
+	e.expectVM(b, VMRunning)
+	e.expectStatus(b, state.StatusUp)
+
+	if !e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("the box's resources are not marked as created for its key pair")
+	}
+
+	if len(b.st.ProviderData) == 0 {
+		e.t.Error("nothing was recorded about the box's resources")
+	}
+}
+
+// testCreateAgain covers a create request for a box whose VM exists, as when
+// a create is retried after its VM was made: the VM is resumed, not built
+// again.
+func testCreateAgain(e *env) {
+	b := e.createdBox()
+	e.c.StopVM(e.t, b.st)
+
+	e.mustUp(b.create(e))
+	e.expectVM(b, VMRunning)
+}
+
+// testDownAndResume covers stopping a box, which is safe to repeat, and
+// starting it again, which needs no create request.
+func testDownAndResume(e *env) {
+	b := e.createdBox()
+
+	e.mustDown(b.existing(e))
+	e.expectVM(b, VMStopped)
+	e.expectStatus(b, state.StatusDown)
+
+	e.mustDown(b.existing(e))
+	e.expectVM(b, VMStopped)
+
+	e.mustUp(b.existing(e))
+	e.expectVM(b, VMRunning)
+}
+
+// testStoppedOutOfBand covers a VM stopped from the cloud's console: it is
+// reported stopped, stopping it again succeeds, and it can be started.
+func testStoppedOutOfBand(e *env) {
+	b := e.createdBox()
+	e.c.StopVM(e.t, b.st)
+
+	e.expectStatus(b, state.StatusDown)
+
+	e.mustDown(b.existing(e))
+	e.expectVM(b, VMStopped)
+
+	e.mustUp(b.existing(e))
+	e.expectVM(b, VMRunning)
+}
+
+// testVMDeletedOutOfBand covers a VM deleted from the cloud's console. The
+// rest of the box is still there, so the box is in the right place and only
+// its VM is gone: resuming asks for a create, which builds a new one, and
+// stopping or destroying it has nothing to do.
+func testVMDeletedOutOfBand(e *env) {
+	b := e.createdBox()
+	e.c.DeleteVM(e.t, b.st)
+
+	writes := e.c.Writes()
+
+	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Fatalf("resuming Up: %v, want ErrNeedsCreate", err)
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("resuming a box without a VM changed something in the cloud")
+	}
+
+	e.mustDown(b.existing(e))
+
+	if b.st.Status != state.StatusDown {
+		e.t.Errorf("box recorded as %q after Down, want down", b.st.Status)
+	}
+
+	e.mustDestroyVM(b.existing(e))
+
+	e.mustUp(b.create(e))
+	e.expectVM(b, VMRunning)
+}
+
+// testDestroyAndRebuild covers 'up --recreate': the VM goes, the rest of the
+// box stays, and a create request builds the VM again.
+func testDestroyAndRebuild(e *env) {
+	b := e.createdBox()
+
+	e.mustDestroyVM(b.existing(e))
+	e.expectVM(b, VMAbsent)
+
+	if !e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("DestroyVM deleted more than the VM")
+	}
+
+	e.mustDestroyVM(b.existing(e))
+
+	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Fatalf("resuming Up after DestroyVM: %v, want ErrNeedsCreate", err)
+	}
+
+	e.mustUp(b.create(e))
+	e.expectVM(b, VMRunning)
+}
+
+// testDelete covers deleting a box, which is safe to repeat.
+func testDelete(e *env) {
+	b := e.createdBox()
+
+	e.mustDelete(b.existing(e))
+	e.expectVM(b, VMAbsent)
+
+	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("Delete left some of the box's resources")
+	}
+
+	e.mustDelete(b.existing(e))
+}
+
+// testDeleteFindsUnrecorded covers a create cut short by a forced exit, which
+// saves none of what it made: Delete must still find the box's resources by
+// what marks them as the box's, or they are left running and billed.
+func testDeleteFindsUnrecorded(e *env) {
+	b := e.createdBox()
+	b.st.ProviderData = nil
+
+	e.mustDelete(b.existing(e))
+
+	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
+		e.t.Error("Delete left the box's unrecorded resources")
+	}
+}
+
+// Source ranges the firewall scenarios allow.
+const (
+	rangeA = "203.0.113.7/32"
+	rangeB = "198.51.100.0/24"
+)
+
+// firewaller returns the provider's firewall operations.
+func (e *env) firewaller() provider.Firewaller {
+	e.t.Helper()
+
+	fw, ok := e.p.(provider.Firewaller)
+	if !ok {
+		e.t.Fatalf("provider %s has no firewall operations", e.p.Name())
+	}
+
+	return fw
+}
+
+func (e *env) allow(b *box, cidr string) (bool, error) {
+	return e.firewaller().AllowSSH(e.ctx, b.existing(e), cidr)
+}
+
+func (e *env) mustAllow(b *box, cidr string, wantAdded bool) {
+	e.t.Helper()
+
+	added, err := e.allow(b, cidr)
+	if err != nil || added != wantAdded {
+		e.t.Fatalf("AllowSSH(%s) = (%v, %v), want added %v", cidr, added, err, wantAdded)
+	}
+}
+
+func (e *env) mustRevoke(b *box, cidr string, wantRemoved bool) {
+	e.t.Helper()
+
+	removed, err := e.firewaller().RevokeSSH(e.ctx, b.existing(e), cidr)
+	if err != nil || removed != wantRemoved {
+		e.t.Fatalf("RevokeSSH(%s) = (%v, %v), want removed %v", cidr, removed, err, wantRemoved)
+	}
+}
+
+func (e *env) mustList(b *box, want ...string) {
+	e.t.Helper()
+
+	got, err := e.firewaller().ListSSHRules(e.ctx, b.existing(e))
+	if err != nil {
+		e.t.Fatalf("ListSSHRules: %v", err)
+	}
+
+	slices.Sort(got)
+	slices.Sort(want)
+
+	if !slices.Equal(got, want) {
+		e.t.Errorf("ListSSHRules = %v, want %v", got, want)
+	}
+}
+
+// testFirewallAllowRevokeList drives the firewall as 'codebox firewall' does.
+// Each operation reports whether it changed anything, and a range is the same
+// range whether given as an address or a prefix.
+func testFirewallAllowRevokeList(e *env) {
+	b := e.createdBox()
+
+	e.mustList(b)
+
+	e.mustAllow(b, "203.0.113.7", true)
+	e.mustAllow(b, rangeA, false)
+	e.mustAllow(b, rangeB, true)
+	e.mustList(b, rangeA, rangeB)
+
+	e.mustRevoke(b, "192.0.2.1", false)
+	e.mustRevoke(b, "203.0.113.7", true)
+	e.mustRevoke(b, rangeA, false)
+	e.mustList(b, rangeB)
+
+	e.mustAllow(b, rangeA, true)
+
+	removed, err := e.firewaller().RevokeAllSSH(e.ctx, b.existing(e))
+	slices.Sort(removed)
+
+	if err != nil || !slices.Equal(removed, []string{rangeB, rangeA}) {
+		e.t.Errorf("RevokeAllSSH = (%v, %v), want both ranges removed", removed, err)
+	}
+
+	if removed, err := e.firewaller().RevokeAllSSH(e.ctx, b.existing(e)); err != nil || len(removed) != 0 {
+		e.t.Errorf("RevokeAllSSH again = (%v, %v), want nothing removed", removed, err)
+	}
+
+	e.mustList(b)
+}
+
+// testFirewallReattach covers a firewall detached from the box out of band:
+// allowing a range it already holds adds nothing, but attaches it, since an
+// allowance in a firewall that protects nothing restricts nothing.
+func testFirewallReattach(e *env) {
+	b := e.createdBox()
+
+	e.mustAllow(b, rangeA, true)
+	e.c.DetachFirewall(e.t, b.st)
+
+	e.mustAllow(b, rangeA, false)
+	e.mustList(b, rangeA)
+}
+
+// testFirewallFailedAttach covers an allow that fails once it has written the
+// rule: it reports the rule as added, so a caller granting access for a while
+// knows to revoke it. One that adds nothing says so even when it fails, so
+// that caller does not revoke an allowance someone else made.
+func testFirewallFailedAttach(e *env) {
+	b := e.createdBox()
+
+	e.mustAllow(b, rangeA, true)
+	e.c.DetachFirewall(e.t, b.st)
+	e.c.FailFirewallAttach(e.t)
+
+	if added, err := e.allow(b, rangeB); err == nil || !added {
+		e.t.Errorf("AllowSSH of a new range = (%v, %v), want it added and the attach's failure", added, err)
+	}
+
+	if added, err := e.allow(b, rangeA); err == nil || added {
+		e.t.Errorf("AllowSSH of a range already allowed = (%v, %v), want nothing added and the attach's failure",
+			added, err)
+	}
+}

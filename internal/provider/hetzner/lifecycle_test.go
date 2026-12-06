@@ -126,32 +126,6 @@ func TestUp_HonoursCancellation(t *testing.T) {
 	}
 }
 
-func TestStatus_ReflectsServerState(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", nil)
-	req := existingBox(id)
-
-	if err := p.Status(context.Background(), req); err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-
-	if req.Box.Status != state.StatusUp {
-		t.Errorf("Status = %q, want up", req.Box.Status)
-	}
-
-	api.setServerStatus(id, "off")
-
-	if err := p.Status(context.Background(), req); err != nil {
-		t.Fatalf("Status: %v", err)
-	}
-
-	if req.Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", req.Box.Status)
-	}
-}
-
 // TestUp_RecordsServerBeforeWaiting is the orphaned-VM case: an interrupt
 // while waiting for the create action must not leave a running, billed server
 // with no local record.
@@ -352,29 +326,6 @@ func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
 
 	if body := string(sets[len(sets)-1].Body); !strings.Contains(body, `"rules":[]`) {
 		t.Errorf("set_rules body = %s, want an empty rule list", body)
-	}
-}
-
-// TestUp_ResumeOfAMissingServerAsksForACreate covers resuming a box whose
-// server was deleted out of band. Resuming carries no cloud-init document, so
-// the provider must ask for a full create request rather than build a server
-// without one.
-func TestUp_ResumeOfAMissingServerAsksForACreate(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	req := existingBox(424242)
-
-	if err := p.Up(context.Background(), req); !errors.Is(err, provider.ErrNeedsCreate) {
-		t.Fatalf("Up error = %v, want ErrNeedsCreate", err)
-	}
-
-	if req.Box.ProviderData[KeyServerID] != "" {
-		t.Error("the stale server_id was kept")
-	}
-
-	if api.serverCount() != 0 || api.sshKeyCount() != 0 || api.firewallCount() != 0 {
-		t.Error("resources were created without a create request")
 	}
 }
 
@@ -605,23 +556,6 @@ func TestDown_LeavesAStoppedServerAlone(t *testing.T) {
 
 	if got := api.serverActions(); len(got) != 0 {
 		t.Errorf("server actions = %v, want none", got)
-	}
-
-	if req.Box.Status != state.StatusDown {
-		t.Errorf("Status = %q, want down", req.Box.Status)
-	}
-}
-
-// TestDown_ServerAlreadyGone covers a server deleted out of band: there is
-// nothing to stop, which is not an error.
-func TestDown_ServerAlreadyGone(t *testing.T) {
-	t.Parallel()
-
-	p, _ := newTestProvider(t)
-	req := existingBox(424242)
-
-	if err := p.Down(context.Background(), req); err != nil {
-		t.Fatalf("Down: %v", err)
 	}
 
 	if req.Box.Status != state.StatusDown {
