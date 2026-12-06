@@ -88,7 +88,7 @@ type FirewallState struct {
 
 // ErrSharedFirewall is returned for a change to a box's firewall when the
 // firewall is shared (see FirewallShared).
-var ErrSharedFirewall = errors.New("the box's firewall is shared with something other than the box")
+var ErrSharedFirewall = errors.New("the box's firewall is shared")
 
 // openUnshared reads the box's firewall for a change to it, refusing a shared
 // one.
@@ -101,7 +101,7 @@ func openUnshared(ctx context.Context, s FirewallStore, req Request) (BoxFirewal
 	st := fw.State()
 
 	if st.Attachment == FirewallShared {
-		return nil, st, fmt.Errorf("%s is attached to something other than box %q, or the box uses another "+
+		return nil, st, fmt.Errorf("%s is attached to something besides box %q, or the box goes through another "+
 			"firewall in its place, so codebox will not change it: %w", st.Name, req.Box.Name, ErrSharedFirewall)
 	}
 
