@@ -165,22 +165,15 @@ func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request,
 		return
 	}
 
+	if !runningPerProvider(cmd.Context(), p, req, log) {
+		return
+	}
+
+	// A budget of its own: sharing one with the status check let a slow
+	// credential lookup run the clock out during the logout's confirmation,
+	// reporting a logout that had worked as failed.
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
-
-	live := *st
-	live.ProviderData = maps.Clone(st.ProviderData)
-
-	if err := p.Status(ctx, provider.Request{Box: &live, Config: req.Config}); err != nil {
-		log.Warn("not logging the box out of the tailnet: its provider could not be reached",
-			"name", st.Name, "error", err)
-
-		return
-	}
-
-	if live.Status != state.StatusUp {
-		return
-	}
 
 	if err := logoutTailnet(ctx, st, keyPath, log); err != nil {
 		log.Warn("could not log the box out of the tailnet; remove it in the Tailscale admin console",
@@ -192,6 +185,25 @@ func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request,
 	log.Info("logged the box out of the tailnet; if its key was not ephemeral, "+
 		"remove the machine in the Tailscale admin console to free its name",
 		"name", st.Name, "admin_console", tailnetAdminURL)
+}
+
+// runningPerProvider reports whether the provider can be reached and says the
+// box is running. It checks a copy, leaving the box's record alone.
+func runningPerProvider(ctx context.Context, p provider.Provider, req provider.Request, log *slog.Logger) bool {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	live := *req.Box
+	live.ProviderData = maps.Clone(req.Box.ProviderData)
+
+	if err := p.Status(ctx, provider.Request{Box: &live, Config: req.Config}); err != nil {
+		log.Warn("not logging the box out of the tailnet: its provider could not be reached",
+			"name", live.Name, "error", err)
+
+		return false
+	}
+
+	return live.Status == state.StatusUp
 }
 
 // Timing of a tailnet logout. Variables for tests.
