@@ -131,9 +131,9 @@ func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 }
 
 // TestAllowSSH_RecordsANewFirewallBeforeWaiting covers an allow whose wait for
-// the firewall's actions fails: the firewall existed but was never recorded,
-// so later commands could not find it, a second allow failed on its name,
-// and 'rm' never deleted it.
+// the firewall's actions fails. The firewall exists by then and must be
+// recorded: otherwise later commands cannot find it, a second allow fails on
+// its name, and 'rm' never deletes it.
 func TestAllowSSH_RecordsANewFirewallBeforeWaiting(t *testing.T) {
 	t.Parallel()
 

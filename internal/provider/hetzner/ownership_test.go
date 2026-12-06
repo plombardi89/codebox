@@ -241,8 +241,8 @@ func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
 }
 
 // TestDelete_FindsAnUnrecordedServer covers a create whose response was lost,
-// leaving the server's ID unrecorded: Delete left the VM running, then
-// refused to delete the box's firewall as attached to someone else's server.
+// leaving the server's ID unrecorded: Delete must still delete the VM, and
+// then the box's firewall, which is attached to it.
 func TestDelete_FindsAnUnrecordedServer(t *testing.T) {
 	t.Parallel()
 
@@ -287,9 +287,9 @@ func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 	}
 }
 
-// TestUnreadableKeyBlocksNothing covers a corrupt .pub file: it made an
-// allow on an existing firewall fail, and 'rm' fail before deleting anything.
-// An unknown key now just means nothing is labelled or adopted by name.
+// TestUnreadableKeyBlocksNothing covers a corrupt .pub file: it must fail
+// neither an allow nor 'rm'. An unknown key just means nothing is labelled or
+// adopted by name.
 func TestUnreadableKeyBlocksNothing(t *testing.T) {
 	t.Parallel()
 

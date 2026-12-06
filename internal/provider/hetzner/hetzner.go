@@ -100,8 +100,8 @@ func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hclo
 // it has none.
 //
 // net.IP is a slice, so calling String() on an absent address yields the
-// literal text "<nil>". That string was previously persisted to state.json,
-// written into the generated SSH config, and handed to the readiness probe.
+// literal text "<nil>", which must not reach state.json, the generated SSH
+// config, or the readiness probe.
 func publicIPv4(server *hcloud.Server) string {
 	if server.PublicNet.IPv4.IP == nil {
 		return ""
@@ -209,9 +209,9 @@ func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hclou
 //
 // A server rebuilt -- by --recreate, or after it was deleted out of band --
 // keeps the type and location it was created with unless others are given
-// explicitly. Without them recorded, a box created with --hetzner-location
-// fsn1 was silently rebuilt in the default location, on the default type.
-// The image follows the flags, so a rebuild picks up a newer default.
+// explicitly, so a box created with --hetzner-location fsn1 is not moved to
+// the default location. The image follows the flags, so a rebuild picks up a
+// newer default.
 func settingsFor(cfg *Config, st *state.Box) (serverType, location, image string) {
 	serverType, location, image = cfg.ServerType, cfg.Location, cfg.Image
 
@@ -564,21 +564,19 @@ func (h *hetznerProvider) deleteServer(ctx context.Context, client *hcloud.Clien
 		}
 	}
 
-	// The server is gone, so its identifier is now meaningless. Leaving it
-	// behind made a later Up fetch a deleted server.
 	delete(st.ProviderData, KeyServerID)
 
 	return nil
 }
 
 // findUnrecordedServer records the box's server when its ID was never saved,
-// as after a create whose response was lost.
+// as after a create whose response was lost. Without it, Delete would leave
+// the VM running and refuse to delete the box's firewall as attached to a
+// server that is not the box's.
 //
-// Delete then found no server: it left the box's VM running, and refused to
-// delete its firewall as "attached to a server that does not belong to the
-// box". The server is looked up by name and taken only if its labels carry
-// the box's key, as Up does; a same-named server that is not the box's is
-// left alone.
+// The server is looked up by name and taken only if its labels carry the
+// box's key, as Up does; a same-named server that is not the box's is left
+// alone.
 func (h *hetznerProvider) findUnrecordedServer(ctx context.Context, client *hcloud.Client, req provider.Request) error {
 	st := req.Box
 	if st.ProviderData[KeyServerID] != "" {
@@ -629,11 +627,8 @@ func (h *hetznerProvider) deleteSSHKey(ctx context.Context, client *hcloud.Clien
 	return nil
 }
 
-// waitForServerGone polls until a deleted server disappears from the API.
-//
-// The previous implementation looped forever with no deadline and treated any
-// API error as success, so an expired token or a rate limit was silently
-// reported as "deleted".
+// waitForServerGone polls until a deleted server disappears from the API, or
+// its deadline passes.
 func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.Client, serverID int64) error {
 	deadline := time.Now().Add(h.timing.goneDeadline)
 

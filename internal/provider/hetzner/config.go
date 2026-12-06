@@ -22,7 +22,7 @@ const (
 // httpTimeout bounds every Hetzner API call.
 //
 // hcloud.NewClient defaults to an http.Client with no timeout, so a hung
-// connection previously blocked the CLI indefinitely.
+// connection would otherwise block the CLI indefinitely.
 const httpTimeout = 60 * time.Second
 
 // Config is the parsed Hetzner-specific configuration.

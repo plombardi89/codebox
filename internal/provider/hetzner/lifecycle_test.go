@@ -149,8 +149,8 @@ func TestStatus_ReflectsServerState(t *testing.T) {
 }
 
 // TestUp_RecordsServerBeforeWaiting is the orphaned-VM case: an interrupt
-// while waiting for the create action used to return before server_id was
-// recorded, leaving a running, billed server with no local record.
+// while waiting for the create action must not leave a running, billed server
+// with no local record.
 func TestUp_RecordsServerBeforeWaiting(t *testing.T) {
 	t.Parallel()
 
@@ -233,9 +233,8 @@ func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 }
 
 // TestDelete_CleansUpWithoutAServer covers a box whose creation failed after
-// its SSH key and firewall existed but before the server did. Delete used to
-// fail with "server_id not found", leaving both resources orphaned and the
-// box impossible to remove.
+// its SSH key and firewall existed but before the server did. Delete must
+// still remove both, or they are orphaned and the box cannot be removed.
 func TestDelete_CleansUpWithoutAServer(t *testing.T) {
 	t.Parallel()
 
@@ -322,8 +321,8 @@ func TestDestroyVM_WaitsForServerToDisappear(t *testing.T) {
 
 // TestUp_RecreatesIntoAnEmptyFirewall is the --recreate path with the default
 // Tailscale configuration: the firewall already exists with no rules, and
-// updating it to "still no rules" used to send "rules": null, which the API
-// rejects.
+// updating it to "still no rules" must send an empty list rather than
+// "rules": null, which the API rejects.
 func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
 	t.Parallel()
 

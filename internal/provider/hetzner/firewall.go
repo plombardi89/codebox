@@ -296,10 +296,9 @@ func isCodeboxSSHRule(rule hcloud.FirewallRule) bool {
 
 // currentSSHCIDRs returns the source ranges currently permitted to reach SSH.
 //
-// Only the codebox SSH rule is read. Harvesting sources from every inbound
-// rule meant an operator's rule on another port contributed its ranges to the
-// SSH allow list, and the rebuild below then reincarnated them as SSH
-// allowances while deleting the original rule.
+// Only the codebox SSH rule is read: an operator's rule on another port must
+// not contribute its ranges to the SSH allow list, where a rule rebuild would
+// turn them into SSH allowances.
 func currentSSHCIDRs(fw *hcloud.Firewall) []string {
 	if fw == nil {
 		return nil
@@ -324,9 +323,8 @@ func currentSSHCIDRs(fw *hcloud.Firewall) []string {
 // replaced, preserving every rule codebox does not own.
 //
 // The result is never nil. hcloud-go serialises a nil slice as "rules": null,
-// which the API rejects; an empty list is how all rules are removed. A nil
-// result made every update that left the firewall empty fail -- including
-// revoking the last allowance, so a --ttl grant could not close itself.
+// which the API rejects; an empty list is how all rules are removed, as when
+// a --ttl grant revokes the last allowance.
 func mergeSSHRules(fw *hcloud.Firewall, allowed []string) []hcloud.FirewallRule {
 	merged := make([]hcloud.FirewallRule, 0)
 
@@ -468,9 +466,9 @@ func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request
 		return nil, err
 	}
 
-	// An absent or detached firewall used to be reported as "no allowances",
-	// which the CLI rendered as "reachable over Tailscale only" for a box
-	// whose every port was open.
+	// An absent or detached firewall is not "no allowances": the CLI would
+	// render that as "reachable over Tailscale only" for a box whose every
+	// port is open.
 	if fw == nil {
 		return nil, provider.ErrNoFirewall
 	}
