@@ -204,6 +204,22 @@ func TestMergeSSHRules_RevokeToEmptyKeepsForeignRules(t *testing.T) {
 	}
 }
 
+// TestMergeSSHRules_EmptyResultIsNotNil guards the wire format: hcloud-go
+// sends a nil slice as "rules": null, which the API rejects.
+func TestMergeSSHRules_EmptyResultIsNotNil(t *testing.T) {
+	t.Parallel()
+
+	for name, fw := range map[string]*hcloud.Firewall{
+		"no firewall":       nil,
+		"empty firewall":    {},
+		"only the SSH rule": {Rules: sshRules([]string{"203.0.113.7/32"})},
+	} {
+		if got := mergeSSHRules(fw, nil); got == nil {
+			t.Errorf("%s: mergeSSHRules returned nil, want an empty slice", name)
+		}
+	}
+}
+
 // TestIsCodeboxSSHRule_IgnoresOtherShapes guards the identity used for merging.
 func TestIsCodeboxSSHRule_IgnoresOtherShapes(t *testing.T) {
 	t.Parallel()

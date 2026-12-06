@@ -348,3 +348,61 @@ func TestDestroyVM_WaitsForServerToDisappear(t *testing.T) {
 		t.Error("server_id was kept after DestroyVM")
 	}
 }
+
+// TestUp_RecreatesIntoAnEmptyFirewall is the --recreate path with the default
+// Tailscale configuration: the firewall already exists with no rules, and
+// updating it to "still no rules" used to send "rules": null, which the API
+// rejects.
+func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if err := p.DestroyVM(context.Background(), req); err != nil {
+		t.Fatalf("DestroyVM: %v", err)
+	}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up after DestroyVM: %v", err)
+	}
+
+	sets := api.requestsFor("POST /firewalls/{id}/actions/set_rules")
+	if len(sets) == 0 {
+		t.Fatal("recreate did not update the existing firewall")
+	}
+
+	if body := string(sets[len(sets)-1].Body); !strings.Contains(body, `"rules":[]`) {
+		t.Errorf("set_rules body = %s, want an empty rule list", body)
+	}
+}
+
+// TestRevokeSSH_LastAllowanceEmptiesTheFirewall covers closing a break-glass
+// grant, including the automatic revoke at the end of 'firewall allow --ttl'.
+func TestRevokeSSH_LastAllowanceEmptiesTheFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if err := p.AllowSSH(context.Background(), req, provider.FirewallRule{CIDR: "203.0.113.7/32"}); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	if err := p.RevokeSSH(context.Background(), req, "203.0.113.7/32"); err != nil {
+		t.Fatalf("RevokeSSH of the last allowance: %v", err)
+	}
+
+	fw, _ := api.firewallByName("codebox-mybox")
+	if len(fw.Rules) != 0 {
+		t.Errorf("firewall still has %d rules after revoking the last allowance", len(fw.Rules))
+	}
+}
