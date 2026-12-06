@@ -205,7 +205,7 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 		t.Errorf("ListSSHRules reported another box's rules: %v", rules)
 	}
 
-	if err := p.RevokeSSH(context.Background(), req, "198.51.100.0/24"); err != nil {
+	if _, err := p.RevokeSSH(context.Background(), req, "198.51.100.0/24"); err != nil {
 		t.Fatalf("RevokeSSH: %v", err)
 	}
 

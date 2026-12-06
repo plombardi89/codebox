@@ -13,16 +13,6 @@ const SSHPort = 2222
 // deliberately doing so is greppable and reads as alarming at the call site.
 const AllowAnyCIDR = "0.0.0.0/0"
 
-// FirewallRule describes one inbound SSH allowance.
-type FirewallRule struct {
-	// CIDR is the source range permitted to reach the SSH port.
-	CIDR string
-
-	// Description records why the rule exists, so an operator can tell an
-	// intentional break-glass entry from a leftover.
-	Description string
-}
-
 // Firewaller is implemented by providers whose SSH exposure can be adjusted
 // after a box is created.
 //
@@ -30,15 +20,21 @@ type FirewallRule struct {
 // SSH by default. These methods exist as a break-glass path for when the
 // tailnet is unavailable and the box must be reached over its public address.
 type Firewaller interface {
-	// AllowSSH permits inbound SSH from a CIDR.
-	AllowSSH(ctx context.Context, req Request, rule FirewallRule) error
+	// AllowSSH permits inbound SSH from a CIDR. added is false when the range
+	// was already permitted, so a caller that grants access temporarily knows
+	// not to revoke an allowance it did not create.
+	AllowSSH(ctx context.Context, req Request, cidr string) (added bool, err error)
 
-	// RevokeSSH removes a previously granted allowance. Revoking a CIDR that
-	// is not present is not an error.
-	RevokeSSH(ctx context.Context, req Request, cidr string) error
+	// RevokeSSH removes an allowance. removed is false when the range was not
+	// permitted, which is not an error.
+	RevokeSSH(ctx context.Context, req Request, cidr string) (removed bool, err error)
 
-	// ListSSHRules returns the inbound SSH allowances currently in effect.
-	ListSSHRules(ctx context.Context, req Request) ([]FirewallRule, error)
+	// RevokeAllSSH removes every public SSH allowance, whatever form its
+	// sources take, and returns what was removed.
+	RevokeAllSSH(ctx context.Context, req Request) (removed []string, err error)
+
+	// ListSSHRules returns the source ranges currently permitted to reach SSH.
+	ListSSHRules(ctx context.Context, req Request) ([]string, error)
 }
 
 // NormaliseCIDR validates a CIDR or bare IP address and returns it in

@@ -1,6 +1,7 @@
 package azure
 
 import (
+	"context"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -239,4 +240,90 @@ func TestMergeSSHRules_RevokeToEmptyKeepsForeignRules(t *testing.T) {
 	if len(merged) != 1 || *merged[0].Name != "allow-https" {
 		t.Errorf("revoke-to-empty produced %d rules, want only the foreign one", len(merged))
 	}
+}
+
+func TestFirewaller_ReportsWhatChanged(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newTestProvider(t)
+	req := upBox(t, p)
+	ctx := context.Background()
+
+	added, err := p.AllowSSH(ctx, req, "203.0.113.7")
+	if err != nil || !added {
+		t.Fatalf("first AllowSSH = (%v, %v), want added", added, err)
+	}
+
+	added, err = p.AllowSSH(ctx, req, "203.0.113.7/32")
+	if err != nil || added {
+		t.Errorf("repeated AllowSSH = (%v, %v), want not added", added, err)
+	}
+
+	removed, err := p.RevokeSSH(ctx, req, "198.51.100.1")
+	if err != nil || removed {
+		t.Errorf("RevokeSSH of an absent range = (%v, %v), want not removed", removed, err)
+	}
+}
+
+// TestRevokeSSH_MatchesNonCanonicalEntries covers a rule edited in the portal
+// to "203.0.113.7" rather than "203.0.113.7/32". Comparing raw strings made
+// the revoke do nothing while the CLI reported success.
+func TestRevokeSSH_MatchesNonCanonicalEntries(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	setNSGSources(t, f, rg, "203.0.113.7")
+
+	removed, err := p.RevokeSSH(context.Background(), req, "203.0.113.7/32")
+	if err != nil || !removed {
+		t.Fatalf("RevokeSSH = (%v, %v), want the non-canonical entry removed", removed, err)
+	}
+
+	if nsg, _ := f.nsg(rg); len(nsg.Properties.SecurityRules) != 0 {
+		t.Errorf("NSG still has %d rules", len(nsg.Properties.SecurityRules))
+	}
+}
+
+// TestRevokeAllSSH_RemovesSourcesThatAreNotCIDRs ensures '--all' can close a
+// rule whatever its sources are, such as "*" set by hand in the portal.
+func TestRevokeAllSSH_RemovesSourcesThatAreNotCIDRs(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	setNSGSources(t, f, rg, "*")
+
+	removed, err := p.RevokeAllSSH(context.Background(), req)
+	if err != nil {
+		t.Fatalf("RevokeAllSSH: %v", err)
+	}
+
+	if len(removed) != 1 || removed[0] != "*" {
+		t.Errorf("removed = %v, want [*]", removed)
+	}
+
+	if nsg, _ := f.nsg(rg); len(nsg.Properties.SecurityRules) != 0 {
+		t.Errorf("NSG still has %d rules", len(nsg.Properties.SecurityRules))
+	}
+}
+
+// setNSGSources replaces the codebox SSH rule's sources, as an operator
+// editing it in the portal would.
+func setNSGSources(t *testing.T, f *fakeAzure, rg string, sources ...string) {
+	t.Helper()
+
+	nsg, ok := f.nsg(rg)
+	if !ok {
+		t.Fatal("NSG not found")
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	nsg.Properties.SecurityRules = sshSecurityRules(sources)
 }

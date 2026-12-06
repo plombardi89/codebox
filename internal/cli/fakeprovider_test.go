@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/spf13/pflag"
@@ -113,66 +114,71 @@ type fakeFirewaller struct {
 	*fakeProvider
 
 	mu    sync.Mutex
-	rules []provider.FirewallRule
+	rules []string
 }
 
 // Rules returns a copy of the current rule set.
-func (f *fakeFirewaller) Rules() []provider.FirewallRule {
+func (f *fakeFirewaller) Rules() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return append([]provider.FirewallRule(nil), f.rules...)
+	return slices.Clone(f.rules)
 }
 
 // SetRules replaces the rule set.
-func (f *fakeFirewaller) SetRules(rules []provider.FirewallRule) {
+func (f *fakeFirewaller) SetRules(rules ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.rules = rules
 }
 
-func (f *fakeFirewaller) AllowSSH(_ context.Context, _ provider.Request, rule provider.FirewallRule) error {
+func (f *fakeFirewaller) AllowSSH(_ context.Context, _ provider.Request, cidr string) (bool, error) {
 	if f.err != nil {
-		return f.err
+		return false, f.err
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	for _, existing := range f.rules {
-		if existing.CIDR == rule.CIDR {
-			return nil
-		}
+	if slices.Contains(f.rules, cidr) {
+		return false, nil
 	}
 
-	f.rules = append(f.rules, rule)
+	f.rules = append(f.rules, cidr)
 
-	return nil
+	return true, nil
 }
 
-func (f *fakeFirewaller) RevokeSSH(_ context.Context, _ provider.Request, cidr string) error {
+func (f *fakeFirewaller) RevokeSSH(_ context.Context, _ provider.Request, cidr string) (bool, error) {
 	if f.err != nil {
-		return f.err
+		return false, f.err
 	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	remaining := make([]provider.FirewallRule, 0, len(f.rules))
+	before := len(f.rules)
+	f.rules = slices.DeleteFunc(f.rules, func(r string) bool { return r == cidr })
 
-	for _, existing := range f.rules {
-		if existing.CIDR != cidr {
-			remaining = append(remaining, existing)
-		}
-	}
-
-	f.rules = remaining
-
-	return nil
+	return len(f.rules) != before, nil
 }
 
-func (f *fakeFirewaller) ListSSHRules(context.Context, provider.Request) ([]provider.FirewallRule, error) {
+func (f *fakeFirewaller) RevokeAllSSH(context.Context, provider.Request) ([]string, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	removed := f.rules
+	f.rules = nil
+
+	return removed, nil
+}
+
+func (f *fakeFirewaller) ListSSHRules(context.Context, provider.Request) ([]string, error) {
 	if f.err != nil {
 		return nil, f.err
 	}

@@ -73,8 +73,8 @@ func TestFirewallAllowAndRevoke(t *testing.T) {
 	}
 
 	// A bare address must be stored as a single-host prefix.
-	if fw.Rules()[0].CIDR != "203.0.113.7/32" {
-		t.Errorf("CIDR = %q, want 203.0.113.7/32", fw.Rules()[0].CIDR)
+	if fw.Rules()[0] != "203.0.113.7/32" {
+		t.Errorf("CIDR = %q, want 203.0.113.7/32", fw.Rules()[0])
 	}
 
 	if err := env.run("firewall", "ls", "mybox"); err != nil {
@@ -96,10 +96,7 @@ func TestFirewallAllowAndRevoke(t *testing.T) {
 
 func TestFirewallRevokeAll(t *testing.T) {
 	env, fw := newFirewallEnv(t)
-	fw.SetRules([]provider.FirewallRule{
-		{CIDR: "203.0.113.0/24"},
-		{CIDR: "198.51.100.0/24"},
-	})
+	fw.SetRules("203.0.113.0/24", "198.51.100.0/24")
 
 	if err := env.run("firewall", "revoke", "mybox", "--all"); err != nil {
 		t.Fatalf("firewall revoke --all: %v", err)
@@ -136,7 +133,7 @@ func TestFirewallAllowAny_ProceedsWithYes(t *testing.T) {
 		t.Fatalf("allow --allow-any --yes: %v", err)
 	}
 
-	if len(fw.Rules()) != 1 || fw.Rules()[0].CIDR != provider.AllowAnyCIDR {
+	if len(fw.Rules()) != 1 || fw.Rules()[0] != provider.AllowAnyCIDR {
 		t.Errorf("rules = %+v, want a single %s rule", fw.Rules(), provider.AllowAnyCIDR)
 	}
 }
@@ -241,5 +238,42 @@ func TestFirewallAllow_TTLRevokesOnCancellation(t *testing.T) {
 
 	if len(fw.Rules()) != 0 {
 		t.Error("the allowance was not revoked after cancellation; the box is still exposed")
+	}
+}
+
+func TestFirewallAllow_ReportsAnExistingAllowance(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.SetRules("203.0.113.7/32")
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
+		t.Fatalf("firewall allow: %v", err)
+	}
+
+	if !strings.Contains(env.out.String(), "was already allowed") {
+		t.Errorf("output = %q, want it to say the range was already allowed", env.out)
+	}
+}
+
+// TestFirewallRevoke_ReportsAnAbsentRange guards against a typo looking like
+// success: "Revoked" was printed for a range that was never allowed, while
+// the intended range stayed open.
+func TestFirewallRevoke_ReportsAnAbsentRange(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.SetRules("203.0.113.7/32")
+
+	if err := env.run("firewall", "revoke", "mybox", "203.0.113.8"); err != nil {
+		t.Fatalf("firewall revoke: %v", err)
+	}
+
+	if strings.Contains(env.out.String(), "Revoked") {
+		t.Errorf("output = %q, claims a revoke that did not happen", env.out)
+	}
+
+	if !strings.Contains(env.errOut.String(), "nothing to revoke") {
+		t.Errorf("stderr = %q, want it to say nothing was revoked", env.errOut)
+	}
+
+	if len(fw.Rules()) != 1 {
+		t.Error("the existing allowance was removed")
 	}
 }

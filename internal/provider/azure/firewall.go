@@ -178,71 +178,84 @@ func (a *azureProvider) fetchNSG(ctx context.Context, subID string, cred azcore.
 }
 
 // AllowSSH implements provider.Firewaller.
-func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, rule provider.FirewallRule) error {
-	cidr, err := provider.NormaliseCIDR(rule.CIDR)
+func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
+	cidr, err := provider.NormaliseCIDR(cidr)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	subID, cred, err := a.authFor(req)
+	current, err := a.currentRules(ctx, req)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
-	if err != nil {
-		return err
+	if slices.ContainsFunc(current, func(existing string) bool { return sameSource(existing, cidr) }) {
+		return false, nil
 	}
 
-	nsg, err := a.fetchNSG(ctx, subID, cred, rg)
-	if err != nil {
-		return err
+	if err := a.setSSHRules(ctx, req, append(current, cidr)); err != nil {
+		return false, err
 	}
 
-	allowed := currentSSHCIDRs(nsg)
-	if slices.Contains(allowed, cidr) {
-		a.log.Info("SSH is already permitted from this range", "cidr", cidr)
-		return nil
-	}
-
-	return a.setSSHRules(ctx, req, append(allowed, cidr))
+	return true, nil
 }
 
 // RevokeSSH implements provider.Firewaller.
-func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cidr string) error {
+func (a *azureProvider) RevokeSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
 	target, err := provider.NormaliseCIDR(cidr)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	subID, cred, err := a.authFor(req)
+	current, err := a.currentRules(ctx, req)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
+	remaining := slices.DeleteFunc(slices.Clone(current), func(existing string) bool {
+		return sameSource(existing, target)
+	})
+
+	if len(remaining) == len(current) {
+		return false, nil
+	}
+
+	if err := a.setSSHRules(ctx, req, remaining); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// RevokeAllSSH implements provider.Firewaller.
+//
+// The codebox rule is removed outright, so this works whatever its sources
+// are -- including forms such as "*" or a service tag, which RevokeSSH cannot
+// name because they are not CIDRs.
+func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) ([]string, error) {
+	current, err := a.currentRules(ctx, req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	nsg, err := a.fetchNSG(ctx, subID, cred, rg)
-	if err != nil {
-		return err
+	if len(current) == 0 {
+		return nil, nil
 	}
 
-	remaining := make([]string, 0)
-
-	for _, existing := range currentSSHCIDRs(nsg) {
-		if existing != target {
-			remaining = append(remaining, existing)
-		}
+	if err := a.setSSHRules(ctx, req, nil); err != nil {
+		return nil, err
 	}
 
-	return a.setSSHRules(ctx, req, remaining)
+	return current, nil
 }
 
 // ListSSHRules implements provider.Firewaller.
-func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]provider.FirewallRule, error) {
+func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
+	return a.currentRules(ctx, req)
+}
+
+// currentRules reads the source prefixes of the box's SSH rule.
+func (a *azureProvider) currentRules(ctx context.Context, req provider.Request) ([]string, error) {
 	subID, cred, err := a.authFor(req)
 	if err != nil {
 		return nil, err
@@ -258,11 +271,20 @@ func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) 
 		return nil, err
 	}
 
-	var out []provider.FirewallRule
+	return currentSSHCIDRs(nsg), nil
+}
 
-	for _, cidr := range currentSSHCIDRs(nsg) {
-		out = append(out, provider.FirewallRule{CIDR: cidr, Description: sshRuleName})
+// sameSource reports whether an NSG source prefix denotes the normalised CIDR.
+//
+// Prefixes added in the portal need not be in canonical form -- "203.0.113.7"
+// rather than "203.0.113.7/32" -- and comparing raw strings made revoking such
+// an entry silently do nothing.
+func sameSource(existing, cidr string) bool {
+	if existing == cidr {
+		return true
 	}
 
-	return out, nil
+	norm, err := provider.NormaliseCIDR(existing)
+
+	return err == nil && norm == cidr
 }

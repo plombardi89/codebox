@@ -393,11 +393,11 @@ func TestRevokeSSH_LastAllowanceEmptiesTheFirewall(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if err := p.AllowSSH(context.Background(), req, provider.FirewallRule{CIDR: "203.0.113.7/32"}); err != nil {
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7/32"); err != nil {
 		t.Fatalf("AllowSSH: %v", err)
 	}
 
-	if err := p.RevokeSSH(context.Background(), req, "203.0.113.7/32"); err != nil {
+	if _, err := p.RevokeSSH(context.Background(), req, "203.0.113.7/32"); err != nil {
 		t.Fatalf("RevokeSSH of the last allowance: %v", err)
 	}
 

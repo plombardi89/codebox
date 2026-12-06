@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"log/slog"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -97,18 +96,13 @@ func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 				return err
 			}
 
-			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
-			if _, err := fmt.Fprintln(w, "CIDR\tDESCRIPTION"); err != nil {
-				return err
-			}
-
-			for _, r := range rules {
-				if _, err := fmt.Fprintf(w, "%s\t%s\n", r.CIDR, dash(r.Description)); err != nil {
+			for _, cidr := range rules {
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), cidr); err != nil {
 					return err
 				}
 			}
 
-			return w.Flush()
+			return nil
 		},
 	}
 
@@ -136,7 +130,6 @@ func newFirewallAllowCmd(reg *provider.Registry, dataDir *string, log *slog.Logg
 		"allow SSH from the entire internet (0.0.0.0/0) instead of a specific range")
 	cmd.Flags().Duration("ttl", 0,
 		"revoke the allowance automatically after this duration; codebox stays running until then")
-	cmd.Flags().String("description", "break-glass access", "note recorded alongside the rule")
 
 	addConfirmFlag(cmd)
 	registerProviderFlags(cmd, reg)
@@ -170,11 +163,6 @@ func runFirewallAllow(
 		return err
 	}
 
-	description, err := getFlag(cmd, "description")
-	if err != nil {
-		return err
-	}
-
 	// Opening a box to the entire internet is as consequential as deleting
 	// one, so it gets the same confirmation.
 	if cidr == provider.AllowAnyCIDR {
@@ -193,13 +181,19 @@ func runFirewallAllow(
 
 	log.Info("permitting public SSH", "box", name, "cidr", cidr)
 
-	if err := fw.AllowSSH(cmd.Context(), req, provider.FirewallRule{CIDR: cidr, Description: description}); err != nil {
+	added, err := fw.AllowSSH(cmd.Context(), req, cidr)
+	if err != nil {
 		return fmt.Errorf("allowing SSH from %s: %w", cidr, err)
 	}
 
 	out := cmd.OutOrStdout()
 
-	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+	verb := "is now"
+	if !added {
+		verb = "was already"
+	}
+
+	if _, err := fmt.Fprintf(out, "Public SSH to %s %s allowed from %s.\n", name, verb, cidr); err != nil {
 		return err
 	}
 
@@ -247,7 +241,7 @@ func waitAndRevoke(
 	revokeCtx, cancel := contextWithTimeoutDetached(ctx, 2*time.Minute)
 	defer cancel()
 
-	if err := fw.RevokeSSH(revokeCtx, req, cidr); err != nil {
+	if _, err := fw.RevokeSSH(revokeCtx, req, cidr); err != nil {
 		return fmt.Errorf(
 			"could not revoke SSH access from %s; the box is still exposed, "+
 				"revoke it manually with 'codebox firewall revoke %s %s': %w", cidr, name, cidr, err,
@@ -337,21 +331,33 @@ func runFirewallRevoke(
 
 	const nameAndCIDR = 2
 
-	var targets []string
+	out := cmd.OutOrStdout()
 
 	switch {
 	case all && len(args) == nameAndCIDR:
 		return fmt.Errorf("--all cannot be combined with an explicit CIDR")
 
 	case all:
-		rules, err := fw.ListSSHRules(cmd.Context(), req)
+		log.Info("revoking all public SSH", "box", name)
+
+		removed, err := fw.RevokeAllSSH(cmd.Context(), req)
 		if err != nil {
-			return fmt.Errorf("listing firewall rules: %w", err)
+			return fmt.Errorf("revoking public SSH: %w", err)
 		}
 
-		for _, r := range rules {
-			targets = append(targets, r.CIDR)
+		if len(removed) == 0 {
+			_, err := fmt.Fprintf(cmd.ErrOrStderr(), "No public SSH allowances to revoke for %s.\n", name)
+
+			return err
 		}
+
+		for _, cidr := range removed {
+			if _, err := fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr); err != nil {
+				return err
+			}
+		}
+
+		return nil
 
 	case len(args) == nameAndCIDR:
 		cidr, err := provider.NormaliseCIDR(args[1])
@@ -359,31 +365,28 @@ func runFirewallRevoke(
 			return err
 		}
 
-		targets = []string{cidr}
+		log.Info("revoking public SSH", "box", name, "cidr", cidr)
+
+		removed, err := fw.RevokeSSH(cmd.Context(), req, cidr)
+		if err != nil {
+			return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
+		}
+
+		// Saying "revoked" for a range that was never allowed hid typos:
+		// the intended range stayed open while the output looked right.
+		if !removed {
+			_, err := fmt.Fprintf(cmd.ErrOrStderr(),
+				"%s was not allowed to reach %s; nothing to revoke. See 'codebox firewall ls %s'.\n",
+				cidr, name, name)
+
+			return err
+		}
+
+		_, err = fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
+
+		return err
 
 	default:
 		return fmt.Errorf("specify a CIDR to revoke, or pass --all to remove every allowance")
 	}
-
-	out := cmd.OutOrStdout()
-
-	if len(targets) == 0 {
-		_, err := fmt.Fprintf(cmd.ErrOrStderr(), "No public SSH allowances to revoke for %s.\n", name)
-
-		return err
-	}
-
-	for _, cidr := range targets {
-		log.Info("revoking public SSH", "box", name, "cidr", cidr)
-
-		if err := fw.RevokeSSH(cmd.Context(), req, cidr); err != nil {
-			return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
-		}
-
-		if _, err := fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }

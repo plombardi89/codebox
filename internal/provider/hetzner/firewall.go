@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -353,82 +354,113 @@ func mergeSSHRules(fw *hcloud.Firewall, allowed []string) []hcloud.FirewallRule 
 }
 
 // AllowSSH implements provider.Firewaller.
-func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, rule provider.FirewallRule) error {
-	cidr, err := provider.NormaliseCIDR(rule.CIDR)
+func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
+	cidr, err := provider.NormaliseCIDR(cidr)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	client, err := h.client()
 	if err != nil {
-		return fmt.Errorf("creating hcloud client: %w", err)
+		return false, fmt.Errorf("creating hcloud client: %w", err)
 	}
 
 	fw, err := h.boxFirewall(ctx, client, req.Box, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	allowed := currentSSHCIDRs(fw)
-	for _, existing := range allowed {
-		if existing == cidr {
-			h.log.Info("SSH is already permitted from this range", "cidr", cidr)
-			return nil
-		}
+	if slices.Contains(allowed, cidr) {
+		return false, nil
 	}
 
 	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), "")
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	req.Box.EnsureProviderData()
 	req.Box.ProviderData[KeyFirewallID] = strconv.FormatInt(fw.ID, 10)
 
-	return h.attachFirewall(ctx, client, req.Box, fw)
+	if err := h.attachFirewall(ctx, client, req.Box, fw); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // RevokeSSH implements provider.Firewaller.
-func (h *hetznerProvider) RevokeSSH(ctx context.Context, req provider.Request, cidr string) error {
+func (h *hetznerProvider) RevokeSSH(ctx context.Context, req provider.Request, cidr string) (bool, error) {
 	target, err := provider.NormaliseCIDR(cidr)
 	if err != nil {
-		return err
+		return false, err
 	}
 
+	return h.revoke(ctx, req, func(existing string) bool { return existing == target })
+}
+
+// RevokeAllSSH implements provider.Firewaller.
+func (h *hetznerProvider) RevokeAllSSH(ctx context.Context, req provider.Request) ([]string, error) {
+	var removed []string
+
+	_, err := h.revoke(ctx, req, func(existing string) bool {
+		removed = append(removed, existing)
+
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return removed, nil
+}
+
+// revoke removes the SSH allowances matched by drop, reporting whether any
+// were removed.
+func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop func(string) bool) (bool, error) {
 	client, err := h.client()
 	if err != nil {
-		return fmt.Errorf("creating hcloud client: %w", err)
+		return false, fmt.Errorf("creating hcloud client: %w", err)
 	}
 
 	fw, err := h.boxFirewall(ctx, client, req.Box, "")
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// Without a firewall there is nothing to revoke, and creating one here
 	// would start denying traffic the caller did not ask to change.
 	if fw == nil {
-		return nil
+		return false, nil
 	}
 
 	remaining := make([]string, 0)
 
 	for _, existing := range currentSSHCIDRs(fw) {
-		if existing != target {
+		if !drop(existing) {
 			remaining = append(remaining, existing)
 		}
 	}
 
-	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, remaining, "")
-	if err != nil {
-		return err
+	if len(remaining) == len(currentSSHCIDRs(fw)) {
+		return false, nil
 	}
 
-	return h.attachFirewall(ctx, client, req.Box, fw)
+	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, remaining, "")
+	if err != nil {
+		return false, err
+	}
+
+	if err := h.attachFirewall(ctx, client, req.Box, fw); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // ListSSHRules implements provider.Firewaller.
-func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]provider.FirewallRule, error) {
+func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
 	client, err := h.client()
 	if err != nil {
 		return nil, fmt.Errorf("creating hcloud client: %w", err)
@@ -439,11 +471,5 @@ func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request
 		return nil, err
 	}
 
-	var out []provider.FirewallRule
-
-	for _, cidr := range currentSSHCIDRs(fw) {
-		out = append(out, provider.FirewallRule{CIDR: cidr, Description: sshRuleDescription})
-	}
-
-	return out, nil
+	return currentSSHCIDRs(fw), nil
 }
