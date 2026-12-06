@@ -99,6 +99,15 @@ func TestUp_CreatesBox(t *testing.T) {
 		t.Errorf("OS disk DeleteOption = %q, want %q so the disk goes with the VM", got, armcompute.DiskDeleteOptionTypesDelete)
 	}
 
+	// Boxes start from a supported Fedora release, published in the Fedora
+	// project's community gallery.
+	const image = "Fedora-Cloud-45-x64"
+
+	wantImageID := "/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f/Images/" + image + "/Versions/latest"
+	if got := f.vmImageID(rg); got != wantImageID || st.Image != image {
+		t.Errorf("VM image = %q, recorded as %q; want %q, recorded as %q", got, st.Image, wantImageID, image)
+	}
+
 	if got, ok := f.secret(want[KeyKeyVaultName], sshPrivateKeySecretName); !ok || got != testPrivateKey {
 		t.Errorf("escrowed private key = %q (present %v), want the request's key", got, ok)
 	}

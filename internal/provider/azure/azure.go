@@ -60,7 +60,7 @@ const rgPrefix = boxname.HostPrefix
 const resourceName = "codebox"
 
 // fedoraImage is the community gallery image every box is created from.
-const fedoraImage = "Fedora-Cloud-43-x64"
+const fedoraImage = "Fedora-Cloud-45-x64"
 
 // Resource group tags codebox reads and writes.
 const (

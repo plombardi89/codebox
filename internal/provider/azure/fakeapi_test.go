@@ -1019,6 +1019,21 @@ func (f *fakeAzure) vmSettings(rg string) (location, size string) {
 	return location, size
 }
 
+// vmImageID returns the community gallery image the box's VM was created from.
+func (f *fakeAzure) vmImageID(rg string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	v, ok := f.vms[key(rg, resourceName)]
+	if !ok || v.vm.Properties == nil || v.vm.Properties.StorageProfile == nil ||
+		v.vm.Properties.StorageProfile.ImageReference == nil ||
+		v.vm.Properties.StorageProfile.ImageReference.CommunityGalleryImageID == nil {
+		return ""
+	}
+
+	return *v.vm.Properties.StorageProfile.ImageReference.CommunityGalleryImageID
+}
+
 // osDiskDeleteOption returns what the box's VM was created to do with its OS
 // disk when the VM is deleted.
 func (f *fakeAzure) osDiskDeleteOption(rg string) armcompute.DiskDeleteOptionTypes {
