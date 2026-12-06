@@ -966,8 +966,9 @@ func (f *fakeAzure) secret(vault, name string) (string, bool) {
 	return v, ok
 }
 
-// setEscrowedKey seeds a box's escrowed private key in a vault.
-func (f *fakeAzure) setEscrowedKey(vault, privateKey string) {
+// setEscrowedKey seeds a box's escrowed private key, testPrivateKey, in a
+// vault.
+func (f *fakeAzure) setEscrowedKey(vault string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -976,7 +977,7 @@ func (f *fakeAzure) setEscrowedKey(vault, privateKey string) {
 		f.secrets[host] = map[string]string{}
 	}
 
-	f.secrets[host][sshPrivateKeySecretName] = privateKey
+	f.secrets[host][sshPrivateKeySecretName] = testPrivateKey
 }
 
 func (f *fakeAzure) secretsServer() *secretsfake.Server {

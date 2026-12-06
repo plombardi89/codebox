@@ -65,9 +65,42 @@ func newPrivateKey(t *testing.T) string {
 func discovered(t *testing.T, name string) provider.DiscoveredBox {
 	t.Helper()
 
+	private := newPrivateKey(t)
+
+	public, err := sshkey.DerivePublicKey([]byte(private))
+	if err != nil {
+		t.Fatalf("deriving public key: %v", err)
+	}
+
+	keyID, err := provider.KeyID(string(public))
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+
 	return provider.DiscoveredBox{
 		Box:        &state.Box{Name: name, Provider: "azure", Status: state.StatusUp, IP: "192.0.2.5", SSHPort: 2222},
-		PrivateKey: provider.NewSecret(newPrivateKey(t)),
+		PrivateKey: provider.NewSecret(private),
+		KeyID:      keyID,
+	}
+}
+
+// TestSync_RefusesAKeyTheBoxIsNotMarkedWith: a box is identified by its key
+// pair, and adopted with a key its cloud resources are not marked with,
+// every command on it would refuse them. Nothing is written.
+func TestSync_RefusesAKeyTheBoxIsNotMarkedWith(t *testing.T) {
+	d := &fakeDiscoverer{fakeProvider: &fakeProvider{name: "azure"}}
+	env := newSyncEnv(t, d)
+
+	box := discovered(t, "remote")
+	box.KeyID = "0123456789abcdef"
+	d.found = []provider.DiscoveredBox{box}
+
+	if err := env.run("sync"); err == nil || !strings.Contains(err.Error(), "not adopting it") {
+		t.Fatalf("sync error = %v, want the box refused", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(env.dataDir, "remote")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("something was written for the refused box (stat error %v)", err)
 	}
 }
 

@@ -82,9 +82,7 @@ func (c *cloud) HasResources(t *testing.T, name, keyID string) bool {
 	c.api.mu.Lock()
 	defer c.api.mu.Unlock()
 
-	ours := func(labels map[string]string) bool {
-		return labels[labelBox] == name && labels[labelKey] == keyID
-	}
+	ours := func(labels map[string]string) bool { return provider.OwnedBy(labels, name, keyID) }
 
 	for _, s := range c.api.servers {
 		if ours(s.Labels) {

@@ -5,13 +5,8 @@ import (
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"golang.org/x/crypto/ssh"
-)
 
-// Labels codebox applies to every resource it creates in a Hetzner project.
-const (
-	labelManaged = "codebox"
-	labelBox     = "codebox-box"
-	labelKey     = "codebox-key"
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // md5Fingerprint returns the fingerprint format Hetzner reports for SSH keys.
@@ -24,33 +19,16 @@ func md5Fingerprint(publicKey string) (string, error) {
 	return ssh.FingerprintLegacyMD5(pub), nil
 }
 
-// boxLabels returns the labels for a box's resources. key may be empty when
-// the box's public key is not known to the caller.
-func boxLabels(box, key string) map[string]string {
-	labels := map[string]string{labelManaged: "true", labelBox: box}
-	if key != "" {
-		labels[labelKey] = key
-	}
-
-	return labels
-}
-
 // ownedByID reports whether a resource found through a recorded ID still
 // belongs to the box. The ID came from this box's own state, so a matching
-// box label is enough; the key label is compared only when both sides have it.
+// box label is enough; the key label is compared only when the resource has
+// one.
 func ownedByID(labels map[string]string, box, key string) bool {
-	if labels[labelBox] != box {
+	if labels[provider.LabelBox] != box {
 		return false
 	}
 
-	return key == "" || labels[labelKey] == "" || labels[labelKey] == key
-}
-
-// ownedByName reports whether a resource found only by name was created for
-// this box. A name alone proves nothing -- another machine may have a box of
-// the same name -- so the key label must match.
-func ownedByName(labels map[string]string, box, key string) bool {
-	return key != "" && labels[labelBox] == box && labels[labelKey] == key
+	return labels[provider.LabelKey] == "" || labels[provider.LabelKey] == key
 }
 
 // ownedByFingerprint reports whether an SSH key found by the fingerprint of
@@ -58,11 +36,11 @@ func ownedByName(labels map[string]string, box, key string) bool {
 // proves it for a key uploaded by hand, without labels; a labelled key must
 // be labelled for this box.
 func ownedByFingerprint(labels map[string]string, box, key string) bool {
-	if labels[labelBox] == "" && labels[labelKey] == "" {
+	if labels[provider.LabelBox] == "" && labels[provider.LabelKey] == "" {
 		return true
 	}
 
-	return ownedByName(labels, box, key)
+	return provider.OwnedBy(labels, box, key)
 }
 
 // appliedToOtherServer reports whether a firewall is attached to any server

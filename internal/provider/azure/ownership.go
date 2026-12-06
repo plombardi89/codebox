@@ -16,11 +16,11 @@ const (
 	// groupGone: the group does not exist.
 	groupGone groupOwner = iota
 
-	// groupBoxs: the group's tags carry the box's key.
+	// groupBoxs: the group's tags mark it as the box's.
 	groupBoxs
 
-	// groupAnotherBoxs: the group's tags carry another box's key, that of a
-	// box of the same name on another machine.
+	// groupAnotherBoxs: the group's tags mark it as another box's, such as
+	// that of a box of the same name on another machine.
 	groupAnotherBoxs
 
 	// groupUnmarked: the group's tags carry no key, so whose it is cannot
@@ -29,16 +29,16 @@ const (
 )
 
 // ownerOf reads the resource group rg and tells whose it is, for the box
-// whose key has the ID keyID.
+// called name whose key has the ID keyID.
 //
 // A group's name comes from its box's name alone, and box names are only
 // unique per data directory: another machine may own a box of the same name
 // in the subscription. Nor does a box having recorded a group prove it is
 // still the box's: the group may never have been created, or been deleted out
 // of band, and its name taken since. Every group codebox creates carries its
-// box's key in its tags, and only that says a group is the box's.
+// box's name and key in its tags, and only that says a group is the box's.
 func (a *azureProvider) ownerOf(
-	ctx context.Context, c *clients, rg, keyID string,
+	ctx context.Context, c *clients, rg, name, keyID string,
 ) (groupOwner, *armresources.ResourceGroup, error) {
 	resp, err := c.groups.Get(ctx, rg, nil)
 	if err != nil {
@@ -51,22 +51,14 @@ func (a *azureProvider) ownerOf(
 
 	group := &resp.ResourceGroup
 
-	switch owner := tagValue(group.Tags, tagKey); {
-	case taggedWithKey(group.Tags, keyID):
+	switch {
+	case provider.OwnedBy(tagsOf(group.Tags), name, keyID):
 		return groupBoxs, group, nil
-	case owner != "" && owner != keyID:
+	case tagValue(group.Tags, provider.LabelKey) != "":
 		return groupAnotherBoxs, group, nil
 	default:
 		return groupUnmarked, group, nil
 	}
-}
-
-// taggedWithKey reports whether a resource group's tags mark it as created by
-// codebox for the box whose key has the given ID.
-func taggedWithKey(tags map[string]*string, keyID string) bool {
-	return keyID != "" &&
-		tagValue(tags, tagManaged) == "true" &&
-		tagValue(tags, tagKey) == keyID
 }
 
 // checkRecordedGroup checks that the resource group the box's state records
@@ -84,7 +76,7 @@ func (a *azureProvider) checkRecordedGroup(
 ) (bool, error) {
 	name := req.Box.Name
 
-	owner, _, err := a.ownerOf(ctx, c, rg, req.KeyID)
+	owner, _, err := a.ownerOf(ctx, c, rg, name, req.KeyID)
 	if err != nil {
 		return false, err
 	}
@@ -119,7 +111,7 @@ func (a *azureProvider) groupIsBoxs(
 
 	st, keyID := req.Box, req.KeyID
 
-	owner, group, err := a.ownerOf(ctx, c, rg, keyID)
+	owner, group, err := a.ownerOf(ctx, c, rg, st.Name, keyID)
 	if err != nil {
 		return false, err
 	}
@@ -164,7 +156,7 @@ func errAnotherBoxsGroup(name, rg, action string) error {
 // errUnmarkedGroup refuses to act on a recorded group that carries no key.
 func errUnmarkedGroup(name, rg, action, keyID string) error {
 	return fmt.Errorf("resource group %s is recorded as box %q's, but its tags do not mark it as the box's, so "+
-		"codebox cannot tell whether it is; refusing to %s. If it is this box's, tag it %s=true and %s=%s in "+
-		"Azure; if not, remove this box's stale local record with 'codebox rm --forget %s'",
-		rg, name, action, tagManaged, tagKey, keyID, name)
+		"codebox cannot tell whether it is; refusing to %s. If it is this box's, tag it %s=true, %s=%s and "+
+		"%s=%s in Azure; if not, remove this box's stale local record with 'codebox rm --forget %s'",
+		rg, name, action, provider.LabelManaged, provider.LabelBox, name, provider.LabelKey, keyID, name)
 }

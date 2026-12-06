@@ -54,6 +54,18 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 				continue
 			}
 
+			// What marks the group as a box's -- the labels every
+			// provider gives its resources -- must say so, or commands
+			// on the adopted box would refuse it.
+			keyID := tagValue(rg.Tags, provider.LabelKey)
+			if !provider.OwnedBy(tagsOf(rg.Tags), name, keyID) {
+				failures = append(failures, fmt.Errorf("%s: resource group %s is not tagged as box %q's "+
+					"(%s=true, %s=%s, and its key's %s); not adopting it", name, *rg.Name, name,
+					provider.LabelManaged, provider.LabelBox, name, provider.LabelKey))
+
+				continue
+			}
+
 			a.log.Info("discovered codebox", "name", name, "resource_group", *rg.Name)
 
 			box, err := a.syncBox(ctx, c, name, rg)
@@ -62,6 +74,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 				continue
 			}
 
+			box.KeyID = keyID
 			found = append(found, box)
 		}
 	}
@@ -79,7 +92,7 @@ func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log 
 		return "", false
 	}
 
-	if tagValue(rg.Tags, tagManaged) != "true" {
+	if tagValue(rg.Tags, provider.LabelManaged) != "true" {
 		return "", false
 	}
 

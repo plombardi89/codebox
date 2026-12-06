@@ -47,15 +47,24 @@ func keyIDOf(t *testing.T, publicKey string) string {
 	return id
 }
 
-// groupTags returns the tags codebox gives the group of the box with the key.
+// groupTags returns the tags codebox gives the group of the box "mybox" with
+// the key.
 func groupTags(t *testing.T, publicKey string) map[string]*string {
 	t.Helper()
 
-	return map[string]*string{
-		tagManaged: to.Ptr("true"),
-		tagUserID:  to.Ptr(testObjectID),
-		tagKey:     to.Ptr(keyIDOf(t, publicKey)),
+	return boxTags("mybox", keyIDOf(t, publicKey))
+}
+
+// boxTags returns the tags codebox gives the group of the box called name,
+// with the key ID keyID, created by the test's user.
+func boxTags(name, keyID string) map[string]*string {
+	tags := map[string]*string{tagUserID: to.Ptr(testObjectID)}
+
+	for k, v := range provider.OwnerLabels(name, keyID) {
+		tags[k] = to.Ptr(v)
 	}
+
+	return tags
 }
 
 // createRequest builds a request for creating a new box.
@@ -137,11 +146,12 @@ func TestUp_CreatesBox(t *testing.T) {
 	// lets a later create, and the Delete fallback, recognise the group as
 	// this box's.
 	wantTags := map[string]string{
-		tagManaged: "true",
-		tagUserID:  testObjectID,
-		tagNetwork: state.NetworkTailscale,
-		tagProfile: "python",
-		tagKey:     keyIDOf(t, testPublicKey),
+		provider.LabelManaged: "true",
+		provider.LabelBox:     "devbox",
+		provider.LabelKey:     testKeyID,
+		tagUserID:             testObjectID,
+		tagNetwork:            state.NetworkTailscale,
+		tagProfile:            "python",
 	}
 
 	if tags := f.resourceGroupTags(rg); !maps.Equal(tags, wantTags) {
@@ -277,24 +287,17 @@ func TestDiscover_RecoversBoxes(t *testing.T) {
 
 	p, f := newTestProvider(t)
 
-	public := map[string]*string{
-		tagManaged: to.Ptr("true"),
-		tagUserID:  to.Ptr(testObjectID),
-		tagNetwork: to.Ptr(state.NetworkPublic),
-		tagProfile: to.Ptr("python"),
-	}
-	untagged := map[string]*string{
-		tagManaged: to.Ptr("true"),
-		tagUserID:  to.Ptr(testObjectID),
-	}
+	public := boxTags("pubbox", testKeyID)
+	public[tagNetwork] = to.Ptr(state.NetworkPublic)
+	public[tagProfile] = to.Ptr("python")
 
 	f.addResourceGroupIn(rgPrefix+"pubbox", "westeurope", public)
-	f.addResourceGroup(rgPrefix+"tailbox", untagged)
+	f.addResourceGroup(rgPrefix+"tailbox", boxTags("tailbox", testKeyID))
 	f.addResourceGroup("unrelated", nil)
 
 	for _, rg := range []string{rgPrefix + "pubbox", rgPrefix + "tailbox"} {
 		f.addVM(rg, "deallocated")
-		f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testPrivateKey)
+		f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)))
 	}
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
@@ -312,9 +315,9 @@ func TestDiscover_RecoversBoxes(t *testing.T) {
 		t.Fatalf("Discover returned %v, want pubbox and tailbox", slices.Sorted(maps.Keys(boxes)))
 	}
 
-	if pub.Box.Status != state.StatusDown || pub.PrivateKey.Reveal() != testPrivateKey {
-		t.Errorf("pubbox status = %q, key recovered = %v; want down and the escrowed key",
-			pub.Box.Status, pub.PrivateKey.Reveal() == testPrivateKey)
+	if pub.Box.Status != state.StatusDown || pub.PrivateKey.Reveal() != testPrivateKey || pub.KeyID != testKeyID {
+		t.Errorf("pubbox status = %q, key recovered = %v, key ID %q; want down, the escrowed key and %q",
+			pub.Box.Status, pub.PrivateKey.Reveal() == testPrivateKey, pub.KeyID, testKeyID)
 	}
 
 	if pub.Box.Network != state.NetworkPublic || pub.Box.Profile != "python" {
@@ -390,7 +393,7 @@ func TestDiscover_ReadsTheChosenSSHRangeWithCare(t *testing.T) {
 
 			f.addResourceGroup(rg, tags)
 			f.addVM(rg, "deallocated")
-			f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testPrivateKey)
+			f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)))
 
 			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 			if err != nil || len(found) != 1 {
@@ -410,19 +413,15 @@ func TestDiscover_ReturnsPartialResults(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	tags := map[string]*string{
-		"codebox-managed": to.Ptr("true"),
-		"codebox-user-id": to.Ptr(testObjectID),
-	}
 
 	for _, name := range []string{"good", "broken"} {
 		rg := rgPrefix + name
-		f.addResourceGroup(rg, tags)
+		f.addResourceGroup(rg, boxTags(name, testKeyID))
 		f.addVM(rg, "running")
 	}
 
 	goodRG := rgPrefix + "good"
-	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, goodRG)), testPrivateKey)
+	f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, goodRG)))
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err == nil {
@@ -431,6 +430,38 @@ func TestDiscover_ReturnsPartialResults(t *testing.T) {
 
 	if len(found) != 1 || found[0].Box.Name != "good" {
 		t.Errorf("Discover returned %d boxes, want only the discoverable one", len(found))
+	}
+}
+
+// TestDiscover_RefusesAGroupNotMarkedAsABoxs covers a group named and owned
+// like a box's whose tags do not mark it as that box's: without its box name
+// and key, every command on the adopted box would refuse its resources. It is
+// reported, not adopted.
+func TestDiscover_RefusesAGroupNotMarkedAsABoxs(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(tags map[string]*string){
+		"no key":         func(tags map[string]*string) { delete(tags, provider.LabelKey) },
+		"another box's":  func(tags map[string]*string) { tags[provider.LabelBox] = to.Ptr("other") },
+		"no box's label": func(tags map[string]*string) { delete(tags, provider.LabelBox) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			rg := rgPrefix + "mybox"
+
+			tags := groupTags(t, testPublicKey)
+			change(tags)
+			f.addResourceGroup(rg, tags)
+			f.addVM(rg, "running")
+			f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)))
+
+			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
+			if err == nil || !strings.Contains(err.Error(), rg) || len(found) != 0 {
+				t.Errorf("Discover = (%d boxes, %v), want the group reported and not adopted", len(found), err)
+			}
+		})
 	}
 }
 
@@ -572,7 +603,7 @@ func TestDelete_ChecksTheRecordedGroupIsTheBoxs(t *testing.T) {
 	t.Parallel()
 
 	noKey := groupTags(t, testPublicKey)
-	delete(noKey, tagKey)
+	delete(noKey, provider.LabelKey)
 
 	for name, tc := range map[string]struct {
 		tags        map[string]*string // nil: no group exists
@@ -799,7 +830,7 @@ func TestUp_RefusesAnotherBoxsResourceGroup(t *testing.T) {
 		t.Error("the other box's resources were written to")
 	}
 
-	if tags := f.resourceGroupTags(rg); tags[tagKey] != keyIDOf(t, otherPublicKey) {
+	if tags := f.resourceGroupTags(rg); tags[provider.LabelKey] != keyIDOf(t, otherPublicKey) {
 		t.Errorf("the other box's group tags were changed: %v", tags)
 	}
 
@@ -836,7 +867,7 @@ func TestUp_RefusesARecordedGroupNowAnotherBoxs(t *testing.T) {
 		t.Error("the other box's resources were written to")
 	}
 
-	if tags := f.resourceGroupTags(rg); tags[tagKey] != keyIDOf(t, otherPublicKey) {
+	if tags := f.resourceGroupTags(rg); tags[provider.LabelKey] != keyIDOf(t, otherPublicKey) {
 		t.Errorf("the other box's group tags were changed: %v", tags)
 	}
 }

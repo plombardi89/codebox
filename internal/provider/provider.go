@@ -185,6 +185,12 @@ type DiscoveredBox struct {
 
 	// PrivateKey is the box's SSH private key in OpenSSH PEM form.
 	PrivateKey Secret
+
+	// KeyID is the key ID the box's cloud resources are marked with (see
+	// OwnerLabels). The caller checks it is the ID of PrivateKey's pair:
+	// with any other key, every command would refuse the box's resources as
+	// not its own.
+	KeyID string
 }
 
 // KeyEscrower is implemented by providers that store a box's SSH private key

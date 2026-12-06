@@ -17,7 +17,7 @@ import (
 func ownLabels(t *testing.T, req provider.Request) map[string]string {
 	t.Helper()
 
-	return boxLabels(req.Box.Name, req.KeyID)
+	return provider.OwnerLabels(req.Box.Name, req.KeyID)
 }
 
 func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
@@ -29,7 +29,7 @@ func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
 	}
 
 	labels := map[string]any{}
-	for k, v := range boxLabels("a-55-character-box-name-is-the-longest-codebox-accepts", key) {
+	for k, v := range provider.OwnerLabels("a-55-character-box-name-is-the-longest-codebox-accepts", key) {
 		labels[k] = v
 	}
 
@@ -75,7 +75,7 @@ func TestUp_RefusesAForeignServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	api.addServer("mybox", "running", boxLabels("mybox", "someone-elses-key"))
+	api.addServer("mybox", "running", provider.OwnerLabels("mybox", "someone-elses-key"))
 
 	req := createRequest(t, "mybox")
 
@@ -119,7 +119,7 @@ func TestUp_RefusesAnSSHKeyWithADifferentPublicKey(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	api.addSSHKey("codebox-mybox", testPublicKey(t), boxLabels("mybox", "other"))
+	api.addSSHKey("codebox-mybox", testPublicKey(t), provider.OwnerLabels("mybox", "other"))
 
 	if err := p.Up(context.Background(), createRequest(t, "mybox")); err == nil {
 		t.Fatal("Up reused an SSH key holding a different public key")
@@ -134,7 +134,7 @@ func TestUp_RefusesAForeignFirewall(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	api.addFirewall("codebox-mybox", boxLabels("mybox", "other"), nil)
+	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "other"), nil)
 
 	if err := p.Up(context.Background(), createRequest(t, "mybox")); err == nil {
 		t.Fatal("Up adopted a firewall created for a different key pair")
@@ -168,7 +168,7 @@ func TestDelete_LeavesAFirewallSharedWithAnotherServer(t *testing.T) {
 
 	p, api := newTestProvider(t)
 	other := api.addServer("unrelated", "running", nil)
-	fwID := api.addFirewall("codebox-mybox", boxLabels("mybox", ""), nil)
+	fwID := api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", testBoxKeyID), nil)
 	api.attach(fwID, other)
 
 	req := provider.Request{Box: &state.Box{
@@ -199,7 +199,7 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"198.51.100.0/24"},
 		Description: hcloud.Ptr(sshRuleDescription),
 	}
-	api.addFirewall("codebox-mybox", boxLabels("mybox", "other"), []schema.FirewallRule{rule})
+	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "other"), []schema.FirewallRule{rule})
 
 	req := provider.Request{Box: &state.Box{Name: "mybox", ProviderData: map[string]string{}}, KeyID: testBoxKeyID}
 
@@ -229,7 +229,7 @@ func TestFirewallOps_RefuseARecordedFirewallOfAnotherBox(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	fwID := api.addFirewall("codebox-other", boxLabels("other", ""), nil)
+	fwID := api.addFirewall("codebox-other", provider.OwnerLabels("other", "0123456789abcdef"), nil)
 	req := provider.Request{Box: &state.Box{
 		Name:         "mybox",
 		ProviderData: map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)},
@@ -273,9 +273,9 @@ func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
 
 	p, api := newTestProvider(t)
 	req := createRequest(t, "mybox")
-	other := api.addServer("mybox", "running", boxLabels("mybox", "another-key"))
-	api.addFirewall("codebox-mybox", boxLabels("mybox", "another-key"), nil)
-	api.addSSHKey("codebox-other", req.SSHPublicKey, boxLabels("other", "another-key"))
+	other := api.addServer("mybox", "running", provider.OwnerLabels("mybox", "another-key"))
+	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "another-key"), nil)
+	api.addSSHKey("codebox-other", req.SSHPublicKey, provider.OwnerLabels("other", "another-key"))
 
 	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey, KeyID: req.KeyID}); err != nil {
 		t.Fatalf("Delete: %v", err)

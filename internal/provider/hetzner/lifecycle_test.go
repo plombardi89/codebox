@@ -236,8 +236,8 @@ func TestDelete_CleansUpWithoutAServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	key := api.addSSHKey("codebox-mybox", testPublicKey(t), boxLabels("mybox", ""))
-	fwID := api.addFirewall("codebox-mybox", boxLabels("mybox", ""), nil)
+	key := api.addSSHKey("codebox-mybox", testPublicKey(t), provider.OwnerLabels("mybox", testBoxKeyID))
+	fwID := api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", testBoxKeyID), nil)
 
 	req := provider.Request{Box: &state.Box{
 		Name: "mybox",
@@ -420,7 +420,7 @@ func TestRecordedServerNotFound(t *testing.T) {
 			t.Parallel()
 
 			p, api := newTestProvider(t)
-			fwID := api.addFirewall("codebox-mybox", boxLabels("mybox", ""), nil)
+			fwID := api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", testBoxKeyID), nil)
 			req := recordedBox(424242, 424243, fwID)
 
 			if err := op.run(p, req); !errors.Is(err, op.whenDeleted) {

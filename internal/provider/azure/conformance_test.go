@@ -63,7 +63,7 @@ func (c *cloud) VM(t *testing.T, box *state.Box) providertest.VMState {
 func (c *cloud) HasResources(t *testing.T, name, keyID string) bool {
 	t.Helper()
 
-	return c.f.hasResourceGroup(rgPrefix+name) && c.f.resourceGroupTags(rgPrefix + name)[tagKey] == keyID
+	return c.f.hasResourceGroup(rgPrefix+name) && provider.OwnedBy(c.f.resourceGroupTags(rgPrefix+name), name, keyID)
 }
 
 // StopVM stops the box's VM as a shutdown from inside the guest does, which

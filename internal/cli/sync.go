@@ -145,6 +145,18 @@ func adoptBox(dataDir string, f provider.DiscoveredBox, log *slog.Logger) (bool,
 		return false, fmt.Errorf("deriving public key: %w", err)
 	}
 
+	// The key pair is what identifies the box's cloud resources; adopted
+	// with any other, the box's every command would refuse them.
+	keyID, err := provider.KeyID(string(publicKey))
+	if err != nil {
+		return false, fmt.Errorf("deriving the key ID: %w", err)
+	}
+
+	if keyID != f.KeyID {
+		return false, fmt.Errorf("the box's escrowed SSH key has the key ID %s, but its cloud resources are marked "+
+			"with %q; not adopting it", keyID, f.KeyID)
+	}
+
 	if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
 		return false, fmt.Errorf("creating box directory: %w", err)
 	}

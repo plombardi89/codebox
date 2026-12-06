@@ -62,21 +62,32 @@ const resourceName = "codebox"
 // fedoraImage is the community gallery image every box is created from.
 const fedoraImage = "Fedora-Cloud-45-x64"
 
-// Resource group tags codebox reads and writes.
+// Resource group tags codebox reads and writes. Besides these, a box's
+// group carries the labels every provider marks a box's resources with (see
+// provider.OwnerLabels).
 const (
-	tagManaged = "codebox-managed"
 	tagUserID  = "codebox-user-id"
 	tagNetwork = "codebox-network"
 	tagProfile = "codebox-profile"
-
-	// tagKey identifies the box's key pair (see provider.KeyID), telling a
-	// box's group apart from that of a same-named box on another machine.
-	tagKey = "codebox-key"
 
 	// tagSSHAllowCIDR is the source range a public box was created to
 	// admit, when one was chosen with --ssh-allow-cidr.
 	tagSSHAllowCIDR = "codebox-ssh-allow-cidr"
 )
+
+// tagsOf returns a resource's tags as plain strings, as provider.OwnedBy
+// reads them.
+func tagsOf(tags map[string]*string) map[string]string {
+	out := make(map[string]string, len(tags))
+
+	for k, v := range tags {
+		if v != nil {
+			out[k] = *v
+		}
+	}
+
+	return out
+}
 
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
@@ -548,7 +559,7 @@ func (a *azureProvider) waitForStablePowerState(
 func (a *azureProvider) claimResourceGroup(
 	ctx context.Context, c *clients, st *state.Box, rgName, keyID string,
 ) (string, error) {
-	owner, group, err := a.ownerOf(ctx, c, rgName, keyID)
+	owner, group, err := a.ownerOf(ctx, c, rgName, st.Name, keyID)
 
 	switch {
 	case err != nil:
@@ -592,10 +603,12 @@ func (a *azureProvider) createNetworkPrereqs(
 	// without the network mode, an adopted tailnet box would be dialled on
 	// its public IP, which its firewall denies.
 	tags := map[string]*string{
-		tagManaged: to.Ptr("true"),
 		tagUserID:  to.Ptr(identity.ObjectID),
 		tagNetwork: to.Ptr(st.Network),
-		tagKey:     to.Ptr(keyID),
+	}
+
+	for k, v := range provider.OwnerLabels(st.Name, keyID) {
+		tags[k] = to.Ptr(v)
 	}
 
 	if st.Profile != "" {

@@ -131,7 +131,7 @@ func TestRecordedGroup_WhoseOwnerCannotBeTold(t *testing.T) {
 			req, rg := stoppedBox(t, p, f)
 
 			tags := groupTags(t, testPublicKey)
-			delete(tags, tagKey)
+			delete(tags, provider.LabelKey)
 			f.addResourceGroup(rg, tags)
 
 			calls := f.callCount()

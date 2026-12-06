@@ -441,7 +441,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		SSHKeys:   []*hcloud.SSHKey{sshKey},
 		Firewalls: []*hcloud.ServerCreateFirewall{{Firewall: hcloud.Firewall{ID: fw.ID}}},
 		UserData:  req.UserData.Reveal(),
-		Labels:    boxLabels(st.Name, key),
+		Labels:    provider.OwnerLabels(st.Name, key),
 	})
 	if err != nil {
 		return fmt.Errorf("creating server: %w", err)
@@ -505,7 +505,7 @@ func serverByName(ctx context.Context, client *hcloud.Client, st *state.Box, key
 		return nil, false, fmt.Errorf("looking up a server named %q: %w", st.Name, err)
 	}
 
-	return server, server != nil && ownedByName(server.Labels, st.Name, key), nil
+	return server, server != nil && provider.OwnedBy(server.Labels, st.Name, key), nil
 }
 
 // sshKeyByFingerprint returns the project SSH key holding publicKey, if any.
@@ -562,7 +562,7 @@ func (h *hetznerProvider) ensureSSHKey(
 	sshKey, _, err = client.SSHKey.Create(ctx, hcloud.SSHKeyCreateOpts{
 		Name:      name,
 		PublicKey: publicKey,
-		Labels:    boxLabels(st.Name, key),
+		Labels:    provider.OwnerLabels(st.Name, key),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating SSH key: %w", err)
@@ -797,7 +797,7 @@ func (h *hetznerProvider) findUnrecorded(ctx context.Context, client *hcloud.Cli
 				return 0, fmt.Errorf("looking up firewall %s: %w", name, err)
 			}
 
-			if fw == nil || !ownedByName(fw.Labels, st.Name, key) {
+			if fw == nil || !provider.OwnedBy(fw.Labels, st.Name, key) {
 				return 0, nil
 			}
 

@@ -97,7 +97,7 @@ func (h *hetznerProvider) findFirewall(
 		return nil, fmt.Errorf("looking up firewall %s: %w", name, err)
 	}
 
-	if fw != nil && !ownedByName(fw.Labels, st.Name, key) {
+	if fw != nil && !provider.OwnedBy(fw.Labels, st.Name, key) {
 		return nil, fmt.Errorf(
 			"a firewall named %q already exists in this Hetzner project but was not created for this box; "+
 				"it may belong to another machine's box of the same name. Delete it in the Hetzner console "+
@@ -128,7 +128,7 @@ func (h *hetznerProvider) ensureFirewall(
 		result, _, err := client.Firewall.Create(ctx, hcloud.FirewallCreateOpts{
 			Name:   name,
 			Rules:  rules,
-			Labels: boxLabels(st.Name, key),
+			Labels: provider.OwnerLabels(st.Name, key),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("creating firewall %s: %w", name, err)
