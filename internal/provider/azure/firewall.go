@@ -15,6 +15,9 @@ import (
 // nsgName is the name of the network security group codebox creates per box.
 const nsgName = "codebox"
 
+// nicName is the name of the box's network interface.
+const nicName = "codebox"
+
 // sshRuleName is the NSG rule permitting inbound SSH.
 const sshRuleName = "allow-ssh"
 
@@ -193,15 +196,82 @@ func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, cidr
 		return false, err
 	}
 
-	if slices.ContainsFunc(current, func(existing string) bool { return sameSource(existing, cidr) }) {
-		return false, nil
+	added := false
+
+	if !slices.ContainsFunc(current, func(existing string) bool { return sameSource(existing, cidr) }) {
+		if err := a.setSSHRules(ctx, req, append(current, cidr)); err != nil {
+			return false, err
+		}
+
+		added = true
 	}
 
-	if err := a.setSSHRules(ctx, req, append(current, cidr)); err != nil {
-		return false, err
+	// An allowance in a group protecting nothing restricts nothing, and
+	// 'firewall ls' tells the user this command attaches one.
+	if err := a.attachNSG(ctx, req); err != nil {
+		return added, err
 	}
 
-	return true, nil
+	return added, nil
+}
+
+// attachNSG attaches the box's security group to its network interface if
+// the group protects nothing, as after it was detached in the portal.
+func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) error {
+	nsg, err := a.boxNSG(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	if nsgAttached(nsg) {
+		return nil
+	}
+
+	subID, cred, err := a.authFor(req)
+	if err != nil {
+		return err
+	}
+
+	rg, err := requireProviderData(req.Box, KeyResourceGroup, "resource group")
+	if err != nil {
+		return err
+	}
+
+	nicClient, err := armnetwork.NewInterfacesClient(subID, cred, a.clientOptions)
+	if err != nil {
+		return fmt.Errorf("creating NIC client: %w", err)
+	}
+
+	nic, err := nicClient.Get(ctx, rg, nicName, nil)
+	if err != nil {
+		return fmt.Errorf("getting the box's network interface: %w", err)
+	}
+
+	if nic.Properties == nil {
+		nic.Properties = &armnetwork.InterfacePropertiesFormat{}
+	}
+
+	nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: nsg.ID}
+
+	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", rg)
+
+	poller, err := nicClient.BeginCreateOrUpdate(ctx, rg, nicName, nic.Interface, nil)
+	if err != nil {
+		return fmt.Errorf("attaching the network security group: %w", err)
+	}
+
+	if _, err := poller.PollUntilDone(ctx, a.pollOptions()); err != nil {
+		return fmt.Errorf("waiting for the network security group to attach: %w", err)
+	}
+
+	return nil
+}
+
+// nsgAttached reports whether a security group protects anything.
+func nsgAttached(nsg *armnetwork.SecurityGroup) bool {
+	p := nsg.Properties
+
+	return p != nil && (len(p.NetworkInterfaces) > 0 || len(p.Subnets) > 0)
 }
 
 // RevokeSSH implements provider.Firewaller.
@@ -265,7 +335,7 @@ func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) 
 		return nil, err
 	}
 
-	if p := nsg.Properties; p == nil || (len(p.NetworkInterfaces) == 0 && len(p.Subnets) == 0) {
+	if !nsgAttached(nsg) {
 		return nil, fmt.Errorf("network security group %s is not attached to the box's network interface: %w",
 			nsgName, provider.ErrNoFirewall)
 	}

@@ -407,3 +407,38 @@ func TestListSSHRules_ReportsADetachedNSG(t *testing.T) {
 		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall for a detached group", err)
 	}
 }
+
+// TestAllowSSH_AttachesADetachedNSG covers what 'firewall ls' advises for a
+// detached group: 'firewall allow' edited the group but left it attached to
+// nothing, so it still protected nothing.
+func TestAllowSSH_AttachesADetachedNSG(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	f.detachNSG(req.Box.ProviderData[KeyResourceGroup])
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	rules, err := p.ListSSHRules(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ListSSHRules after allow: %v; the group is still detached", err)
+	}
+
+	if len(rules) != 1 {
+		t.Errorf("rules = %v, want the new allowance", rules)
+	}
+
+	// Allowing a range already allowed attaches the group too.
+	f.detachNSG(req.Box.ProviderData[KeyResourceGroup])
+
+	if added, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil || added {
+		t.Fatalf("AllowSSH again = (%v, %v), want nothing added", added, err)
+	}
+
+	if _, err := p.ListSSHRules(context.Background(), req); err != nil {
+		t.Errorf("ListSSHRules: %v; the group was not attached", err)
+	}
+}

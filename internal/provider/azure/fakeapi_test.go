@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -557,13 +558,32 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 			if params.Properties != nil && params.Properties.NetworkSecurityGroup != nil &&
 				params.Properties.NetworkSecurityGroup.ID != nil {
 				id := *params.Properties.NetworkSecurityGroup.ID
-				if nsg, ok := f.nsgs[key(rg, id[strings.LastIndex(id, "/")+1:])]; ok && nsg.Properties != nil {
+				if nsg, ok := f.nsgs[key(rg, id[strings.LastIndex(id, "/")+1:])]; ok && nsg.Properties != nil &&
+					!slices.ContainsFunc(nsg.Properties.NetworkInterfaces, func(n *armnetwork.Interface) bool {
+						return n.ID != nil && *n.ID == *params.ID
+					}) {
 					nsg.Properties.NetworkInterfaces = append(nsg.Properties.NetworkInterfaces,
 						&armnetwork.Interface{ID: params.ID})
 				}
 			}
 
 			resp.SetTerminalResponse(http.StatusOK, armnetwork.InterfacesClientCreateOrUpdateResponse{Interface: params}, nil)
+
+			return resp, errResp
+		},
+		Get: func(
+			_ context.Context, rg, name string, _ *armnetwork.InterfacesClientGetOptions,
+		) (resp azfake.Responder[armnetwork.InterfacesClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			nic, ok := f.nics[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armnetwork.InterfacesClientGetResponse{Interface: *nic}, nil)
 
 			return resp, errResp
 		},

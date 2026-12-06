@@ -475,7 +475,9 @@ func TestDelete_FallsBackToTheConventionalGroup(t *testing.T) {
 }
 
 // TestDelete_RefusesAnUnownedGroup ensures the fallback never deletes a group
-// merely because its name matches.
+// merely because its name matches. A group that is provably not the box's
+// is left alone without failing: a box that recorded no group created
+// nothing. Only a group whose ownership cannot be told is an error.
 func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 	t.Parallel()
 
@@ -488,13 +490,15 @@ func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 	for name, tc := range map[string]struct {
 		tags      map[string]*string
 		publicKey string
+		wantErr   bool
 	}{
-		"untagged":      {nil, testPublicKey},
-		"another owner": {anotherOwner, testPublicKey},
+		"untagged":      {nil, testPublicKey, false},
+		"another owner": {anotherOwner, testPublicKey, false},
 		// The same user's box of the same name, on another machine.
-		"another box's key": {groupTags(t, otherPublicKey), testPublicKey},
-		"no key tag":        {noKey, testPublicKey},
-		"no key to compare": {groupTags(t, testPublicKey), ""},
+		"another box's key": {groupTags(t, otherPublicKey), testPublicKey, false},
+		"no key tag":        {noKey, testPublicKey, false},
+		"no key to compare": {groupTags(t, testPublicKey), "", true},
+		"unparseable key":   {groupTags(t, testPublicKey), "not a key", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -509,12 +513,12 @@ func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 				SSHPublicKey: tc.publicKey,
 			}
 
-			if err := p.Delete(context.Background(), req); err == nil {
-				t.Fatal("Delete accepted a group it cannot prove is the box's")
+			if err := p.Delete(context.Background(), req); (err != nil) != tc.wantErr {
+				t.Errorf("Delete error = %v, want error %v", err, tc.wantErr)
 			}
 
 			if !f.hasResourceGroup(rg) {
-				t.Error("an unowned resource group was deleted")
+				t.Error("a resource group that is not provably the box's was deleted")
 			}
 		})
 	}
@@ -761,9 +765,10 @@ func TestUp_RefusesAnotherBoxsResourceGroup(t *testing.T) {
 		t.Errorf("the other box's group tags were changed: %v", tags)
 	}
 
-	// Nothing was recorded, so 'rm' must not reach the other box's group.
-	if err := p.Delete(context.Background(), req); err == nil {
-		t.Error("Delete accepted the other box's group")
+	// Nothing was recorded, so 'rm' must not reach the other box's group --
+	// and, since this box created nothing, need not fail either.
+	if err := p.Delete(context.Background(), req); err != nil {
+		t.Errorf("Delete of a box that created nothing: %v", err)
 	}
 
 	if !f.hasResourceGroup(rg) {

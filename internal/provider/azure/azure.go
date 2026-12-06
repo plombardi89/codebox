@@ -692,14 +692,14 @@ func (a *azureProvider) createNIC(
 	ctx context.Context, subID string, cred azcore.TokenCredential,
 	rgName, location string, nsgID *string, subnetID string, pipID *string,
 ) (armnetwork.InterfacesClientCreateOrUpdateResponse, error) {
-	a.log.Info("creating NIC", "name", "codebox", "resource_group", rgName)
+	a.log.Info("creating NIC", "name", nicName, "resource_group", rgName)
 
 	nicClient, err := armnetwork.NewInterfacesClient(subID, cred, a.clientOptions)
 	if err != nil {
 		return armnetwork.InterfacesClientCreateOrUpdateResponse{}, fmt.Errorf("creating NIC client: %w", err)
 	}
 
-	nicPoller, err := nicClient.BeginCreateOrUpdate(ctx, rgName, "codebox", armnetwork.Interface{
+	nicPoller, err := nicClient.BeginCreateOrUpdate(ctx, rgName, nicName, armnetwork.Interface{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.InterfacePropertiesFormat{
 			NetworkSecurityGroup: &armnetwork.SecurityGroup{ID: nsgID},
@@ -1069,12 +1069,18 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 }
 
 // unrecordedResourceGroup returns the conventional resource group name for a
-// box whose state does not record one, or "" if no such group exists.
+// box whose state does not record one, or "" if the box has no such group.
 //
 // A group is only returned if its tags mark it as the group codebox created
 // for this box: owned by the caller and carrying the box's key. The name
 // alone is not enough -- another machine may own a box of the same name --
 // and deleting a group deletes everything in it.
+//
+// A group that is not the box's is left alone, and is no reason to fail:
+// the group's name is recorded before anything is created in it, so a box
+// that recorded none -- one whose create was refused because the group was
+// another box's, say -- has nothing in the cloud to delete. Only without the
+// box's key, when ownership cannot be told, is that an error.
 func (a *azureProvider) unrecordedResourceGroup(
 	ctx context.Context, rgClient *armresources.ResourceGroupsClient, cred azcore.TokenCredential, req provider.Request,
 ) (string, error) {
@@ -1091,23 +1097,23 @@ func (a *azureProvider) unrecordedResourceGroup(
 		return "", fmt.Errorf("looking up resource group %s: %w", rg, err)
 	}
 
+	keyID, err := provider.KeyID(req.SSHPublicKey)
+	if err != nil {
+		return "", fmt.Errorf(
+			"box %q has no resource group recorded, and without its public key codebox cannot tell whether "+
+				"%s is this box's; refusing to delete it. If the box never created any Azure resources, "+
+				"remove its local state with 'codebox rm --forget'", st.Name, rg)
+	}
+
 	identity, err := azureutil.IdentityFromCredential(ctx, cred)
 	if err != nil {
 		return "", fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
-	var keyID string
-	if req.SSHPublicKey != "" {
-		if keyID, err = provider.KeyID(req.SSHPublicKey); err != nil {
-			return "", err
-		}
-	}
-
 	if azureutil.TagValue(resp.Tags, tagUserID) != identity.ObjectID || !taggedWithKey(resp.Tags, keyID) {
-		return "", fmt.Errorf(
-			"box %q has no resource group recorded, and %s is not tagged as this box's; refusing to delete it. "+
-				"If the box never created any Azure resources, remove its local state with 'codebox rm --forget'",
-			st.Name, rg)
+		a.log.Warn("leaving a resource group that was not created for this box", "name", st.Name, "resource_group", rg)
+
+		return "", nil
 	}
 
 	return rg, nil
