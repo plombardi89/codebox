@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -101,6 +102,87 @@ func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hclo
 	return server, nil
 }
 
+// findServer fetches the box's server like getServer, but does not report a
+// recorded server as deleted when checkProject finds the box in no project
+// this token can see.
+func findServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
+	server, err := getServer(ctx, client, st)
+	if !errors.Is(err, errServerNotFound) {
+		return server, err
+	}
+
+	if projectErr := checkProject(ctx, client, st); projectErr != nil {
+		return nil, projectErr
+	}
+
+	return nil, err
+}
+
+// checkProject is called when the box's recorded server is not found, and
+// returns an error if none of the box's other recorded resources is found
+// either.
+//
+// Hetzner tokens are scoped to one project, and in any other project every
+// lookup by ID finds nothing. A server deleted in the console leaves the
+// box's SSH key and firewall behind; a token for the wrong project finds none
+// of them. Treating that as "the server is gone" would create a duplicate VM,
+// or have 'rm' forget one that is still running and billed, so the error says
+// how to proceed deliberately. A box with only its server recorded has
+// nothing to tell the two cases apart by, and is taken at its word.
+func checkProject(ctx context.Context, client *hcloud.Client, st *state.Box) error {
+	serverID := recordedServerID(st)
+	if serverID == 0 {
+		return nil
+	}
+
+	recorded := []string{fmt.Sprintf("server %d", serverID)}
+
+	for _, r := range []struct {
+		key, what string
+		exists    func(id int64) (bool, error)
+	}{
+		{KeySSHKeyID, "SSH key", func(id int64) (bool, error) {
+			key, _, err := client.SSHKey.GetByID(ctx, id)
+			return key != nil, err
+		}},
+		{KeyFirewallID, "firewall", func(id int64) (bool, error) {
+			fw, _, err := client.Firewall.GetByID(ctx, id)
+			return fw != nil, err
+		}},
+	} {
+		id, err := recordedID(st, r.key)
+		if err != nil {
+			return err
+		}
+
+		if id == 0 {
+			continue
+		}
+
+		found, err := r.exists(id)
+		if err != nil {
+			return fmt.Errorf("looking up %s %d: %w", r.what, id, err)
+		}
+
+		if found {
+			return nil
+		}
+
+		recorded = append(recorded, fmt.Sprintf("%s %d", r.what, id))
+	}
+
+	if len(recorded) == 1 {
+		return nil
+	}
+
+	return fmt.Errorf(
+		"none of the resources recorded for box %q (%s) exist in this Hetzner project, so HCLOUD_TOKEN "+
+			"may be a token for a different project; if so, set it to a token for the box's project. "+
+			"If the resources really are gone, run 'codebox up %s --recreate' to create the box afresh, "+
+			"or 'codebox rm %s --forget' to drop its local state",
+		st.Name, strings.Join(recorded, ", "), st.Name, st.Name)
+}
+
 // publicIPv4 returns a server's public IPv4 address, or the empty string when
 // it has none.
 //
@@ -118,9 +200,10 @@ func publicIPv4(server *hcloud.Server) string {
 // resumeServer brings an existing server to a running state.
 //
 // It returns errServerNotFound if the server has disappeared, so the caller
-// can fall through and recreate it.
+// can fall through and recreate it -- unless the rest of the box cannot be
+// found either, which findServer reports instead.
 func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	server, err := getServer(ctx, client, st)
+	server, err := findServer(ctx, client, st)
 	if err != nil {
 		return err
 	}
@@ -480,7 +563,7 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	server, err := getServer(ctx, client, st)
+	server, err := findServer(ctx, client, st)
 	if err != nil {
 		if errors.Is(err, errServerNotFound) {
 			h.log.Info("server already gone, skipping shutdown", "name", st.Name)
@@ -558,7 +641,9 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	return h.deleteServer(ctx, client, req.Box)
+	// No checkProject: 'up --recreate' is how a box is deliberately built
+	// afresh when none of its recorded resources can be found.
+	return h.deleteServer(ctx, client, req.Box, getServer)
 }
 
 func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
@@ -575,7 +660,7 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 
 	serverID := recordedServerID(st)
 
-	if err := h.deleteServer(ctx, client, st); err != nil {
+	if err := h.deleteServer(ctx, client, st, findServer); err != nil {
 		return err
 	}
 
@@ -599,11 +684,14 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	return nil
 }
 
-// deleteServer deletes the box's server, waits until it is gone, and clears
-// its recorded ID so a later Up creates a new one. A server that no longer
-// exists is not an error.
-func (h *hetznerProvider) deleteServer(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	server, err := getServer(ctx, client, st)
+// deleteServer deletes the box's server, looked up with find, waits until it
+// is gone, and clears its recorded ID so a later Up creates a new one. A
+// server that no longer exists is not an error.
+func (h *hetznerProvider) deleteServer(
+	ctx context.Context, client *hcloud.Client, st *state.Box,
+	find func(context.Context, *hcloud.Client, *state.Box) (*hcloud.Server, error),
+) error {
+	server, err := find(ctx, client, st)
 
 	switch {
 	case errors.Is(err, errServerNotFound):
