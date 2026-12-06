@@ -74,7 +74,7 @@ relied on a bare `--wait`, pass `--wait 5m` explicitly.
 Boxes join a Tailscale tailnet and their cloud firewall denies inbound SSH
 from the public internet. Creating a box now requires `TAILSCALE_AUTHKEY`;
 starting an existing one does not. See the README's
-[Tailscale keys](README.md#tailscale-keys) section for the kind of key to use —
+[Tailscale keys](../README.md#tailscale-keys) section for the kind of key to use —
 in short, tagged, pre-authorized and **not** ephemeral.
 
 To create a publicly reachable box instead:
@@ -118,7 +118,7 @@ with `codebox filesync start`.
 
 codebox now pins each box's SSH host key the first time it reaches the box,
 and refuses a different key from then on; see the README's
-[Security notes](README.md#security-notes). Previously no host key was ever
+[Security notes](../README.md#security-notes). Previously no host key was ever
 checked, so nothing is pinned for a box created before this change: its key
 is pinned on its next connection, by codebox or by ssh, and that connection,
 like every one before it, is not verified.
