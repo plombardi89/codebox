@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -289,14 +291,36 @@ func TestUp_NewTailnetBox(t *testing.T) {
 	}
 }
 
-func TestUp_RejectsAMalformedAuthKey(t *testing.T) {
+// TestUp_PassesTheAuthKeyThrough covers a key of unusual form: codebox treats
+// it as opaque and hands it to the box unchanged.
+func TestUp_PassesTheAuthKeyThrough(t *testing.T) {
 	env := newTestEnv(t)
-	t.Setenv("TAILSCALE_AUTHKEY", "tskey-client-abc-secret")
 
-	err := env.run("up", "newbox", "--wait", "0")
-	if err == nil || !strings.Contains(err.Error(), "OAuth") {
-		t.Errorf("error = %v, want an OAuth client secret refused", err)
+	const key = `opaque "value" with: odd # characters`
+
+	t.Setenv("TAILSCALE_AUTHKEY", key)
+
+	if err := env.run("up", "newbox", "--wait", "0"); err != nil {
+		t.Fatalf("up: %v", err)
 	}
+
+	var doc struct {
+		WriteFiles []struct {
+			Content string `yaml:"content"`
+		} `yaml:"write_files"`
+	}
+
+	if err := yaml.Unmarshal([]byte(env.provider.upRequests[0].UserData.Reveal()), &doc); err != nil {
+		t.Fatalf("parsing the cloud-init document: %v", err)
+	}
+
+	for _, f := range doc.WriteFiles {
+		if f.Content == key {
+			return
+		}
+	}
+
+	t.Errorf("the cloud-init document does not carry the key unchanged: %+v", doc.WriteFiles)
 }
 
 // TestUp_CreatesADeletedBoxAgain covers 'up' after 'rm --keep-local': the box

@@ -93,7 +93,7 @@ Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: th
 
 - **Pre-authorized**, so a new box does not wait for approval in the admin console.
 
-OAuth client secrets (`tskey-client-...`) are not supported.
+codebox passes the key to `tailscale up` unchanged, without checking its form. A key that is wrong in any way, including an OAuth client secret (`tskey-client-...`), which needs tags codebox does not pass, is only discovered when the box fails to join the tailnet: `codebox up` then reports it unreachable.
 
 When a running box is deleted or recreated, codebox logs it out of the tailnet first. A logged-out machine created with a non-ephemeral key stays listed in the [admin console](https://login.tailscale.com/admin/machines) and keeps its name until you remove it there; codebox finds the replacement regardless.
 

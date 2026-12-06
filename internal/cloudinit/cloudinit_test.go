@@ -200,19 +200,66 @@ func TestGenerate_AuthKeyStaysOffTheCommandLine(t *testing.T) {
 	}
 }
 
-func TestValidateAuthKey(t *testing.T) {
-	for key, wantErr := range map[string]bool{
-		"tskey-auth-kAbC123-xyz789":   false,
-		"tskey-0123456789abcdef":      false,
-		"tskey-client-abc-secret":     true,
-		"tskey-auth-abc?ephemeral=1":  true,
-		"tskey-auth-abc & rm -rf /":   true,
-		"not-a-key":                   true,
-		"":                            true,
-		"tskey-auth-abc\nruncmd: [x]": true,
+// TestGenerate_AuthKeyIsOpaque covers keys of any form: codebox passes the
+// key on without judging it, so it must reach the box byte for byte and never
+// alter the document around it. Pasted into a quoted scalar, a quote or a
+// newline in the value could end the string and add entries of its own.
+func TestGenerate_AuthKeyIsOpaque(t *testing.T) {
+	for _, key := range []string{
+		"tskey-auth-ordinary",
+		`with "quotes" and a \ backslash`,
+		"colon: space # and a hash",
+		"line one\nruncmd: [x]",
+		"  leading and trailing spaces  ",
+		"non-ASCII: ключ <&>",
+		"tskey-auth-abc?ephemeral=false&preauthorized=true",
 	} {
-		if err := cloudinit.ValidateAuthKey(key); (err != nil) != wantErr {
-			t.Errorf("ValidateAuthKey(%q) = %v, want error: %v", key, err, wantErr)
+		cfg := cloudinit.Config{
+			SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+			TailScaleAuth: key,
+		}
+
+		out, err := cloudinit.Generate(cfg, discardLogger())
+		if err != nil {
+			t.Errorf("Generate with key %q: %v", key, err)
+			continue
+		}
+
+		var doc struct {
+			WriteFiles []struct {
+				Path    string `yaml:"path"`
+				Content string `yaml:"content"`
+			} `yaml:"write_files"`
+			RunCmd []string `yaml:"runcmd"`
+		}
+
+		if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
+			t.Errorf("key %q: output is not valid YAML: %v", key, err)
+			continue
+		}
+
+		var keyFiles int
+
+		for _, f := range doc.WriteFiles {
+			if f.Path != "/run/codebox/ts-authkey" {
+				continue
+			}
+
+			keyFiles++
+
+			if f.Content != key {
+				t.Errorf("auth key file content = %q, want %q unchanged", f.Content, key)
+			}
+		}
+
+		if keyFiles != 1 {
+			t.Errorf("key %q: %d auth key files, want exactly one", key, keyFiles)
+		}
+
+		for _, cmd := range doc.RunCmd {
+			if strings.Contains(cmd, key) || cmd == "x" {
+				t.Errorf("key %q reached runcmd: %q", key, cmd)
+			}
 		}
 	}
 }

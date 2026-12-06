@@ -3,6 +3,7 @@ package cloudinit
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -60,7 +61,7 @@ users:
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: true
     ssh_authorized_keys:
-      - "{{.SSHPubKey}}"
+      - {{yamlString .SSHPubKey}}
 
 # Packages are installed from runcmd, after the tailnet join, rather than
 # through the packages module: cloud-init installs those before any runcmd
@@ -74,7 +75,7 @@ write_files:
   # On the command line it was visible to every process on the box.
   - path: ` + authKeyPath + `
     permissions: "0600"
-    content: "{{.TailScaleAuth}}"
+    content: {{yamlString .TailScaleAuth}}
 {{- end}}
   - path: /etc/fail2ban/jail.d/codebox.conf
     content: |
@@ -137,28 +138,26 @@ runcmd:
 
 var tmpl = template.Must(template.New("cloud-init").Funcs(template.FuncMap{
 	"shellQuote": func(s string) string { return "'" + s + "'" },
+	"yamlString": yamlString,
 }).Parse(cloudInitTemplate))
 
-// authKeyPattern matches a Tailscale auth key: "tskey-" followed by letters,
-// digits and dashes.
-var authKeyPattern = regexp.MustCompile(`^tskey-[A-Za-z0-9-]+$`)
-
-// ValidateAuthKey reports whether key is a Tailscale auth key codebox can use.
+// yamlString renders s as a YAML double-quoted scalar that decodes back to
+// exactly s, whatever it contains.
 //
-// The key is written into the cloud-init document, so its form is checked
-// strictly rather than escaped: anything else is a mistake worth reporting
-// before a box is created around it.
-func ValidateAuthKey(key string) error {
-	if strings.HasPrefix(key, "tskey-client-") {
-		return errors.New("TAILSCALE_AUTHKEY holds an OAuth client secret, which codebox does not support; " +
-			"generate a pre-authorized auth key in the Tailscale admin console instead")
+// Values such as the Tailscale auth key are opaque: codebox passes them on
+// without judging their form, so they must be escaped rather than pasted in.
+// A JSON string is a valid YAML double-quoted scalar, with the same escapes.
+func yamlString(s string) (string, error) {
+	var buf bytes.Buffer
+
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(s); err != nil {
+		return "", err
 	}
 
-	if !authKeyPattern.MatchString(key) {
-		return errors.New("TAILSCALE_AUTHKEY does not look like a Tailscale auth key (expected tskey-auth-...)")
-	}
-
-	return nil
+	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
 // packagePattern matches an installable package or group name. It admits
@@ -188,12 +187,6 @@ const MaxUserDataBytes = 32 * 1024
 func Generate(cfg Config, log *slog.Logger) (string, error) {
 	if cfg.SSHPubKey == "" {
 		return "", errors.New("SSHPubKey must not be empty")
-	}
-
-	if cfg.TailScaleAuth != "" {
-		if err := ValidateAuthKey(cfg.TailScaleAuth); err != nil {
-			return "", err
-		}
 	}
 
 	for _, pkg := range cfg.ExtraPackages {

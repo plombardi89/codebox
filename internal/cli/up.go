@@ -323,10 +323,6 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 					"reachable over its public address instead",
 			)
 		}
-
-		if err := cloudinit.ValidateAuthKey(in.authKey); err != nil {
-			return in, err
-		}
 	}
 
 	in.profile, err = getFlag(cmd, "profile")
