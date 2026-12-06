@@ -80,14 +80,6 @@ func TestSSHRules_MultipleRanges(t *testing.T) {
 	}
 }
 
-func TestFirewallName(t *testing.T) {
-	t.Parallel()
-
-	if got := firewallName("mybox"); got != "codebox-mybox" {
-		t.Errorf("firewallName(\"mybox\") = %q, want codebox-mybox", got)
-	}
-}
-
 // TestCurrentSSHCIDRs_RoundTrip confirms rules built here are readable back,
 // which allow and revoke depend on.
 func TestCurrentSSHCIDRs_RoundTrip(t *testing.T) {

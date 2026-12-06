@@ -17,9 +17,9 @@ import (
 func ownLabels(t *testing.T, req provider.Request) map[string]string {
 	t.Helper()
 
-	key, err := keyLabel(req.SSHPublicKey)
+	key, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
-		t.Fatalf("keyLabel: %v", err)
+		t.Fatalf("KeyID: %v", err)
 	}
 
 	return boxLabels(req.Box.Name, key)
@@ -28,9 +28,9 @@ func ownLabels(t *testing.T, req provider.Request) map[string]string {
 func TestBoxLabels_AreValidHetznerLabels(t *testing.T) {
 	t.Parallel()
 
-	key, err := keyLabel(testPublicKey(t))
+	key, err := provider.KeyID(testPublicKey(t))
 	if err != nil {
-		t.Fatalf("keyLabel: %v", err)
+		t.Fatalf("KeyID: %v", err)
 	}
 
 	labels := map[string]any{}

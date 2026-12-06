@@ -17,18 +17,29 @@ import (
 // KeyFirewallID records the firewall attached to a box.
 const KeyFirewallID = "firewall_id"
 
-// firewallName returns the Hetzner firewall name for a box.
-func firewallName(boxName string) string {
-	return boxname.HostPrefix + boxName
-}
-
 // sshRuleDescription is applied to every SSH rule codebox creates so that
 // rules it owns can be told apart from any added out of band.
 const sshRuleDescription = "codebox ssh"
 
-// recordedServerID returns the box's server ID, or 0 if none is recorded.
+// recordedID returns the resource ID recorded under key, or 0 if none is.
+func recordedID(st *state.Box, key string) (int64, error) {
+	raw := st.ProviderData[key]
+	if raw == "" {
+		return 0, nil
+	}
+
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parsing %s %q: %w", key, raw, err)
+	}
+
+	return id, nil
+}
+
+// recordedServerID returns the box's server ID, or 0 if none is recorded or
+// the recorded one is unreadable.
 func recordedServerID(st *state.Box) int64 {
-	id, err := strconv.ParseInt(st.ProviderData[KeyServerID], 10, 64)
+	id, err := recordedID(st, KeyServerID)
 	if err != nil {
 		return 0
 	}
@@ -45,14 +56,9 @@ func recordedServerID(st *state.Box) int64 {
 func (h *hetznerProvider) boxFirewall(
 	ctx context.Context, client *hcloud.Client, st *state.Box, key string,
 ) (*hcloud.Firewall, error) {
-	raw := st.ProviderData[KeyFirewallID]
-	if raw == "" {
-		return nil, nil
-	}
-
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("parsing firewall_id %q: %w", raw, err)
+	id, err := recordedID(st, KeyFirewallID)
+	if err != nil || id == 0 {
+		return nil, err
 	}
 
 	fw, _, err := client.Firewall.GetByID(ctx, id)
@@ -83,7 +89,7 @@ func (h *hetznerProvider) findFirewall(
 		return fw, err
 	}
 
-	name := firewallName(st.Name)
+	name := boxname.HostPrefix + st.Name
 
 	fw, _, err = client.Firewall.GetByName(ctx, name)
 	if err != nil {
@@ -115,7 +121,7 @@ func (h *hetznerProvider) ensureFirewall(
 	rules := mergeSSHRules(fw, allowed)
 
 	if fw == nil {
-		name := firewallName(st.Name)
+		name := boxname.HostPrefix + st.Name
 		h.log.Info("creating firewall", "name", name, "allowed", allowed)
 
 		result, _, err := client.Firewall.Create(ctx, hcloud.FirewallCreateOpts{
@@ -250,15 +256,11 @@ func (h *hetznerProvider) deleteFirewall(
 // rules denies all inbound traffic, which is the intended default: boxes are
 // reached over Tailscale.
 func sshRules(allowed []string) []hcloud.FirewallRule {
-	if len(allowed) == 0 {
-		return nil
-	}
-
 	sources := make([]net.IPNet, 0, len(allowed))
 
 	for _, cidr := range allowed {
 		_, ipnet, err := net.ParseCIDR(cidr)
-		if err != nil || ipnet == nil {
+		if err != nil {
 			continue
 		}
 
@@ -287,15 +289,9 @@ func sshRules(allowed []string) []hcloud.FirewallRule {
 // rather than on its description, which an operator can edit. Any other rule
 // in the firewall belongs to someone else and must be left alone.
 func isCodeboxSSHRule(rule hcloud.FirewallRule) bool {
-	if rule.Direction != hcloud.FirewallRuleDirectionIn {
-		return false
-	}
-
-	if rule.Protocol != hcloud.FirewallRuleProtocolTCP {
-		return false
-	}
-
-	return rule.Port != nil && *rule.Port == strconv.Itoa(provider.SSHPort)
+	return rule.Direction == hcloud.FirewallRuleDirectionIn &&
+		rule.Protocol == hcloud.FirewallRuleProtocolTCP &&
+		rule.Port != nil && *rule.Port == strconv.Itoa(provider.SSHPort)
 }
 
 // currentSSHCIDRs returns the source ranges currently permitted to reach SSH.
@@ -373,7 +369,7 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 	// that 'up --recreate' can recognise it as the box's own by name. An
 	// unreadable key file is no reason to refuse the allow: the firewall
 	// just goes unlabelled.
-	key, err := keyLabel(req.SSHPublicKey)
+	key, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
 		key = ""
 	}
@@ -435,15 +431,16 @@ func (h *hetznerProvider) revoke(ctx context.Context, req provider.Request, drop
 		return false, nil
 	}
 
-	remaining := make([]string, 0)
+	current := currentSSHCIDRs(fw)
+	remaining := make([]string, 0, len(current))
 
-	for _, existing := range currentSSHCIDRs(fw) {
+	for _, existing := range current {
 		if !drop(existing) {
 			remaining = append(remaining, existing)
 		}
 	}
 
-	if len(remaining) == len(currentSSHCIDRs(fw)) {
+	if len(remaining) == len(current) {
 		return false, nil
 	}
 

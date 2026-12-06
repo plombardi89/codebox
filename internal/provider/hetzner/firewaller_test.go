@@ -196,9 +196,9 @@ func TestAllowSSH_LabelsANewFirewallWithTheKey(t *testing.T) {
 		t.Fatalf("AllowSSH: %v", err)
 	}
 
-	key, err := keyLabel(req.SSHPublicKey)
+	key, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
-		t.Fatalf("keyLabel: %v", err)
+		t.Fatalf("KeyID: %v", err)
 	}
 
 	if fw, _ := api.firewallByName("codebox-mybox"); fw.Labels[labelKey] != key {

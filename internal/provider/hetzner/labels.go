@@ -5,8 +5,6 @@ import (
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"golang.org/x/crypto/ssh"
-
-	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // Labels codebox applies to every resource it creates in a Hetzner project.
@@ -15,12 +13,6 @@ const (
 	labelBox     = "codebox-box"
 	labelKey     = "codebox-key"
 )
-
-// keyLabel derives the label value identifying the box's SSH key pair; see
-// provider.KeyID.
-func keyLabel(publicKey string) (string, error) {
-	return provider.KeyID(publicKey)
-}
 
 // md5Fingerprint returns the fingerprint format Hetzner reports for SSH keys.
 func md5Fingerprint(publicKey string) (string, error) {

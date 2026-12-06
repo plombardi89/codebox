@@ -75,14 +75,13 @@ type timing struct {
 // one whose server has been deleted: in both cases there is no server to act
 // on, and cleanup of the box's other resources must still proceed.
 func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
-	raw := st.ProviderData[KeyServerID]
-	if raw == "" {
-		return nil, fmt.Errorf("box %q has no server recorded: %w", st.Name, errServerNotFound)
+	id, err := recordedID(st, KeyServerID)
+	if err != nil {
+		return nil, err
 	}
 
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("parsing server_id %q: %w", raw, err)
+	if id == 0 {
+		return nil, fmt.Errorf("box %q has no server recorded: %w", st.Name, errServerNotFound)
 	}
 
 	server, _, err := client.Server.GetByID(ctx, id)
@@ -272,7 +271,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 
 	st.EnsureProviderData()
 
-	key, err := keyLabel(req.SSHPublicKey)
+	key, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
 		return err
 	}
@@ -588,7 +587,7 @@ func (h *hetznerProvider) findUnrecordedServer(ctx context.Context, client *hclo
 
 	// Without a readable key no server can be shown to be the box's, so
 	// none is taken -- and that is no reason to stop the rest of the delete.
-	key, err := keyLabel(req.SSHPublicKey)
+	key, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
 		return nil
 	}
@@ -607,14 +606,9 @@ func (h *hetznerProvider) findUnrecordedServer(ctx context.Context, client *hclo
 
 // deleteSSHKey removes the box's SSH key and clears its recorded ID.
 func (h *hetznerProvider) deleteSSHKey(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	raw := st.ProviderData[KeySSHKeyID]
-	if raw == "" {
-		return nil
-	}
-
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return fmt.Errorf("parsing ssh_key_id %q: %w", raw, err)
+	id, err := recordedID(st, KeySSHKeyID)
+	if err != nil || id == 0 {
+		return err
 	}
 
 	sshKey, _, err := client.SSHKey.GetByID(ctx, id)
