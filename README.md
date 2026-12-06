@@ -213,7 +213,7 @@ codebox filesync ls mybox
 codebox filesync stop mybox
 ```
 
-`start` accepts `--mode` (one of `two-way-safe`, `two-way-resolved`, `one-way-safe`, `one-way-replica`). All path pairs are validated before any session is created: local paths must exist and be directories, and remote paths must be absolute.
+`start` accepts `--mode` (one of `two-way-safe`, `two-way-resolved`, `one-way-safe`, `one-way-replica`). Every path pair is parsed before any session is created, and remote paths must be absolute. A local path that does not exist is reported by mutagen; sessions for the pairs before it will already have been started.
 
 ### `codebox sync`
 

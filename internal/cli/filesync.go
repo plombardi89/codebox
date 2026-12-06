@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -131,7 +130,10 @@ type pathPair struct {
 	remote string
 }
 
-// parsePathPairs validates every argument up front.
+// parsePathPairs parses every argument up front.
+//
+// Whether a local path exists is mutagen's to report: it does so at once,
+// naming the path.
 func parsePathPairs(args []string) ([]pathPair, error) {
 	pairs := make([]pathPair, 0, len(args))
 
@@ -139,17 +141,6 @@ func parsePathPairs(args []string) ([]pathPair, error) {
 		local, remote, err := mutagen.ParsePathPair(arg)
 		if err != nil {
 			return nil, err
-		}
-
-		// A mistyped local path otherwise surfaces as a raw mutagen error on
-		// stderr plus a wrapped one from codebox: two messages, one problem.
-		info, err := os.Stat(local)
-		if err != nil {
-			return nil, fmt.Errorf("local path %q in %q is not usable: %w", local, arg, err)
-		}
-
-		if !info.IsDir() {
-			return nil, fmt.Errorf("local path %q in %q is not a directory", local, arg)
 		}
 
 		// A relative remote path silently resolves against the remote $HOME,

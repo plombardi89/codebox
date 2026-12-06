@@ -503,7 +503,6 @@ func TestParsePathPairs_ValidatesEverythingUpFront(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "missing local path", args: []string{dir + ":/ok", "/no/such/dir:/home/dev/x"}},
 		{name: "relative remote path", args: []string{dir + ":relative"}},
 		{name: "no colon", args: []string{"just-a-path"}},
 		{name: "empty remote", args: []string{dir + ":"}},
@@ -518,21 +517,6 @@ func TestParsePathPairs_ValidatesEverythingUpFront(t *testing.T) {
 				t.Errorf("parsePathPairs(%v) = nil error, want a rejection", tt.args)
 			}
 		})
-	}
-}
-
-// TestParsePathPairs_RejectsFileAsLocalPath keeps mutagen from being handed a
-// source it cannot sync.
-func TestParsePathPairs_RejectsFileAsLocalPath(t *testing.T) {
-	t.Parallel()
-
-	file := filepath.Join(t.TempDir(), "a-file")
-	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
-		t.Fatalf("writing file: %v", err)
-	}
-
-	if _, err := parsePathPairs([]string{file + ":/home/dev/x"}); err == nil {
-		t.Error("parsePathPairs accepted a file as the local path, want a rejection")
 	}
 }
 
