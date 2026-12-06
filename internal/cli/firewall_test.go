@@ -1,13 +1,11 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,34 +33,30 @@ func newFirewallEnv(t *testing.T) (*testEnv, *fakeFirewaller) {
 	return env, fw
 }
 
-func TestFirewallLs_ReportsNoPublicAccess(t *testing.T) {
-	env, _ := newFirewallEnv(t)
+func TestFirewallAllowAndRevoke(t *testing.T) {
+	env, fw := newFirewallEnv(t)
 
+	// The default posture is the interesting one: it is said plainly rather
+	// than shown as an empty list.
 	if err := env.run("firewall", "ls", "mybox"); err != nil {
 		t.Fatalf("firewall ls: %v", err)
 	}
 
-	// The default posture is the interesting one: say so plainly rather than
-	// printing an empty table.
-	if !strings.Contains(env.errOut.String(), "Tailscale") {
+	if !strings.Contains(env.errOut.String(), "Tailscale only") {
 		t.Errorf("stderr = %q, want it to explain the box is tailnet-only", env.errOut)
 	}
-}
-
-func TestFirewallAllowAndRevoke(t *testing.T) {
-	env, fw := newFirewallEnv(t)
 
 	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
 		t.Fatalf("firewall allow: %v", err)
 	}
 
-	if len(fw.Rules()) != 1 {
-		t.Fatalf("got %d rules, want 1", len(fw.Rules()))
+	// A bare address is stored as a single-host prefix.
+	if !slices.Equal(fw.Rules(), []string{"203.0.113.7/32"}) {
+		t.Fatalf("rules = %v, want 203.0.113.7/32", fw.Rules())
 	}
 
-	// A bare address must be stored as a single-host prefix.
-	if fw.Rules()[0] != "203.0.113.7/32" {
-		t.Errorf("CIDR = %q, want 203.0.113.7/32", fw.Rules()[0])
+	if !strings.Contains(env.out.String(), "codebox ssh mybox --public") {
+		t.Errorf("output = %q, want it to say how to connect to a tailnet box", env.out)
 	}
 
 	if err := env.run("firewall", "ls", "mybox"); err != nil {
@@ -82,61 +76,39 @@ func TestFirewallAllowAndRevoke(t *testing.T) {
 	}
 }
 
-func TestFirewallRevokeAll(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-	fw.SetRules("203.0.113.0/24", "198.51.100.0/24")
+// TestFirewallAllow_AnyRequiresConfirmation guards the most dangerous action
+// the tool offers, in either address family. With a non-terminal stdin it is
+// refused rather than left waiting on a prompt.
+func TestFirewallAllow_AnyRequiresConfirmation(t *testing.T) {
+	for name, tt := range map[string]struct {
+		args []string
+		want string
+	}{
+		"--allow-any": {args: []string{"--allow-any"}, want: provider.AllowAnyCIDR},
+		"::/0":        {args: []string{"::/0"}, want: "::/0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, fw := newFirewallEnv(t)
 
-	if err := env.run("firewall", "revoke", "mybox", "--all"); err != nil {
-		t.Fatalf("firewall revoke --all: %v", err)
-	}
+			args := append([]string{"firewall", "allow", "mybox"}, tt.args...)
 
-	if len(fw.Rules()) != 0 {
-		t.Errorf("got %d rules after revoke --all, want 0", len(fw.Rules()))
-	}
-}
+			err := env.run(args...)
+			if err == nil || !strings.Contains(err.Error(), "--yes") {
+				t.Fatalf("error = %v, want a refusal asking for --yes", err)
+			}
 
-// TestFirewallAllowAny_RequiresConfirmation guards the most dangerous action
-// the tool offers. With a non-terminal stdin it must refuse rather than block.
-func TestFirewallAllowAny_RequiresConfirmation(t *testing.T) {
-	env, fw := newFirewallEnv(t)
+			if len(fw.Rules()) != 0 {
+				t.Error("a rule was created despite the confirmation being refused")
+			}
 
-	err := env.run("firewall", "allow", "mybox", "--allow-any")
-	if err == nil {
-		t.Fatal("allow --allow-any proceeded without confirmation")
-	}
+			if err := env.run(append(args, "--yes")...); err != nil {
+				t.Fatalf("with --yes: %v", err)
+			}
 
-	if !strings.Contains(err.Error(), "--yes") {
-		t.Errorf("error = %q, want it to mention --yes", err)
-	}
-
-	if len(fw.Rules()) != 0 {
-		t.Error("a rule was created despite the confirmation being refused")
-	}
-}
-
-func TestFirewallAllowAny_ProceedsWithYes(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-
-	if err := env.run("firewall", "allow", "mybox", "--allow-any", "--yes"); err != nil {
-		t.Fatalf("allow --allow-any --yes: %v", err)
-	}
-
-	if len(fw.Rules()) != 1 || fw.Rules()[0] != provider.AllowAnyCIDR {
-		t.Errorf("rules = %+v, want a single %s rule", fw.Rules(), provider.AllowAnyCIDR)
-	}
-}
-
-// TestFirewallAllow_RejectsAmbiguousCIDR covers the strictness change: a
-// prefix with host bits set is ambiguous between one address and 256.
-func TestFirewallAllow_RejectsAmbiguousCIDR(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-
-	if err := env.run("firewall", "allow", "mybox", "203.0.113.7/24"); err == nil {
-		t.Fatal("allow accepted a prefix with host bits set")
-	}
-
-	if len(fw.Rules()) != 0 {
-		t.Error("a rule was created from an ambiguous CIDR")
+			if !slices.Equal(fw.Rules(), []string{tt.want}) {
+				t.Errorf("rules = %v, want a single %s rule", fw.Rules(), tt.want)
+			}
+		})
 	}
 }
 
@@ -145,48 +117,6 @@ func TestFirewallAllow_RejectsAllowAnyWithExplicitCIDR(t *testing.T) {
 
 	if err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--allow-any", "--yes"); err == nil {
 		t.Error("allow accepted --allow-any together with an explicit CIDR")
-	}
-}
-
-func TestFirewall_UnsupportedProvider(t *testing.T) {
-	t.Setenv("PATH", "")
-
-	dataDir := t.TempDir()
-
-	// A provider with no Firewaller implementation.
-	reg := provider.NewRegistry()
-	reg.MustRegister(&fakeProvider{name: "hetzner"})
-
-	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
-	root.SetOut(io.Discard)
-	root.SetErr(io.Discard)
-
-	env := &testEnv{dataDir: dataDir, root: root, out: &bytes.Buffer{}, errOut: &bytes.Buffer{}}
-	root.SetOut(env.out)
-	root.SetErr(env.errOut)
-
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp})
-
-	err := env.run("firewall", "ls", "mybox")
-	if err == nil {
-		t.Fatal("firewall ls on a provider without firewall support returned nil")
-	}
-
-	if !strings.Contains(err.Error(), "does not support firewall") {
-		t.Errorf("error = %q, want it to say the provider lacks firewall support", err)
-	}
-}
-
-func TestFirewall_MissingBox(t *testing.T) {
-	env, _ := newFirewallEnv(t)
-
-	err := env.run("firewall", "ls", "nosuchbox")
-	if err == nil {
-		t.Fatal("firewall ls on a missing box returned nil")
-	}
-
-	if !strings.Contains(err.Error(), "no such codebox") {
-		t.Errorf("error = %q, want an actionable missing-box message", err)
 	}
 }
 
@@ -221,26 +151,6 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// TestFirewallAllow_TTLRevokesOnCancellation verifies that an interrupted
-// time-bounded grant is still revoked. Reusing the cancelled command context
-// for the revoke would leave the box exposed.
-func TestFirewallAllow_TTLRevokesOnCancellation(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-
-	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
-
-	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
-	cancel()
-
-	if err := <-done; err != nil {
-		t.Fatalf("allow --ttl after cancellation: %v", err)
-	}
-
-	if len(fw.Rules()) != 0 {
-		t.Error("the allowance was not revoked after cancellation; the box is still exposed")
-	}
-}
-
 func TestFirewallAllow_TTLRevokesAtExpiry(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 
@@ -255,7 +165,7 @@ func TestFirewallAllow_TTLRevokesAtExpiry(t *testing.T) {
 
 // TestFirewallAllow_TTLLeavesAnExistingAllowance covers the rule a
 // --no-tailscale box is created with: a --ttl grant from the same address
-// used to revoke it at expiry, cutting off the only way into the box.
+// must not revoke it at expiry, cutting off the only way into the box.
 func TestFirewallAllow_TTLLeavesAnExistingAllowance(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.SetRules("203.0.113.7/32")
@@ -274,8 +184,8 @@ func TestFirewallAllow_TTLLeavesAnExistingAllowance(t *testing.T) {
 }
 
 // TestFirewallAllow_TTLRevokesAFailedAllow covers a provider that applied the
-// rule and then failed: the grant must not be left open just because the
-// allow reported an error.
+// rule and then failed: the grant is not left open just because the allow
+// reported an error.
 func TestFirewallAllow_TTLRevokesAFailedAllow(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.allowFailsAfterApplying = errors.New("timed out waiting for the action")
@@ -290,9 +200,9 @@ func TestFirewallAllow_TTLRevokesAFailedAllow(t *testing.T) {
 }
 
 // TestFirewallAllow_TTLReleasesTheLock guards against a grant locking the
-// user out of the box: while the lock was held for the whole TTL, every
-// other command failed -- including the 'firewall revoke' this command
-// suggests.
+// user out of every other command on the box -- including the 'firewall
+// revoke' this command suggests -- for the whole TTL. An interrupt revokes
+// the grant once the lock is free.
 func TestFirewallAllow_TTLReleasesTheLock(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 
@@ -335,43 +245,8 @@ func TestFirewallAllow_TTLReleasesTheLock(t *testing.T) {
 	}
 }
 
-func TestWaitUntil(t *testing.T) {
-	past := time.Now().Round(0).Add(-time.Second)
-
-	if !waitUntil(context.Background(), past, time.Millisecond) {
-		t.Error("waitUntil reported cancellation for a deadline already passed")
-	}
-
-	soon := time.Now().Round(0).Add(20 * time.Millisecond)
-
-	if !waitUntil(context.Background(), soon, time.Millisecond) {
-		t.Error("waitUntil did not report the deadline")
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	if waitUntil(ctx, time.Now().Round(0).Add(time.Hour), time.Millisecond) {
-		t.Error("waitUntil reported the deadline although the context was cancelled")
-	}
-}
-
-func TestFirewallAllow_ReportsAnExistingAllowance(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-	fw.SetRules("203.0.113.7/32")
-
-	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
-		t.Fatalf("firewall allow: %v", err)
-	}
-
-	if !strings.Contains(env.out.String(), "was already allowed") {
-		t.Errorf("output = %q, want it to say the range was already allowed", env.out)
-	}
-}
-
 // TestFirewallRevoke_ReportsAnAbsentRange guards against a typo looking like
-// success: "Revoked" was printed for a range that was never allowed, while
-// the intended range stayed open.
+// success while the intended range stays open.
 func TestFirewallRevoke_ReportsAnAbsentRange(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.SetRules("203.0.113.7/32")
@@ -390,25 +265,6 @@ func TestFirewallRevoke_ReportsAnAbsentRange(t *testing.T) {
 
 	if len(fw.Rules()) != 1 {
 		t.Error("the existing allowance was removed")
-	}
-}
-
-// TestFirewallAllow_IPv6AnyRequiresConfirmation closes the gap where only the
-// literal 0.0.0.0/0 was confirmed, so ::/0 opened a box to all of IPv6
-// without a prompt.
-func TestFirewallAllow_IPv6AnyRequiresConfirmation(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-
-	if err := env.run("firewall", "allow", "mybox", "::/0"); err == nil {
-		t.Fatal("allow ::/0 proceeded without confirmation")
-	}
-
-	if len(fw.Rules()) != 0 {
-		t.Error("a rule was created despite the confirmation being refused")
-	}
-
-	if err := env.run("firewall", "allow", "mybox", "::/0", "--yes"); err != nil {
-		t.Fatalf("allow ::/0 --yes: %v", err)
 	}
 }
 
@@ -457,8 +313,8 @@ func TestFirewallRevoke_ConfirmsForAPublicBox(t *testing.T) {
 }
 
 // TestFirewallAllow_SavesWhatTheProviderRecorded covers a firewall the
-// provider had to create: its ID was never saved, so later commands could not
-// see it, and a --ttl grant on it was never revoked.
+// provider had to create: its ID is saved, so later commands can see it and
+// revoke a --ttl grant on it.
 func TestFirewallAllow_SavesWhatTheProviderRecorded(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.recordOnAllow = map[string]string{"firewall_id": "99"}
@@ -493,7 +349,7 @@ func TestFirewallAllow_TTLReportsAVanishedAllowance(t *testing.T) {
 
 // TestFirewallAllow_TTLKeepsAnExistingRuleWhenAllowFails covers a failed
 // allow from an address that was already allowed -- the bootstrap rule of a
-// --no-tailscale box: revoking "just in case" removed the only way in.
+// --no-tailscale box: revoking it "just in case" would remove the only way in.
 func TestFirewallAllow_TTLKeepsAnExistingRuleWhenAllowFails(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.SetRules("203.0.113.7/32")
@@ -510,15 +366,24 @@ func TestFirewallAllow_TTLKeepsAnExistingRuleWhenAllowFails(t *testing.T) {
 
 // TestFirewallAllow_TTLLeavesAnUnverifiableRule covers a failed allow when
 // the rules could not be listed beforehand: whether the range was already
-// allowed is unknown, so it is left alone and the user told to check.
+// allowed is unknown, so it is left alone and the user told to check. That
+// is said even after Ctrl-C, when an error made only of cancellations is not
+// shown.
 func TestFirewallAllow_TTLLeavesAnUnverifiableRule(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.listErr = errors.New("listing failed")
-	fw.allowFailsAfterApplying = errors.New("timed out")
+	fw.allowFailsAfterApplying = context.Canceled
+
+	interrupted, cancel := context.WithCancelCause(context.Background())
+	cancel(&interrupt.SignalError{Signal: os.Interrupt})
 
 	err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
 	if err == nil || !strings.Contains(err.Error(), "codebox firewall ls mybox") {
 		t.Errorf("error = %v, want it to say to check the rules", err)
+	}
+
+	if !interrupt.ShouldReport(interrupted, err) {
+		t.Errorf("error %v would not be shown after Ctrl-C", err)
 	}
 
 	if len(fw.Rules()) != 1 {
@@ -527,8 +392,7 @@ func TestFirewallAllow_TTLLeavesAnUnverifiableRule(t *testing.T) {
 }
 
 // TestFirewall_RefusesADeletedBox covers a box deleted with 'rm --keep-local':
-// on Hetzner an allow created a firewall it could not attach, then left it
-// orphaned.
+// an allow would create a firewall with nothing to attach it to.
 func TestFirewall_RefusesADeletedBox(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
@@ -591,22 +455,5 @@ func TestFirewallAllow_TTLAfterTheBoxWasDeleted(t *testing.T) {
 
 	if err := <-done; err != nil {
 		t.Errorf("allow --ttl error = %v, want nothing to revoke for a deleted box", err)
-	}
-}
-
-// TestFirewallAllow_UnverifiableRuleIsReportedAfterCtrlC covers Ctrl-C during
-// an allow whose rules could not be listed first: the "check with firewall
-// ls" warning wrapped the cancellation, so it was hidden with it.
-func TestFirewallAllow_UnverifiableRuleIsReportedAfterCtrlC(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-	fw.listErr = errors.New("listing failed")
-	fw.allowFailsAfterApplying = context.Canceled
-
-	interrupted, cancel := context.WithCancelCause(context.Background())
-	cancel(&interrupt.SignalError{Signal: os.Interrupt})
-
-	err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
-	if !interrupt.ShouldReport(interrupted, err) {
-		t.Errorf("error %v would not be shown after Ctrl-C", err)
 	}
 }

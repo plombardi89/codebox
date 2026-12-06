@@ -436,21 +436,6 @@ func TestSSH_PublicWaitsOnTheIP(t *testing.T) {
 	}
 }
 
-func TestFirewallAllow_SuggestsPublicSSH(t *testing.T) {
-	env, _ := newFirewallEnv(t)
-
-	box := tailnetBox(state.StatusUp)
-	env.writeBox(t, box)
-
-	if err := env.run("firewall", "allow", "mybox", "203.0.113.7"); err != nil {
-		t.Fatalf("firewall allow: %v", err)
-	}
-
-	if !strings.Contains(env.out.String(), "codebox ssh mybox --public") {
-		t.Errorf("output = %q, want it to say how to connect", env.out)
-	}
-}
-
 func TestLogoutTailnetOverSSH_UsesTheExitStatusWhenItArrives(t *testing.T) {
 	env := newTestEnvWithBox(t)
 	st := loadState(t, env, "mybox")
