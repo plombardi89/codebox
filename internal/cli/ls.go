@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -48,7 +49,9 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 	}
 
 	if refresh {
-		refreshBoxes(cmd, reg, dataDir, boxes, log)
+		if err := refreshBoxes(cmd, reg, dataDir, boxes, log); err != nil {
+			return err
+		}
 	}
 
 	asJSON, err := getBoolFlag(cmd, "json")
@@ -129,6 +132,9 @@ func port(p int) string {
 	return fmt.Sprintf("%d", p)
 }
 
+// statusBusy is shown for a box another codebox command is working on.
+const statusBusy = "busy"
+
 // refreshBoxes queries each provider for live status and persists what it
 // learns.
 //
@@ -138,34 +144,76 @@ func port(p int) string {
 //
 // A provider error is reported and the box marked unknown rather than failing
 // the whole listing, since one unreachable cloud should not hide the rest.
-func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, boxes []*state.Box, log *slog.Logger) {
-	for _, box := range boxes {
-		p, err := reg.Get(box.Provider)
-		if err != nil {
-			log.Warn("cannot refresh box", "name", box.Name, "error", err)
-			box.Status = state.StatusUnknown
+func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, boxes []*state.Box, log *slog.Logger) error {
+	for i, box := range boxes {
+		if err := cmd.Context().Err(); err != nil {
+			return err
+		}
 
+		if box.Status == state.StatusDeleted {
 			continue
 		}
 
-		cfg, err := p.ParseConfig(cmd.Flags())
-		if err != nil {
+		refreshed, err := refreshBox(cmd, reg, dataDir, box.Name, log)
+
+		switch {
+		case errors.Is(err, state.ErrLocked):
+			box.Status = statusBusy
+		case err != nil:
 			log.Warn("cannot refresh box", "name", box.Name, "error", err)
 			box.Status = state.StatusUnknown
-
-			continue
-		}
-
-		if err := p.Status(cmd.Context(), provider.Request{Box: box, Config: cfg}); err != nil {
-			log.Warn("cannot refresh box", "name", box.Name, "error", err)
-			box.Status = state.StatusUnknown
-
-			continue
-		}
-
-		stateFile := state.Path(datadir.BoxDir(dataDir, box.Name))
-		if err := state.Save(stateFile, box, log); err != nil {
-			log.Warn("could not persist refreshed state", "name", box.Name, "error", err)
+		default:
+			boxes[i] = refreshed
 		}
 	}
+
+	return nil
+}
+
+// refreshBox queries a box's provider and saves the result, under the box's
+// lock.
+//
+// The box is loaded again once the lock is held. Saving the copy read when
+// the listing started -- with no lock at all -- could overwrite what a
+// concurrent 'down' or 'up' had just written: 'ls' read "up", 'down' saved
+// "down", and 'ls' then saved "up" again from a status fetched before the
+// power-off. A box another command is working on is skipped and shown busy.
+func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string, log *slog.Logger) (*state.Box, error) {
+	unlock, err := state.LockBox(dataDir, name)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}()
+
+	stateFile := state.Path(datadir.BoxDir(dataDir, name))
+
+	st, err := state.Load(stateFile)
+	if err != nil {
+		return nil, err
+	}
+
+	p, err := reg.Get(st.Provider)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg, err := p.ParseConfig(cmd.Flags())
+	if err != nil {
+		return nil, err
+	}
+
+	if err := p.Status(cmd.Context(), provider.Request{Box: st, Config: cfg}); err != nil {
+		return nil, err
+	}
+
+	if err := state.Save(stateFile, st, log); err != nil {
+		log.Warn("could not persist refreshed state", "name", name, "error", err)
+	}
+
+	return st, nil
 }

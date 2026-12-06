@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -769,5 +770,49 @@ func TestUp_PersistsResourceIDsOnCancellation(t *testing.T) {
 
 	if got := st.ProviderData["server_id"]; got != "99" {
 		t.Errorf("server_id = %q, want 99; an interrupted up orphaned the VM", got)
+	}
+}
+
+// TestLs_RefreshSkipsABusyBox ensures a refresh never saves over a box that
+// another command is changing; it used to take no lock at all.
+func TestLs_RefreshSkipsABusyBox(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
+
+	unlock, err := state.LockBox(env.dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("taking the lock: %v", err)
+	}
+
+	defer func() { _ = unlock() }()
+
+	if err := env.run("ls", "--refresh"); err != nil {
+		t.Fatalf("ls --refresh: %v", err)
+	}
+
+	if env.provider.statusCalls != 0 {
+		t.Error("a locked box was refreshed")
+	}
+
+	if !strings.Contains(env.out.String(), statusBusy) {
+		t.Errorf("listing = %q, want the locked box shown as busy", env.out)
+	}
+}
+
+func TestLs_RefreshStopsWhenInterrupted(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	env.root.SetArgs([]string{"ls", "--refresh", "--data-dir", env.dataDir})
+
+	if err := env.root.ExecuteContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("ls --refresh error = %v, want context.Canceled", err)
+	}
+
+	if env.provider.statusCalls != 0 {
+		t.Error("the refresh carried on after the interrupt")
 	}
 }
