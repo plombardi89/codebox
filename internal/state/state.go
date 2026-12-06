@@ -294,6 +294,36 @@ func Load(stateFile string) (*Box, error) {
 	return &s, nil
 }
 
+// ErrNameMismatch is returned for a state file that does not name the box
+// directory it is in.
+var ErrNameMismatch = errors.New("the state file names a different box")
+
+// LoadBox reads the state of the box called name in dataDir.
+//
+// The state must name, validly, the directory it is in. Paths to a box's keys
+// and state are built from the name its state records, so a state file
+// copied into another box's directory, or edited by hand, would otherwise
+// have commands on one box read and write another's.
+func LoadBox(dataDir, name string) (*Box, error) {
+	stateFile := Path(filepath.Join(dataDir, name))
+
+	s, err := Load(stateFile)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.Name != name {
+		return nil, fmt.Errorf("%w: %s records the name %q; it may have been copied from another box",
+			ErrNameMismatch, stateFile, s.Name)
+	}
+
+	if err := boxname.Validate(s.Name); err != nil {
+		return nil, fmt.Errorf("%s: %w", stateFile, err)
+	}
+
+	return s, nil
+}
+
 // Save marshals and writes the state file atomically and durably.
 func Save(stateFile string, state *Box, log *slog.Logger) error {
 	state.SchemaVersion = SchemaVersion
@@ -334,9 +364,7 @@ func ListAll(dataDir string, log *slog.Logger) ([]*Box, error) {
 			continue
 		}
 
-		stateFile := Path(filepath.Join(dataDir, entry.Name()))
-
-		s, err := Load(stateFile)
+		s, err := LoadBox(dataDir, entry.Name())
 		if err != nil {
 			// A directory with no state file is not a box, so it is not
 			// worth reporting; anything else indicates real corruption.

@@ -2,6 +2,7 @@ package state_test
 
 import (
 	"errors"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -366,5 +367,54 @@ func TestTTLGrants(t *testing.T) {
 
 	if len(box.TTLGrants) != 0 {
 		t.Error("a box whose cloud resources were deleted still records grants on them")
+	}
+}
+
+// TestLoadBox_RequiresTheDirectorysName: paths to a box's keys and state are
+// built from the name its state records. A state file copied into another
+// box's directory, or edited to name something else, would have commands
+// for one box act on another's, so it is refused -- and skipped by ListAll.
+func TestLoadBox_RequiresTheDirectorysName(t *testing.T) {
+	root := t.TempDir()
+
+	for dir, recorded := range map[string]string{
+		"good":   "good",
+		"copied": "good",
+		"escape": "../escape",
+		"Upper":  "Upper",
+	} {
+		box := newTestState()
+		box.Name = recorded
+
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		if err := state.Save(state.Path(filepath.Join(root, dir)), box, discardLogger()); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+
+	if st, err := state.LoadBox(root, "good"); err != nil || st.Name != "good" {
+		t.Errorf("LoadBox(good) = (%v, %v), want the box", st, err)
+	}
+
+	for _, dir := range []string{"copied", "escape", "Upper"} {
+		if _, err := state.LoadBox(root, dir); err == nil {
+			t.Errorf("LoadBox(%s) accepted a state that does not name its directory validly", dir)
+		}
+	}
+
+	if _, err := state.LoadBox(root, "missing"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("LoadBox(missing) error = %v, want fs.ErrNotExist", err)
+	}
+
+	boxes, err := state.ListAll(root, discardLogger())
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+
+	if len(boxes) != 1 || boxes[0].Name != "good" {
+		t.Errorf("ListAll returned %d boxes, want only the good one", len(boxes))
 	}
 }

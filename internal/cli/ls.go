@@ -172,7 +172,7 @@ func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string
 
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 
-	st, err := state.Load(stateFile)
+	st, err := state.LoadBox(dataDir, name)
 	if err != nil {
 		return nil, err
 	}

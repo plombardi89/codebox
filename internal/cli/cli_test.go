@@ -706,3 +706,43 @@ func TestProviderRequestsCarryThePublicKey(t *testing.T) {
 		})
 	}
 }
+
+// TestCommands_RefuseAStateNamingAnotherBox covers a box directory holding a
+// state file copied from another box: acting on it would read and write the
+// other box's keys and state, which paths built from the recorded name lead
+// to.
+func TestCommands_RefuseAStateNamingAnotherBox(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp})
+
+	copied := filepath.Join(env.dataDir, "copy")
+	if err := os.MkdirAll(copied, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	data, err := os.ReadFile(state.Path(filepath.Join(env.dataDir, "mybox")))
+	if err != nil {
+		t.Fatalf("reading state: %v", err)
+	}
+
+	if err := os.WriteFile(state.Path(copied), data, 0o600); err != nil {
+		t.Fatalf("writing state: %v", err)
+	}
+
+	if err := env.run("down", "copy"); err == nil || !strings.Contains(err.Error(), `"mybox"`) {
+		t.Errorf("error = %v, want the mismatched name reported", err)
+	}
+
+	if env.provider.downCalls != 0 {
+		t.Error("the provider was called for a box whose state names another")
+	}
+
+	// The way out the error points to, which leaves the other box alone.
+	if err := env.run("rm", "copy", "--forget", "--yes"); err != nil {
+		t.Fatalf("rm --forget: %v", err)
+	}
+
+	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
+		t.Errorf("the original box's state = %+v, want it untouched", st)
+	}
+}

@@ -728,7 +728,7 @@ func recordTailnetHost(ctx context.Context, dataDir, name, addr string, log *slo
 
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 
-	st, err := state.Load(stateFile)
+	st, err := state.LoadBox(dataDir, name)
 	if err != nil {
 		return err
 	}

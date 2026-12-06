@@ -34,7 +34,7 @@ func noSuchBox(name string) error {
 // loadBoxByName reads a box's state from the data directory, reporting a
 // missing box in terms the user can act on rather than as a missing file.
 func loadBoxByName(dataDir, name string) (*state.Box, error) {
-	st, err := state.Load(state.Path(datadir.BoxDir(dataDir, name)))
+	st, err := state.LoadBox(dataDir, name)
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
