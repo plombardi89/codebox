@@ -166,3 +166,17 @@ func TestNewResolver_ReportsAMissingCLI(t *testing.T) {
 		t.Errorf("error = %v, want ErrCLINotFound", err)
 	}
 }
+
+// TestResolve_RejectsAMachineWithNoAddress covers a peer entry with neither a
+// MagicDNS name nor a Tailscale IP, which produced the address "invalid IP".
+func TestResolve_RejectsAMachineWithNoAddress(t *testing.T) {
+	t.Parallel()
+
+	r := resolverFor(`{` + runningHeader + `"Peer": {
+		"nodekey:a": {"HostName": "codebox-mybox", "Online": true}
+	}}`)
+
+	if _, err := r.Resolve(context.Background(), "codebox-mybox"); !errors.Is(err, tailnet.ErrPeerNotOnline) {
+		t.Errorf("error = %v, want ErrPeerNotOnline", err)
+	}
+}

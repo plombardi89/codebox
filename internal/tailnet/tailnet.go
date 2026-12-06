@@ -131,7 +131,12 @@ func (r *Resolver) Resolve(ctx context.Context, hostname string) (Peer, error) {
 		return Peer{}, fmt.Errorf("%w: %s", ErrPeerNotOnline, hostname)
 
 	case 1:
-		return peerFrom(online[0], st.CurrentTailnet == nil || st.CurrentTailnet.MagicDNSEnabled), nil
+		peer := peerFrom(online[0], st.CurrentTailnet == nil || st.CurrentTailnet.MagicDNSEnabled)
+		if peer.Address == "" {
+			return Peer{}, fmt.Errorf("%w: %s reports no address", ErrPeerNotOnline, hostname)
+		}
+
+		return peer, nil
 
 	default:
 		names := make([]string, 0, len(online))
@@ -150,8 +155,10 @@ func peerFrom(p *peerStatus, magicDNS bool) Peer {
 		peer.IP = p.TailscaleIPs[0]
 	}
 
-	peer.Address = peer.DNSName
-	if !magicDNS || peer.Address == "" {
+	switch {
+	case magicDNS && peer.DNSName != "":
+		peer.Address = peer.DNSName
+	case peer.IP.IsValid():
 		peer.Address = peer.IP.String()
 	}
 
@@ -173,6 +180,11 @@ func cliStatus(ctx context.Context) ([]byte, error) {
 
 	out, err := cmd.Output()
 	if err != nil {
+		// A cancelled lookup is not a disconnected client.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+
 		return nil, fmt.Errorf("%w: 'tailscale status' failed: %w: %s",
 			ErrNotRunning, err, strings.TrimSpace(stderr.String()))
 	}

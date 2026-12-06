@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"strconv"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/cloudinit"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
@@ -152,13 +155,32 @@ var logoutTailnet = logoutTailnetOverSSH
 // ephemeral machine at once; a regular one stays listed, logged out, until it
 // is removed in the admin console. Either way codebox finds the replacement
 // by lookup, so a failure here is reported but never blocks the deletion.
-func leaveTailnet(cmd *cobra.Command, st *state.Box, keyPath string, log *slog.Logger) {
+//
+// The provider is asked for the box's status first. If it cannot be reached,
+// the deletion that follows will fail too, and logging out first would leave
+// a running box that nothing can reach.
+func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request, keyPath string, log *slog.Logger) {
+	st := req.Box
 	if st.Network != state.NetworkTailscale || st.Status != state.StatusUp {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
+
+	live := *st
+	live.ProviderData = maps.Clone(st.ProviderData)
+
+	if err := p.Status(ctx, provider.Request{Box: &live, Config: req.Config}); err != nil {
+		log.Warn("not logging the box out of the tailnet: its provider could not be reached",
+			"name", st.Name, "error", err)
+
+		return
+	}
+
+	if live.Status != state.StatusUp {
+		return
+	}
 
 	if err := logoutTailnet(ctx, st, keyPath, log); err != nil {
 		log.Warn("could not log the box out of the tailnet; remove it in the Tailscale admin console",
@@ -172,7 +194,30 @@ func leaveTailnet(cmd *cobra.Command, st *state.Box, keyPath string, log *slog.L
 		"name", st.Name, "admin_console", tailnetAdminURL)
 }
 
-// logoutTailnetOverSSH runs 'tailscale logout' on the box.
+// Timing of a tailnet logout. Variables for tests.
+//
+//nolint:gochecknoglobals // Test seams.
+var (
+	// logoutReplyWait bounds the wait for 'tailscale logout' to report
+	// back. The reply usually never arrives: the session runs over the
+	// tailnet address that logging out removes.
+	logoutReplyWait = 5 * time.Second
+
+	// logoutConfirmWait bounds how long the box is watched for leaving the
+	// tailnet, and logoutConfirmPoll is how often it is checked.
+	logoutConfirmWait = 15 * time.Second
+	logoutConfirmPoll = time.Second
+)
+
+// logoutTailnetOverSSH runs 'tailscale logout' on the box and confirms the
+// box has left the tailnet.
+//
+// Waiting for the command's exit status alone does not work: logging out
+// tears down the tailnet interface the SSH session runs over, so the reply
+// has no route back and the wait ran into its timeout -- on every 'rm' and
+// '--recreate' of a tailnet box -- and then reported a failure for a logout
+// that had succeeded. An exit status is used when it does arrive; otherwise
+// the local Tailscale client is asked whether the box is still online.
 func logoutTailnetOverSSH(ctx context.Context, st *state.Box, keyPath string, log *slog.Logger) error {
 	host, err := boxAddress(ctx, st, log)
 	if err != nil {
@@ -184,5 +229,75 @@ func logoutTailnetOverSSH(ctx context.Context, st *state.Box, keyPath string, lo
 		return err
 	}
 
-	return runRemote(ctx, net.JoinHostPort(host, strconv.Itoa(st.SSHPort)), cfg, "sudo tailscale logout")
+	client, stop, err := dialSSH(ctx, net.JoinHostPort(host, strconv.Itoa(st.SSHPort)), cfg)
+	if err != nil {
+		return err
+	}
+
+	defer stop()
+	defer func() { ignoreErr(client.Close()) }()
+
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+
+	if err := session.Start("sudo tailscale logout"); err != nil {
+		return err
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- session.Wait() }()
+
+	select {
+	case err := <-done:
+		var exitErr *ssh.ExitError
+
+		switch {
+		case err == nil:
+			return nil
+		case errors.As(err, &exitErr):
+			return fmt.Errorf("'tailscale logout' failed: %w", err)
+		}
+
+		// The connection dropped, as expected once the box has logged out.
+
+	case <-time.After(logoutReplyWait):
+
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	return confirmLeftTailnet(ctx, st)
+}
+
+// confirmLeftTailnet waits for a box to stop being an online machine on the
+// tailnet.
+func confirmLeftTailnet(ctx context.Context, st *state.Box) error {
+	hostname := cloudinit.TailscaleHostname(st.Name)
+	deadline := time.Now().Add(logoutConfirmWait)
+
+	for {
+		_, err := resolveTailnet(ctx, hostname)
+
+		switch {
+		case errors.Is(err, tailnet.ErrPeerNotOnline):
+			return nil
+		case errors.Is(err, tailnet.ErrCLINotFound):
+			return errors.New("the logout was sent but cannot be confirmed without the tailscale command")
+		case err != nil:
+			return fmt.Errorf("confirming the logout: %w", err)
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the box was still online on the tailnet %s after the logout was sent", logoutConfirmWait)
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(logoutConfirmPoll):
+		}
+	}
 }

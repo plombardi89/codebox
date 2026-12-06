@@ -521,7 +521,8 @@ func prepareRecreate(
 		return nil, provider.Request{}, errAborted
 	}
 
-	leaveTailnet(cmd, &prevState, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, st.Name)), log)
+	leaveTailnet(cmd, p, provider.Request{Box: &prevState, Config: req.Config},
+		sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, st.Name)), log)
 
 	log.Info("recreate: deleting VM", "name", st.Name)
 
@@ -818,25 +819,6 @@ func probeSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) error {
 	defer stop()
 
 	return client.Close()
-}
-
-// runRemote runs a command on a box over SSH.
-func runRemote(ctx context.Context, addr string, cfg *ssh.ClientConfig, command string) error {
-	client, stop, err := dialSSH(ctx, addr, cfg)
-	if err != nil {
-		return err
-	}
-
-	defer stop()
-
-	session, err := client.NewSession()
-	if err != nil {
-		return errors.Join(err, client.Close())
-	}
-
-	runErr := session.Run(command)
-
-	return errors.Join(runErr, client.Close())
 }
 
 // resolveBootstrapCIDR determines which source range may reach a box created

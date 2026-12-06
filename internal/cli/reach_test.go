@@ -30,6 +30,11 @@ import (
 type testSSHServer struct {
 	port int
 
+	// exitStatus is reported for every command; hang makes the server never
+	// reply, as when the command cuts off the connection it runs over.
+	exitStatus uint32
+	hang       bool
+
 	mu       sync.Mutex
 	commands []string
 }
@@ -141,10 +146,16 @@ func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 
 				s.mu.Lock()
 				s.commands = append(s.commands, payload.Command)
+				hang, status := s.hang, s.exitStatus
 				s.mu.Unlock()
 
 				_ = req.Reply(true, nil)
-				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+
+				if hang {
+					continue
+				}
+
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 				_ = ch.Close()
 			}
 		}()
@@ -440,7 +451,7 @@ func TestFirewallAllow_SuggestsPublicSSH(t *testing.T) {
 	}
 }
 
-func TestLogoutTailnetOverSSH(t *testing.T) {
+func TestLogoutTailnetOverSSH_UsesTheExitStatusWhenItArrives(t *testing.T) {
 	env := newTestEnvWithBox(t)
 	st := loadState(t, env, "mybox")
 
@@ -531,6 +542,28 @@ func TestRm_SkipsTheTailnetWhenItCannotApply(t *testing.T) {
 	}
 }
 
+// TestRm_SkipsTheTailnetForABoxStoppedOutOfBand covers a box recorded as up
+// that was stopped from the cloud console: there is nothing to log out, and
+// trying would only wait out an SSH timeout.
+func TestRm_SkipsTheTailnetForABoxStoppedOutOfBand(t *testing.T) {
+	env := newTestEnvWithBox(t)
+	env.provider.liveStatus = state.StatusDown
+
+	calls := stubLogout(t, nil, nil)
+
+	if err := env.run("rm", "mybox", "--yes"); err != nil {
+		t.Fatalf("rm: %v", err)
+	}
+
+	if calls.Load() != 0 {
+		t.Error("tried to log out a box that is not running")
+	}
+
+	if env.provider.deleteCalls != 1 {
+		t.Error("the box was not deleted")
+	}
+}
+
 func TestRm_LogoutFailureDoesNotBlockDeletion(t *testing.T) {
 	env := newTestEnvWithBox(t)
 	stubLogout(t, errors.New("connection refused"), nil)
@@ -560,5 +593,109 @@ func TestUp_RecreateLeavesTheTailnetFirst(t *testing.T) {
 
 	if calls.Load() != 1 {
 		t.Errorf("logout called %d times, want once", calls.Load())
+	}
+}
+
+// fastLogout shortens the logout timing for the duration of a test.
+func fastLogout(t *testing.T) {
+	t.Helper()
+
+	reply, wait, poll := logoutReplyWait, logoutConfirmWait, logoutConfirmPoll
+	logoutReplyWait, logoutConfirmWait, logoutConfirmPoll = 50*time.Millisecond, time.Second, 10*time.Millisecond
+
+	t.Cleanup(func() { logoutReplyWait, logoutConfirmWait, logoutConfirmPoll = reply, wait, poll })
+}
+
+// logoutBox seeds a running tailnet box with an SSH server and returns the
+// box, its key path and the server.
+func logoutBox(t *testing.T) (*state.Box, string, *testSSHServer) {
+	t.Helper()
+
+	env := newTestEnvWithBox(t)
+	st := loadState(t, env, "mybox")
+	sshDir := datadir.SSHDir(env.dataDir, "mybox")
+	srv := startSSHServer(t, sshDir)
+	st.SSHPort = srv.port
+
+	return st, sshkey.PrivateKeyPath(sshDir), srv
+}
+
+// TestLogoutTailnetOverSSH_ConfirmsALogoutThatCutsTheConnection is the usual
+// case: logging out removes the tailnet address the session runs over, so no
+// exit status ever arrives. Waiting for one made every 'rm' of a tailnet box
+// wait out its timeout and then report a failure.
+func TestLogoutTailnetOverSSH_ConfirmsALogoutThatCutsTheConnection(t *testing.T) {
+	fastLogout(t)
+
+	st, keyPath, srv := logoutBox(t)
+	srv.hang = true
+
+	var lookups atomic.Int32
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		if lookups.Add(1) == 1 {
+			return tailnet.Peer{Address: "127.0.0.1"}, nil
+		}
+
+		return tailnet.Peer{}, tailnet.ErrPeerNotOnline
+	})
+
+	start := time.Now()
+
+	if err := logoutTailnetOverSSH(context.Background(), st, keyPath, discardLog()); err != nil {
+		t.Fatalf("logoutTailnetOverSSH: %v", err)
+	}
+
+	if time.Since(start) > 5*time.Second {
+		t.Error("the logout waited out a reply that could not arrive")
+	}
+}
+
+func TestLogoutTailnetOverSSH_ReportsAFailedCommand(t *testing.T) {
+	fastLogout(t)
+
+	st, keyPath, srv := logoutBox(t)
+	srv.exitStatus = 1
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	})
+
+	if err := logoutTailnetOverSSH(context.Background(), st, keyPath, discardLog()); err == nil {
+		t.Error("a failed 'tailscale logout' was reported as success")
+	}
+}
+
+func TestLogoutTailnetOverSSH_ReportsABoxStillOnline(t *testing.T) {
+	fastLogout(t)
+
+	st, keyPath, srv := logoutBox(t)
+	srv.hang = true
+
+	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	})
+
+	err := logoutTailnetOverSSH(context.Background(), st, keyPath, discardLog())
+	if err == nil || !strings.Contains(err.Error(), "still online") {
+		t.Errorf("error = %v, want the box reported still online", err)
+	}
+}
+
+// TestRm_KeepsTheTailnetWhenTheProviderIsUnreachable covers a missing API
+// token: the box was logged out of the tailnet, the deletion then failed, and
+// the running box could no longer be reached at all.
+func TestRm_KeepsTheTailnetWhenTheProviderIsUnreachable(t *testing.T) {
+	env := newTestEnvWithBox(t)
+	env.provider.err = errFakeProvider
+
+	calls := stubLogout(t, nil, nil)
+
+	if err := env.run("rm", "mybox", "--yes"); err == nil {
+		t.Fatal("rm succeeded although the provider failed")
+	}
+
+	if calls.Load() != 0 {
+		t.Error("the box left the tailnet although it could not be deleted")
 	}
 }

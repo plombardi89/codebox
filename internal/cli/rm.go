@@ -160,7 +160,7 @@ func deleteRemote(
 ) error {
 	name := req.Box.Name
 
-	leaveTailnet(cmd, req.Box, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), log)
+	leaveTailnet(cmd, p, req, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)), log)
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
