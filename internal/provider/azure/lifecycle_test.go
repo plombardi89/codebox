@@ -527,6 +527,73 @@ func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 	}
 }
 
+// TestDelete_ChecksTheRecordedGroupIsTheBoxs covers a recorded group whose
+// name another box has since taken: the box's create failed before its group
+// existed, or its group was deleted out of band, and a box of the same name
+// on another machine then created its own. Deleting that group would delete
+// the other box outright. A group carrying another box's key is left alone
+// without failing -- this box has nothing in it -- but one whose ownership
+// cannot be told is an error.
+func TestDelete_ChecksTheRecordedGroupIsTheBoxs(t *testing.T) {
+	t.Parallel()
+
+	noKey := groupTags(t, testPublicKey)
+	delete(noKey, tagKey)
+
+	for name, tc := range map[string]struct {
+		tags        map[string]*string // nil: no group exists
+		publicKey   string
+		unreadable  bool
+		wantDeleted bool
+		wantErr     bool
+	}{
+		"the box's own":               {tags: groupTags(t, testPublicKey), publicKey: testPublicKey, wantDeleted: true},
+		"another box's":               {tags: groupTags(t, otherPublicKey), publicKey: testPublicKey},
+		"already gone":                {publicKey: testPublicKey},
+		"already gone, without a key": {},
+		"carrying no key":             {tags: noKey, publicKey: testPublicKey, wantErr: true},
+		"no key to compare":           {tags: groupTags(t, testPublicKey), wantErr: true},
+		"an unparseable key":          {tags: groupTags(t, testPublicKey), publicKey: "not a key", wantErr: true},
+		"unreadable":                  {tags: groupTags(t, testPublicKey), publicKey: testPublicKey, unreadable: true, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			rg := rgPrefix + "mybox"
+
+			if tc.tags != nil {
+				f.addResourceGroup(rg, tc.tags)
+			}
+
+			if tc.unreadable {
+				f.failOn("ResourceGroupsClient.Get", http.StatusForbidden)
+			}
+
+			req := provider.Request{
+				Box: &state.Box{Name: "mybox", Provider: Name, ProviderData: map[string]string{
+					KeyResourceGroup:  rg,
+					KeySubscriptionID: testSubscription,
+				}},
+				Config:       &Config{},
+				SSHPublicKey: tc.publicKey,
+			}
+
+			if err := p.Delete(context.Background(), req); (err != nil) != tc.wantErr {
+				t.Errorf("Delete error = %v, want error %v", err, tc.wantErr)
+			}
+
+			if tc.tags == nil {
+				return
+			}
+
+			if deleted := !f.hasResourceGroup(rg); deleted != tc.wantDeleted {
+				t.Errorf("group deleted = %v, want %v", deleted, tc.wantDeleted)
+			}
+		})
+	}
+}
+
 func TestDelete_NothingRecordedAndNothingThere(t *testing.T) {
 	t.Parallel()
 
@@ -675,6 +742,33 @@ func TestUp_RefusesAnotherBoxsResourceGroup(t *testing.T) {
 
 	if !f.hasResourceGroup(rg) {
 		t.Error("the other box's group was deleted")
+	}
+}
+
+// TestUp_RefusesARecordedGroupNowAnotherBoxs covers a box whose first create
+// failed before its group existed, after which a box of the same name on
+// another machine created the group: retrying the create must not take that
+// group over merely because its name is recorded here.
+func TestUp_RefusesARecordedGroupNowAnotherBoxs(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	rg := rgPrefix + "mybox"
+	f.addResourceGroup(rg, groupTags(t, otherPublicKey))
+
+	req := createRequest("mybox")
+	req.Box.ProviderData = map[string]string{KeyResourceGroup: rg, KeySubscriptionID: testSubscription}
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up created the box in another box's resource group")
+	}
+
+	if f.called("ResourceGroupsClient.CreateOrUpdate") || f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
+		t.Error("the other box's resources were written to")
+	}
+
+	if tags := f.resourceGroupTags(rg); tags[tagKey] != keyIDOf(t, otherPublicKey) {
+		t.Errorf("the other box's group tags were changed: %v", tags)
 	}
 }
 

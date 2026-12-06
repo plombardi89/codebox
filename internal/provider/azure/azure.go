@@ -503,9 +503,12 @@ func (a *azureProvider) waitForStablePowerState(
 // unique per data directory: another machine may own a box of the same name
 // in the subscription. Creating into its group would overwrite that box's
 // tags, firewall rule and escrowed key, and record the group as this box's,
-// so that 'codebox rm' here would delete the other box outright. An existing
-// group is used only if this box has already recorded it, or its tags carry
-// this box's key.
+// so that 'codebox rm' here would delete the other box outright.
+//
+// An existing group is therefore used only if its tags carry this box's key,
+// which every group codebox creates does, and a rebuild keeps. That this box
+// recorded the group is not enough: its create may have failed before the
+// group existed, or the group been deleted since, and the name then taken.
 func (a *azureProvider) claimResourceGroup(
 	ctx context.Context, c *clients, st *state.Box, rgName, keyID string,
 ) (string, error) {
@@ -518,7 +521,7 @@ func (a *azureProvider) claimResourceGroup(
 		return "", fmt.Errorf("looking up resource group %s: %w", rgName, err)
 	}
 
-	if st.ProviderData[KeyResourceGroup] != rgName && !taggedWithKey(resp.Tags, keyID) {
+	if !taggedWithKey(resp.Tags, keyID) {
 		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
 			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
 			"or choose another name", rgName, st.Name)
@@ -944,15 +947,17 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 		return err
 	}
 
-	rg := st.ProviderData[KeyResourceGroup]
+	// A group whose name was never saved -- the process was killed outright
+	// during creation -- may still exist under the name codebox would have
+	// used.
+	rg, recorded := st.ProviderData[KeyResourceGroup], true
 	if rg == "" {
-		// The group's name was never saved, which happens when the process
-		// is killed outright during creation. Fall back to the name codebox
-		// would have used, but only delete it if it is provably ours.
-		rg, err = a.unrecordedResourceGroup(ctx, c, req)
-		if err != nil || rg == "" {
-			return err
-		}
+		rg, recorded = rgPrefix+st.Name, false
+	}
+
+	isBoxs, err := a.groupIsBoxs(ctx, c, req, rg, recorded)
+	if err != nil || !isBoxs {
+		return err
 	}
 
 	a.log.Info("deleting resource group", "name", rg)
@@ -973,54 +978,69 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 	return nil
 }
 
-// unrecordedResourceGroup returns the conventional resource group name for a
-// box whose state does not record one, or "" if the box has no such group.
+// groupIsBoxs reports whether the resource group rg exists and is the box's,
+// to be deleted with it. recorded says whether the box's state records the
+// group, or rg is only the name codebox would have given it.
 //
-// A group is only returned if its tags mark it as the group codebox created
-// for this box: owned by the caller and carrying the box's key. The name
-// alone is not enough -- another machine may own a box of the same name --
-// and deleting a group deletes everything in it.
+// Neither the name nor the record proves the group is the box's. Box names
+// are only unique per data directory, so another machine may own a box of
+// the same name in the subscription; and a recorded group may never have
+// been created -- the create failed -- or have been deleted out of band, and
+// its name then taken by that other box. Deleting a group deletes everything
+// in it, so it must carry the box's key. A group found by its name alone must
+// also have been created by the caller.
 //
-// A group that is not the box's is left alone, and is no reason to fail: a
-// group's name is recorded before anything is created in it, so a box that
-// recorded none has nothing in the cloud to delete. Only without the box's
-// key, when ownership cannot be told, is that an error.
-func (a *azureProvider) unrecordedResourceGroup(
-	ctx context.Context, c *clients, req provider.Request,
-) (string, error) {
+// A group that provably is not the box's is left alone, and is no reason to
+// fail: the box has nothing in it. That is one carrying another box's key, or
+// any group if the box recorded none, since a group's name is recorded before
+// anything is created in it. Where ownership cannot be told -- without the
+// box's key, or for a recorded group carrying no key -- that is an error.
+func (a *azureProvider) groupIsBoxs(
+	ctx context.Context, c *clients, req provider.Request, rg string, recorded bool,
+) (bool, error) {
 	st := req.Box
-	rg := rgPrefix + st.Name
 
 	resp, err := c.groups.Get(ctx, rg, nil)
 	if err != nil {
 		if isNotFound(err) {
-			a.log.Info("box has no resource group recorded and none exists", "name", st.Name)
-			return "", nil
+			a.log.Info("the box has no resource group to delete", "name", st.Name, "resource_group", rg)
+			return false, nil
 		}
 
-		return "", fmt.Errorf("looking up resource group %s: %w", rg, err)
+		return false, fmt.Errorf("looking up resource group %s: %w", rg, err)
 	}
 
 	keyID, err := provider.KeyID(req.SSHPublicKey)
 	if err != nil {
-		return "", fmt.Errorf(
-			"box %q has no resource group recorded, and without its public key codebox cannot tell whether "+
-				"%s is this box's; refusing to delete it. If the box never created any Azure resources, "+
-				"remove its local state with 'codebox rm --forget'", st.Name, rg)
+		return false, fmt.Errorf(
+			"without box %q's public key codebox cannot tell whether resource group %s is this box's; "+
+				"refusing to delete it. If the group is not this box's, remove the box's local state "+
+				"with 'codebox rm --forget'", st.Name, rg)
 	}
 
-	identity, err := identityFromCredential(ctx, c.cred)
-	if err != nil {
-		return "", fmt.Errorf("resolving Azure identity: %w", err)
+	isBoxs := taggedWithKey(resp.Tags, keyID)
+
+	if recorded {
+		if owner := tagValue(resp.Tags, tagKey); !isBoxs && (owner == "" || owner == keyID) {
+			return false, fmt.Errorf(
+				"resource group %s is recorded as box %q's, but its tags do not mark it as the box's, so "+
+					"codebox cannot tell whether it is this box's; refusing to delete it. If it is, delete it "+
+					"in Azure; then remove the box's local state with 'codebox rm --forget'", rg, st.Name)
+		}
+	} else if isBoxs {
+		identity, err := identityFromCredential(ctx, c.cred)
+		if err != nil {
+			return false, fmt.Errorf("resolving Azure identity: %w", err)
+		}
+
+		isBoxs = tagValue(resp.Tags, tagUserID) == identity.ObjectID
 	}
 
-	if tagValue(resp.Tags, tagUserID) != identity.ObjectID || !taggedWithKey(resp.Tags, keyID) {
+	if !isBoxs {
 		a.log.Warn("leaving a resource group that was not created for this box", "name", st.Name, "resource_group", rg)
-
-		return "", nil
 	}
 
-	return rg, nil
+	return isBoxs, nil
 }
 
 func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
