@@ -79,6 +79,11 @@ type fakeVM struct {
 	// after a failed operation on a VM that was provisioned.
 	provisioning   string
 	keepPowerState bool
+
+	// settlesTo, when set, replaces the power state once settleAfter more
+	// instance views have been read, as a transient state does.
+	settlesTo   string
+	settleAfter int
 }
 
 type vaultHostKey struct{}
@@ -631,6 +636,17 @@ func (f *fakeAzure) vm(rg string) (string, bool) {
 	return v.powerState, true
 }
 
+// setTransientPowerState puts the box's VM in a transient power state that
+// becomes settled after the given number of further instance-view reads.
+func (f *fakeAzure) setTransientPowerState(rg, transient, settled string, after int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+		v.powerState, v.settlesTo, v.settleAfter = transient, settled, after
+	}
+}
+
 func (f *fakeAzure) setPowerState(rg, powerState string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -750,6 +766,14 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			if !ok {
 				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
 				return resp, errResp
+			}
+
+			if v.settlesTo != "" {
+				if v.settleAfter <= 0 {
+					v.powerState, v.settlesTo = v.settlesTo, ""
+				}
+
+				v.settleAfter--
 			}
 
 			resp.SetResponse(http.StatusOK, armcompute.VirtualMachinesClientInstanceViewResponse{

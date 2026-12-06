@@ -500,3 +500,58 @@ func TestUp_ExplicitSettingsChangeARebuiltServer(t *testing.T) {
 		t.Errorf("recorded %v, want the new settings", req.Box.ProviderData)
 	}
 }
+
+func TestDown_PowersOffTheServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+	req := existingBox(id)
+
+	if err := p.Down(context.Background(), req); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+
+	if got := api.server(id).Status; got != "off" {
+		t.Errorf("server status = %q, want off", got)
+	}
+
+	if req.Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
+// TestDown_ServerAlreadyGone covers a server deleted out of band: there is
+// nothing to stop, which is not an error.
+func TestDown_ServerAlreadyGone(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newTestProvider(t)
+	req := existingBox(424242)
+
+	if err := p.Down(context.Background(), req); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+
+	if req.Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
+func TestDown_SurfacesAPIErrors(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+	req := existingBox(id)
+
+	api.failOn("POST /servers/{id}/actions/{action}", http.StatusLocked, "locked")
+
+	if err := p.Down(context.Background(), req); err == nil {
+		t.Fatal("Down succeeded although the power-off was refused")
+	}
+
+	if req.Box.Status == state.StatusDown {
+		t.Error("the box was recorded as stopped although it is still running")
+	}
+}

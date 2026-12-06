@@ -921,3 +921,93 @@ func TestUp_RetriesAStartThatFailedBefore(t *testing.T) {
 		t.Errorf("power state = %q, want the VM started", power)
 	}
 }
+
+func TestDown_DeallocatesTheVM(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+
+	if err := p.Down(context.Background(), req); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+
+	if power, _ := f.vm(req.Box.ProviderData[KeyResourceGroup]); power != "deallocated" {
+		t.Errorf("power state = %q, want deallocated: a stopped but allocated VM is still billed", power)
+	}
+
+	if req.Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
+// TestDown_VMAlreadyGone covers a VM deleted out of band: there is nothing
+// to stop, which is not an error.
+func TestDown_VMAlreadyGone(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	f.deleteVM(req.Box.ProviderData[KeyResourceGroup])
+
+	if err := p.Down(context.Background(), req); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+
+	if req.Box.Status != state.StatusDown {
+		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
+func TestDown_SurfacesAPIErrors(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+
+	f.failOn("VirtualMachinesClient.BeginDeallocate", http.StatusForbidden)
+
+	if err := p.Down(context.Background(), req); err == nil {
+		t.Fatal("Down succeeded although deallocation was refused")
+	}
+
+	if req.Box.Status == state.StatusDown {
+		t.Error("the box was recorded as stopped although it is still running")
+	}
+}
+
+// TestUp_WaitsForATransientPowerState covers 'up' shortly after 'down': the
+// VM is still deallocating, and must be waited for and then started rather
+// than reported as an error.
+func TestUp_WaitsForATransientPowerState(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+
+	f.setTransientPowerState(rg, "deallocating", "deallocated", 2)
+
+	if err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if power, _ := f.vm(rg); power != "running" {
+		t.Errorf("power state = %q, want the VM started once it settled", power)
+	}
+}
+
+func TestUp_GivesUpOnAPowerStateThatNeverSettles(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	p.timing.powerDeadline = 20 * time.Millisecond
+
+	req := upBox(t, p)
+	f.setPowerState(req.Box.ProviderData[KeyResourceGroup], "starting")
+
+	err := p.Up(context.Background(), provider.Request{Box: req.Box, Config: req.Config})
+	if err == nil || !strings.Contains(err.Error(), "did not reach a stable power state") {
+		t.Errorf("Up error = %v, want a timeout waiting for the power state", err)
+	}
+}
