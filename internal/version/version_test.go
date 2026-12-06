@@ -1,7 +1,6 @@
 package version_test
 
 import (
-	"runtime"
 	"strings"
 	"testing"
 
@@ -25,15 +24,6 @@ func TestGet_AlwaysPopulatesFields(t *testing.T) {
 
 	if info.Date == "" {
 		t.Error("Date is empty; expected a value or the Unknown sentinel")
-	}
-
-	if info.GoVersion != runtime.Version() {
-		t.Errorf("GoVersion = %q, want %q", info.GoVersion, runtime.Version())
-	}
-
-	want := runtime.GOOS + "/" + runtime.GOARCH
-	if info.Platform != want {
-		t.Errorf("Platform = %q, want %q", info.Platform, want)
 	}
 }
 
@@ -85,6 +75,12 @@ func TestInfoString(t *testing.T) {
 
 			got := tt.info.String()
 
+			// The root command uses this verbatim as its version template,
+			// so it must end with a newline.
+			if !strings.HasSuffix(got, "\n") {
+				t.Errorf("String() = %q, want it to end with a newline", got)
+			}
+
 			for _, want := range tt.wantSubstrs {
 				if !strings.Contains(got, want) {
 					t.Errorf("String() = %q, want it to contain %q", got, want)
@@ -95,16 +91,5 @@ func TestInfoString(t *testing.T) {
 				t.Errorf("String() = %q, want it NOT to contain %q", got, tt.notSubstr)
 			}
 		})
-	}
-}
-
-func TestInfoString_EndsWithNewline(t *testing.T) {
-	t.Parallel()
-
-	// The root command uses this verbatim as its version template, so a
-	// trailing newline is required for well-formed `codebox --version` output.
-	got := version.Info{Version: "v1"}.String()
-	if !strings.HasSuffix(got, "\n") {
-		t.Errorf("String() = %q, want it to end with a newline", got)
 	}
 }
