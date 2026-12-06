@@ -9,6 +9,9 @@ import (
 	"github.com/plombardi89/codebox/internal/state"
 )
 
+// errNoSuchBox is returned when a box has no local state.
+var errNoSuchBox = errors.New("no such codebox")
+
 // loadBox reads a box's state, reporting a missing box in terms the user can
 // act on.
 //
@@ -20,7 +23,7 @@ func loadBox(stateFile, name string) (*state.Box, error) {
 	st, err := state.Load(stateFile)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("no such codebox %q (run 'codebox ls' to see available boxes)", name)
+			return nil, fmt.Errorf("%w %q (run 'codebox ls' to see available boxes)", errNoSuchBox, name)
 		}
 
 		return nil, fmt.Errorf("loading state for %q: %w", name, err)

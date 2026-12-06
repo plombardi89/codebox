@@ -1,11 +1,13 @@
 package state_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -185,5 +187,51 @@ func TestLockBox_UnlockIsIdempotent(t *testing.T) {
 
 	if err := again(); err != nil {
 		t.Errorf("unlock after re-acquire: %v", err)
+	}
+}
+
+func TestLockBoxWait_AcquiresOnceReleased(t *testing.T) {
+	dataDir := t.TempDir()
+
+	unlock, err := state.LockBox(dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("LockBox: %v", err)
+	}
+
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+
+		_ = unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	second, err := state.LockBoxWait(ctx, dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("LockBoxWait: %v", err)
+	}
+
+	if err := second(); err != nil {
+		t.Errorf("unlock: %v", err)
+	}
+}
+
+func TestLockBoxWait_GivesUpWhenTheContextEnds(t *testing.T) {
+	dataDir := t.TempDir()
+
+	unlock, err := state.LockBox(dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("LockBox: %v", err)
+	}
+
+	defer func() { _ = unlock() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err = state.LockBoxWait(ctx, dataDir, "mybox")
+	if !errors.Is(err, state.ErrLocked) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want ErrLocked and DeadlineExceeded", err)
 	}
 }

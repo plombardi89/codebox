@@ -1,11 +1,13 @@
 package state
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -78,4 +80,34 @@ func LockBox(dataDir, name string) (Unlock, error) {
 
 		return unlockErr
 	}, nil
+}
+
+// LockBoxWait acquires a box's lock, retrying while another codebox process
+// holds it, until ctx is done.
+//
+// LockBox fails fast, which is right for a command the user just typed. This
+// is for work that must happen once the box is free, such as revoking a
+// temporary firewall grant after its time limit.
+func LockBoxWait(ctx context.Context, dataDir, name string) (Unlock, error) {
+	const (
+		initialBackoff = 50 * time.Millisecond
+		maxBackoff     = 2 * time.Second
+	)
+
+	backoff := initialBackoff
+
+	for {
+		unlock, err := LockBox(dataDir, name)
+		if !errors.Is(err, ErrLocked) {
+			return unlock, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for the lock on %s: %w", name, errors.Join(err, ctx.Err()))
+		case <-time.After(backoff):
+		}
+
+		backoff = min(backoff*2, maxBackoff)
+	}
 }

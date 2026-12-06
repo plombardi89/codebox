@@ -115,6 +115,10 @@ type fakeFirewaller struct {
 
 	mu    sync.Mutex
 	rules []string
+
+	// allowFailsAfterApplying makes AllowSSH add the rule and then report
+	// this error, as a provider can when it fails after the change lands.
+	allowFailsAfterApplying error
 }
 
 // Rules returns a copy of the current rule set.
@@ -146,6 +150,10 @@ func (f *fakeFirewaller) AllowSSH(_ context.Context, _ provider.Request, cidr st
 	}
 
 	f.rules = append(f.rules, cidr)
+
+	if f.allowFailsAfterApplying != nil {
+		return false, f.allowFailsAfterApplying
+	}
 
 	return true, nil
 }

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -202,34 +203,46 @@ func TestFirewall_MissingBox(t *testing.T) {
 	}
 }
 
+// runInBackground starts a command and returns a cancel function and a
+// channel delivering its result.
+func (e *testEnv) runInBackground(args ...string) (context.CancelFunc, <-chan error) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	e.root.SetArgs(append(args, "--data-dir", e.dataDir))
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- e.root.ExecuteContext(ctx)
+	}()
+
+	return cancel, done
+}
+
+// waitFor polls cond until it holds or a second passes.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	for range 200 {
+		if cond() {
+			return
+		}
+
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	t.Fatalf("timed out waiting for %s", what)
+}
+
 // TestFirewallAllow_TTLRevokesOnCancellation verifies that an interrupted
 // time-bounded grant is still revoked. Reusing the cancelled command context
 // for the revoke would leave the box exposed.
 func TestFirewallAllow_TTLRevokesOnCancellation(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
 
-	env.root.SetArgs([]string{
-		"firewall", "allow", "mybox", "203.0.113.7",
-		"--ttl", "1h", "--data-dir", env.dataDir,
-	})
-
-	done := make(chan error, 1)
-
-	go func() {
-		done <- env.root.ExecuteContext(ctx)
-	}()
-
-	// Give the command time to install the rule, then interrupt it.
-	for range 100 {
-		if len(fw.Rules()) > 0 {
-			break
-		}
-
-		<-time.After(5 * time.Millisecond)
-	}
-
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
 	cancel()
 
 	if err := <-done; err != nil {
@@ -238,6 +251,121 @@ func TestFirewallAllow_TTLRevokesOnCancellation(t *testing.T) {
 
 	if len(fw.Rules()) != 0 {
 		t.Error("the allowance was not revoked after cancellation; the box is still exposed")
+	}
+}
+
+func TestFirewallAllow_TTLRevokesAtExpiry(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "50ms"); err != nil {
+		t.Fatalf("allow --ttl: %v", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("the allowance outlived its --ttl")
+	}
+}
+
+// TestFirewallAllow_TTLLeavesAnExistingAllowance covers the rule a
+// --no-tailscale box is created with: a --ttl grant from the same address
+// used to revoke it at expiry, cutting off the only way into the box.
+func TestFirewallAllow_TTLLeavesAnExistingAllowance(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.SetRules("203.0.113.7/32")
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "50ms"); err != nil {
+		t.Fatalf("allow --ttl: %v", err)
+	}
+
+	if len(fw.Rules()) != 1 {
+		t.Error("--ttl revoked an allowance it did not create")
+	}
+
+	if !strings.Contains(env.out.String(), "will not revoke it") {
+		t.Errorf("output = %q, want it to explain the allowance is left in place", env.out)
+	}
+}
+
+// TestFirewallAllow_TTLRevokesAFailedAllow covers a provider that applied the
+// rule and then failed: the grant must not be left open just because the
+// allow reported an error.
+func TestFirewallAllow_TTLRevokesAFailedAllow(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.allowFailsAfterApplying = errors.New("timed out waiting for the action")
+
+	if err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h"); err == nil {
+		t.Fatal("allow --ttl reported success although the allow failed")
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("a rule applied by a failed allow was left in place")
+	}
+}
+
+// TestFirewallAllow_TTLReleasesTheLock guards against a grant locking the
+// user out of the box: while the lock was held for the whole TTL, every
+// other command failed -- including the 'firewall revoke' this command
+// suggests.
+func TestFirewallAllow_TTLReleasesTheLock(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+
+	var unlock state.Unlock
+
+	waitFor(t, "the box lock to be released", func() bool {
+		u, err := state.LockBox(env.dataDir, "mybox")
+		if err != nil {
+			return false
+		}
+
+		unlock = u
+
+		return true
+	})
+
+	// While another command holds the lock, the revoke waits for it.
+	cancel()
+
+	time.Sleep(100 * time.Millisecond)
+
+	if len(fw.Rules()) == 0 {
+		t.Error("the revoke ran while another command held the box lock")
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("allow --ttl: %v", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("the allowance was not revoked once the lock was free")
+	}
+}
+
+func TestWaitUntil(t *testing.T) {
+	past := time.Now().Round(0).Add(-time.Second)
+
+	if !waitUntil(context.Background(), past, time.Millisecond) {
+		t.Error("waitUntil reported cancellation for a deadline already passed")
+	}
+
+	soon := time.Now().Round(0).Add(20 * time.Millisecond)
+
+	if !waitUntil(context.Background(), soon, time.Millisecond) {
+		t.Error("waitUntil did not report the deadline")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if waitUntil(ctx, time.Now().Round(0).Add(time.Hour), time.Millisecond) {
+		t.Error("waitUntil reported the deadline although the context was cancelled")
 	}
 }
 

@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"time"
 
@@ -142,16 +145,31 @@ func runFirewallAllow(
 ) error {
 	name := args[0]
 
+	ttl, err := cmd.Flags().GetDuration("ttl")
+	if err != nil {
+		return fmt.Errorf("reading --ttl flag: %w", err)
+	}
+
 	unlock, err := state.LockBox(dataDir, name)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
+	// The lock is released early on the --ttl path, so the deferred release
+	// must cope with having nothing left to do.
+	release := func() {
+		if unlock == nil {
+			return
+		}
+
 		if err := unlock(); err != nil {
 			log.Warn("releasing box lock", "error", err)
 		}
-	}()
+
+		unlock = nil
+	}
+
+	defer release()
 
 	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
 	if err != nil {
@@ -181,76 +199,172 @@ func runFirewallAllow(
 
 	log.Info("permitting public SSH", "box", name, "cidr", cidr)
 
-	added, err := fw.AllowSSH(cmd.Context(), req, cidr)
-	if err != nil {
-		return fmt.Errorf("allowing SSH from %s: %w", cidr, err)
-	}
+	added, allowErr := fw.AllowSSH(cmd.Context(), req, cidr)
 
 	out := cmd.OutOrStdout()
 
-	verb := "is now"
-	if !added {
-		verb = "was already"
-	}
-
-	if _, err := fmt.Fprintf(out, "Public SSH to %s %s allowed from %s.\n", name, verb, cidr); err != nil {
-		return err
-	}
-
-	ttl, err := cmd.Flags().GetDuration("ttl")
-	if err != nil {
-		return fmt.Errorf("reading --ttl flag: %w", err)
-	}
-
 	if ttl <= 0 {
-		_, err := fmt.Fprintf(out,
-			"Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr)
+		if allowErr != nil {
+			return fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr)
+		}
+
+		if !added {
+			_, err := fmt.Fprintf(out, "Public SSH to %s was already allowed from %s.\n", name, cidr)
+
+			return err
+		}
+
+		_, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n"+
+			"Revoke it with 'codebox firewall revoke %s %s' when you are done.\n", name, cidr, name, cidr)
 
 		return err
 	}
 
-	return waitAndRevoke(cmd, fw, req, name, cidr, ttl, log)
+	// With --ttl, codebox owns the revoke -- but only of an allowance this
+	// command created. One that already existed belongs to whoever made it,
+	// such as the rule a --no-tailscale box is created with; revoking it at
+	// expiry used to cut off the only way into that box.
+	if allowErr == nil && !added {
+		_, err := fmt.Fprintf(out,
+			"Public SSH to %s was already allowed from %s; leaving that allowance in place, "+
+				"so --ttl will not revoke it.\n", name, cidr)
+
+		return err
+	}
+
+	// A failed or interrupted allow may still have taken effect: the rule
+	// can be applied before the provider's call returns its error. Revoke
+	// anyway, rather than assume nothing changed.
+	if allowErr != nil {
+		allowErr = fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr)
+
+		ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
+		defer cancel()
+
+		if err := revokeGrant(ctx, fw, req, name, cidr, out); err != nil {
+			return errors.Join(allowErr, err)
+		}
+
+		return allowErr
+	}
+
+	if _, err := fmt.Fprintf(out, "Public SSH to %s is now allowed from %s.\n", name, cidr); err != nil {
+		return err
+	}
+
+	// Holding the lock for the whole TTL locked the user out of every other
+	// command on the box -- including 'firewall revoke', which this command
+	// itself suggests -- for as long as an hour.
+	release()
+
+	return waitAndRevoke(cmd, fw, req.Config, dataDir, name, cidr, ttl, log)
 }
+
+// ttlTick bounds how long a --ttl grant can outlive its deadline after the
+// machine wakes from sleep.
+var ttlTick = 15 * time.Second
 
 // waitAndRevoke holds the allowance open for ttl and then removes it.
 //
 // Revocation also runs if the command is interrupted, so a Ctrl-C does not
 // silently leave a box exposed.
 func waitAndRevoke(
-	cmd *cobra.Command, fw provider.Firewaller, req provider.Request,
-	name, cidr string, ttl time.Duration, log *slog.Logger,
+	cmd *cobra.Command, fw provider.Firewaller, cfg provider.Config,
+	dataDir, name, cidr string, ttl time.Duration, log *slog.Logger,
 ) error {
 	out := cmd.OutOrStdout()
 
-	if _, err := fmt.Fprintf(out,
-		"Holding the allowance open for %s. Press Ctrl-C to revoke immediately.\n", ttl); err != nil {
+	// Round(0) strips the monotonic reading, so comparisons against the
+	// deadline use wall-clock time: monotonic time stops while a laptop
+	// sleeps, and a one-hour grant could otherwise stay open overnight.
+	deadline := time.Now().Round(0).Add(ttl)
+
+	if _, err := fmt.Fprintf(out, "Holding the allowance open until %s. Press Ctrl-C to revoke immediately.\n",
+		deadline.Format(time.Kitchen)); err != nil {
 		return err
 	}
 
-	ctx := cmd.Context()
-
-	select {
-	case <-ctx.Done():
-		log.Warn("interrupted; revoking the allowance", "box", name, "cidr", cidr)
-	case <-time.After(ttl):
+	if waitUntil(cmd.Context(), deadline, ttlTick) {
 		log.Info("time limit reached; revoking the allowance", "box", name, "cidr", cidr)
+	} else {
+		log.Warn("interrupted; revoking the allowance", "box", name, "cidr", cidr)
 	}
 
-	// The command context may already be cancelled, so revocation gets a fresh
-	// bounded context of its own; otherwise the box would stay exposed.
-	revokeCtx, cancel := contextWithTimeoutDetached(ctx, 2*time.Minute)
+	// The command context may already be cancelled, so the revoke gets a
+	// fresh bounded context of its own; otherwise the box would stay exposed.
+	ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
 	defer cancel()
 
-	if _, err := fw.RevokeSSH(revokeCtx, req, cidr); err != nil {
-		return fmt.Errorf(
-			"could not revoke SSH access from %s; the box is still exposed, "+
-				"revoke it manually with 'codebox firewall revoke %s %s': %w", cidr, name, cidr, err,
-		)
+	unlock, err := state.LockBoxWait(ctx, dataDir, name)
+	if err != nil {
+		return stillExposed(name, cidr, err)
 	}
 
-	_, err := fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
+	defer func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}()
+
+	// Reload: another command may have changed or removed the box meanwhile.
+	st, err := loadBoxByName(dataDir, name)
+	if err != nil {
+		if errors.Is(err, errNoSuchBox) {
+			_, err := fmt.Fprintf(out, "%s was deleted while the allowance was open; nothing to revoke.\n", name)
+
+			return err
+		}
+
+		return stillExposed(name, cidr, err)
+	}
+
+	return revokeGrant(ctx, fw, provider.Request{Box: st, Config: cfg}, name, cidr, out)
+}
+
+// revokeGrant removes an allowance this command created. ctx must not be the
+// command's own context, which is cancelled by the very interrupt that should
+// trigger the revoke.
+func revokeGrant(ctx context.Context, fw provider.Firewaller, req provider.Request, name, cidr string, out io.Writer) error {
+	removed, err := fw.RevokeSSH(ctx, req, cidr)
+	if err != nil {
+		return stillExposed(name, cidr, err)
+	}
+
+	if !removed {
+		return nil
+	}
+
+	_, err = fmt.Fprintf(out, "Revoked public SSH from %s.\n", cidr)
 
 	return err
+}
+
+// stillExposed explains that a temporary grant could not be revoked.
+func stillExposed(name, cidr string, err error) error {
+	return fmt.Errorf("could not revoke SSH access from %s; the box may still be exposed, "+
+		"revoke it manually with 'codebox firewall revoke %s %s': %w", cidr, name, cidr, err)
+}
+
+// waitUntil blocks until the wall-clock deadline passes, reporting true, or
+// until ctx is done, reporting false. deadline should carry no monotonic
+// reading (see time.Time.Round), and the clock is re-read at least every tick.
+func waitUntil(ctx context.Context, deadline time.Time, tick time.Duration) bool {
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return true
+		}
+
+		timer := time.NewTimer(min(remaining, tick))
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return false
+		case <-timer.C:
+		}
+	}
 }
 
 // resolveAllowCIDR determines which source range to permit.
