@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/plombardi89/codebox/internal/interrupt"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -486,8 +489,8 @@ func TestFirewallAllow_SavesWhatTheProviderRecorded(t *testing.T) {
 }
 
 // TestFirewallAllow_TTLReportsAVanishedAllowance ensures a --ttl revoke that
-// finds nothing to remove is reported: the grant may still be open on a
-// firewall codebox is not looking at.
+// finds nothing to remove, on a firewall it cannot then read, is reported:
+// the grant may still be open on a firewall codebox is not looking at.
 func TestFirewallAllow_TTLReportsAVanishedAllowance(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 
@@ -495,6 +498,7 @@ func TestFirewallAllow_TTLReportsAVanishedAllowance(t *testing.T) {
 
 	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
 	fw.SetRules()
+	fw.SetListErr(fmt.Errorf("firewall 42: %w", provider.ErrNoFirewall))
 	cancel()
 
 	err := <-done
@@ -564,5 +568,61 @@ func TestFirewallRevoke_ChecksArgumentsBeforeAsking(t *testing.T) {
 	err := env.run("firewall", "revoke", "mybox")
 	if err == nil || !strings.Contains(err.Error(), "specify a CIDR") {
 		t.Errorf("error = %v, want the missing argument reported before any prompt", err)
+	}
+}
+
+// TestFirewallAllow_TTLAcceptsAnAllowanceAlreadyRevoked covers a grant closed
+// by someone else during the wait -- 'firewall revoke', which the command
+// itself suggests, or a --recreate that reset the rules. That is not an error.
+func TestFirewallAllow_TTLAcceptsAnAllowanceAlreadyRevoked(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+
+	// What a 'firewall revoke' from another terminal leaves behind.
+	fw.SetRules()
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Errorf("allow --ttl error = %v, want the grant reported as already closed", err)
+	}
+}
+
+// TestFirewallAllow_TTLAfterTheBoxWasDeleted covers 'rm --keep-local' during
+// the wait: the firewall is gone, and with it the grant.
+func TestFirewallAllow_TTLAfterTheBoxWasDeleted(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+
+	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
+
+	// 'rm --keep-local' deletes the firewall, and the grant with it.
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
+	fw.SetRules()
+	fw.SetListErr(provider.ErrNoFirewall)
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Errorf("allow --ttl error = %v, want nothing to revoke for a deleted box", err)
+	}
+}
+
+// TestFirewallAllow_UnverifiableRuleIsReportedAfterCtrlC covers Ctrl-C during
+// an allow whose rules could not be listed first: the "check with firewall
+// ls" warning wrapped the cancellation, so it was hidden with it.
+func TestFirewallAllow_UnverifiableRuleIsReportedAfterCtrlC(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.listErr = errors.New("listing failed")
+	fw.allowFailsAfterApplying = context.Canceled
+
+	interrupted, cancel := context.WithCancelCause(context.Background())
+	cancel(&interrupt.SignalError{Signal: os.Interrupt})
+
+	err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+	if !interrupt.ShouldReport(interrupted, err) {
+		t.Errorf("error %v would not be shown after Ctrl-C", err)
 	}
 }

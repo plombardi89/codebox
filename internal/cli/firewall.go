@@ -307,9 +307,13 @@ func runFirewallAllow(
 			return allowErr
 		}
 
+		// The warning is an error of its own, not a wrapper: after Ctrl-C an
+		// error made only of cancellations is not printed, and this one
+		// must be -- the grant may be open with nothing set to close it.
 		if !knownBefore {
-			return fmt.Errorf("%w; it could not be checked whether %s was allowed before, so it was not "+
-				"revoked automatically: check with 'codebox firewall ls %s'", allowErr, cidr, name)
+			return errors.Join(allowErr, fmt.Errorf(
+				"it could not be checked whether %s was allowed before (%v), so it was not revoked "+
+					"automatically: check with 'codebox firewall ls %s'", cidr, listErr, name))
 		}
 
 		ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
@@ -398,25 +402,49 @@ func waitAndRevoke(
 		return stillExposed(name, cidr, err)
 	}
 
+	if st.Status == state.StatusDeleted {
+		_, err := fmt.Fprintf(out, "The cloud resources of %s were deleted while the allowance was open; "+
+			"nothing to revoke.\n", name)
+
+		return err
+	}
+
 	req := provider.Request{Box: st, Config: cfg}
 
 	removed, err := revokeGrant(ctx, fw, req, name, cidr, out)
 
 	saveFirewallState(dataDir, st, log)
 
-	if err != nil {
+	if err != nil || removed {
 		return err
 	}
 
-	// This command added the allowance, so it must still be there to remove.
-	// Finding nothing means codebox is looking at the wrong firewall, and the
-	// grant may still be open: say so rather than exit as if it were closed.
-	if !removed {
-		return fmt.Errorf("the allowance from %s was not found when revoking it, so it may still be open; "+
-			"check with 'codebox firewall ls %s'", cidr, name)
+	return explainMissingGrant(ctx, fw, req, name, cidr, out)
+}
+
+// explainMissingGrant handles a --ttl revoke that found nothing to remove.
+//
+// Someone may have closed the grant already -- 'firewall revoke' during the
+// wait, or a --recreate that reset the rules -- and that is reported as
+// such. But if the box's rules cannot be read, codebox may be looking at the
+// wrong firewall while the grant is still open, and that is an error.
+func explainMissingGrant(
+	ctx context.Context, fw provider.Firewaller, req provider.Request, name, cidr string, out io.Writer,
+) error {
+	rules, err := fw.ListSSHRules(ctx, req)
+	if err == nil && !containsCIDR(rules, cidr) {
+		_, err := fmt.Fprintf(out, "The allowance from %s had already been removed.\n", cidr)
+
+		return err
 	}
 
-	return nil
+	reason := "it is still listed"
+	if err != nil {
+		reason = err.Error()
+	}
+
+	return fmt.Errorf("the allowance from %s was not found when revoking it (%s), so it may still be open; "+
+		"check with 'codebox firewall ls %s'", cidr, reason, name)
 }
 
 // revokeGrant removes an allowance this command created, reporting whether it

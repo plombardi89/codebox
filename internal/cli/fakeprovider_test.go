@@ -237,9 +237,22 @@ func (f *fakeFirewaller) ListSSHRules(context.Context, provider.Request) ([]stri
 		return nil, f.err
 	}
 
-	if f.listErr != nil {
-		return nil, f.listErr
+	f.mu.Lock()
+	listErr := f.listErr
+	f.mu.Unlock()
+
+	if listErr != nil {
+		return nil, listErr
 	}
 
 	return f.Rules(), nil
+}
+
+// SetListErr changes the error ListSSHRules returns, safely while a command
+// runs.
+func (f *fakeFirewaller) SetListErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.listErr = err
 }
