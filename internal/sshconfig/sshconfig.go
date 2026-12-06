@@ -17,6 +17,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
 	"github.com/plombardi89/codebox/internal/boxname"
+	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -65,21 +66,14 @@ func WriteBoxEntry(dataDir, name, ip string, port int) (err error) {
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
 
-	keyPath := sshkey.PrivateKeyPath(filepath.Join(dataDir, name, "ssh"))
-
-	entry := formatEntry(alias, ip, port, state.DefaultUser, keyPath)
+	entry := formatEntry(alias, ip, port, sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name)))
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
 		return fmt.Errorf("reading SSH config: %w", err)
 	}
 
-	var updated string
-	if len(existing) > 0 {
-		updated = replaceOrAppendEntry(string(existing), alias, entry)
-	} else {
-		updated = entry
-	}
+	updated := replaceOrAppendEntry(string(existing), alias, entry)
 
 	if err := atomicfile.Write(configPath, []byte(updated), configPerm); err != nil {
 		return fmt.Errorf("writing SSH config: %w", err)
@@ -253,10 +247,10 @@ func readIfExists(path string) ([]byte, error) {
 // Secretive -- sshd's MaxAuthTries ends the connection with "Too many
 // authentication failures" before the box's key is tried, and fail2ban on the
 // box may then ban the address.
-func formatEntry(alias, ip string, port int, user, keyPath string) string {
+func formatEntry(alias, ip string, port int, keyPath string) string {
 	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
 		"    IdentitiesOnly yes\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n",
-		alias, ip, port, user, keyPath)
+		alias, ip, port, state.DefaultUser, keyPath)
 }
 
 // hostBlockPattern matches a "Host <alias>" line.
@@ -300,48 +294,27 @@ func removeEntry(content, alias string) string {
 // findEntryBounds locates the start and end byte offsets of a Host block
 // for the given alias within the SSH config content.
 func findEntryBounds(content, alias string) (start, end int, found bool) {
-	lines := strings.Split(content, "\n")
 	hostLine := "Host " + alias
+	offset := 0
 
-	inBlock := false
-	startLine := -1
-
-	for i, line := range lines {
+	for line := range strings.Lines(content) {
 		trimmed := strings.TrimSpace(line)
 
-		if trimmed == hostLine {
-			inBlock = true
-			startLine = i
-
-			continue
+		switch {
+		case trimmed == hostLine:
+			start, found = offset, true
+		case found && hostBlockPattern.MatchString(trimmed):
+			// The next Host block: ours ends where it starts.
+			return start, offset, true
 		}
 
-		if inBlock && hostBlockPattern.MatchString(trimmed) {
-			// Found the next Host block — our block ends here.
-			start = offsetOfLine(lines, startLine)
-			end = offsetOfLine(lines, i)
-
-			return start, end, true
-		}
+		offset += len(line)
 	}
 
-	if inBlock {
-		// Block extends to end of file.
-		start = offsetOfLine(lines, startLine)
-
+	if found {
+		// The block extends to the end of the file.
 		return start, len(content), true
 	}
 
 	return 0, 0, false
-}
-
-// offsetOfLine returns the byte offset of the given line index in
-// a newline-split slice.
-func offsetOfLine(lines []string, idx int) int {
-	offset := 0
-	for i := 0; i < idx; i++ {
-		offset += len(lines[i]) + 1 // +1 for the \n
-	}
-
-	return offset
 }
