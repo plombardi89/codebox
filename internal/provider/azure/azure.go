@@ -175,7 +175,8 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 			// VM was deleted externally; fall through to recreate it.
 			// All Azure create calls use BeginCreateOrUpdate, so existing
 			// resources (RG, VNet, NSG, PIP, NIC, Key Vault) are no-ops.
-			a.log.Info("recreating VM within existing resource group", "resource_group", rg)
+			a.log.Info("VM recorded in state no longer exists; recreating it in its resource group",
+				"resource_group", rg, "vm_name", vmName)
 		}
 	}
 
@@ -351,54 +352,22 @@ func requireID(id *string, resource string) error {
 func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, st *state.Box, rg, vmName string) error {
 	a.log.Debug("existing VM found in state", "resource_group", rg, "vm_name", vmName)
 
-	resp, err := c.vms.InstanceView(ctx, rg, vmName, nil)
+	powerState, err := a.waitForStablePowerState(ctx, c, rg, vmName)
 	if err != nil {
-		if isNotFound(err) {
-			a.log.Info("VM recorded in state no longer exists, will recreate", "resource_group", rg, "vm_name", vmName)
-			return errVMNotFound
-		}
-
-		return fmt.Errorf("getting VM instance view: %w", err)
-	}
-
-	if err := provisioningFailure(vmName, resp.Statuses); err != nil {
 		return err
 	}
 
-	powerState := extractPowerState(resp.Statuses)
-
-	switch powerState {
-	case "starting", "stopping", "deallocating", "unknown":
-		// Transient states settle on their own. Failing here turned an
-		// 'up' issued shortly after a 'down' into a hard error the user
-		// would simply retry. "unknown" is what a VM still being
-		// provisioned reports -- the case after an interrupted create.
-		a.log.Info("waiting for VM to settle", "name", st.Name, "power_state", powerState)
-
-		powerState, err = a.waitForStablePowerState(ctx, c, rg, vmName)
-		if err != nil {
-			return err
-		}
-	}
-
-	switch powerState {
-	case "running":
-		a.log.Debug("VM running", "name", st.Name)
-
-	case "deallocated", "stopped":
-		// "stopped" is a stable state, not a transient one: it is what a
-		// guest 'poweroff' or 'az vm stop' leaves behind, and the VM is
-		// still allocated and billed. Waiting for it to change used to
-		// burn the full timeout and then fail.
+	// "stopped" is a stable state, not a transient one: it is what a
+	// guest 'poweroff' or 'az vm stop' leaves behind, and the VM is
+	// still allocated and billed. Waiting for it to change used to
+	// burn the full timeout and then fail.
+	if powerState != "running" {
 		a.log.Info("starting VM", "name", st.Name, "power_state", powerState)
 
 		poller, err := c.vms.BeginStart(ctx, rg, vmName, nil)
 		if _, err := await(ctx, a, "starting VM", poller, err); err != nil {
 			return err
 		}
-
-	default:
-		return fmt.Errorf("VM is in unexpected power state: %s", powerState)
 	}
 
 	ip, err := a.fetchPublicIP(ctx, c, rg)
@@ -465,8 +434,13 @@ func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatu
 	return nil
 }
 
-// waitForStablePowerState polls until a VM leaves a transient power state,
-// returning the settled state.
+// waitForStablePowerState returns a VM's power state once it is stable:
+// running, deallocated or stopped.
+//
+// Transient states settle on their own. Failing on them turned an 'up'
+// issued shortly after a 'down' into a hard error the user would simply
+// retry. "unknown" is what a VM still being provisioned reports -- the case
+// after an interrupted create.
 func (a *azureProvider) waitForStablePowerState(
 	ctx context.Context, c *clients, rg, vmName string,
 ) (string, error) {
@@ -474,6 +448,8 @@ func (a *azureProvider) waitForStablePowerState(
 	maxWait := orDefault(a.timing.powerDeadline, 5*time.Minute)
 
 	deadline := time.Now().Add(maxWait)
+
+	var waitingOn string
 
 	for {
 		resp, err := c.vms.InstanceView(ctx, rg, vmName, nil)
@@ -489,9 +465,16 @@ func (a *azureProvider) waitForStablePowerState(
 			return "", err
 		}
 
-		switch powerState := extractPowerState(resp.Statuses); powerState {
+		powerState := extractPowerState(resp.Statuses)
+
+		switch powerState {
 		case "running", "deallocated", "stopped":
 			return powerState, nil
+		}
+
+		if powerState != waitingOn {
+			a.log.Info("waiting for VM to settle", "vm_name", vmName, "power_state", powerState)
+			waitingOn = powerState
 		}
 
 		if time.Now().After(deadline) {
@@ -837,20 +820,26 @@ func (a *azureProvider) createKeyVaultAndStoreKey(
 	return kvName, nil
 }
 
+// recordedVM returns the clients for a request, and the resource group and
+// name its box's state records for the VM.
+func (a *azureProvider) recordedVM(req provider.Request) (c *clients, rg, vmName string, err error) {
+	if c, err = a.clientsFor(req); err != nil {
+		return nil, "", "", err
+	}
+
+	if rg, err = requireProviderData(req.Box, KeyResourceGroup, "resource group"); err != nil {
+		return nil, "", "", err
+	}
+
+	if vmName, err = requireProviderData(req.Box, KeyVMName, "VM name"); err != nil {
+		return nil, "", "", err
+	}
+
+	return c, rg, vmName, nil
+}
+
 func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
-	st := req.Box
-
-	c, err := a.clientsFor(req)
-	if err != nil {
-		return err
-	}
-
-	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
-	if err != nil {
-		return err
-	}
-
-	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	c, rg, vmName, err := a.recordedVM(req)
 	if err != nil {
 		return err
 	}
@@ -866,25 +855,13 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 		a.log.Info("VM already gone, skipping deallocation", "resource_group", rg, "vm_name", vmName)
 	}
 
-	st.SetDown()
+	req.Box.SetDown()
 
 	return nil
 }
 
 func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) error {
-	st := req.Box
-
-	c, err := a.clientsFor(req)
-	if err != nil {
-		return err
-	}
-
-	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
-	if err != nil {
-		return err
-	}
-
-	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	c, rg, vmName, err := a.recordedVM(req)
 	if err != nil {
 		return err
 	}
@@ -1034,17 +1011,7 @@ func (a *azureProvider) unrecordedResourceGroup(
 func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	c, err := a.clientsFor(req)
-	if err != nil {
-		return err
-	}
-
-	rg, err := requireProviderData(st, KeyResourceGroup, "resource group")
-	if err != nil {
-		return err
-	}
-
-	vmName, err := requireProviderData(st, KeyVMName, "VM name")
+	c, rg, vmName, err := a.recordedVM(req)
 	if err != nil {
 		return err
 	}
