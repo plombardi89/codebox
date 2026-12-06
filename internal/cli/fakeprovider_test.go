@@ -39,6 +39,9 @@ type fakeProvider struct {
 
 	// upRequests records every request passed to Up.
 	upRequests []provider.Request
+
+	// liveStatus, when set, is the status Status reports.
+	liveStatus string
 }
 
 // fakeConfig is this provider's opaque configuration value.
@@ -113,6 +116,10 @@ func (f *fakeProvider) DestroyVM(context.Context, provider.Request) error {
 
 func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
 	f.statusCalls++
+
+	if f.liveStatus != "" {
+		req.Box.Status = f.liveStatus
+	}
 
 	return f.err
 }

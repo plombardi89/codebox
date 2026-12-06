@@ -50,12 +50,6 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		return err
 	}
 
-	if st.Status == state.StatusDown {
-		_, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox %s is already stopped.\n", name)
-
-		return err
-	}
-
 	p, err := reg.Get(st.Provider)
 	if err != nil {
 		return fmt.Errorf("getting provider: %w", err)
@@ -64,6 +58,24 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	cfg, err := p.ParseConfig(cmd.Flags())
 	if err != nil {
 		return err
+	}
+
+	// The cached status can be stale: a box started from the cloud console
+	// or another machine was reported "already stopped" and left running
+	// and billing. Ask the provider before taking the cache's word for it.
+	if st.Status == state.StatusDown {
+		live := *st
+		if err := p.Status(cmd.Context(), provider.Request{Box: &live, Config: cfg}); err != nil {
+			log.Warn("could not confirm the box is stopped", "name", name, "error", err)
+		}
+
+		if live.Status != state.StatusUp {
+			_, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox %s is already stopped.\n", name)
+
+			return err
+		}
+
+		log.Info("box is recorded as stopped but is running; stopping it", "name", name)
 	}
 
 	log.Info("stopping box", "name", name)

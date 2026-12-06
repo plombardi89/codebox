@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,22 +36,43 @@ func confirm(cmd *cobra.Command, prompt string) (bool, error) {
 		)
 	}
 
-	if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "%s [y/N]: ", prompt); err != nil {
+	return askYesNo(cmd.Context(), in, cmd.ErrOrStderr(), prompt)
+}
+
+// askYesNo prompts on errOut and reads one answer from in.
+//
+// The read runs in its own goroutine so that an interrupt ends the prompt.
+// Read directly, a Ctrl-C at "[y/N]" only printed "interrupted, cleaning up"
+// while the read -- restarted by the kernel after the signal -- kept waiting.
+func askYesNo(ctx context.Context, in io.Reader, errOut io.Writer, prompt string) (bool, error) {
+	if _, err := fmt.Fprintf(errOut, "%s [y/N]: ", prompt); err != nil {
 		return false, err
 	}
 
-	reader := bufio.NewReader(in)
+	answer := make(chan string, 1)
 
-	line, err := reader.ReadString('\n')
-	if err != nil && line == "" {
-		return false, nil
-	}
+	go func() {
+		// A read error leaves whatever was typed, possibly nothing, and
+		// anything but "y" or "yes" counts as "no".
+		line, err := bufio.NewReader(in).ReadString('\n')
+		ignoreErr(err)
 
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
-		return true, nil
-	default:
-		return false, nil
+		answer <- line
+	}()
+
+	select {
+	case <-ctx.Done():
+		_, err := fmt.Fprintln(errOut)
+
+		return false, errors.Join(ctx.Err(), err)
+
+	case line := <-answer:
+		switch strings.ToLower(strings.TrimSpace(line)) {
+		case "y", "yes":
+			return true, nil
+		default:
+			return false, nil
+		}
 	}
 }
 

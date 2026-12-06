@@ -320,6 +320,28 @@ func TestDown_AlreadyStoppedIsNotAnError(t *testing.T) {
 	if !strings.Contains(env.errOut.String(), "already stopped") {
 		t.Errorf("stderr = %q, want it to say the box is already stopped", env.errOut)
 	}
+
+	if env.provider.statusCalls != 1 || env.provider.downCalls != 0 {
+		t.Errorf("status=%d down=%d, want the live status checked and no stop issued",
+			env.provider.statusCalls, env.provider.downCalls)
+	}
+}
+
+// TestDown_StopsABoxStartedElsewhere covers a stale cache: a box recorded as
+// stopped but started from the console was reported "already stopped" and
+// left running and billing.
+func TestDown_StopsABoxStartedElsewhere(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+	env.provider.liveStatus = state.StatusUp
+
+	if err := env.run("down", "mybox"); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+
+	if env.provider.downCalls != 1 {
+		t.Error("a running box recorded as stopped was not stopped")
+	}
 }
 
 // TestRm_RefusesWithoutConfirmation is the guard on an irreversible action.
