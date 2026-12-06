@@ -233,6 +233,10 @@ func (f *fakeAPI) routes() {
 	f.mux.HandleFunc("POST /firewalls/{id}/actions/apply_to_resources", f.applyFirewall)
 	f.mux.HandleFunc("POST /firewalls/{id}/actions/remove_from_resources", f.removeFirewall)
 
+	f.mux.HandleFunc("GET /server_types", f.listServerTypes)
+	f.mux.HandleFunc("GET /locations", f.listLocations)
+	f.mux.HandleFunc("GET /images", f.listImages)
+
 	f.mux.HandleFunc("GET /servers", f.listServers)
 	f.mux.HandleFunc("POST /servers", f.createServer)
 	f.mux.HandleFunc("GET /servers/{id}", f.getServer)
@@ -690,6 +694,65 @@ func (f *fakeAPI) detachLocked(fw *schema.Firewall, serverID int64) {
 	})
 }
 
+// --- server types, locations and images ------------------------------------
+
+// The locations the fake knows, and the server types and images in them.
+var (
+	fakeLocations   = []string{"hel1", "fsn1", "nbg1"}
+	fakeServerTypes = map[string]struct {
+		arch      string
+		locations []string
+	}{
+		"cx33":  {"x86", fakeLocations},
+		"cpx31": {"x86", fakeLocations},
+		"cpx41": {"x86", fakeLocations},
+		"cax11": {"arm", []string{"fsn1"}},
+	}
+	fakeImages = map[string][]string{
+		"fedora-45":       {"x86", "arm"},
+		"fedora-x86-only": {"x86"},
+	}
+)
+
+func (f *fakeAPI) listServerTypes(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	out := []schema.ServerType{}
+
+	if st, ok := fakeServerTypes[name]; ok {
+		t := schema.ServerType{ID: int64(len(name)), Name: name, Architecture: st.arch}
+
+		for i, l := range st.locations {
+			t.Locations = append(t.Locations, schema.ServerTypeLocation{ID: int64(i + 1), Name: l})
+		}
+
+		out = append(out, t)
+	}
+
+	writeJSON(w, http.StatusOK, schema.ServerTypeListResponse{ServerTypes: out})
+}
+
+func (f *fakeAPI) listLocations(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	out := []schema.Location{}
+
+	if i := slices.Index(fakeLocations, name); i >= 0 {
+		out = append(out, schema.Location{ID: int64(i + 1), Name: name})
+	}
+
+	writeJSON(w, http.StatusOK, schema.LocationListResponse{Locations: out})
+}
+
+func (f *fakeAPI) listImages(w http.ResponseWriter, r *http.Request) {
+	name, arch := r.URL.Query().Get("name"), r.URL.Query().Get("architecture")
+	out := []schema.Image{}
+
+	if slices.Contains(fakeImages[name], arch) {
+		out = append(out, schema.Image{ID: int64(len(name)), Name: hcloud.Ptr(name), Architecture: arch, Type: "system"})
+	}
+
+	writeJSON(w, http.StatusOK, schema.ImageListResponse{Images: out})
+}
+
 // --- servers ---------------------------------------------------------------
 
 // addServer seeds a server and returns its ID.
@@ -737,6 +800,14 @@ func (f *fakeAPI) setServerStatus(id int64, status string) {
 	if s, ok := f.servers[id]; ok {
 		s.Status = status
 	}
+}
+
+// writeCount reports how many requests that change something were received.
+func (f *fakeAPI) writeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.writes
 }
 
 // serverCount reports how many servers exist.

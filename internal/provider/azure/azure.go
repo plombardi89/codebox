@@ -163,12 +163,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 	create := !req.UserData.IsZero()
 
-	cfg, err := configFrom(req)
-	if err != nil {
-		return err
-	}
-
-	vmSize, location, err := settingsFor(cfg, st)
+	cfg, vmSize, location, err := createSettings(req)
 	if err != nil {
 		return err
 	}
@@ -328,22 +323,38 @@ func settingsFor(cfg *Config, st *state.Box) (vmSize, location string, err error
 	return vmSize, location, nil
 }
 
-// CheckRebuild implements provider.RebuildChecker. It returns the error Up
-// would return for rebuilding the box's VM with req's settings -- a config of
-// the wrong type, another subscription, another region -- without calling
-// Azure. 'up --recreate' destroys the VM before calling Up, so a rebuild that
-// is going to be refused must be caught first, while the box is intact.
-func (a *azureProvider) CheckRebuild(_ context.Context, req provider.Request) error {
-	cfg, err := configFrom(req)
-	if err != nil {
-		return err
+// createSettings resolves and checks what to create the box's VM with: the
+// configuration, the subscription, and the VM's size and region. Up uses it
+// before it creates anything, and CheckRebuild before 'up --recreate'
+// destroys the VM.
+func createSettings(req provider.Request) (cfg *Config, vmSize, location string, err error) {
+	if cfg, err = configFrom(req); err != nil {
+		return nil, "", "", err
 	}
 
 	if _, err := resolveSubscriptionID(cfg, req.Box); err != nil {
-		return err
+		return nil, "", "", err
 	}
 
-	_, _, err = settingsFor(cfg, req.Box)
+	if vmSize, location, err = settingsFor(cfg, req.Box); err != nil {
+		return nil, "", "", err
+	}
+
+	for _, f := range []struct{ flag, value string }{{"--azure-vm-size", vmSize}, {"--azure-location", location}} {
+		if f.value == "" {
+			return nil, "", "", fmt.Errorf("%s must not be empty", f.flag)
+		}
+	}
+
+	return cfg, vmSize, location, nil
+}
+
+// CheckRebuild implements provider.Provider. It returns the error Up would
+// return for rebuilding the box's VM with req's settings -- a config of the
+// wrong type, another subscription, another region, an empty size -- without
+// calling Azure.
+func (a *azureProvider) CheckRebuild(_ context.Context, req provider.Request) error {
+	_, _, _, err := createSettings(req)
 
 	return err
 }

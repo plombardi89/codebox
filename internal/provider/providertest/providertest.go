@@ -51,6 +51,10 @@ type Cloud interface {
 	// Config returns the provider configuration a box is created with.
 	Config() provider.Config
 
+	// InvalidRebuilds returns configurations that a box created with Config
+	// cannot be rebuilt with, by what is wrong with each.
+	InvalidRebuilds() map[string]provider.Config
+
 	// Writes returns how many requests that change something the provider
 	// has sent so far.
 	Writes() int
@@ -150,10 +154,7 @@ var scenarios = []scenario{
 	{name: "a box whose firewall is gone", run: testFirewallMissing},
 	{name: "a firewall shared with something else is not changed", run: testFirewallShared},
 	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite},
-	{
-		name:    "rebuild settings are checked before anything is destroyed",
-		pending: "step E: CheckRebuild is part of every provider",
-	},
+	{name: "rebuild settings are checked before anything is destroyed", run: testCheckRebuild},
 	{
 		name:    "the VM's identity changes when it is rebuilt",
 		pending: "step F: providers record the VM's identity",
@@ -723,6 +724,55 @@ func testSameNameElsewhere(e *env) {
 
 	if !e.c.HasResources(e.t, other.st.Name, other.keyID) {
 		e.t.Error("another box's resources were deleted")
+	}
+}
+
+// testCheckRebuild covers 'up --recreate' with settings the new VM cannot be
+// created with. The rebuild destroys the VM before it creates the new one, so
+// CheckRebuild must refuse such settings first, changing nothing -- and the
+// create must refuse them too, before it changes anything.
+func testCheckRebuild(e *env) {
+	b := e.createdBox()
+	writes := e.c.Writes()
+
+	if err := e.p.CheckRebuild(e.ctx, b.create(e)); err != nil {
+		e.t.Fatalf("CheckRebuild of the settings the box was created with: %v", err)
+	}
+
+	invalid := e.c.InvalidRebuilds()
+	if len(invalid) == 0 {
+		e.t.Fatal("the harness offers no invalid rebuild settings")
+	}
+
+	for name, cfg := range invalid {
+		req := b.create(e)
+		req.Config = cfg
+
+		if err := e.p.CheckRebuild(e.ctx, req); err == nil {
+			e.t.Errorf("CheckRebuild accepted %s", name)
+		}
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("CheckRebuild changed something in the cloud")
+	}
+
+	e.expectVM(b, VMRunning)
+	e.mustDestroyVM(b.existing(e))
+
+	writes = e.c.Writes()
+
+	for name, cfg := range invalid {
+		req := b.create(e)
+		req.Config = cfg
+
+		if err := e.p.Up(e.ctx, req); err == nil {
+			e.t.Errorf("Up created the VM with %s", name)
+		}
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("a create with invalid settings changed something in the cloud before refusing them")
 	}
 }
 

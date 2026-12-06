@@ -37,6 +37,21 @@ func (c *cloud) Config() provider.Config {
 	return &Config{VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription}
 }
 
+func (c *cloud) InvalidRebuilds() map[string]provider.Config {
+	return map[string]provider.Config{
+		"another region": &Config{
+			VMSize: DefaultVMSize, Location: "eastus", LocationSet: true, SubscriptionID: testSubscription,
+		},
+		"another subscription": &Config{
+			VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: "00000000-0000-0000-0000-0000000000ff",
+		},
+		"no VM size": &Config{
+			VMSize: "", VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
+		},
+		"another provider's configuration": struct{}{},
+	}
+}
+
 func (c *cloud) Writes() int {
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()

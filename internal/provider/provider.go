@@ -193,6 +193,17 @@ type Provider interface {
 	// For a box with no VM it returns an error wrapping ErrNeedsCreate.
 	Status(ctx context.Context, req Request) error
 
+	// CheckRebuild tells, before a box's VM is destroyed, whether it can be
+	// rebuilt as req, the request the new VM will be created with, asks.
+	//
+	// 'up --recreate' destroys the VM and its boot disk before creating the
+	// new one. A request the provider would refuse only when it creates the
+	// VM -- a server type that does not exist, a region the box's other
+	// resources cannot follow -- would otherwise leave the box with no VM
+	// at all. CheckRebuild changes nothing, and returns the error Up would,
+	// explaining what to do differently.
+	CheckRebuild(ctx context.Context, req Request) error
+
 	// FirewallStore gives AllowSSH, RevokeSSH, RevokeAllSSH and
 	// ListSSHRules access to the box's cloud firewall.
 	FirewallStore
@@ -241,20 +252,6 @@ type KeyEscrower interface {
 	// EscrowsPrivateKey reports whether Request.SSHPrivateKey must be
 	// populated for this provider.
 	EscrowsPrivateKey() bool
-}
-
-// RebuildChecker is implemented by providers that can tell, before a box's VM
-// is destroyed, whether it can be rebuilt as requested.
-//
-// 'up --recreate' destroys the VM and its boot disk before creating the new
-// one. A request the provider would refuse only when it creates the VM -- a
-// changed region the box's other resources cannot follow, say -- would
-// otherwise leave the box with no VM at all.
-type RebuildChecker interface {
-	// CheckRebuild validates req, the request the new VM will be created
-	// with, against the box as it exists. It changes nothing, and returns an
-	// error that explains what to do differently if the rebuild would fail.
-	CheckRebuild(ctx context.Context, req Request) error
 }
 
 // Registry holds named Provider implementations and allows lookup by name.

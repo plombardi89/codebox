@@ -711,11 +711,6 @@ func TestUp_RefusesToMoveABox(t *testing.T) {
 	}
 }
 
-// The signature 'up --recreate' looks for, as provider.RebuildChecker.
-var _ interface {
-	CheckRebuild(ctx context.Context, req provider.Request) error
-} = (*azureProvider)(nil)
-
 // TestCheckRebuild_RefusesWhatUpWould covers 'up --recreate' with settings
 // the rebuild will refuse: the check runs before the VM is destroyed, so it
 // must report exactly what Up would, and without calling Azure.
@@ -732,6 +727,7 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 		"a new size":                {cfg: &Config{VMSize: "standard_d8ads_v6", VMSizeSet: true}},
 		"another region":            {cfg: &Config{Location: "eastus", LocationSet: true}, wantErr: "cannot be moved"},
 		"another subscription":      {cfg: &Config{SubscriptionID: "other"}, wantErr: "lives in subscription"},
+		"an empty size":             {cfg: &Config{VMSizeSet: true}, wantErr: "--azure-vm-size must not be empty"},
 		"another provider's config": {cfg: struct{}{}, wantErr: "unexpected config type"},
 	} {
 		t.Run(name, func(t *testing.T) {

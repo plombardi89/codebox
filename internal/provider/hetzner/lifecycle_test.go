@@ -494,3 +494,60 @@ func TestDown_SurfacesAPIErrors(t *testing.T) {
 		t.Error("the box was recorded as stopped although it is still running")
 	}
 }
+
+// TestCheckRebuild_SaysWhatIsWrong covers 'up --recreate' with settings the
+// new server cannot be created with: the error names what to change, and the
+// lookups behind it are reads only.
+func TestCheckRebuild_SaysWhatIsWrong(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cfg     *Config
+		wantErr string
+	}{
+		"an empty server type": {
+			&Config{ServerTypeSet: true, Location: DefaultLocation, Image: DefaultImage},
+			"--hetzner-server-type must not be empty",
+		},
+		"an unknown server type": {
+			&Config{ServerType: "cx999", ServerTypeSet: true, Location: DefaultLocation, Image: DefaultImage},
+			`server type "cx999" does not exist`,
+		},
+		"a server type the location lacks": {
+			&Config{ServerType: "cax11", ServerTypeSet: true, Location: "nbg1", LocationSet: true, Image: DefaultImage},
+			"not available in nbg1",
+		},
+		"an unknown location": {
+			&Config{ServerType: DefaultServerType, Location: "atlantis", LocationSet: true, Image: DefaultImage},
+			`location "atlantis" does not exist`,
+		},
+		"an image for another architecture": {
+			&Config{ServerType: "cax11", ServerTypeSet: true, Location: "fsn1", LocationSet: true, Image: "fedora-x86-only"},
+			`image "fedora-x86-only" does not exist at Hetzner for arm servers`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, api := newTestProvider(t)
+			req := createRequest(t, "mybox")
+			req.Config = tc.cfg
+
+			if err := p.CheckRebuild(context.Background(), req); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("CheckRebuild error = %v, want one mentioning %q", err, tc.wantErr)
+			}
+
+			if api.writeCount() != 0 {
+				t.Error("CheckRebuild changed something")
+			}
+		})
+	}
+
+	// A lookup that fails is no answer, and is reported as such.
+	p, api := newTestProvider(t)
+	api.failOn("GET /server_types", http.StatusServiceUnavailable, "unavailable")
+
+	if err := p.CheckRebuild(context.Background(), createRequest(t, "mybox")); err == nil {
+		t.Error("CheckRebuild succeeded although the server type could not be looked up")
+	}
+}

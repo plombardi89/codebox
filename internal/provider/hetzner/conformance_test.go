@@ -35,12 +35,29 @@ func (c *cloud) Config() provider.Config {
 	return &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage}
 }
 
-func (c *cloud) Writes() int {
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
+func (c *cloud) InvalidRebuilds() map[string]provider.Config {
+	explicit := func(serverType, location, image string) *Config {
+		return &Config{
+			ServerType: serverType, ServerTypeSet: true,
+			Location: location, LocationSet: true,
+			Image: image,
+		}
+	}
 
-	return c.api.writes
+	return map[string]provider.Config{
+		"no server type":                      explicit("", DefaultLocation, DefaultImage),
+		"a server type Hetzner does not have": explicit("cx999", DefaultLocation, DefaultImage),
+		"no location":                         explicit(DefaultServerType, "", DefaultImage),
+		"a location Hetzner does not have":    explicit(DefaultServerType, "atlantis", DefaultImage),
+		"a server type the location lacks":    explicit("cax11", DefaultLocation, DefaultImage),
+		"no image":                            explicit(DefaultServerType, DefaultLocation, ""),
+		"an image Hetzner does not have":      explicit(DefaultServerType, DefaultLocation, "fedora-1"),
+		"an image not for the server type's":  explicit("cax11", "fsn1", "fedora-x86-only"),
+		"another provider's configuration":    struct{}{},
+	}
 }
+
+func (c *cloud) Writes() int { return c.api.writeCount() }
 
 // recorded returns the ID the box records under key, failing the test if
 // there is none.

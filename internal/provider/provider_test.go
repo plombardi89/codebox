@@ -30,6 +30,8 @@ func (f fakeProvider) Delete(context.Context, provider.Request) error    { retur
 func (f fakeProvider) DestroyVM(context.Context, provider.Request) error { return nil }
 func (f fakeProvider) Status(context.Context, provider.Request) error    { return nil }
 
+func (f fakeProvider) CheckRebuild(context.Context, provider.Request) error { return nil }
+
 func (f fakeProvider) OpenFirewall(context.Context, provider.Request) (provider.BoxFirewall, error) {
 	return nil, nil
 }

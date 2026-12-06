@@ -219,27 +219,6 @@ func (h *hetznerProvider) pollServer(
 	}
 }
 
-// settingsFor resolves what to create a box's server with.
-//
-// A server rebuilt -- by --recreate, or after it was deleted out of band --
-// keeps the type and location it was created with unless others are given
-// explicitly, so a box created with --hetzner-location fsn1 is not moved to
-// the default location. The image follows the flags, so a rebuild picks up a
-// newer default.
-func settingsFor(cfg *Config, st *state.Box) (serverType, location, image string) {
-	serverType, location, image = cfg.ServerType, cfg.Location, cfg.Image
-
-	if rec := st.ProviderData[KeyServerType]; rec != "" && !cfg.ServerTypeSet {
-		serverType = rec
-	}
-
-	if rec := st.ProviderData[KeyLocation]; rec != "" && !cfg.LocationSet {
-		location = rec
-	}
-
-	return serverType, location, image
-}
-
 func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 	create := !req.UserData.IsZero()
@@ -294,11 +273,6 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req provider.Request, res *boxResources) error {
 	st, key := req.Box, req.KeyID
 
-	cfg, ok := req.Config.(*Config)
-	if !ok {
-		return fmt.Errorf("hetzner: unexpected config type %T", req.Config)
-	}
-
 	// Names are unique per project, so another box's server or firewall of
 	// the box's name would make the create fail partway. It may be that of
 	// another machine's box of the same name, and is not touched.
@@ -315,7 +289,12 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 				"if it is unused, or choose a different box name", boxname.HostPrefix+st.Name)
 	}
 
-	serverType, location, image := settingsFor(cfg, st)
+	settings, err := resolveSettings(ctx, client, req)
+	if err != nil {
+		return err
+	}
+
+	serverType, location, image := settings.serverType.Name, settings.location.Name, settings.image.Name
 
 	st.EnsureProviderData()
 
