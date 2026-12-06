@@ -127,10 +127,6 @@ func (h *hetznerProvider) ensureFirewall(
 			return nil, fmt.Errorf("creating firewall %s: %w", name, err)
 		}
 
-		if result.Firewall == nil {
-			return nil, fmt.Errorf("creating firewall %s: the API returned no firewall", name)
-		}
-
 		// Record the firewall the moment it exists. If the wait below fails,
 		// an unrecorded firewall could not be found by the box's own later
 		// commands, would block re-creating one under its name, and would
@@ -138,8 +134,8 @@ func (h *hetznerProvider) ensureFirewall(
 		st.EnsureProviderData()
 		st.ProviderData[KeyFirewallID] = strconv.FormatInt(result.Firewall.ID, 10)
 
-		if err := waitForActions(ctx, client, result.Actions); err != nil {
-			return nil, err
+		if err := client.Action.WaitFor(ctx, result.Actions...); err != nil {
+			return nil, fmt.Errorf("waiting for firewall %s to be created: %w", name, err)
 		}
 
 		return result.Firewall, nil
@@ -152,8 +148,8 @@ func (h *hetznerProvider) ensureFirewall(
 		return nil, fmt.Errorf("setting firewall rules on %s: %w", fw.Name, err)
 	}
 
-	if err := waitForActions(ctx, client, actions); err != nil {
-		return nil, err
+	if err := client.Action.WaitFor(ctx, actions...); err != nil {
+		return nil, fmt.Errorf("waiting for the rules of firewall %s: %w", fw.Name, err)
 	}
 
 	return fw, nil
@@ -189,7 +185,11 @@ func (h *hetznerProvider) attachFirewall(
 		return fmt.Errorf("attaching firewall %s to server %d: %w", fw.Name, serverID, err)
 	}
 
-	return waitForActions(ctx, client, actions)
+	if err := client.Action.WaitFor(ctx, actions...); err != nil {
+		return fmt.Errorf("waiting for firewall %s to be attached: %w", fw.Name, err)
+	}
+
+	return nil
 }
 
 // deleteFirewall removes the box's firewall and clears its recorded ID.
@@ -228,8 +228,8 @@ func (h *hetznerProvider) deleteFirewall(
 			return fmt.Errorf("detaching firewall %s before deletion: %w", fw.Name, err)
 		}
 
-		if err := waitForActions(ctx, client, actions); err != nil {
-			return err
+		if err := client.Action.WaitFor(ctx, actions...); err != nil {
+			return fmt.Errorf("waiting for firewall %s to be detached: %w", fw.Name, err)
 		}
 	}
 
@@ -278,21 +278,6 @@ func sshRules(allowed []string) []hcloud.FirewallRule {
 		SourceIPs:   sources,
 		Description: hcloud.Ptr(sshRuleDescription),
 	}}
-}
-
-// waitForActions waits for a batch of Hetzner actions to complete.
-func waitForActions(ctx context.Context, client *hcloud.Client, actions []*hcloud.Action) error {
-	for _, a := range actions {
-		if a == nil {
-			continue
-		}
-
-		if err := client.Action.WaitFor(ctx, a); err != nil {
-			return fmt.Errorf("waiting for firewall action: %w", err)
-		}
-	}
-
-	return nil
 }
 
 // isCodeboxSSHRule reports whether a rule is the inbound SSH rule codebox

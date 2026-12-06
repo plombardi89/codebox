@@ -26,7 +26,6 @@ func TestPublicIPv4(t *testing.T) {
 	}{
 		{name: "server with IPv4", server: withIP, want: "192.0.2.10"},
 		{name: "IPv6-only server has no IPv4", server: withoutIP, want: ""},
-		{name: "nil server", server: nil, want: ""},
 	}
 
 	for _, tt := range tests {
