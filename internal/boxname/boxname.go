@@ -49,8 +49,6 @@ var pattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 var Reserved = map[string]bool{
 	// profile.Dir() stores box profiles at <dataDir>/profiles.
 	"profiles": true,
-	// state.LockBox stores advisory locks at <dataDir>/.locks.
-	".locks": true,
 	// Reserved so the data directory can grow a shared ssh/ directory later
 	// without colliding with a user's box.
 	"ssh": true,
@@ -80,11 +78,6 @@ func Validate(name string) error {
 	}
 
 	return nil
-}
-
-// IsValid reports whether name is a usable codebox name.
-func IsValid(name string) bool {
-	return Validate(name) == nil
 }
 
 // suggest derives a valid name from an invalid one, for use in error messages.
