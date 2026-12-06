@@ -17,11 +17,9 @@ const keyVaultPrefix = "cb-"
 // 3-24 character Azure Key Vault name limit.
 //
 // Key Vault names are globally unique across all of Azure, not per
-// subscription, so the hash must be wide enough to make collisions with
-// unrelated tenants negligible; 64 bits gives that margin, where 32 bits would
-// make a collision likely at a few tens of thousands of vaults platform-wide.
-// A collision is not merely inconvenient: vault creation fails, and the purge
-// path would target a vault belonging to someone else.
+// subscription, so the hash is 64 bits wide to make collisions with unrelated
+// tenants negligible. A collision would fail vault creation and point the
+// purge path at a vault belonging to someone else.
 func keyVaultName(rgID string) string {
 	h := sha256.Sum256([]byte(strings.ToLower(rgID)))
 	return fmt.Sprintf("%s%x", keyVaultPrefix, h[:8]) // 8 bytes = 16 hex chars

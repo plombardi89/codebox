@@ -401,8 +401,8 @@ func TestUp_RecordsResourceGroupWhenVMCreationFails(t *testing.T) {
 }
 
 // TestUp_DoesNotCreateAVMWhenEscrowFails ensures the expensive resource is
-// created last: a Key Vault failure used to leave a running, billed VM for a
-// box that never finished being created.
+// created last, so a Key Vault failure does not leave a running, billed VM
+// for a box that never finished being created.
 func TestUp_DoesNotCreateAVMWhenEscrowFails(t *testing.T) {
 	t.Parallel()
 
@@ -542,9 +542,9 @@ func TestDelete_NothingRecordedAndNothingThere(t *testing.T) {
 	}
 }
 
-// TestDelete_RefusesAConflictingSubscription is the data-loss case: with the
-// flag overriding the recorded subscription, the group lookup 404'd, Delete
-// reported success and 'rm' removed the local state of a running box.
+// TestDelete_RefusesAConflictingSubscription is the data-loss case: in the
+// wrong subscription the group lookup 404s, and reporting success would let
+// 'rm' remove the local state of a running box.
 func TestDelete_RefusesAConflictingSubscription(t *testing.T) {
 	t.Parallel()
 
@@ -615,7 +615,8 @@ func TestUp_RefusesToMoveABox(t *testing.T) {
 	}
 }
 
-// TestUp_ResumeOfAMissingVMAsksForACreate is the Azure form of the same case.
+// TestUp_ResumeOfAMissingVMAsksForACreate covers resuming a box whose VM is
+// gone: without a create request, Up must ask for one rather than create a VM.
 func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {
 	t.Parallel()
 
@@ -637,9 +638,9 @@ func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {
 }
 
 // TestUp_RefusesAnotherBoxsResourceGroup covers a box created under a name a
-// box on another machine already uses: the create overwrote that box's tags,
-// firewall rule and escrowed key, and recorded its group, so 'rm' here then
-// deleted the other box entirely.
+// box on another machine already uses: the create must not overwrite that
+// box's tags, firewall rule and escrowed key, nor record its group, which
+// would let 'rm' here delete the other box entirely.
 func TestUp_RefusesAnotherBoxsResourceGroup(t *testing.T) {
 	t.Parallel()
 
@@ -718,8 +719,8 @@ func TestUp_RefusesToMoveAnExistingGroup(t *testing.T) {
 }
 
 // TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn covers a refused group
-// create: the region was recorded anyway, and every later attempt to fix it
-// was refused as a move.
+// create: recording the region anyway would have every later attempt to fix
+// it refused as a move.
 func TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn(t *testing.T) {
 	t.Parallel()
 
@@ -746,8 +747,8 @@ func TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn(t *testing.T) {
 }
 
 // TestUp_ReportsAFailedProvisioning covers a VM that Azure accepted but could
-// not provision: with no power state it read as still settling, and every
-// 'up' waited out the full timeout before failing without the cause.
+// not provision: with no power state it reads as still settling, and 'up'
+// must report the cause rather than wait out the full timeout.
 func TestUp_ReportsAFailedProvisioning(t *testing.T) {
 	t.Parallel()
 

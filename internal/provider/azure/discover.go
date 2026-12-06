@@ -22,11 +22,6 @@ import (
 
 // Discover enumerates the caller's codebox resource groups and reconstructs
 // local state for each, recovering the SSH private key from its Key Vault.
-//
-// This lives with the provider rather than in the CLI because it is entirely
-// Azure API logic. Previously it sat in internal/cli and duplicated this
-// package's credential handling, subscription resolution, power-state mapping,
-// Key Vault naming and resource-group prefix.
 func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]provider.DiscoveredBox, error) {
 	c, err := a.clientsFor(provider.Request{Config: cfg})
 	if err != nil {
@@ -73,7 +68,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 
 	// Per-box failures travel with the boxes that were found, so the caller
 	// can adopt what it can and still report -- and exit non-zero for --
-	// the rest. Logging them here and returning success hid them.
+	// the rest.
 	return found, errors.Join(failures...)
 }
 
@@ -194,8 +189,9 @@ func (a *azureProvider) syncBox(
 	}
 
 	// The region and size are what a rebuild must reuse. Without them, an
-	// adopted box's 'up --recreate' fell back to the defaults: a size other
-	// than the box's, and a region its group is not in, which Azure refuses.
+	// adopted box's 'up --recreate' would fall back to the defaults: a size
+	// other than the box's, and a region its group is not in, which Azure
+	// refuses.
 	if rg.Location != nil {
 		box.ProviderData[KeyLocation] = *rg.Location
 	}

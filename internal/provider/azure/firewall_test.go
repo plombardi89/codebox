@@ -133,8 +133,8 @@ func nsgRules(t *testing.T, f *fakeAzure, rg string) map[string]*armnetwork.Secu
 }
 
 // TestRevokeSSH_MatchesNonCanonicalEntries covers a rule edited in the portal
-// to "203.0.113.7" rather than "203.0.113.7/32". Comparing raw strings made
-// the revoke do nothing while the CLI reported success.
+// to "203.0.113.7" rather than "203.0.113.7/32": the revoke must remove it,
+// not do nothing while the CLI reports success.
 func TestRevokeSSH_MatchesNonCanonicalEntries(t *testing.T) {
 	t.Parallel()
 
@@ -196,8 +196,8 @@ func setNSGSources(t *testing.T, f *fakeAzure, rg string, sources ...string) {
 }
 
 // TestUp_RebuildKeepsRulesCodeboxDoesNotOwn covers rebuilding the VM inside
-// its existing group: the NSG was rewritten with only the SSH rule, which
-// deleted every rule an operator had added.
+// its existing group: rewriting the NSG with only the SSH rule would delete
+// every rule an operator had added.
 func TestUp_RebuildKeepsRulesCodeboxDoesNotOwn(t *testing.T) {
 	t.Parallel()
 

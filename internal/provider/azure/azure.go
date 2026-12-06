@@ -225,10 +225,9 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	// The location is recorded only once the group exists there. Recorded
-	// before, a create Azure refused -- for a region the group was not in --
-	// pinned the box to that region, and every later attempt was refused as
-	// a move.
+	// The location is recorded only once the group exists there, so a create
+	// Azure refused -- for a region the group is not in -- does not pin the
+	// box to that region and have every later attempt refused as a move.
 	st.ProviderData[KeyLocation] = location
 
 	subnetID, err := a.createVNet(ctx, c, rgName, location)
@@ -286,10 +285,8 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 //
 // A box rebuilt inside its existing resource group -- by --recreate, or after
 // its VM was deleted out of band -- must stay in the group's region: Azure
-// rejects resources whose location differs from an existing group's. Those
-// settings were not recorded, so rebuilding a box created with
-// --azure-location used to fail unless the flag was repeated, and its VM size
-// silently reverted to the default.
+// rejects resources whose location differs from an existing group's. It should
+// keep its VM size too, rather than silently revert to the default.
 //
 // The recorded location therefore always applies, and choosing a different
 // one explicitly is an error. The recorded size applies unless a size is
@@ -357,10 +354,9 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, c *clients, st *st
 		return err
 	}
 
-	// "stopped" is a stable state, not a transient one: it is what a
-	// guest 'poweroff' or 'az vm stop' leaves behind, and the VM is
-	// still allocated and billed. Waiting for it to change used to
-	// burn the full timeout and then fail.
+	// "stopped" is as stable as "deallocated": it is what a guest
+	// 'poweroff' or 'az vm stop' leaves behind, and the VM is still
+	// allocated and billed. Either way, the VM is started.
 	if powerState != "running" {
 		a.log.Info("starting VM", "name", st.Name, "power_state", powerState)
 
@@ -413,8 +409,8 @@ func statusOf(powerState string) string {
 //
 // A VM whose create Azure accepted but could not complete -- an allocation
 // failure, say -- has no power state, which reads as "unknown", a state a VM
-// still being provisioned also reports. Waiting for it to settle cost the
-// full timeout on every 'up' and then hid the cause.
+// still being provisioned also reports. Waiting for it to settle would cost
+// the full timeout on every 'up' and then hide the cause.
 //
 // Only a VM with no power state counts. The provisioning state records the
 // last operation, so a failed start of a deallocated VM -- a region short of
@@ -449,10 +445,9 @@ func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatu
 // waitForStablePowerState returns a VM's power state once it is stable:
 // running, deallocated or stopped.
 //
-// Transient states settle on their own. Failing on them turned an 'up'
-// issued shortly after a 'down' into a hard error the user would simply
-// retry. "unknown" is what a VM still being provisioned reports -- the case
-// after an interrupted create.
+// Transient states settle on their own, so an 'up' issued shortly after a
+// 'down' waits rather than fails. "unknown" is what a VM still being
+// provisioned reports -- the case after an interrupted create.
 func (a *azureProvider) waitForStablePowerState(
 	ctx context.Context, c *clients, rg, vmName string,
 ) (string, error) {
@@ -506,9 +501,9 @@ func (a *azureProvider) waitForStablePowerState(
 //
 // The group's name comes from the box's name alone, and box names are only
 // unique per data directory: another machine may own a box of the same name
-// in the subscription. Creating into its group overwrote that box's tags,
-// firewall rule and escrowed key, and recorded the group as this box's, so
-// that 'codebox rm' here then deleted the other box outright. An existing
+// in the subscription. Creating into its group would overwrite that box's
+// tags, firewall rule and escrowed key, and record the group as this box's,
+// so that 'codebox rm' here would delete the other box outright. An existing
 // group is used only if this box has already recorded it, or its tags carry
 // this box's key.
 func (a *azureProvider) claimResourceGroup(
@@ -567,8 +562,8 @@ func (a *azureProvider) createNetworkPrereqs(
 
 	// The tags are what 'codebox sync' rebuilds a box's local state from on
 	// another machine, so everything needed to reach the box is recorded:
-	// without the network mode, an adopted tailnet box was dialled on its
-	// public IP, which its firewall denies.
+	// without the network mode, an adopted tailnet box would be dialled on
+	// its public IP, which its firewall denies.
 	tags := map[string]*string{
 		tagManaged: to.Ptr("true"),
 		tagUserID:  to.Ptr(identity.ObjectID),
@@ -593,9 +588,8 @@ func (a *azureProvider) createNetworkPrereqs(
 	a.log.Info("creating NSG", "name", resourceName, "resource_group", rgName, "allowed_ssh", allowedSSH)
 
 	// When the VM is rebuilt inside an existing group, the NSG already
-	// exists. Writing only the SSH rule replaced the whole rule collection,
-	// deleting every rule an operator had added. Keep those, and reset only
-	// codebox's own SSH rule to what this box's network mode calls for.
+	// exists, perhaps with rules an operator added. Keep those, and reset
+	// only codebox's own SSH rule to what this box's network mode calls for.
 	var existing *armnetwork.SecurityGroup
 
 	switch resp, err := c.nsgs.Get(ctx, rgName, resourceName, nil); {
@@ -987,11 +981,10 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 // alone is not enough -- another machine may own a box of the same name --
 // and deleting a group deletes everything in it.
 //
-// A group that is not the box's is left alone, and is no reason to fail:
-// the group's name is recorded before anything is created in it, so a box
-// that recorded none -- one whose create was refused because the group was
-// another box's, say -- has nothing in the cloud to delete. Only without the
-// box's key, when ownership cannot be told, is that an error.
+// A group that is not the box's is left alone, and is no reason to fail: a
+// group's name is recorded before anything is created in it, so a box that
+// recorded none has nothing in the cloud to delete. Only without the box's
+// key, when ownership cannot be told, is that an error.
 func (a *azureProvider) unrecordedResourceGroup(
 	ctx context.Context, c *clients, req provider.Request,
 ) (string, error) {

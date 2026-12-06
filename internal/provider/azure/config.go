@@ -94,10 +94,9 @@ func configFrom(req provider.Request) (*Config, error) {
 // resolveSubscriptionID picks the subscription to operate in.
 //
 // A box's recorded subscription always wins, because that is where its
-// resources are. Letting the flag override it meant 'rm --azure-subscription-id
-// <other>' got a 404 for the resource group, treated that as "already gone",
-// and deleted the local state while the real group kept running. A flag that
-// disagrees with the recorded value is therefore an error, not a choice.
+// resources are. A flag that disagrees with it is an error, not a choice: in
+// another subscription 'rm' would find no group, take the box as already
+// gone, and delete its local state while the real group kept running.
 //
 // The flag, then the environment, apply only to boxes not yet created.
 func resolveSubscriptionID(cfg *Config, st *state.Box) (string, error) {

@@ -22,13 +22,6 @@ const sshRulePriority = 100
 // An empty slice produces no rules at all. An Azure NSG denies inbound traffic
 // that no rule permits, so this is the deny-all default: boxes are reached
 // over Tailscale and public SSH is a deliberate break-glass action.
-//
-// The previous implementation always emitted a rule with
-// SourceAddressPrefix "*", which in NSG semantics matches every source address
-// and is equivalent to 0.0.0.0/0 plus ::/0. The restrictive alternative was
-// reachable only for identities whose UPN ended in @microsoft.com, and that
-// check failed open for service principals and managed identities, which have
-// no UPN at all -- so every CI and automation run got the wide-open rule.
 func sshSecurityRules(allowed []string) []*armnetwork.SecurityRule {
 	if len(allowed) == 0 {
 		return nil
@@ -288,9 +281,9 @@ func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) 
 // ListSSHRules implements provider.Firewaller.
 //
 // A security group attached to nothing protects nothing, and Azure lets all
-// inbound traffic reach a NIC with no group. Listing its rules anyway told
-// the user the box was reachable over Tailscale only while every port was
-// open, so that is reported as no firewall at all.
+// inbound traffic reach a NIC with no group. Listing its rules anyway would
+// tell the user the box was reachable over Tailscale only while every port
+// was open, so that is reported as no firewall at all.
 func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
 	fw, err := a.boxNSG(ctx, req)
 	if err != nil {
@@ -308,8 +301,8 @@ func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) 
 // sameSource reports whether an NSG source prefix denotes the normalised CIDR.
 //
 // Prefixes added in the portal need not be in canonical form -- "203.0.113.7"
-// rather than "203.0.113.7/32" -- and comparing raw strings made revoking such
-// an entry silently do nothing.
+// rather than "203.0.113.7/32" -- and comparing raw strings would make
+// revoking such an entry silently do nothing.
 func sameSource(existing, cidr string) bool {
 	if existing == cidr {
 		return true
