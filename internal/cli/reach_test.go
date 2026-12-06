@@ -351,8 +351,15 @@ func TestUp_ReadinessDoesNotUndoAConcurrentChange(t *testing.T) {
 			t.Helper()
 
 			st := loadState(t, env, "mybox")
-			st.ProviderData = map[string]string{"server_id": "2"}
+			st.VMID = "vm-2"
 			st.TailscaleHost = ""
+			env.writeBox(t, st)
+		},
+		"down": func(t *testing.T, env *testEnv) {
+			t.Helper()
+
+			st := loadState(t, env, "mybox")
+			st.SetDown()
 			env.writeBox(t, st)
 		},
 	} {
@@ -376,6 +383,12 @@ func TestUp_ReadinessDoesNotUndoAConcurrentChange(t *testing.T) {
 
 			if st, err := state.LoadBox(env.dataDir, "mybox"); err == nil && st.TailscaleHost != "" {
 				t.Errorf("TailscaleHost = %q, recorded on a box that changed during the wait", st.TailscaleHost)
+			}
+
+			// Nor is it reported as where the box is.
+			if strings.Contains(env.out.String(), "127.0.0.1") || !strings.Contains(env.errOut.String(), "not recorded") {
+				t.Errorf("stdout = %q, stderr = %q; want the address the old VM answered at not reported",
+					env.out, env.errOut)
 			}
 
 			if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); strings.Contains(string(config), "Host ") {

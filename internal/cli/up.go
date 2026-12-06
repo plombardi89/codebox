@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"os"
 	"strings"
 	"time"
@@ -705,7 +704,6 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 	// The box as this 'up' left it, to tell whether it is still the same VM
 	// once the wait is over.
 	broughtUp := *st
-	broughtUp.ProviderData = maps.Clone(st.ProviderData)
 
 	var (
 		addr    string
@@ -733,11 +731,21 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 		addr, hostKey = reached, hostKeys.Unpinned()
 	}
 
-	if err := recordReachable(dataDir, &broughtUp, addr, hostKey, log); err != nil {
-		if errors.Is(err, hostkey.ErrMismatch) {
+	switch err := recordReachable(dataDir, &broughtUp, addr, hostKey, log); {
+	case errors.Is(err, hostkey.ErrMismatch):
+		return err
+
+	// What was reached is a VM the box no longer has: where it was reached
+	// is reported nowhere, not even below.
+	case errors.Is(err, errVMChanged):
+		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "%s was deleted, stopped or rebuilt while waiting for SSH; "+
+			"where it was reached is not recorded.\n", name); err != nil {
 			return err
 		}
 
+		addr = ""
+
+	case err != nil:
 		log.Warn("could not record where the box was reached", "name", name, "error", err)
 	}
 
@@ -758,9 +766,9 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 //
 // It works under the box lock, on freshly loaded state. The lock was
 // released while waiting for SSH, and another command may have deleted the
-// box or rebuilt its VM meanwhile; what this 'up' learnt is then about a VM
-// that is gone. So it is recorded only if the box is still the one broughtUp
-// describes: the same status, and the same recorded cloud resources.
+// box, stopped it or rebuilt its VM meanwhile; what this 'up' learnt is then
+// about a VM that is gone. So it is recorded only if the box still has the
+// VM broughtUp describes, and otherwise errVMChanged is returned.
 func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey ssh.PublicKey, log *slog.Logger) error {
 	name := broughtUp.Name
 
@@ -780,17 +788,13 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		log.Info("the box was deleted while waiting for SSH; not recording where it was reached", "name", name)
-
-		return nil
+		return errVMChanged
 
 	case err != nil:
 		return err
 
 	case !sameVM(st, broughtUp):
-		log.Info("the box changed while waiting for SSH; not recording where it was reached", "name", name)
-
-		return nil
+		return errVMChanged
 	}
 
 	// First: if another key was pinned meanwhile, by ssh in another

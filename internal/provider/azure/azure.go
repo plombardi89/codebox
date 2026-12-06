@@ -377,10 +377,23 @@ func requireID(id *string, resource string) (string, error) {
 	return *id, nil
 }
 
+// vmIDOf is the identity of a VM as state.Box records it: the unique ID
+// Azure gives it when it is created, which a VM created again under the same
+// name does not share.
+func vmIDOf(vm *armcompute.VirtualMachine) string {
+	if vm == nil || vm.Properties == nil || vm.Properties.VMID == nil {
+		return ""
+	}
+
+	return *vm.Properties.VMID
+}
+
 // resumeVM brings the box's VM to a running state. It returns errVMNotFound
 // if the VM is gone by the time it is started.
 func (a *azureProvider) resumeVM(ctx context.Context, b *boxGroup, st *state.Box) error {
 	c, rg, vmName := b.c, b.name, b.vmName
+
+	st.VMID = vmIDOf(b.vm)
 
 	a.log.Debug("resuming the box's VM", "resource_group", rg, "vm_name", vmName)
 
@@ -769,9 +782,12 @@ func (a *azureProvider) createVM(
 
 	st.ProviderData[KeyVMName] = resourceName
 
-	if _, err := vmPoller.PollUntilDone(ctx, a.pollOptions()); err != nil {
+	resp, err := vmPoller.PollUntilDone(ctx, a.pollOptions())
+	if err != nil {
 		return fmt.Errorf("waiting for VM creation: %w", err)
 	}
+
+	st.VMID = vmIDOf(&resp.VirtualMachine)
 
 	return nil
 }
@@ -869,6 +885,8 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 
 	if b.vm == nil {
 		a.log.Info("the box has no VM to delete", "name", req.Box.Name)
+		req.Box.VMID = ""
+
 		return nil
 	}
 
@@ -885,6 +903,9 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 	vmPoller, err := c.vms.BeginDelete(ctx, rg, vmName, nil)
 	if isNotFound(err) {
 		a.log.Info("VM disappeared before deletion", "resource_group", rg, "vm_name", vmName)
+
+		req.Box.VMID = ""
+
 		return nil
 	}
 
@@ -893,6 +914,8 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 	}
 
 	a.log.Info("VM deleted", "resource_group", rg, "vm_name", vmName)
+
+	req.Box.VMID = ""
 
 	// Delete the OS disk explicitly: a VM created without
 	// DeleteOption=Delete keeps it when the VM is deleted.
@@ -941,6 +964,7 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 
 	a.log.Info("resource group deleted", "name", b.name)
 	forgetResources(st.ProviderData)
+	st.VMID = ""
 
 	return nil
 }
@@ -956,6 +980,8 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 	if b.vm == nil {
 		return fmt.Errorf("box %q has no VM: %w", st.Name, provider.ErrNeedsCreate)
 	}
+
+	st.VMID = vmIDOf(b.vm)
 
 	powerState := "unknown"
 	if p := b.vm.Properties; p != nil && p.InstanceView != nil {

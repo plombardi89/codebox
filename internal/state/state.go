@@ -91,6 +91,12 @@ type Box struct {
 	Profile       string            `json:"profile"`
 	ProviderData  map[string]string `json:"provider_data"`
 
+	// VMID identifies the box's VM, as its provider does: it is the same for
+	// as long as the VM exists, and a VM rebuilt with the same settings gets
+	// a new one. Providers record it whenever they find the VM, and clear it
+	// when they delete it. Empty means no VM is known.
+	VMID string `json:"vm_id"`
+
 	// Network is how the box is reached: NetworkTailscale or NetworkPublic.
 	Network string `json:"network"`
 

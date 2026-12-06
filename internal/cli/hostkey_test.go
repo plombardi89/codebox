@@ -272,34 +272,45 @@ func TestConnectAddress_PinsTheHostKey(t *testing.T) {
 
 // TestConnectAddress_DoesNotPinTheKeyOfAChangedBox: rebuilt while 'ssh
 // --wait' waited, the box has had its pin reset, and the key seen may be its
-// predecessor's.
+// predecessor's. It is not pinned, and the address it answered at is not
+// returned to connect to -- whether or not a key was pinned before.
 func TestConnectAddress_DoesNotPinTheKeyOfAChangedBox(t *testing.T) {
-	fastPolling(t)
+	for name, pinned := range map[string]bool{"no key pinned": false, "a key pinned": true} {
+		t.Run(name, func(t *testing.T) {
+			fastPolling(t)
 
-	env := newTestEnv(t)
-	box := newProbeBox(t, env)
+			env := newTestEnv(t)
+			hostKey := newHostKey(t)
+			box := newProbeBoxWithHostKey(t, env, hostKey)
 
-	var once sync.Once
+			if pinned {
+				pin(t, env, hostKey.PublicKey())
+			}
 
-	stubTailnet(t, func(context.Context, string) (string, error) {
-		once.Do(func() {
-			st := loadState(t, env, "mybox")
-			st.ProviderData = map[string]string{"server_id": "2"}
-			env.writeBox(t, st)
+			var once sync.Once
+
+			stubTailnet(t, func(context.Context, string) (string, error) {
+				once.Do(func() {
+					st := loadState(t, env, "mybox")
+					st.VMID = "vm-2"
+					env.writeBox(t, st)
+				})
+
+				return "127.0.0.1", nil
+			})
+
+			cmd := env.root
+			cmd.SetContext(context.Background())
+
+			host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, false, discardLog())
+			if !errors.Is(err, errVMChanged) || host != "" {
+				t.Fatalf("connectAddress = (%q, %v), want errVMChanged and no address", host, err)
+			}
+
+			if got := readKnownHosts(t, env); !pinned && got != "" {
+				t.Errorf("known_hosts = %q, pinned for a box rebuilt during the wait", got)
+			}
 		})
-
-		return "127.0.0.1", nil
-	})
-
-	cmd := env.root
-	cmd.SetContext(context.Background())
-
-	if _, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, false, discardLog()); err != nil {
-		t.Fatalf("connectAddress: %v", err)
-	}
-
-	if got := readKnownHosts(t, env); got != "" {
-		t.Errorf("known_hosts = %q, pinned for a box rebuilt during the wait", got)
 	}
 }
 
@@ -317,11 +328,11 @@ func TestPinProbedHostKey_WaitsForTheLock(t *testing.T) {
 
 	done := make(chan error, 1)
 
-	go func() { done <- pinProbedHostKey(env.dataDir, box, key, discardLog()) }()
+	go func() { done <- checkProbedVM(env.dataDir, box, key, discardLog()) }()
 
 	select {
 	case err := <-done:
-		t.Fatalf("pinProbedHostKey returned (%v) while another command held the lock", err)
+		t.Fatalf("checkProbedVM returned (%v) while another command held the lock", err)
 	case <-time.After(200 * time.Millisecond):
 	}
 
@@ -334,7 +345,7 @@ func TestPinProbedHostKey_WaitsForTheLock(t *testing.T) {
 	}
 
 	if err := <-done; err != nil {
-		t.Fatalf("pinProbedHostKey: %v", err)
+		t.Fatalf("checkProbedVM: %v", err)
 	}
 
 	if got, want := readKnownHosts(t, env), pinnedLine(key); got != want {

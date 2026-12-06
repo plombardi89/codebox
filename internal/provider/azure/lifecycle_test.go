@@ -320,6 +320,10 @@ func TestDiscover_RecoversBoxes(t *testing.T) {
 			pub.Box.Status, pub.PrivateKey.Reveal() == testPrivateKey, pub.KeyID, testKeyID)
 	}
 
+	if pub.Box.VMID == "" {
+		t.Error("pubbox's VM identity was not recovered")
+	}
+
 	if pub.Box.Network != state.NetworkPublic || pub.Box.Profile != "python" {
 		t.Errorf("pubbox network = %q, profile = %q, want public and python", pub.Box.Network, pub.Box.Profile)
 	}

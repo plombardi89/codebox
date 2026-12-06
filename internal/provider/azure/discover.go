@@ -186,6 +186,7 @@ func (a *azureProvider) syncBox(
 		Name:     name,
 		Provider: Name,
 		Status:   status,
+		VMID:     vmIDOf(&vm.VirtualMachine),
 		IP:       ip,
 		SSHPort:  state.DefaultSSHPort,
 		Image:    image,

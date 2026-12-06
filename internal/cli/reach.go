@@ -132,7 +132,7 @@ func connectAddress(
 			return "", explainUnreachable(st, err)
 		}
 
-		if err := pinProbedHostKey(dataDir, st, hostKeys.Unpinned(), log); err != nil {
+		if err := checkProbedVM(dataDir, st, hostKeys.Unpinned(), log); err != nil {
 			return "", err
 		}
 
@@ -147,20 +147,18 @@ func connectAddress(
 	return host, nil
 }
 
-// pinProbedHostKey pins key, which a box presented when it was first reached,
-// as the box's host key. A nil key, for a box whose key was already pinned,
-// is nothing to do.
+// checkProbedVM checks, once a box has been reached, that it still has the
+// VM probed describes, and pins key, the host key the box presented if none
+// was pinned, or nil.
 //
-// The key is pinned under the box's lock, which is waited for a while, and
-// only if the box is still the VM probed describes: one rebuilt meanwhile has
-// had its pin reset, and key may be its predecessor's. A key that cannot be
-// pinned is not an error, since the next connection, by codebox or ssh, pins
-// it; a different key pinned meanwhile is.
-func pinProbedHostKey(dataDir string, probed *state.Box, key ssh.PublicKey, log *slog.Logger) error {
-	if key == nil {
-		return nil
-	}
-
+// The check is made under the box's lock, which is waited for a while. A box
+// deleted, stopped or rebuilt during the wait is an error: what answered is
+// a VM the box no longer has, whose key may be its predecessor's, and whose
+// address is not to be connected to. The lock not being had in time is not:
+// the box is taken as it was, and a key left unpinned is pinned by the next
+// connection, by codebox or ssh. A different key pinned meanwhile is an
+// error.
+func checkProbedVM(dataDir string, probed *state.Box, key ssh.PublicKey, log *slog.Logger) error {
 	name := probed.Name
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -168,7 +166,8 @@ func pinProbedHostKey(dataDir string, probed *state.Box, key ssh.PublicKey, log 
 
 	release, err := lockBoxWait(ctx, dataDir, name, log)
 	if err != nil {
-		log.Warn("could not pin the box's host key; the next connection pins it", "name", name, "error", err)
+		log.Warn("could not check the box is unchanged, nor pin its host key; the next connection pins it",
+			"name", name, "error", err)
 
 		return nil
 	}
@@ -177,13 +176,22 @@ func pinProbedHostKey(dataDir string, probed *state.Box, key ssh.PublicKey, log 
 
 	st, err := state.LoadBox(dataDir, name)
 	if err != nil || !sameVM(st, probed) {
-		log.Info("the box changed while waiting for SSH; not pinning its host key", "name", name)
+		return fmt.Errorf("%s: %w, so the VM that answered is not the box's; run the command again",
+			name, errVMChanged)
+	}
 
+	if key == nil {
 		return nil
 	}
 
 	return pinHostKey(dataDir, name, key, log)
 }
+
+// errVMChanged reports that a box was deleted, stopped or rebuilt while
+// codebox waited for SSH on it. What answered is then a VM the box no longer
+// has: its host key is not pinned, and the address it answered at is used
+// for nothing.
+var errVMChanged = errors.New("the box was deleted, stopped or rebuilt while waiting for SSH")
 
 // pinHostKey pins key as a box's host key, if none is pinned. The caller
 // holds the box's lock. A key that cannot be written is only reported, as the
@@ -207,10 +215,11 @@ func pinHostKey(dataDir, name string, key ssh.PublicKey, log *slog.Logger) error
 	}
 }
 
-// sameVM reports whether the box st is still the VM was describes: the same
-// status, and the same recorded cloud resources.
+// sameVM reports whether the box st still has the VM was describes, as it
+// was: the same VM, by the identity its provider gives it, in the same
+// status. A box whose VM is not known is not taken for any.
 func sameVM(st, was *state.Box) bool {
-	return st.Status == was.Status && maps.Equal(st.ProviderData, was.ProviderData)
+	return was.VMID != "" && st.VMID == was.VMID && st.Status == was.Status
 }
 
 // addPublicFlag registers --public on a command that connects to a box.

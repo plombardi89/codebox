@@ -66,6 +66,9 @@ type fakeAzure struct {
 	// vmCreateFailsWhilePolling makes VM creation accepted but then fail
 	// while the client waits for it, like a provisioning failure.
 	vmCreateFailsWhilePolling bool
+
+	// vmsCreated counts the VMs created, to give each a unique ID.
+	vmsCreated int
 }
 
 type fakeVM struct {
@@ -664,6 +667,7 @@ func (f *fakeAzure) addVM(rg, powerState string) {
 			Name:     to.Ptr(name),
 			Location: to.Ptr(DefaultLocation),
 			Properties: &armcompute.VirtualMachineProperties{
+				VMID: to.Ptr("00000000-0000-0000-0000-0000000000ff"),
 				HardwareProfile: &armcompute.HardwareProfile{
 					VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(DefaultVMSize)),
 				},
@@ -770,6 +774,15 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			if params.Properties != nil && params.Properties.StorageProfile != nil && params.Properties.StorageProfile.OSDisk != nil {
 				params.Properties.StorageProfile.OSDisk.Name = to.Ptr(name + "_OsDisk_1")
 				f.disks[key(rg, name+"_OsDisk_1")] = true
+			}
+
+			// A VM gets a new ID when it is created, not when it is
+			// updated.
+			if existing, ok := f.vms[key(rg, name)]; ok && existing.vm.Properties != nil {
+				params.Properties.VMID = existing.vm.Properties.VMID
+			} else if params.Properties != nil {
+				f.vmsCreated++
+				params.Properties.VMID = to.Ptr(fmt.Sprintf("00000000-0000-0000-0000-%012d", f.vmsCreated))
 			}
 
 			f.vms[key(rg, name)] = &fakeVM{vm: params, powerState: "running"}

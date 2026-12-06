@@ -110,10 +110,6 @@ func Run(t *testing.T, h Harness) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 
-			if sc.pending != "" {
-				t.Skip("TODO(" + sc.pending + ")")
-			}
-
 			p, c := h.New(t)
 			sc.run(&env{t: t, ctx: context.Background(), p: p, c: c})
 		})
@@ -125,10 +121,6 @@ func Run(t *testing.T, h Harness) {
 type scenario struct {
 	name string
 	run  func(e *env)
-
-	// pending names the change that makes the providers agree on this
-	// scenario, for one they do not pass yet.
-	pending string
 }
 
 var scenarios = []scenario{
@@ -143,7 +135,6 @@ var scenarios = []scenario{
 	{name: "firewall allow, revoke and list", run: testFirewallAllowRevokeList},
 	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach},
 	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach},
-
 	{name: "a request without the box's key identity is refused", run: testKeyIdentityRequired},
 	{name: "resources recorded for the box that another box owns are refused", run: testNotOwnedRefused},
 	{name: "none of the box's recorded resources found is refused", run: testNothingFoundRefused},
@@ -155,10 +146,7 @@ var scenarios = []scenario{
 	{name: "a firewall shared with something else is not changed", run: testFirewallShared},
 	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite},
 	{name: "rebuild settings are checked before anything is destroyed", run: testCheckRebuild},
-	{
-		name:    "the VM's identity changes when it is rebuilt",
-		pending: "step F: providers record the VM's identity",
-	},
+	{name: "the VM's identity changes when it is rebuilt", run: testVMIdentity},
 }
 
 // env is one scenario's provider and cloud.
@@ -773,6 +761,49 @@ func testCheckRebuild(e *env) {
 
 	if e.c.Writes() != writes {
 		e.t.Error("a create with invalid settings changed something in the cloud before refusing them")
+	}
+}
+
+// testVMIdentity covers what tells a box's VMs apart: a VM stopped and started
+// is the same VM, and keeps its identity; one rebuilt, even with the same
+// settings, is not, and gets a new one. Waiting for SSH relies on it, to
+// tell whether the VM it reached is the one the box still has.
+func testVMIdentity(e *env) {
+	b := e.createdBox()
+
+	first := b.st.VMID
+	if first == "" {
+		e.t.Fatal("the VM's identity was not recorded when it was created")
+	}
+
+	e.mustDown(b.existing(e))
+	e.mustUp(b.existing(e))
+	e.expectStatus(b, state.StatusUp)
+
+	if b.st.VMID != first {
+		e.t.Errorf("VMID = %q after a stop and a start, want %q kept", b.st.VMID, first)
+	}
+
+	e.mustDestroyVM(b.existing(e))
+
+	if b.st.VMID != "" {
+		e.t.Errorf("VMID = %q once the VM was destroyed, want it cleared", b.st.VMID)
+	}
+
+	e.mustUp(b.create(e))
+
+	rebuilt := b.st.VMID
+	if rebuilt == "" || rebuilt == first {
+		e.t.Errorf("VMID = %q after a rebuild, want a new one, not %q", rebuilt, first)
+	}
+
+	// Found again when a forced exit left nothing recorded.
+	b.st.VMID, b.st.ProviderData = "", nil
+
+	e.mustUp(b.existing(e))
+
+	if b.st.VMID != rebuilt {
+		e.t.Errorf("VMID = %q for the VM found again, want %q", b.st.VMID, rebuilt)
 	}
 }
 

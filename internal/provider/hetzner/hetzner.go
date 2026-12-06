@@ -95,6 +95,12 @@ func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hclo
 	return server, nil
 }
 
+// vmID is the identity of a server as state.Box records it: its ID, which
+// Hetzner never reuses.
+func vmID(server *hcloud.Server) string {
+	return strconv.FormatInt(server.ID, 10)
+}
+
 // publicIPv4 returns a server's public IPv4 address, or the empty string when
 // it has none.
 //
@@ -114,6 +120,8 @@ func (h *hetznerProvider) resumeServer(
 	ctx context.Context, client *hcloud.Client, st *state.Box, server *hcloud.Server,
 ) error {
 	var err error
+
+	st.VMID = vmID(server)
 
 	switch server.Status {
 	case hcloud.ServerStatusInitializing, hcloud.ServerStatusStarting,
@@ -345,6 +353,7 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 	// during them would otherwise leave a running, billed server that no
 	// local record names, and whose name blocks creating a replacement.
 	st.ProviderData[KeyServerID] = strconv.FormatInt(result.Server.ID, 10)
+	st.VMID = vmID(result.Server)
 	st.ProviderData[KeyServerType] = serverType
 	st.ProviderData[KeyLocation] = location
 
@@ -574,6 +583,7 @@ func (h *hetznerProvider) deleteServer(
 	if server == nil {
 		h.log.Info("no server to delete", "name", st.Name)
 		delete(st.ProviderData, KeyServerID)
+		st.VMID = ""
 
 		return nil
 	}
@@ -597,6 +607,7 @@ func (h *hetznerProvider) deleteServer(
 	}
 
 	delete(st.ProviderData, KeyServerID)
+	st.VMID = ""
 
 	return nil
 }
@@ -665,6 +676,8 @@ func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) erro
 	if server == nil {
 		return fmt.Errorf("box %q has no server: %w", st.Name, provider.ErrNeedsCreate)
 	}
+
+	st.VMID = vmID(server)
 
 	switch server.Status {
 	case hcloud.ServerStatusRunning:

@@ -28,7 +28,7 @@ func writeExistingBox(t *testing.T, env *testEnv, box *state.Box) {
 func tailnetBox(status string) *state.Box {
 	return &state.Box{
 		Name: "mybox", Provider: "hetzner", Status: status, Network: state.NetworkTailscale,
-		IP: "192.0.2.1", SSHPort: 2222, ProviderData: map[string]string{"server_id": "1"},
+		IP: "192.0.2.1", SSHPort: 2222, ProviderData: map[string]string{"server_id": "1"}, VMID: "vm-1",
 	}
 }
 

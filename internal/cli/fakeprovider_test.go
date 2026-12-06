@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -118,6 +119,11 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 
 	if f.err != nil {
 		return f.err
+	}
+
+	// A create makes a new VM, with an identity of its own.
+	if !req.UserData.IsZero() || req.Box.VMID == "" {
+		req.Box.VMID = fmt.Sprintf("fake-vm-%d", f.upCalls)
 	}
 
 	req.Box.SetUp("192.0.2.10")
