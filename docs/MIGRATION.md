@@ -25,9 +25,11 @@ and billing, and codebox no longer knows it exists. It is meant for a box
 whose cloud resources are already gone or out of reach.
 
 The same goes for adopting a previous release's Azure box with
-`codebox sync`. Its resource group lacks the `codebox-key` tag that this
-version requires before acting on a group, so `rm`, `up` and `firewall`
-refuse it: delete it with the previous release first.
+`codebox sync`. Its resource group lacks the ownership tags this version
+requires before acting on a box's resources — `codebox-managed`,
+`codebox-box` and `codebox-key` — so `sync` reports it rather than adopting
+it, and every command refuses its resources: delete it with the previous
+release first.
 
 ## Command changes
 
@@ -135,6 +137,13 @@ If you have written code against `internal/provider`, the interface changed
 substantially: methods take a `provider.Request` instead of loose arguments,
 options are typed per provider rather than a `map[string]string`, secrets are
 wrapped in `provider.Secret`, `Up` returns `provider.ErrNeedsCreate` when a
-resume finds no VM, `Discoverer.Discover` returns keys instead of writing them,
-and the `Firewaller` methods report what they changed. See
-`internal/provider/provider.go` and `internal/provider/firewall.go`.
+resume finds no VM, and `Discoverer.Discover` returns keys instead of writing
+them. Every request carries the box's `KeyID`, which a provider requires;
+every operation first checks the box's resources, marked with
+`provider.OwnerLabels`, and refuses with `provider.ErrNotOwned` or
+`provider.ErrNothingFound`; and `CheckRebuild` is part of the interface. A
+provider implements `provider.FirewallStore` rather than `Firewaller`: the
+firewall operations are written once, as `provider.AllowSSH`, `RevokeSSH`,
+`RevokeAllSSH` and `ListSSHRules`. See `internal/provider/provider.go`,
+`internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
+`internal/provider/providertest`, the suite every provider runs.

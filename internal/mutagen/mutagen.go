@@ -117,7 +117,7 @@ type CreateOpts struct {
 	Box        Box
 	LocalPath  string
 	RemotePath string
-	HostAlias  string // SSH config host alias (e.g. "codebox-mybox-<keyid>")
+	HostAlias  string // SSH config host alias (e.g. "codebox-mybox.<keyid>")
 	SyncMode   string // e.g. "two-way-safe"
 }
 

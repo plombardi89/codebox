@@ -85,7 +85,7 @@ func TestCreateArgs(t *testing.T) {
 		Box:        mybox,
 		LocalPath:  "/home/me/project",
 		RemotePath: "/home/dev/project",
-		HostAlias:  "codebox-mybox-0123456789abcdef",
+		HostAlias:  "codebox-mybox.0123456789abcdef",
 		SyncMode:   "two-way-safe",
 	})
 
@@ -107,7 +107,7 @@ func TestCreateArgs(t *testing.T) {
 
 	// The remote endpoint must go through the SSH host alias so mutagen picks
 	// up the identity file and port from the generated config.
-	if !strings.Contains(joined, "codebox-mybox-0123456789abcdef:/home/dev/project") {
+	if !strings.Contains(joined, "codebox-mybox.0123456789abcdef:/home/dev/project") {
 		t.Errorf("args missing the aliased remote endpoint: %v", args)
 	}
 

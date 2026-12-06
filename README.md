@@ -12,6 +12,7 @@ Supported on Linux and macOS.
 - A Hetzner API token (`HCLOUD_TOKEN`) or Azure credentials (`AZURE_SUBSCRIPTION_ID` + `az login`)
 - A Tailscale auth key (`TAILSCALE_AUTHKEY`) for creating boxes — see [Tailscale keys](#tailscale-keys)
 - This machine connected to the same tailnet, with MagicDNS enabled and the `tailscale` command available (it is how codebox finds its boxes)
+- OpenSSH 7.3+ for `codebox ssh`, `codebox opencode` and file sync: 7.3 added the `Include` codebox puts in `~/.ssh/config`, and nothing else codebox writes or passes to ssh needs more than 6.8
 - [mutagen](https://mutagen.io/) 0.12+ installed locally (only for `filesync`)
 - [opencode](https://opencode.ai/) installed locally (only for `codebox opencode`)
 
@@ -77,7 +78,7 @@ codebox firewall allow mybox 203.0.113.0/24    # allow a specific range
 codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
 ```
 
-Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires, when you press Ctrl-C, or when it can no longer write its output (a closed pipe), whichever comes first. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
+Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires, when you press Ctrl-C, or when it can no longer write its output (a closed pipe), whichever comes first. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added: if the allow itself fails, the range is revoked at once if, and only if, the allow got as far as sending the rule, which may then have taken effect; a range that was already allowed is left alone. It does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
 
 Each `--ttl` grant is recorded with the box, and revoked only while that record is there. Anything that takes the range over removes it, and the waiting command then leaves the range alone, even if it has been granted again: `firewall revoke` of the range (or `--all`), a permanent `firewall allow` of the same range (which says the grant is now permanent), `up --recreate` and `rm --keep-local`. The waiting command reads the box's state every 15 seconds. A box forgotten with `rm --forget` during the wait keeps its cloud resources, rule included, and the command revokes the rule, from the record the grant was made with, if the grant was still recorded when it last read the state; not if it had been taken over before. Grants are tracked per machine: a range taken over on another machine that adopted the box with `codebox sync` is not seen here, and this machine's command still revokes it. `firewall ls` shows when each `--ttl` grant expires, and flags one past its expiry, whose command stopped without revoking it.
 
@@ -117,9 +118,11 @@ codebox up mybox --wait 0                # skip waiting for SSH
 
 Starting an existing box needs only the provider's credentials: its network mode, profile, an explicit `--ssh-allow-cidr`, region and size were recorded when it was created, and are reused whenever its VM is rebuilt. `--no-tailscale`, `--ssh-allow-cidr` and `--profile` apply only when a box is created: for an existing box they are accepted if they match what it was created with, so a failed `up` can simply be re-run, and refused otherwise; use `--recreate` to change them.
 
-`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Everything the new VM needs is checked first — the flags, including `--wait`, the box's key pair, and what the provider can check up front, such as an Azure region the box cannot move to — then it asks for confirmation; pass `--yes` in scripts. Once the old VM is destroyed, its pinned host key is forgotten, and the new VM's is pinned when it is first reached.
+`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Everything the new VM needs is checked before anything is destroyed: the flags, including `--wait`, the box's key pair, and what the provider can tell up front — on Hetzner, that the server type, location and image are set and exist, that the type is offered in the location and that the image is built for its architecture; on Azure, that the VM size and region are set and that the box is not being moved to another region or subscription. Then it asks for confirmation; pass `--yes` in scripts. Once the old VM is destroyed, its pinned host key is forgotten, and the new VM's is pinned when it is first reached. If none of the box's recorded cloud resources exist (see [`codebox rm`](#codebox-rm-name)), `--recreate` warns and creates the box afresh.
 
-If a box's VM has been deleted outside codebox, `up` creates a new one, and only then needs `TAILSCALE_AUTHKEY`. It forgets the old VM's pinned host key too. Starting a stopped box keeps it.
+If a box's VM has been deleted outside codebox, but other resources of the box remain, `up` creates a new one, and only then needs `TAILSCALE_AUTHKEY`. It forgets the old VM's pinned host key too. Starting a stopped box keeps it.
+
+`up` waits for SSH without the box's lock. If another command deletes, stops or rebuilds the box meanwhile, `up` says so and records nothing about the VM that answered: not where it answered, nor its host key. `ssh --wait` and `opencode --wait` fail in that case instead of connecting; run the command again.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -141,7 +144,7 @@ Provider flags are contributed by the providers themselves and are available on 
 
 ### `codebox down <name>`
 
-Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. On Hetzner the VM is shut down gracefully, falling back to a power-off if it does not stop in time; on Azure it is deallocated, which ends compute billing. The provider is always asked to stop the VM, even one recorded as stopped: the record can be stale (a box started from the cloud console), and an Azure VM shut down from inside the guest is stopped but still allocated and billed until it is deallocated. A provider that cannot be reached is an error, never "already stopped".
+Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. On Hetzner the guest is asked to shut down and given two minutes from that request to stop, after which the VM is powered off; on Azure it is deallocated, which ends compute billing. The provider is always asked to stop the VM, even one recorded as stopped: the record can be stale (a box started from the cloud console), and an Azure VM shut down from inside the guest is stopped but still allocated and billed until it is deallocated. A provider that cannot be reached is an error, never "already stopped".
 
 ### `codebox rm <name>`
 
@@ -158,12 +161,16 @@ Remote and local deletion happen together by default. Removing only the local st
 
 `--keep-local` marks the box `deleted` and forgets its pinned host key; `codebox up` creates it again with the same key pair.
 
-`--forget` is the escape hatch for a box whose state is unreadable, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state.
+`--forget` is the escape hatch for a box whose state is unreadable, whose key pair is lost, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state.
 
-codebox only touches cloud resources it can show belong to the box:
+codebox only touches cloud resources marked as the box's, the same way on both providers. Everything it creates carries three labels on Hetzner, or tags on Azure's resource group: `codebox-managed=true`, `codebox-box=<name>` and `codebox-key=<keyid>`, where `<keyid>` identifies the box's key pair. Box names are unique only within a data directory, so it is the key pair that tells a box's resources from those of a box of the same name on another machine. Every command that acts on a box's cloud resources checks them first:
 
-- **Azure.** A box's resource group is tagged with a hash of the box's public key (`codebox-key`). Every command checks that tag before acting on the group. `rm` leaves a group carrying another box's key alone and succeeds, since this box has nothing there. Every other command refuses it, as does any command when the group has no key tag or the box's public key cannot be read; the error says what to do, which is usually `codebox rm <name> --forget` for a stale local record.
-- **Hetzner.** `rm` also removes a server, SSH key and firewall whose IDs were never recorded, as after a forced exit during creation, but only when their labels show they were made for this box. If none of the resources a box recorded can be found, `up`, `down` and `rm` stop rather than conclude the box was deleted: the usual cause is an `HCLOUD_TOKEN` for a different project, and acting on it would create a duplicate VM or forget a running one. Switch the token, or deliberately run `codebox up <name> --recreate` to create the box afresh, or `codebox rm <name> --forget` to drop the local record.
+- **The key pair.** Every command that touches the cloud needs the box's key pair. A missing or unreadable public key is derived from the private key; with no usable pair, the command stops before calling the provider and points at `codebox rm <name> --forget`, and the box's cloud resources must then be removed by hand.
+- **Not the box's.** A recorded resource that is not marked as the box's — another box's that took its name, or one with no marks — is never acted on: every command refuses, `rm` included, and points at `codebox rm <name> --forget` to drop a stale local record.
+- **Nothing found.** If none of the resources the box recorded exist, `up`, `down`, `rm` and `firewall` refuse rather than conclude the box was deleted: the usual cause is credentials for another Hetzner project or Azure subscription, and acting on it would create a duplicate VM or forget a running one. Switch the credentials, or deliberately run `codebox up <name> --recreate` to create the box afresh, or `codebox rm <name> --forget` to drop the local record. `ls --refresh` shows such a box as `unknown`.
+- **Unrecorded resources.** A resource a forced exit during creation left unrecorded is found by its marks, and recorded, by every command, so `down`, `up`, `firewall` and `rm` act on it.
+
+On Hetzner, `rm` deletes the box's SSH key only if it is labelled for the box. A key already in the project with the same public key, which codebox reuses since Hetzner allows a public key only once per project, is left in place.
 
 ### `codebox ssh <name>`
 
@@ -205,16 +212,18 @@ codebox ls --refresh    # query each provider for live status
 codebox ls --json       # machine-readable output
 ```
 
-State is read from the local data directory, so it can be stale if a box was changed from the cloud console. `--refresh` queries each provider and persists what it finds; a box another codebox command is working on is shown as `busy` and left alone.
+State is read from the local data directory, so it can be stale if a box was changed from the cloud console. `--refresh` queries each provider and persists what it finds; a box another codebox command is working on is shown as `busy` and left alone. A box whose provider cannot be reached, whose resources codebox will not act on, or that has no usable key pair, is shown as `unknown`, with a warning that says why.
 
 ### `codebox firewall`
 
 Inspect and adjust public SSH access. See [Networking model](#networking-model).
 
-`codebox firewall ls` lists the ranges codebox's own firewall rules allow ("codebox allows public SSH to mybox from: ..."), or says that codebox allows none. That is all it checks: rules made outside codebox, and anything else between the box and the internet, are not examined, so it is not a verdict on whether the box is reachable.
+`codebox firewall ls` lists the ranges codebox's own rule, in the firewall it made for the box, allows ("codebox allows public SSH to mybox from: ..."), or says that codebox allows none. If that firewall is not attached to the box, no longer exists, or is shared — attached to something besides the box, or the box goes through another firewall in its place — `ls` says so, and what it means on the provider: a VM with no firewall attached accepts inbound traffic on every port on Hetzner, and none on Azure, whose Standard public IPs admit only what a network security group allows. That is all it checks: rules made outside codebox, and anything else between the box and the internet, are not examined, so it is not a verdict on whether the box is reachable.
 
-- **Hetzner.** codebox's rule is the one described `codebox ssh`. Other rules, even ones for TCP port 2222, are left alone by `allow`, `revoke` and rebuilds, and are not listed. `ls` warns if no firewall is attached to the server, since every port is then open. `allow` attaches one.
-- **Azure.** Boxes use Standard public IPs, which admit no inbound traffic unless a network security group allows it, so a detached or missing group is listed as no public access. `allow` re-attaches the box's group.
+`allow` and `revoke` change only codebox's rule. They refuse a shared firewall, on both providers, since changing it would change who can reach something else. `allow` attaches the box's firewall if it is not attached, creating one if it is gone; `revoke` changes a detached firewall too, and on Hetzner attaches it, since the removal would otherwise not take effect. The firewall commands need the box to have a VM: without one there is nothing to protect, and they refuse.
+
+- **Hetzner.** codebox's rule is the one described `codebox ssh`. Other rules, even ones for TCP port 2222, are left alone by `allow`, `revoke` and rebuilds, and are not listed. A firewall applied to the server through a label selector counts as shared.
+- **Azure.** codebox's rule is the security rule named `allow-ssh` in the box's network security group; other rules are left alone, and not listed. A group also attached to a subnet or another network interface counts as shared.
 
 ### `codebox filesync`
 
@@ -230,7 +239,7 @@ codebox filesync stop mybox
 
 `start` accepts `--mode` (one of `two-way-safe`, `two-way-resolved`, `one-way-safe`, `one-way-replica`). Every path pair is parsed before any session is created, and remote paths must be absolute. A local path that does not exist is reported by mutagen; sessions for the pairs before it will already have been started.
 
-`start` looks up where the box can be reached now, as `codebox ssh` does, and points the box's SSH config entry there before creating sessions. Sessions connect through the box's own alias, `codebox-<name>-<keyid>`, where `<keyid>` identifies the box's key pair, and are labelled with both the box's name and that ID. Every `filesync` command selects sessions by both, so two data directories that each have a box called `dev` never sync to, stop or list each other's.
+`start` looks up where the box can be reached now, as `codebox ssh` does, pins the box's host key if none is pinned yet, since mutagen's ssh checks it strictly, and points the box's SSH config entry there before creating sessions. Sessions connect through the box's own alias, `codebox-<name>.<keyid>`, where `<keyid>` identifies the box's key pair, and are labelled with both the box's name and that ID. Every `filesync` command selects sessions by both, so two data directories that each have a box called `dev` never sync to, stop or list each other's.
 
 `ls` shows each session and its status, for the named box or, with no name, for every box in the data directory. `status` is another name for it.
 
@@ -243,7 +252,7 @@ codebox sync
 codebox sync --provider azure
 ```
 
-Only providers that can enumerate a user's boxes support this. Azure does so via resource group tags and Key Vault; Hetzner has no equivalent. A box that already exists locally is skipped before anything is written, and an existing SSH key is never replaced. The command exits non-zero if any box could not be adopted.
+Only providers that can enumerate a user's boxes support this. Azure does so via resource group tags and Key Vault; Hetzner has no equivalent. A box that already exists locally is skipped before anything is written, and an existing SSH key is never replaced. A resource group not tagged as its box's, with the box's name and key ID, is reported rather than adopted, and so is a box whose escrowed private key is not the pair the group is tagged with: every command on it would refuse its resources as not its own. The command exits non-zero if any box could not be adopted.
 
 An adopted box keeps what it was created with: its network mode, profile, region, VM size and, for a box created with `--no-tailscale --ssh-allow-cidr`, that range, so a later `up --recreate` admits the same addresses.
 
@@ -326,7 +335,7 @@ sudo grep 'codebox setup failed' /var/log/cloud-init-output.log   # the failed s
 │       ├── id_ed25519.pub  # 0644
 │       └── known_hosts     # 0600, the box's pinned SSH host key, as codebox-<name>
 ├── profiles/<name>.yaml
-├── ssh_config              # 0600, Include-d from ~/.ssh/config: Host codebox-<name> codebox-<name>-<keyid>
+├── ssh_config              # 0600, Include-d from ~/.ssh/config: Host codebox-<name> codebox-<name>.<keyid>
 └── .locks/                 # advisory locks: <box>.lock, ssh_config.lock
 ```
 
@@ -338,7 +347,7 @@ Concurrent operations on a box are rejected with an advisory lock: a second comm
 
 A box's `known_hosts` file is its own, and codebox, under the box's lock, is the only writer. ssh reads it through `UserKnownHostsFile` and `HostKeyAlias codebox-<name>`, with `StrictHostKeyChecking yes`, `CheckHostIP no` and `UpdateHostKeys no`, so it connects to no box whose key is not pinned, and records nothing there itself. Nothing else vouches for a box: neither your `~/.ssh/known_hosts` nor the system's (`GlobalKnownHostsFile /dev/null`) is used for boxes, and connection sharing is off (`ControlMaster no`, `ControlPath none`), since a session over a shared connection makes no host key check of its own. These options are in the box's `ssh_config` entry and on every ssh command line codebox runs, ahead of anything your own configuration sets for every host.
 
-The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. All config writes are atomic, follow symlinks (including dangling ones), and keep the file's owner. Paths into the data directory are written absolute and quoted, so a data directory with spaces works; one whose path contains a control character or something OpenSSH would expand in a config file (`%`, `${`, `*`, `?`, `[`, `"`, `\`) is refused.
+The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. Every data directory edits that file, so it is read, backed up and written under an advisory lock on `~/.ssh/config.codebox-lock`, beside it. All config writes are atomic, follow symlinks (including dangling ones), and keep the file's owner. Paths into the data directory are written absolute and quoted, so a data directory with spaces works; one whose path contains a control character or something OpenSSH would expand in a config file (`%`, `${`, `*`, `?`, `[`, `"`, `\`) is refused.
 
 Do not run an older codebox against a data directory used by this one: older versions cannot read the current state format and may lose recorded resource IDs. Nor does this version read the state the previous release wrote; delete boxes created by it with that release before upgrading (see [MIGRATION](docs/MIGRATION.md#before-you-upgrade-retire-existing-boxes)).
 
