@@ -47,7 +47,7 @@ var pattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 //
 //nolint:gochecknoglobals // Effectively a constant; Go has no const sets.
 var Reserved = map[string]bool{
-	// profile.Dir() stores box profiles at <dataDir>/profiles.
+	// profile.Load reads box profiles from <dataDir>/profiles.
 	"profiles": true,
 	// Reserved so the data directory can grow a shared ssh/ directory later
 	// without colliding with a user's box.

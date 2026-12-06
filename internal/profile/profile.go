@@ -19,16 +19,6 @@ type Profile struct {
 	Packages []string `yaml:"packages"`
 }
 
-// Dir returns the path to the profiles directory within the data directory.
-func Dir(dataDir string) string {
-	return filepath.Join(dataDir, "profiles")
-}
-
-// Path returns the path to a named profile YAML file.
-func Path(dataDir, name string) string {
-	return filepath.Join(Dir(dataDir), name+".yaml")
-}
-
 // Load reads and parses a named profile from the data directory.
 // The file is expected at <dataDir>/profiles/<name>.yaml.
 //
@@ -36,7 +26,7 @@ func Path(dataDir, name string) string {
 // silently ignored, so a typo such as "packagess:" is reported instead of
 // yielding a profile with no packages.
 func Load(dataDir, name string) (*Profile, error) {
-	path := Path(dataDir, name)
+	path := filepath.Join(dataDir, "profiles", name+".yaml")
 
 	// The name is the user's own --profile choice, read with the user's own
 	// permissions, so a name that reaches outside the profiles directory
