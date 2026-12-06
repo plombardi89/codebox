@@ -80,6 +80,13 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	name := args[0]
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 
+	// Parsed first: a mistyped --wait must fail before anything is created
+	// or, with --recreate, destroyed.
+	wait, err := waitTimeout(cmd)
+	if err != nil {
+		return err
+	}
+
 	// Serialise concurrent codebox operations on this box. Without the lock
 	// two `up` runs both observe "no state", both create a VM, and the second
 	// Save overwrites the first box's resource IDs, orphaning a billed
@@ -209,7 +216,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	release()
 
-	return finishUp(cmd, st, dataDir, name, log)
+	return finishUp(cmd, st, dataDir, name, wait, log)
 }
 
 // loadExistingBox returns a box's state, or nil if it has none. A state file
@@ -488,6 +495,20 @@ func prepareRecreate(
 		return nil, provider.Request{}, err
 	}
 
+	// The rest of what the new VM needs, checked while the old one still
+	// exists: the key pair that will reach it, and whatever the provider can
+	// tell up front about a request it would otherwise refuse only once the
+	// VM is gone.
+	if err := checkKeyPair(datadir.SSHDir(dataDir, st.Name)); err != nil {
+		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
+	}
+
+	if c, ok := p.(provider.RebuildChecker); ok {
+		if err := c.CheckRebuild(cmd.Context(), req); err != nil {
+			return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
+		}
+	}
+
 	ok, err := confirm(cmd, fmt.Sprintf(
 		"Recreate codebox %q? Its VM and boot disk will be destroyed, with anything on them "+
 			"that is not saved elsewhere.", st.Name))
@@ -516,6 +537,36 @@ func prepareRecreate(
 	}
 
 	return p, req, nil
+}
+
+// checkKeyPair verifies that a box's key pair can reach a VM created for it:
+// the private key is there and parses, and the public key the VM will trust
+// is the one it derives. A rebuilt VM that trusts any other key could not be
+// reached at all.
+func checkKeyPair(sshDir string) error {
+	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		return fmt.Errorf("reading the box's private key: %w", err)
+	}
+
+	derived, err := sshkey.DerivePublicKey(privPEM)
+	if err != nil {
+		return fmt.Errorf("the box's private key is not usable: %w", err)
+	}
+
+	pub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		return err
+	}
+
+	// The public key file may carry a comment after the key itself.
+	want := strings.TrimSpace(string(derived))
+	if pub != want && !strings.HasPrefix(pub, want+" ") {
+		return fmt.Errorf("the box's public key %s does not match its private key",
+			sshkey.PublicKeyPath(sshDir))
+	}
+
+	return nil
 }
 
 // requireSameProvider rejects an explicit --provider that differs from the
@@ -589,19 +640,14 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 	}
 }
 
-// finishUp waits for SSH, records where the box was reached, refreshes the
-// host alias, and prints a summary.
+// finishUp waits up to timeout for SSH, records where the box was reached,
+// refreshes the host alias, and prints a summary.
 //
 // It runs without the box lock: the wait can take minutes, and holding the
 // lock would block every other command on the box -- including 'firewall
 // allow', the way in when the tailnet is the problem. The lock is taken again
 // only to record the result.
-func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog.Logger) error {
-	timeout, err := waitTimeout(cmd)
-	if err != nil {
-		return err
-	}
-
+func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout time.Duration, log *slog.Logger) error {
 	if timeout > 0 {
 		if !st.HasHost() {
 			return fmt.Errorf("box %s is up but has no reachable address: the provider reported no "+
@@ -641,7 +687,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 
 	out := cmd.OutOrStdout()
 
-	_, err = fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
+	_, err := fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
 		st.Name, st.Provider, st.Status, dash(st.Host()), st.SSHPort)
 
 	return err

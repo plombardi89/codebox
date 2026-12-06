@@ -46,6 +46,11 @@ type fakeProvider struct {
 	// deleteClears names ProviderData keys Delete removes before returning
 	// err, as a provider does for each resource it manages to delete.
 	deleteClears []string
+
+	// rebuildErr is returned by CheckRebuild, and rebuildRequests records
+	// every request it was given.
+	rebuildErr      error
+	rebuildRequests []provider.Request
 }
 
 // fakeConfig is this provider's opaque configuration value.
@@ -130,6 +135,12 @@ func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
 	}
 
 	return f.err
+}
+
+func (f *fakeProvider) CheckRebuild(_ context.Context, req provider.Request) error {
+	f.rebuildRequests = append(f.rebuildRequests, req)
+
+	return f.rebuildErr
 }
 
 // fakeFirewaller adds provider.Firewaller to fakeProvider, recording the rule

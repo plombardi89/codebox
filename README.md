@@ -115,7 +115,7 @@ codebox up mybox --wait 0                # skip waiting for SSH
 
 Starting an existing box needs only the provider's credentials: its network mode, profile, an explicit `--ssh-allow-cidr`, region and size were recorded when it was created, and are reused whenever its VM is rebuilt. `--no-tailscale`, `--ssh-allow-cidr` and `--profile` apply only when a box is created: for an existing box they are accepted if they match what it was created with, so a failed `up` can simply be re-run, and refused otherwise; use `--recreate` to change them.
 
-`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Every input is validated first, then it asks for confirmation; pass `--yes` in scripts.
+`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Everything the new VM needs is checked first — the flags, including `--wait`, the box's key pair, and what the provider can check up front, such as an Azure region the box cannot move to — then it asks for confirmation; pass `--yes` in scripts.
 
 If a box's VM has been deleted outside codebox, `up` creates a new one, and only then needs `TAILSCALE_AUTHKEY`.
 

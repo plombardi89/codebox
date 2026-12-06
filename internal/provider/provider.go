@@ -189,6 +189,20 @@ type KeyEscrower interface {
 	EscrowsPrivateKey() bool
 }
 
+// RebuildChecker is implemented by providers that can tell, before a box's VM
+// is destroyed, whether it can be rebuilt as requested.
+//
+// 'up --recreate' destroys the VM and its boot disk before creating the new
+// one. A request the provider would refuse only when it creates the VM -- a
+// changed region the box's other resources cannot follow, say -- would
+// otherwise leave the box with no VM at all.
+type RebuildChecker interface {
+	// CheckRebuild validates req, the request the new VM will be created
+	// with, against the box as it exists. It changes nothing, and returns an
+	// error that explains what to do differently if the rebuild would fail.
+	CheckRebuild(ctx context.Context, req Request) error
+}
+
 // Registry holds named Provider implementations and allows lookup by name.
 //
 // A Registry is built once during start-up and is read-only thereafter; it is

@@ -230,36 +230,111 @@ func TestUp_RecreateWithYes(t *testing.T) {
 	}
 }
 
-// TestUp_RecreateValidatesBeforeDestroying guards the disk: a missing auth
-// key or a mistyped profile fails before the VM is destroyed.
+// TestUp_RecreateValidatesBeforeDestroying guards the disk: anything that
+// would fail the rebuild fails before the VM is destroyed, and before the box
+// leaves the tailnet.
 func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
-	for name, setup := range map[string]func(t *testing.T) []string{
-		"missing auth key": func(t *testing.T) []string {
+	writePublicKey := func(t *testing.T, env *testEnv, key string) {
+		t.Helper()
+
+		path := sshkey.PublicKeyPath(datadir.SSHDir(env.dataDir, "mybox"))
+		if err := os.WriteFile(path, []byte(key), 0o600); err != nil {
+			t.Fatalf("writing public key: %v", err)
+		}
+	}
+
+	for name, tt := range map[string]struct {
+		setup   func(t *testing.T, env *testEnv) []string
+		wantErr string
+	}{
+		"missing auth key": {setup: func(t *testing.T, _ *testEnv) []string {
 			t.Setenv("TAILSCALE_AUTHKEY", "")
 
 			return nil
-		},
-		"missing profile": func(t *testing.T) []string {
-			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
+		}},
+		"missing profile": {setup: func(*testing.T, *testEnv) []string {
 			return []string{"--profile", "nosuchprofile"}
-		},
+		}},
+		"invalid --wait": {wantErr: "--wait", setup: func(*testing.T, *testEnv) []string {
+			return []string{"--wait", "soon"}
+		}},
+		"the provider would refuse the rebuild": {wantErr: "region", setup: func(_ *testing.T, env *testEnv) []string {
+			env.provider.rebuildErr = errors.New("the box cannot move to another region")
+
+			return nil
+		}},
+		"missing private key": {wantErr: "private key", setup: func(t *testing.T, env *testEnv) []string {
+			if err := os.Remove(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
+				t.Fatalf("removing private key: %v", err)
+			}
+
+			return nil
+		}},
+		"unreadable private key": {wantErr: "private key", setup: func(t *testing.T, env *testEnv) []string {
+			if err := os.WriteFile(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox")),
+				[]byte("not a key"), 0o600); err != nil {
+				t.Fatalf("writing private key: %v", err)
+			}
+
+			return nil
+		}},
+		"public key of another pair": {wantErr: "does not match", setup: func(t *testing.T, env *testEnv) []string {
+			other := t.TempDir()
+			if err := sshkey.Generate(other, discardLog()); err != nil {
+				t.Fatalf("generating keys: %v", err)
+			}
+
+			pub, err := sshkey.ReadPublicKey(other)
+			if err != nil {
+				t.Fatalf("reading public key: %v", err)
+			}
+
+			writePublicKey(t, env, pub)
+
+			return nil
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 			writeExistingBox(t, env, tailnetBox(state.StatusUp))
 
-			extra := setup(t)
+			logouts := stubLogout(t, nil, nil)
+			extra := tt.setup(t, env)
 
 			err := env.run(append([]string{"up", "mybox", "--recreate", "--yes", "--wait", "0"}, extra...)...)
-			if err == nil {
-				t.Fatal("up --recreate succeeded with invalid inputs")
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("up --recreate error = %v, want one mentioning %q", err, tt.wantErr)
 			}
 
-			if env.provider.destroyVMCalls != 0 {
+			if env.provider.destroyVMCalls != 0 || env.provider.upCalls != 0 {
 				t.Error("the VM was destroyed before the inputs were validated")
 			}
+
+			if logouts.Load() != 0 {
+				t.Error("the box left the tailnet before the inputs were validated")
+			}
 		})
+	}
+}
+
+// TestUp_RecreateAsksTheProviderAboutTheNewVM: the provider sees the very
+// request the new VM will be created with.
+func TestUp_RecreateAsksTheProviderAboutTheNewVM(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
+		t.Fatalf("up --recreate: %v", err)
+	}
+
+	if len(env.provider.rebuildRequests) != 1 || env.provider.rebuildRequests[0].UserData.IsZero() {
+		t.Fatalf("CheckRebuild requests = %+v, want the create request", env.provider.rebuildRequests)
+	}
+
+	if got, want := env.provider.rebuildRequests[0].UserData, env.provider.upRequests[0].UserData; got != want {
+		t.Error("CheckRebuild was given a different request from the one the VM was created with")
 	}
 }
 
