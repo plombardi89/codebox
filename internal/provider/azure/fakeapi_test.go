@@ -46,12 +46,9 @@ const (
 // Requests are routed to the right module's fake by the API name the SDK
 // stores in each request's context.
 type fakeAzure struct {
-	t *testing.T
-
 	mu            sync.Mutex
 	rgs           map[string]*armresources.ResourceGroup
 	nsgs          map[string]*armnetwork.SecurityGroup
-	vnets         map[string]*armnetwork.VirtualNetwork
 	pips          map[string]*armnetwork.PublicIPAddress
 	nics          map[string]*armnetwork.Interface
 	vms           map[string]*fakeVM
@@ -86,14 +83,10 @@ type fakeVM struct {
 
 type vaultHostKey struct{}
 
-func newFakeAzure(t *testing.T) *fakeAzure {
-	t.Helper()
-
+func newFakeAzure() *fakeAzure {
 	return &fakeAzure{
-		t:             t,
 		rgs:           map[string]*armresources.ResourceGroup{},
 		nsgs:          map[string]*armnetwork.SecurityGroup{},
-		vnets:         map[string]*armnetwork.VirtualNetwork{},
 		pips:          map[string]*armnetwork.PublicIPAddress{},
 		nics:          map[string]*armnetwork.Interface{},
 		vms:           map[string]*fakeVM{},
@@ -110,12 +103,14 @@ func newFakeAzure(t *testing.T) *fakeAzure {
 func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 	t.Helper()
 
-	f := newFakeAzure(t)
+	f := newFakeAzure()
 	tr := f.transport()
 
 	p := &azureProvider{
-		log:           slog.New(slog.DiscardHandler),
-		newCredential: func() (azcore.TokenCredential, error) { return jwtCredential{}, nil },
+		log: slog.New(slog.DiscardHandler),
+		newCredential: func() (azcore.TokenCredential, error) {
+			return claimsCredential{"oid": testObjectID, "tid": testTenantID}, nil
+		},
 		clientOptions: &arm.ClientOptions{ClientOptions: policy.ClientOptions{
 			Transport: tr,
 			Retry:     policy.RetryOptions{MaxRetries: -1},
@@ -130,17 +125,13 @@ func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 	return p, f
 }
 
-// jwtCredential returns an unsigned JWT carrying the claims codebox reads.
-type jwtCredential struct{}
+// claimsCredential returns an unsigned JWT carrying the given claims.
+type claimsCredential map[string]string
 
-func (jwtCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
-	enc := base64.RawURLEncoding
-	claims, _ := json.Marshal(map[string]string{"oid": testObjectID, "tid": testTenantID})
+func (c claimsCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	payload, err := json.Marshal(c)
 
-	return azcore.AccessToken{
-		Token:     enc.EncodeToString([]byte(`{"alg":"none"}`)) + "." + enc.EncodeToString(claims) + ".sig",
-		ExpiresOn: time.Now().Add(time.Hour),
-	}, nil
+	return azcore.AccessToken{Token: "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"}, err
 }
 
 func key(parts ...string) string {
@@ -372,22 +363,11 @@ func (f *fakeAzure) deleteResourceGroupLocked(name string) {
 
 	prefix := key(name) + "/"
 
-	for _, m := range []any{f.nsgs, f.vnets, f.pips, f.nics, f.vms, f.disks} {
-		switch m := m.(type) {
-		case map[string]*armnetwork.SecurityGroup:
-			deletePrefixed(m, prefix)
-		case map[string]*armnetwork.VirtualNetwork:
-			deletePrefixed(m, prefix)
-		case map[string]*armnetwork.PublicIPAddress:
-			deletePrefixed(m, prefix)
-		case map[string]*armnetwork.Interface:
-			deletePrefixed(m, prefix)
-		case map[string]*fakeVM:
-			deletePrefixed(m, prefix)
-		case map[string]bool:
-			deletePrefixed(m, prefix)
-		}
-	}
+	deletePrefixed(f.nsgs, prefix)
+	deletePrefixed(f.pips, prefix)
+	deletePrefixed(f.nics, prefix)
+	deletePrefixed(f.vms, prefix)
+	deletePrefixed(f.disks, prefix)
 
 	for vault, rg := range f.vaults {
 		if strings.EqualFold(rg, name) {
@@ -480,9 +460,6 @@ func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
 		BeginCreateOrUpdate: func(
 			_ context.Context, rg, name string, params armnetwork.VirtualNetwork, _ *armnetwork.VirtualNetworksClientBeginCreateOrUpdateOptions,
 		) (resp azfake.PollerResponder[armnetwork.VirtualNetworksClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-
 			params.ID = to.Ptr(armID(rg, "Microsoft.Network/virtualNetworks", name))
 			params.Name = to.Ptr(name)
 
@@ -493,8 +470,6 @@ func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
 					}
 				}
 			}
-
-			f.vnets[key(rg, name)] = &params
 
 			resp.SetTerminalResponse(http.StatusOK, armnetwork.VirtualNetworksClientCreateOrUpdateResponse{VirtualNetwork: params}, nil)
 

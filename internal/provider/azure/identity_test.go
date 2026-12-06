@@ -2,22 +2,8 @@ package azure
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"testing"
-
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 )
-
-// claimsCredential returns an unsigned JWT carrying the given claims.
-type claimsCredential map[string]string
-
-func (c claimsCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
-	payload, err := json.Marshal(c)
-
-	return azcore.AccessToken{Token: "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"}, err
-}
 
 // TestIdentityFromCredential_RequiresBothIDs ensures a token missing either
 // ID is refused rather than read as "": ownership tags and checks compare
