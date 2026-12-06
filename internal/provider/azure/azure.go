@@ -65,6 +65,10 @@ const (
 	tagSSHPort = "codebox-ssh-port"
 	tagNetwork = "codebox-network"
 	tagProfile = "codebox-profile"
+
+	// tagKey identifies the box's key pair (see provider.KeyID), telling a
+	// box's group apart from that of a same-named box on another machine.
+	tagKey = "codebox-key"
 )
 
 // New returns a new Azure provider that logs to log.
@@ -164,6 +168,26 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return provider.ErrNeedsCreate
 	}
 
+	keyID, err := provider.KeyID(req.SSHPublicKey)
+	if err != nil {
+		return err
+	}
+
+	groupLocation, err := a.claimResourceGroup(ctx, subID, cred, st, rgName, keyID)
+	if err != nil {
+		return err
+	}
+
+	// An existing group's region is the one its resources must use.
+	if groupLocation != "" && !strings.EqualFold(groupLocation, location) {
+		if cfg.LocationSet {
+			return fmt.Errorf("box %q lives in %s and cannot be moved to %s; delete it with 'codebox rm' "+
+				"and create it again to change region", st.Name, groupLocation, cfg.Location)
+		}
+
+		location = groupLocation
+	}
+
 	st.EnsureProviderData()
 
 	// Record where the box's resources live before creating any of them.
@@ -171,15 +195,20 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// interrupted or failed create can always be cleaned up by 'rm'.
 	st.ProviderData[KeySubscriptionID] = subID
 	st.ProviderData[KeyResourceGroup] = rgName
-	st.ProviderData[KeyLocation] = location
 	st.ProviderData[KeyVMSize] = vmSize
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, st, rgName, location, req.AllowedSSHCIDRs)
+	identity, nsgResp, err := a.createNetworkPrereqs(ctx, subID, cred, st, rgName, location, keyID, req.AllowedSSHCIDRs)
 	if err != nil {
 		return err
 	}
+
+	// The location is recorded only once the group exists there. Recorded
+	// before, a create Azure refused -- for a region the group was not in --
+	// pinned the box to that region, and every later attempt was refused as
+	// a move.
+	st.ProviderData[KeyLocation] = location
 
 	subnetID, err := a.createVNet(ctx, subID, cred, rgName, location)
 	if err != nil {
@@ -320,6 +349,10 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 		return fmt.Errorf("getting VM instance view: %w", err)
 	}
 
+	if err := provisioningFailure(vmName, resp.Statuses); err != nil {
+		return err
+	}
+
 	powerState := azureutil.ExtractPowerState(resp.Statuses)
 
 	switch powerState {
@@ -370,6 +403,35 @@ func (a *azureProvider) resumeExistingVM(ctx context.Context, subID string, cred
 	return nil
 }
 
+// provisioningFailure returns an error if a VM's instance view reports that
+// provisioning failed.
+//
+// A VM whose create Azure accepted but could not complete -- an allocation
+// failure, say -- has no power state, which reads as "unknown", a state a VM
+// still being provisioned also reports. Waiting for it to settle cost the
+// full timeout on every 'up' and then hid the cause.
+func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatus) error {
+	for _, s := range statuses {
+		if s == nil || s.Code == nil ||
+			!strings.HasPrefix(strings.ToLower(*s.Code), "provisioningstate/failed") {
+			continue
+		}
+
+		detail := *s.Code
+
+		for _, d := range []*string{s.DisplayStatus, s.Message} {
+			if d != nil && *d != "" {
+				detail += ": " + *d
+			}
+		}
+
+		return fmt.Errorf("VM %s failed to provision (%s); create it again with 'codebox up --recreate'",
+			vmName, detail)
+	}
+
+	return nil
+}
+
 // waitForStablePowerState polls until a VM leaves a transient power state,
 // returning the settled state.
 func (a *azureProvider) waitForStablePowerState(
@@ -390,6 +452,10 @@ func (a *azureProvider) waitForStablePowerState(
 			return "", fmt.Errorf("getting VM instance view: %w", err)
 		}
 
+		if err := provisioningFailure(vmName, resp.Statuses); err != nil {
+			return "", err
+		}
+
 		switch powerState := azureutil.ExtractPowerState(resp.Statuses); powerState {
 		case "running", "deallocated", "stopped":
 			return powerState, nil
@@ -407,11 +473,59 @@ func (a *azureProvider) waitForStablePowerState(
 	}
 }
 
+// claimResourceGroup checks that a box may create its resources in rgName,
+// and returns the group's region if the group already exists.
+//
+// The group's name comes from the box's name alone, and box names are only
+// unique per data directory: another machine may own a box of the same name
+// in the subscription. Creating into its group overwrote that box's tags,
+// firewall rule and escrowed key, and recorded the group as this box's, so
+// that 'codebox rm' here then deleted the other box outright. An existing
+// group is used only if this box has already recorded it, or its tags carry
+// this box's key.
+func (a *azureProvider) claimResourceGroup(
+	ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box, rgName, keyID string,
+) (string, error) {
+	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
+	if err != nil {
+		return "", fmt.Errorf("creating resource groups client: %w", err)
+	}
+
+	resp, err := rgClient.Get(ctx, rgName, nil)
+
+	switch {
+	case isNotFound(err):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("looking up resource group %s: %w", rgName, err)
+	}
+
+	if st.ProviderData[KeyResourceGroup] != rgName && !taggedWithKey(resp.Tags, keyID) {
+		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
+			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
+			"or choose another name", rgName, st.Name)
+	}
+
+	if resp.Location == nil {
+		return "", nil
+	}
+
+	return *resp.Location, nil
+}
+
+// taggedWithKey reports whether a resource group's tags mark it as created by
+// codebox for the box whose key has the given ID.
+func taggedWithKey(tags map[string]*string, keyID string) bool {
+	return keyID != "" &&
+		azureutil.TagValue(tags, tagManaged) == "true" &&
+		azureutil.TagValue(tags, tagKey) == keyID
+}
+
 // createNetworkPrereqs creates the resource group, resolves the user identity,
 // and creates the NSG. It returns the identity info and NSG response.
 func (a *azureProvider) createNetworkPrereqs(
 	ctx context.Context, subID string, cred azcore.TokenCredential, st *state.Box,
-	rgName, location string, allowedSSH []string,
+	rgName, location, keyID string, allowedSSH []string,
 ) (*azureutil.IdentityInfo, armnetwork.SecurityGroupsClientCreateOrUpdateResponse, error) {
 	var nsgResp armnetwork.SecurityGroupsClientCreateOrUpdateResponse
 
@@ -434,6 +548,7 @@ func (a *azureProvider) createNetworkPrereqs(
 		tagUserID:  to.Ptr(identity.ObjectID),
 		tagSSHPort: to.Ptr(fmt.Sprintf("%d", state.DefaultSSHPort)),
 		tagNetwork: to.Ptr(st.Network),
+		tagKey:     to.Ptr(keyID),
 	}
 
 	if st.Profile != "" {
@@ -912,7 +1027,7 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 		// The group's name was never saved, which happens when the process
 		// is killed outright during creation. Fall back to the name codebox
 		// would have used, but only delete it if it is provably ours.
-		rg, err = a.unrecordedResourceGroup(ctx, rgClient, cred, st)
+		rg, err = a.unrecordedResourceGroup(ctx, rgClient, cred, req)
 		if err != nil || rg == "" {
 			return err
 		}
@@ -947,12 +1062,14 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 // unrecordedResourceGroup returns the conventional resource group name for a
 // box whose state does not record one, or "" if no such group exists.
 //
-// A group is only returned if its tags mark it as a codebox group owned by
-// the caller. The name alone is not enough: resource group names are chosen
-// by whoever creates them, and deleting a group deletes everything in it.
+// A group is only returned if its tags mark it as the group codebox created
+// for this box: owned by the caller and carrying the box's key. The name
+// alone is not enough -- another machine may own a box of the same name --
+// and deleting a group deletes everything in it.
 func (a *azureProvider) unrecordedResourceGroup(
-	ctx context.Context, rgClient *armresources.ResourceGroupsClient, cred azcore.TokenCredential, st *state.Box,
+	ctx context.Context, rgClient *armresources.ResourceGroupsClient, cred azcore.TokenCredential, req provider.Request,
 ) (string, error) {
+	st := req.Box
 	rg := rgPrefix + st.Name
 
 	resp, err := rgClient.Get(ctx, rg, nil)
@@ -970,11 +1087,18 @@ func (a *azureProvider) unrecordedResourceGroup(
 		return "", fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
-	if azureutil.TagValue(resp.Tags, tagManaged) != "true" ||
-		azureutil.TagValue(resp.Tags, tagUserID) != identity.ObjectID {
+	var keyID string
+	if req.SSHPublicKey != "" {
+		if keyID, err = provider.KeyID(req.SSHPublicKey); err != nil {
+			return "", err
+		}
+	}
+
+	if azureutil.TagValue(resp.Tags, tagUserID) != identity.ObjectID || !taggedWithKey(resp.Tags, keyID) {
 		return "", fmt.Errorf(
-			"box %q has no resource group recorded, and %s is not tagged as a codebox group you own; "+
-				"refusing to delete it", st.Name, rg)
+			"box %q has no resource group recorded, and %s is not tagged as this box's; refusing to delete it. "+
+				"If the box never created any Azure resources, remove its local state with 'codebox rm --forget'",
+			st.Name, rg)
 	}
 
 	return rg, nil

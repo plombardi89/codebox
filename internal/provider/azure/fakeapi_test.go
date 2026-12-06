@@ -30,6 +30,8 @@ import (
 	resourcesfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/fake"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 	secretsfake "github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets/fake"
+
+	"github.com/plombardi89/codebox/internal/azureutil"
 )
 
 const (
@@ -70,6 +72,9 @@ type fakeAzure struct {
 type fakeVM struct {
 	vm         armcompute.VirtualMachine
 	powerState string
+
+	// provisioning is the VM's provisioning state; "" means succeeded.
+	provisioning string
 }
 
 type vaultHostKey struct{}
@@ -254,13 +259,17 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 // --- resource groups -------------------------------------------------------
 
 func (f *fakeAzure) addResourceGroup(name string, tags map[string]*string) {
+	f.addResourceGroupIn(name, DefaultLocation, tags)
+}
+
+func (f *fakeAzure) addResourceGroupIn(name, location string, tags map[string]*string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.rgs[key(name)] = &armresources.ResourceGroup{
 		ID:       to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", testSubscription, name)),
 		Name:     to.Ptr(name),
-		Location: to.Ptr(DefaultLocation),
+		Location: to.Ptr(location),
 		Tags:     tags,
 	}
 }
@@ -281,6 +290,13 @@ func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 		) (resp azfake.Responder[armresources.ResourceGroupsClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+
+			// Azure refuses to move an existing group to another region.
+			if existing, ok := f.rgs[key(name)]; ok && params.Location != nil && existing.Location != nil &&
+				!strings.EqualFold(*existing.Location, *params.Location) {
+				errResp.SetResponseError(http.StatusConflict, "InvalidResourceGroupLocation")
+				return resp, errResp
+			}
 
 			params.ID = to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", testSubscription, name))
 			params.Name = to.Ptr(name)
@@ -384,6 +400,18 @@ func deletePrefixed[V any](m map[string]V, prefix string) {
 
 // --- network ---------------------------------------------------------------
 
+// detachNSG removes the box's security group from everything it protects, as
+// someone editing the NIC in the portal would.
+func (f *fakeAzure) detachNSG(rg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if nsg, ok := f.nsgs[key(rg, nsgName)]; ok && nsg.Properties != nil {
+		nsg.Properties.NetworkInterfaces = nil
+		nsg.Properties.Subnets = nil
+	}
+}
+
 func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -403,6 +431,18 @@ func (f *fakeAzure) nsgServer() networkfake.SecurityGroupsServer {
 
 			params.ID = to.Ptr(armID(rg, "Microsoft.Network/networkSecurityGroups", name))
 			params.Name = to.Ptr(name)
+
+			// What the group is attached to is read-only, maintained by
+			// Azure from the other side; an update does not change it.
+			if existing, ok := f.nsgs[key(rg, name)]; ok && existing.Properties != nil {
+				if params.Properties == nil {
+					params.Properties = &armnetwork.SecurityGroupPropertiesFormat{}
+				}
+
+				params.Properties.NetworkInterfaces = existing.Properties.NetworkInterfaces
+				params.Properties.Subnets = existing.Properties.Subnets
+			}
+
 			f.nsgs[key(rg, name)] = &params
 
 			resp.SetTerminalResponse(http.StatusOK, armnetwork.SecurityGroupsClientCreateOrUpdateResponse{SecurityGroup: params}, nil)
@@ -509,6 +549,17 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 			params.Name = to.Ptr(name)
 			f.nics[key(rg, name)] = &params
 
+			// Azure lists the NICs a security group is attached to on the
+			// group itself.
+			if params.Properties != nil && params.Properties.NetworkSecurityGroup != nil &&
+				params.Properties.NetworkSecurityGroup.ID != nil {
+				id := *params.Properties.NetworkSecurityGroup.ID
+				if nsg, ok := f.nsgs[key(rg, id[strings.LastIndex(id, "/")+1:])]; ok && nsg.Properties != nil {
+					nsg.Properties.NetworkInterfaces = append(nsg.Properties.NetworkInterfaces,
+						&armnetwork.Interface{ID: params.ID})
+				}
+			}
+
 			resp.SetTerminalResponse(http.StatusOK, armnetwork.InterfacesClientCreateOrUpdateResponse{Interface: params}, nil)
 
 			return resp, errResp
@@ -531,6 +582,9 @@ func (f *fakeAzure) addVM(rg, powerState string) {
 			Name:     to.Ptr(name),
 			Location: to.Ptr(DefaultLocation),
 			Properties: &armcompute.VirtualMachineProperties{
+				HardwareProfile: &armcompute.HardwareProfile{
+					VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(DefaultVMSize)),
+				},
 				StorageProfile: &armcompute.StorageProfile{
 					OSDisk: &armcompute.OSDisk{Name: to.Ptr(name + "_OsDisk_1")},
 				},
@@ -563,11 +617,32 @@ func (f *fakeAzure) setPowerState(rg, powerState string) {
 	}
 }
 
-func instanceView(powerState string) *armcompute.VirtualMachineInstanceView {
+// setProvisioningFailed marks the box's VM as having failed to provision, as
+// after an allocation failure: Azure then reports no power state at all.
+func (f *fakeAzure) setProvisioningFailed(rg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if v, ok := f.vms[key(rg, boxVMName)]; ok {
+		v.provisioning = "failed/AllocationFailed"
+	}
+}
+
+func (v *fakeVM) instanceView() *armcompute.VirtualMachineInstanceView {
+	if v.provisioning != "" {
+		return &armcompute.VirtualMachineInstanceView{
+			Statuses: []*armcompute.InstanceViewStatus{{
+				Code:          to.Ptr("ProvisioningState/" + v.provisioning),
+				DisplayStatus: to.Ptr("Provisioning failed"),
+				Message:       to.Ptr("Allocation failed."),
+			}},
+		}
+	}
+
 	return &armcompute.VirtualMachineInstanceView{
 		Statuses: []*armcompute.InstanceViewStatus{
 			{Code: to.Ptr("ProvisioningState/succeeded")},
-			{Code: to.Ptr("PowerState/" + powerState)},
+			{Code: to.Ptr("PowerState/" + v.powerState)},
 		},
 	}
 }
@@ -618,7 +693,7 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			vm := v.vm
 			if opts != nil && opts.Expand != nil && vm.Properties != nil {
 				props := *vm.Properties
-				props.InstanceView = instanceView(v.powerState)
+				props.InstanceView = v.instanceView()
 				vm.Properties = &props
 			}
 
@@ -639,7 +714,7 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			}
 
 			resp.SetResponse(http.StatusOK, armcompute.VirtualMachinesClientInstanceViewResponse{
-				VirtualMachineInstanceView: *instanceView(v.powerState),
+				VirtualMachineInstanceView: *v.instanceView(),
 			}, nil)
 
 			return resp, errResp
@@ -812,8 +887,8 @@ func (f *fakeAzure) secret(vault, name string) (string, bool) {
 	return v, ok
 }
 
-// setSecret seeds a secret in a vault.
-func (f *fakeAzure) setSecret(vault, name, value string) {
+// setEscrowedKey seeds a box's escrowed private key in a vault.
+func (f *fakeAzure) setEscrowedKey(vault, privateKey string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -822,7 +897,7 @@ func (f *fakeAzure) setSecret(vault, name, value string) {
 		f.secrets[host] = map[string]string{}
 	}
 
-	f.secrets[host][name] = value
+	f.secrets[host][azureutil.SSHPrivateKeySecretName] = privateKey
 }
 
 func (f *fakeAzure) secretsServer() *secretsfake.Server {

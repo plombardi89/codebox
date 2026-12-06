@@ -1,12 +1,12 @@
 package hetzner
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // Labels codebox applies to every resource it creates in a Hetzner project.
@@ -16,22 +16,10 @@ const (
 	labelKey     = "codebox-key"
 )
 
-// keyLabel derives a label value identifying the box's SSH key pair.
-//
-// Box names are only unique per data directory, so two machines can each own
-// a box called "dev" in the same project. The key pair is unique to one box
-// directory, which makes it the identity that tells their resources apart.
-// The value is a truncated SHA-256 so it fits Hetzner's 63-character label
-// limit and reveals nothing useful about the key.
+// keyLabel derives the label value identifying the box's SSH key pair; see
+// provider.KeyID.
 func keyLabel(publicKey string) (string, error) {
-	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(publicKey))
-	if err != nil {
-		return "", fmt.Errorf("parsing the box's public key: %w", err)
-	}
-
-	sum := sha256.Sum256(pub.Marshal())
-
-	return hex.EncodeToString(sum[:8]), nil
+	return provider.KeyID(publicKey)
 }
 
 // md5Fingerprint returns the fingerprint format Hetzner reports for SSH keys.

@@ -68,7 +68,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 
 			a.log.Info("discovered codebox", "name", name, "resource_group", *rg.Name)
 
-			box, err := a.syncBox(ctx, subID, cred, name, *rg.Name, rg.Tags)
+			box, err := a.syncBox(ctx, subID, cred, name, rg)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", name, err))
 				continue
@@ -125,10 +125,11 @@ func (a *azureProvider) syncBox(
 	ctx context.Context,
 	subID string,
 	cred azcore.TokenCredential,
-	name, rgName string,
-	tags map[string]*string,
+	name string,
+	rg *armresources.ResourceGroup,
 ) (provider.DiscoveredBox, error) {
 	log := a.log
+	rgName, tags := *rg.Name, rg.Tags
 
 	rgID := azureutil.ResourceGroupID(subID, rgName)
 
@@ -239,6 +240,17 @@ func (a *azureProvider) syncBox(
 		},
 		CreatedAt: now,
 		UpdatedAt: now,
+	}
+
+	// The region and size are what a rebuild must reuse. Without them, an
+	// adopted box's 'up --recreate' fell back to the defaults: a size other
+	// than the box's, and a region its group is not in, which Azure refuses.
+	if rg.Location != nil {
+		box.ProviderData[KeyLocation] = *rg.Location
+	}
+
+	if vm.Properties != nil && vm.Properties.HardwareProfile != nil && vm.Properties.HardwareProfile.VMSize != nil {
+		box.ProviderData[KeyVMSize] = string(*vm.Properties.HardwareProfile.VMSize)
 	}
 
 	return provider.DiscoveredBox{Box: box, PrivateKey: provider.NewSecret(string(privKeyPEM))}, nil

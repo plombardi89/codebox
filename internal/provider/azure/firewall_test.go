@@ -2,10 +2,13 @@ package azure
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // TestSSHSecurityRules_EmptyMeansDenyAll is the central security property of
@@ -383,4 +386,24 @@ func addNSGRule(t *testing.T, f *fakeAzure, rg string, rule *armnetwork.Security
 	defer f.mu.Unlock()
 
 	nsg.Properties.SecurityRules = append(nsg.Properties.SecurityRules, rule)
+}
+
+// TestListSSHRules_ReportsADetachedNSG covers a security group removed from
+// the box's NIC: Azure then lets all inbound traffic in, but its rules were
+// listed as if they still applied.
+func TestListSSHRules_ReportsADetachedNSG(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+
+	if _, err := p.ListSSHRules(context.Background(), req); err != nil {
+		t.Fatalf("ListSSHRules on an attached group: %v", err)
+	}
+
+	f.detachNSG(req.Box.ProviderData[KeyResourceGroup])
+
+	if _, err := p.ListSSHRules(context.Background(), req); !errors.Is(err, provider.ErrNoFirewall) {
+		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall for a detached group", err)
+	}
 }

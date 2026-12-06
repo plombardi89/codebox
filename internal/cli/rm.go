@@ -116,7 +116,15 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	// A box deleted earlier with --keep-local has nothing left in the cloud.
 	if st.Status != state.StatusDeleted {
-		if err := deleteRemote(cmd, p, provider.Request{Box: st, Config: cfg}, dataDir, stateFile, log); err != nil {
+		req := provider.Request{Box: st, Config: cfg}
+
+		// The public key identifies the box's resources to a provider that
+		// has to find them without a recorded ID.
+		if pub, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, name)); err == nil {
+			req.SSHPublicKey = pub
+		}
+
+		if err := deleteRemote(cmd, p, req, dataDir, stateFile, log); err != nil {
 			return err
 		}
 	}

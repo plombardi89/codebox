@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,12 +21,41 @@ import (
 
 const testPrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"
 
+// Public keys for the box under test and for a same-named box elsewhere.
+const (
+	testPublicKey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDtqJ7zOtqQtYqOo0CpvDXNlMhV3HeJDpjrASKGLWdop test"
+	otherPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJe6ccdGS8X7lFVtPId4+CblBuxSGMdHqMyKg3grtevT other"
+)
+
+// keyIDOf returns provider.KeyID for a known-good key.
+func keyIDOf(t *testing.T, publicKey string) string {
+	t.Helper()
+
+	id, err := provider.KeyID(publicKey)
+	if err != nil {
+		t.Fatalf("KeyID: %v", err)
+	}
+
+	return id
+}
+
+// groupTags returns the tags codebox gives the group of the box with the key.
+func groupTags(t *testing.T, publicKey string) map[string]*string {
+	t.Helper()
+
+	return map[string]*string{
+		tagManaged: to.Ptr("true"),
+		tagUserID:  to.Ptr(testObjectID),
+		tagKey:     to.Ptr(keyIDOf(t, publicKey)),
+	}
+}
+
 // createRequest builds a request for creating a new box.
 func createRequest(name string) provider.Request {
 	return provider.Request{
 		Box:           &state.Box{Name: name, Provider: Name},
 		Config:        &Config{VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription},
-		SSHPublicKey:  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGVzdGtleQ test",
+		SSHPublicKey:  testPublicKey,
 		SSHPrivateKey: provider.NewSecret(testPrivateKey),
 		UserData:      provider.NewSecret("#cloud-config\n"),
 	}
@@ -264,7 +294,7 @@ func TestDiscover_RecoversBoxAndKey(t *testing.T) {
 	f.addVM(rg, "deallocated")
 
 	privateKey := testED25519PrivateKey(t)
-	f.setSecret(kv, azureutil.SSHPrivateKeySecretName, privateKey)
+	f.setEscrowedKey(kv, privateKey)
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err != nil {
@@ -302,8 +332,7 @@ func TestDiscover_ReturnsPartialResults(t *testing.T) {
 	}
 
 	goodRG := rgPrefix + "good"
-	f.setSecret(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, goodRG)),
-		azureutil.SSHPrivateKeySecretName, testED25519PrivateKey(t))
+	f.setEscrowedKey(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, goodRG)), testED25519PrivateKey(t))
 
 	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 	if err == nil {
@@ -428,14 +457,12 @@ func TestDelete_FallsBackToTheConventionalGroup(t *testing.T) {
 	p, f := newTestProvider(t)
 	rg := rgPrefix + "mybox"
 
-	f.addResourceGroup(rg, map[string]*string{
-		"codebox-managed": to.Ptr("true"),
-		"codebox-user-id": to.Ptr(testObjectID),
-	})
+	f.addResourceGroup(rg, groupTags(t, testPublicKey))
 
 	req := provider.Request{
-		Box:    &state.Box{Name: "mybox", Provider: Name},
-		Config: &Config{SubscriptionID: testSubscription},
+		Box:          &state.Box{Name: "mybox", Provider: Name},
+		Config:       &Config{SubscriptionID: testSubscription},
+		SSHPublicKey: testPublicKey,
 	}
 
 	if err := p.Delete(context.Background(), req); err != nil {
@@ -452,20 +479,34 @@ func TestDelete_FallsBackToTheConventionalGroup(t *testing.T) {
 func TestDelete_RefusesAnUnownedGroup(t *testing.T) {
 	t.Parallel()
 
-	for name, tags := range map[string]map[string]*string{
-		"untagged":      nil,
-		"another owner": {"codebox-managed": to.Ptr("true"), "codebox-user-id": to.Ptr("someone-else")},
+	anotherOwner := groupTags(t, testPublicKey)
+	anotherOwner[tagUserID] = to.Ptr("someone-else")
+
+	noKey := groupTags(t, testPublicKey)
+	delete(noKey, tagKey)
+
+	for name, tc := range map[string]struct {
+		tags      map[string]*string
+		publicKey string
+	}{
+		"untagged":      {nil, testPublicKey},
+		"another owner": {anotherOwner, testPublicKey},
+		// The same user's box of the same name, on another machine.
+		"another box's key": {groupTags(t, otherPublicKey), testPublicKey},
+		"no key tag":        {noKey, testPublicKey},
+		"no key to compare": {groupTags(t, testPublicKey), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			p, f := newTestProvider(t)
 			rg := rgPrefix + "mybox"
-			f.addResourceGroup(rg, tags)
+			f.addResourceGroup(rg, tc.tags)
 
 			req := provider.Request{
-				Box:    &state.Box{Name: "mybox", Provider: Name},
-				Config: &Config{SubscriptionID: testSubscription},
+				Box:          &state.Box{Name: "mybox", Provider: Name},
+				Config:       &Config{SubscriptionID: testSubscription},
+				SSHPublicKey: tc.publicKey,
 			}
 
 			if err := p.Delete(context.Background(), req); err == nil {
@@ -676,8 +717,7 @@ func TestDiscover_RestoresHowTheBoxIsReached(t *testing.T) {
 				tagProfile: to.Ptr("python"),
 			})
 			f.addVM(rg, "deallocated")
-			f.setSecret(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)),
-				azureutil.SSHPrivateKeySecretName, testED25519PrivateKey(t))
+			f.setEscrowedKey(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
 
 			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
 			if err != nil || len(found) != 1 {
@@ -688,5 +728,168 @@ func TestDiscover_RestoresHowTheBoxIsReached(t *testing.T) {
 				t.Errorf("network = %q, profile = %q, want %q and python", box.Network, box.Profile, network)
 			}
 		})
+	}
+}
+
+// TestUp_RefusesAnotherBoxsResourceGroup covers a box created under a name a
+// box on another machine already uses: the create overwrote that box's tags,
+// firewall rule and escrowed key, and recorded its group, so 'rm' here then
+// deleted the other box entirely.
+func TestUp_RefusesAnotherBoxsResourceGroup(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	rg := rgPrefix + "mybox"
+	f.addResourceGroup(rg, groupTags(t, otherPublicKey))
+
+	req := createRequest("mybox")
+
+	err := p.Up(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "codebox sync") {
+		t.Fatalf("Up error = %v, want a refusal pointing at 'codebox sync'", err)
+	}
+
+	if got := req.Box.ProviderData[KeyResourceGroup]; got != "" {
+		t.Errorf("resource_group = %q recorded; 'rm' would delete the other box's group", got)
+	}
+
+	if f.called("ResourceGroupsClient.CreateOrUpdate") || f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
+		t.Error("the other box's resources were written to")
+	}
+
+	if tags := f.resourceGroupTags(rg); tags[tagKey] != keyIDOf(t, otherPublicKey) {
+		t.Errorf("the other box's group tags were changed: %v", tags)
+	}
+
+	// Nothing was recorded, so 'rm' must not reach the other box's group.
+	if err := p.Delete(context.Background(), req); err == nil {
+		t.Error("Delete accepted the other box's group")
+	}
+
+	if !f.hasResourceGroup(rg) {
+		t.Error("the other box's group was deleted")
+	}
+}
+
+// TestUp_ResumesItsOwnUnrecordedGroup covers a create whose state was never
+// saved, such as after a forced exit: the group carries this box's key, so
+// the next 'up' carries on with it.
+func TestUp_ResumesItsOwnUnrecordedGroup(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	f.addResourceGroupIn(rgPrefix+"mybox", "westus2", groupTags(t, testPublicKey))
+
+	req := createRequest("mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	// The group's region wins over the default: Azure refuses resources in
+	// a region other than their group's.
+	if location, _ := f.vmSettings(rgPrefix + "mybox"); location != "westus2" {
+		t.Errorf("VM location = %q, want the group's westus2", location)
+	}
+
+	if got := req.Box.ProviderData[KeyLocation]; got != "westus2" {
+		t.Errorf("recorded location = %q, want westus2", got)
+	}
+}
+
+func TestUp_RefusesToMoveAnExistingGroup(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	f.addResourceGroupIn(rgPrefix+"mybox", "westus2", groupTags(t, testPublicKey))
+
+	req := createRequest("mybox")
+	req.Config = &Config{VMSize: DefaultVMSize, Location: "eastus", LocationSet: true, SubscriptionID: testSubscription}
+
+	if err := p.Up(context.Background(), req); err == nil || !strings.Contains(err.Error(), "cannot be moved") {
+		t.Errorf("Up error = %v, want a refusal to move the box", err)
+	}
+}
+
+// TestUp_TagsTheGroupWithTheBoxsKey is what lets a later create, and the
+// Delete fallback, recognise the group as this box's.
+func TestUp_TagsTheGroupWithTheBoxsKey(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+
+	if tags := f.resourceGroupTags(req.Box.ProviderData[KeyResourceGroup]); tags[tagKey] != keyIDOf(t, testPublicKey) {
+		t.Errorf("tags = %v, want codebox-key set to the box's key", tags)
+	}
+}
+
+// TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn covers a refused group
+// create: the region was recorded anyway, and every later attempt to fix it
+// was refused as a move.
+func TestUp_DoesNotRecordARegionTheGroupWasNotCreatedIn(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	f.failOn("ResourceGroupsClient.CreateOrUpdate", http.StatusConflict)
+
+	req := createRequest("mybox")
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up succeeded although the group could not be created")
+	}
+
+	if got := req.Box.ProviderData[KeyLocation]; got != "" {
+		t.Errorf("location = %q recorded for a group that was never created", got)
+	}
+
+	if req.Box.ProviderData[KeyResourceGroup] == "" {
+		t.Error("resource group not recorded; a partial create could not be cleaned up")
+	}
+}
+
+// TestUp_ReportsAFailedProvisioning covers a VM that Azure accepted but could
+// not provision: with no power state it read as still settling, and every
+// 'up' waited out the full timeout before failing without the cause.
+func TestUp_ReportsAFailedProvisioning(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	p.timing.powerDeadline = time.Hour
+
+	req := upBox(t, p)
+	f.setProvisioningFailed(req.Box.ProviderData[KeyResourceGroup])
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := p.Up(ctx, provider.Request{Box: req.Box, Config: req.Config})
+	if err == nil || !strings.Contains(err.Error(), "failed to provision") ||
+		!strings.Contains(err.Error(), "Allocation failed") {
+		t.Fatalf("Up error = %v, want the provisioning failure and its cause", err)
+	}
+}
+
+// TestDiscover_RecordsRegionAndSize covers rebuilding an adopted box: without
+// them, 'up --recreate' fell back to the defaults -- another size, and a
+// region its group is not in.
+func TestDiscover_RecordsRegionAndSize(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	rg := rgPrefix + "mybox"
+
+	f.addResourceGroupIn(rg, "westeurope", groupTags(t, testPublicKey))
+	f.addVM(rg, "deallocated")
+	f.setEscrowedKey(azureutil.KeyVaultName(azureutil.ResourceGroupID(testSubscription, rg)), testED25519PrivateKey(t))
+
+	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
+	if err != nil || len(found) != 1 {
+		t.Fatalf("Discover = (%d boxes, %v), want one", len(found), err)
+	}
+
+	pd := found[0].Box.ProviderData
+	if pd[KeyLocation] != "westeurope" || pd[KeyVMSize] != DefaultVMSize {
+		t.Errorf("location = %q, size = %q, want westeurope and %s", pd[KeyLocation], pd[KeyVMSize], DefaultVMSize)
 	}
 }

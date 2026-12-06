@@ -254,12 +254,37 @@ func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) 
 }
 
 // ListSSHRules implements provider.Firewaller.
+//
+// A security group attached to nothing protects nothing, and Azure lets all
+// inbound traffic reach a NIC with no group. Listing its rules anyway told
+// the user the box was reachable over Tailscale only while every port was
+// open, so that is reported as no firewall at all.
 func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
-	return a.currentRules(ctx, req)
+	nsg, err := a.boxNSG(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	if p := nsg.Properties; p == nil || (len(p.NetworkInterfaces) == 0 && len(p.Subnets) == 0) {
+		return nil, fmt.Errorf("network security group %s is not attached to the box's network interface: %w",
+			nsgName, provider.ErrNoFirewall)
+	}
+
+	return currentSSHCIDRs(nsg), nil
 }
 
 // currentRules reads the source prefixes of the box's SSH rule.
 func (a *azureProvider) currentRules(ctx context.Context, req provider.Request) ([]string, error) {
+	nsg, err := a.boxNSG(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	return currentSSHCIDRs(nsg), nil
+}
+
+// boxNSG reads the box's network security group.
+func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*armnetwork.SecurityGroup, error) {
 	subID, cred, err := a.authFor(req)
 	if err != nil {
 		return nil, err
@@ -270,12 +295,7 @@ func (a *azureProvider) currentRules(ctx context.Context, req provider.Request) 
 		return nil, err
 	}
 
-	nsg, err := a.fetchNSG(ctx, subID, cred, rg)
-	if err != nil {
-		return nil, err
-	}
-
-	return currentSSHCIDRs(nsg), nil
+	return a.fetchNSG(ctx, subID, cred, rg)
 }
 
 // sameSource reports whether an NSG source prefix denotes the normalised CIDR.
