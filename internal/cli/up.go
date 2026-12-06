@@ -830,7 +830,7 @@ func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, cho
 		return prev.SSHAllowCIDR, true, nil
 	}
 
-	addr, err := publicip.Detect(cmd.Context(), nil)
+	addr, err := publicip.Detect(cmd.Context())
 	if err != nil {
 		return "", false, fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
 	}

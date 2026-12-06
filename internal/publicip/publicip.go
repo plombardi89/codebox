@@ -54,15 +54,8 @@ var resolvers = []string{
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
 // Detect returns the caller's public IPv4 address.
-//
-// client may be nil, in which case a client that dials over IPv4 only is
-// used.
-func Detect(ctx context.Context, client *http.Client) (netip.Addr, error) {
-	if client == nil {
-		client = ipv4Client()
-	}
-
-	return detect(ctx, client, resolvers, attemptTimeout)
+func Detect(ctx context.Context) (netip.Addr, error) {
+	return detect(ctx, ipv4Client(), resolvers, attemptTimeout)
 }
 
 func detect(ctx context.Context, client *http.Client, urls []string, perAttempt time.Duration) (netip.Addr, error) {
@@ -72,7 +65,11 @@ func detect(ctx context.Context, client *http.Client, urls []string, perAttempt 
 	var errs []error
 
 	for _, url := range urls {
-		addr, err := queryWithTimeout(ctx, client, url, perAttempt)
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, perAttempt)
+		addr, err := query(attemptCtx, client, url)
+
+		cancelAttempt()
+
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", url, err))
 
@@ -106,13 +103,6 @@ func ipv4Client() *http.Client {
 	}
 
 	return &http.Client{Timeout: lookupTimeout, Transport: transport}
-}
-
-func queryWithTimeout(ctx context.Context, client *http.Client, url string, timeout time.Duration) (netip.Addr, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	return query(ctx, client, url)
 }
 
 // query asks a single resolver for the caller's address.

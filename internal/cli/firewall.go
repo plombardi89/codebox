@@ -479,7 +479,7 @@ func resolveAllowCIDR(cmd *cobra.Command, args []string) (string, error) {
 		return provider.NormaliseCIDR(args[1])
 	}
 
-	addr, err := publicip.Detect(cmd.Context(), nil)
+	addr, err := publicip.Detect(cmd.Context())
 	if err != nil {
 		return "", err
 	}
