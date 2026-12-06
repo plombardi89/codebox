@@ -10,10 +10,7 @@ permissions:
   contents: read
 
 env:
-  # Must match GOLANGCI_VERSION in the Makefile. The Makefile enforces the
-  # match locally so a skew cannot reach CI: an older golangci-lint rejects
-  # config keys a newer one requires, which fails `config verify` rather than
-  # producing a useful lint message.
+  # Must match GOLANGCI_VERSION in the Makefile, which explains why.
   GOLANGCI_VERSION: 2.13.1
 
 concurrency:
@@ -49,8 +46,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: go vet
-        run: go vet ./...
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v${{ env.GOLANGCI_VERSION }}
