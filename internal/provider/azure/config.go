@@ -1,12 +1,16 @@
 package azure
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/spf13/pflag"
 
 	"github.com/plombardi89/codebox/internal/provider"
@@ -97,10 +101,7 @@ func configFrom(req provider.Request) (*Config, error) {
 //
 // The flag, then the environment, apply only to boxes not yet created.
 func resolveSubscriptionID(cfg *Config, st *state.Box) (string, error) {
-	var flag string
-	if cfg != nil {
-		flag = cfg.SubscriptionID
-	}
+	flag := cfg.SubscriptionID
 
 	if st != nil {
 		if recorded := st.ProviderData[KeySubscriptionID]; recorded != "" {
@@ -125,36 +126,59 @@ func resolveSubscriptionID(cfg *Config, st *state.Box) (string, error) {
 	return "", fmt.Errorf("azure subscription ID is required: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID")
 }
 
-// authFor resolves the subscription and credential for a request.
-//
-// The credential is returned as the azcore.TokenCredential interface, and is
-// built through the provider's newCredential field, so a test can substitute
-// a fake without reaching the real Azure identity chain.
-func (a *azureProvider) authFor(req provider.Request) (string, azcore.TokenCredential, error) {
+// clients holds the ARM clients for the subscription and credential a
+// request resolves to.
+type clients struct {
+	subID string
+	cred  azcore.TokenCredential
+
+	groups *armresources.ResourceGroupsClient
+	vms    *armcompute.VirtualMachinesClient
+	disks  *armcompute.DisksClient
+	nsgs   *armnetwork.SecurityGroupsClient
+	vnets  *armnetwork.VirtualNetworksClient
+	pips   *armnetwork.PublicIPAddressesClient
+	nics   *armnetwork.InterfacesClient
+	vaults *armkeyvault.VaultsClient
+}
+
+// clientsFor resolves the subscription and credential for a request, and
+// builds the clients every operation on it uses.
+func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
 	cfg, err := configFrom(req)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	subID, err := resolveSubscriptionID(cfg, req.Box)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
-	newCred := a.newCredential
-	if newCred == nil {
-		newCred = defaultCredential
-	}
-
-	cred, err := newCred()
+	cred, err := a.newCredential()
 	if err != nil {
-		return "", nil, fmt.Errorf("creating Azure credential: %w", err)
+		return nil, fmt.Errorf("creating Azure credential: %w", err)
 	}
 
-	return subID, cred, nil
-}
+	compute, errCompute := armcompute.NewClientFactory(subID, cred, a.clientOptions)
+	network, errNetwork := armnetwork.NewClientFactory(subID, cred, a.clientOptions)
+	resources, errResources := armresources.NewClientFactory(subID, cred, a.clientOptions)
+	keyvault, errKeyVault := armkeyvault.NewClientFactory(subID, cred, a.clientOptions)
 
-// defaultCredential resolves credentials through the standard Azure chain.
-func defaultCredential() (azcore.TokenCredential, error) {
-	return azidentity.NewDefaultAzureCredential(nil)
+	if err := errors.Join(errCompute, errNetwork, errResources, errKeyVault); err != nil {
+		return nil, fmt.Errorf("creating Azure clients: %w", err)
+	}
+
+	return &clients{
+		subID:  subID,
+		cred:   cred,
+		groups: resources.NewResourceGroupsClient(),
+		vms:    compute.NewVirtualMachinesClient(),
+		disks:  compute.NewDisksClient(),
+		nsgs:   network.NewSecurityGroupsClient(),
+		vnets:  network.NewVirtualNetworksClient(),
+		pips:   network.NewPublicIPAddressesClient(),
+		nics:   network.NewInterfacesClient(),
+		vaults: keyvault.NewVaultsClient(),
+	}, nil
 }

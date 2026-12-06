@@ -123,17 +123,19 @@ func TestRequireID(t *testing.T) {
 // method must fail before reaching the SDK, so no cloud call is attempted with
 // an empty resource group name.
 func TestDown_MissingProviderDataIsActionable(t *testing.T) {
-	// No t.Parallel: t.Setenv is incompatible with parallel tests.
-	t.Setenv("AZURE_SUBSCRIPTION_ID", "00000000-0000-0000-0000-000000000000")
+	t.Parallel()
 
-	p := &azureProvider{log: discardLogger()}
+	p, f := newTestProvider(t)
 
-	err := p.Down(context.Background(), provider.Request{Box: &state.Box{Name: "mybox"}})
-	if err == nil {
-		t.Fatal("Down() with no provider data = nil, want an error")
+	err := p.Down(context.Background(), provider.Request{
+		Box:    &state.Box{Name: "mybox"},
+		Config: &Config{SubscriptionID: testSubscription},
+	})
+	if err == nil || !strings.Contains(err.Error(), "no resource group recorded") {
+		t.Fatalf("Down() with no provider data = %v, want an error naming what is missing", err)
 	}
 
-	if strings.Contains(err.Error(), "cannot be empty") {
-		t.Errorf("error surfaced an SDK internals message rather than an actionable one: %v", err)
+	if f.called("VirtualMachinesClient.BeginDeallocate") {
+		t.Error("Down called Azure with no resource group")
 	}
 }

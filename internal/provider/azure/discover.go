@@ -11,7 +11,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
@@ -28,29 +27,24 @@ import (
 // package's credential handling, subscription resolution, power-state mapping,
 // Key Vault naming and resource-group prefix.
 func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]provider.DiscoveredBox, error) {
-	subID, cred, err := a.authFor(provider.Request{Config: cfg})
+	c, err := a.clientsFor(provider.Request{Config: cfg})
 	if err != nil {
 		return nil, err
 	}
 
-	identity, err := identityFromCredential(ctx, cred)
+	identity, err := identityFromCredential(ctx, c.cred)
 	if err != nil {
 		return nil, fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
 	a.log.Info("resolved user identity", "object_id", identity.ObjectID)
 
-	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, a.clientOptions)
-	if err != nil {
-		return nil, fmt.Errorf("creating resource groups client: %w", err)
-	}
-
 	var (
 		found    []provider.DiscoveredBox
 		failures []error
 	)
 
-	pager := rgClient.NewListPager(nil)
+	pager := c.groups.NewListPager(nil)
 
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
@@ -66,7 +60,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 
 			a.log.Info("discovered codebox", "name", name, "resource_group", *rg.Name)
 
-			box, err := a.syncBox(ctx, subID, cred, name, rg)
+			box, err := a.syncBox(ctx, c, name, rg)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", name, err))
 				continue
@@ -121,28 +115,22 @@ func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log 
 // Key Vault and queries the VM's state. It writes nothing locally.
 func (a *azureProvider) syncBox(
 	ctx context.Context,
-	subID string,
-	cred azcore.TokenCredential,
+	c *clients,
 	name string,
 	rg *armresources.ResourceGroup,
 ) (provider.DiscoveredBox, error) {
 	log := a.log
 	rgName, tags := *rg.Name, rg.Tags
 
-	rgID := resourceGroupID(subID, rgName)
+	rgID := resourceGroupID(c.subID, rgName)
 
-	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, cred, rgID)
+	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, c.cred, rgID)
 	if err != nil {
 		return provider.DiscoveredBox{}, err
 	}
 
 	// 3. Query VM to get status, IP, and image.
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, a.clientOptions)
-	if err != nil {
-		return provider.DiscoveredBox{}, fmt.Errorf("creating VM client: %w", err)
-	}
-
-	vm, err := vmClient.Get(ctx, rgName, boxVMName, &armcompute.VirtualMachinesClientGetOptions{
+	vm, err := c.vms.Get(ctx, rgName, boxVMName, &armcompute.VirtualMachinesClientGetOptions{
 		Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView),
 	})
 	if err != nil {
@@ -187,12 +175,7 @@ func (a *azureProvider) syncBox(
 	var ip string
 
 	if status == state.StatusUp {
-		pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, a.clientOptions)
-		if err != nil {
-			return provider.DiscoveredBox{}, fmt.Errorf("creating public IP client: %w", err)
-		}
-
-		pipResp, err := pipClient.Get(ctx, rgName, "codebox", nil)
+		pipResp, err := c.pips.Get(ctx, rgName, "codebox", nil)
 		if err != nil {
 			// A running box with no IP cannot be reached, and the resulting
 			// state would send the readiness probe to ":2222". Say so.
@@ -231,7 +214,7 @@ func (a *azureProvider) syncBox(
 			KeyResourceGroup:  rgName,
 			KeyVMName:         boxVMName,
 			KeyKeyVaultName:   kvName,
-			KeySubscriptionID: subID,
+			KeySubscriptionID: c.subID,
 		},
 		CreatedAt: now,
 		UpdatedAt: now,

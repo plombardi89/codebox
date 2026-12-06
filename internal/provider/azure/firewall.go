@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 
@@ -123,7 +122,7 @@ func currentSSHCIDRs(nsg *armnetwork.SecurityGroup) []string {
 // setSSHRules rewrites the box's NSG so that inbound SSH is permitted only
 // from allowed.
 func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, allowed []string) error {
-	subID, cred, err := a.authFor(req)
+	c, err := a.clientsFor(req)
 	if err != nil {
 		return err
 	}
@@ -133,12 +132,7 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 		return err
 	}
 
-	nsgClient, err := armnetwork.NewSecurityGroupsClient(subID, cred, a.clientOptions)
-	if err != nil {
-		return fmt.Errorf("creating NSG client: %w", err)
-	}
-
-	existing, err := nsgClient.Get(ctx, rg, nsgName, nil)
+	existing, err := c.nsgs.Get(ctx, rg, nsgName, nil)
 	if err != nil {
 		return fmt.Errorf("getting network security group: %w", err)
 	}
@@ -148,7 +142,7 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 		location = *existing.Location
 	}
 
-	poller, err := nsgClient.BeginCreateOrUpdate(ctx, rg, nsgName, armnetwork.SecurityGroup{
+	poller, err := c.nsgs.BeginCreateOrUpdate(ctx, rg, nsgName, armnetwork.SecurityGroup{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.SecurityGroupPropertiesFormat{
 			SecurityRules: mergeSSHRules(&existing.SecurityGroup, allowed),
@@ -166,13 +160,8 @@ func (a *azureProvider) setSSHRules(ctx context.Context, req provider.Request, a
 }
 
 // fetchNSG reads the box's network security group.
-func (a *azureProvider) fetchNSG(ctx context.Context, subID string, cred azcore.TokenCredential, rg string) (*armnetwork.SecurityGroup, error) {
-	client, err := armnetwork.NewSecurityGroupsClient(subID, cred, a.clientOptions)
-	if err != nil {
-		return nil, fmt.Errorf("creating NSG client: %w", err)
-	}
-
-	resp, err := client.Get(ctx, rg, nsgName, nil)
+func (a *azureProvider) fetchNSG(ctx context.Context, c *clients, rg string) (*armnetwork.SecurityGroup, error) {
+	resp, err := c.nsgs.Get(ctx, rg, nsgName, nil)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, fmt.Errorf("network security group %s/%s: %w", rg, nsgName, provider.ErrNoFirewall)
@@ -227,7 +216,7 @@ func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) err
 		return nil
 	}
 
-	subID, cred, err := a.authFor(req)
+	c, err := a.clientsFor(req)
 	if err != nil {
 		return err
 	}
@@ -237,12 +226,7 @@ func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) err
 		return err
 	}
 
-	nicClient, err := armnetwork.NewInterfacesClient(subID, cred, a.clientOptions)
-	if err != nil {
-		return fmt.Errorf("creating NIC client: %w", err)
-	}
-
-	nic, err := nicClient.Get(ctx, rg, nicName, nil)
+	nic, err := c.nics.Get(ctx, rg, nicName, nil)
 	if err != nil {
 		return fmt.Errorf("getting the box's network interface: %w", err)
 	}
@@ -255,7 +239,7 @@ func (a *azureProvider) attachNSG(ctx context.Context, req provider.Request) err
 
 	a.log.Warn("the box's network security group was detached; attaching it", "resource_group", rg)
 
-	poller, err := nicClient.BeginCreateOrUpdate(ctx, rg, nicName, nic.Interface, nil)
+	poller, err := c.nics.BeginCreateOrUpdate(ctx, rg, nicName, nic.Interface, nil)
 	if err != nil {
 		return fmt.Errorf("attaching the network security group: %w", err)
 	}
@@ -355,7 +339,7 @@ func (a *azureProvider) currentRules(ctx context.Context, req provider.Request) 
 
 // boxNSG reads the box's network security group.
 func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*armnetwork.SecurityGroup, error) {
-	subID, cred, err := a.authFor(req)
+	c, err := a.clientsFor(req)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +349,7 @@ func (a *azureProvider) boxNSG(ctx context.Context, req provider.Request) (*armn
 		return nil, err
 	}
 
-	return a.fetchNSG(ctx, subID, cred, rg)
+	return a.fetchNSG(ctx, c, rg)
 }
 
 // sameSource reports whether an NSG source prefix denotes the normalised CIDR.

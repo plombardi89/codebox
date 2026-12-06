@@ -130,7 +130,12 @@ func TestUp_StartsDeallocatedVM(t *testing.T) {
 	}
 
 	// The public IP is created alongside the VM; seed it so resume can read it.
-	if _, err := p.createPublicIP(context.Background(), testSubscription, jwtCredential{}, rg, DefaultLocation); err != nil {
+	c, err := p.clientsFor(req)
+	if err != nil {
+		t.Fatalf("clientsFor: %v", err)
+	}
+
+	if _, err := p.createPublicIP(context.Background(), c, rg, DefaultLocation); err != nil {
 		t.Fatalf("seeding public IP: %v", err)
 	}
 
