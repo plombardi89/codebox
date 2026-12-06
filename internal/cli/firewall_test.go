@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -167,6 +168,28 @@ func TestFirewallAllow_TTLRevokesAtExpiry(t *testing.T) {
 
 	if len(fw.Rules()) != 0 {
 		t.Error("the allowance outlived its --ttl")
+	}
+}
+
+// brokenPipe is an output stream whose reader has gone away.
+type brokenPipe struct{}
+
+func (brokenPipe) Write([]byte) (int, error) { return 0, syscall.EPIPE }
+
+// TestFirewallAllow_TTLRevokesWhenOutputFails covers 'firewall allow --ttl'
+// piped into a reader that exits: the grant was added, and the write that
+// fails next must not end the command without revoking it.
+func TestFirewallAllow_TTLRevokesWhenOutputFails(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	env.root.SetOut(brokenPipe{})
+
+	err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+	if !errors.Is(err, syscall.EPIPE) {
+		t.Errorf("error = %v, want the failed write", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("the allowance was left open when writing to stdout failed")
 	}
 }
 

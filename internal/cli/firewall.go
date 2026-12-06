@@ -308,16 +308,12 @@ func runFirewallAllow(
 		return errors.Join(allowErr, revokeErr)
 	}
 
-	if err := reportAllowed(out, name, cidr, req.Box.Network); err != nil {
-		return err
-	}
-
 	// Holding the lock for the whole TTL would lock the user out of every
 	// other command on the box, including the 'firewall revoke' this command
 	// suggests.
 	release()
 
-	return waitAndRevoke(cmd, fw, req.Config, dataDir, name, cidr, ttl, log)
+	return holdGrant(cmd, fw, req, dataDir, name, cidr, ttl, log)
 }
 
 // reportAllowed says that cidr may now reach a box, and how to connect to a
@@ -340,20 +336,35 @@ func reportAllowed(out io.Writer, name, cidr, network string) error {
 // machine wakes from sleep.
 const ttlTick = 15 * time.Second
 
-// waitAndRevoke holds the allowance open for ttl and then removes it.
+// holdGrant holds an allowance this command added open for ttl, and then
+// removes it.
 //
-// Revocation also runs if the command is interrupted, so a Ctrl-C does not
-// silently leave a box exposed.
-func waitAndRevoke(
-	cmd *cobra.Command, fw provider.Firewaller, cfg provider.Config,
+// The revoke is deferred before anything is printed, so it runs however the
+// command ends: at the deadline, on an interrupt, or when a write to stdout
+// fails because its reader has gone away. A failed write ends the wait early,
+// closing the grant rather than leaving it open with nothing set to close it.
+func holdGrant(
+	cmd *cobra.Command, fw provider.Firewaller, req provider.Request,
 	dataDir, name, cidr string, ttl time.Duration, log *slog.Logger,
-) error {
-	out := cmd.OutOrStdout()
-
+) (err error) {
 	// Round(0) strips the monotonic reading, so comparisons against the
 	// deadline use wall-clock time: monotonic time stops while a laptop
 	// sleeps, and a one-hour grant could otherwise stay open overnight.
 	deadline := time.Now().Round(0).Add(ttl)
+
+	defer func() {
+		if err != nil {
+			log.Warn("revoking the allowance early", "box", name, "cidr", cidr, "error", err)
+		}
+
+		err = errors.Join(err, revokeHeldGrant(cmd, fw, req.Config, dataDir, name, cidr, log))
+	}()
+
+	out := cmd.OutOrStdout()
+
+	if err := reportAllowed(out, name, cidr, req.Box.Network); err != nil {
+		return err
+	}
 
 	if _, err := fmt.Fprintf(out, "Holding the allowance open until %s. Press Ctrl-C to revoke immediately.\n",
 		deadline.Format(time.Kitchen)); err != nil {
@@ -365,6 +376,17 @@ func waitAndRevoke(
 	} else {
 		log.Warn("interrupted; revoking the allowance", "box", name, "cidr", cidr)
 	}
+
+	return nil
+}
+
+// revokeHeldGrant removes the allowance holdGrant held open, under the box
+// lock, from the box as it is now.
+func revokeHeldGrant(
+	cmd *cobra.Command, fw provider.Firewaller, cfg provider.Config,
+	dataDir, name, cidr string, log *slog.Logger,
+) error {
+	out := cmd.OutOrStdout()
 
 	// The command context may already be cancelled, so the revoke gets a
 	// fresh bounded context of its own; otherwise the box would stay exposed.

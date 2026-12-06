@@ -77,7 +77,7 @@ codebox firewall allow mybox 203.0.113.0/24    # allow a specific range
 codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
 ```
 
-Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires or when you press Ctrl-C. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
+Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires, when you press Ctrl-C, or when it can no longer write its output (a closed pipe), whichever comes first. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
 
 ### Tailscale keys
 
@@ -238,7 +238,7 @@ Only providers that can enumerate a user's boxes support this. Azure does so via
 | `-v, --verbose` | `false` | Enable debug logging |
 | `--version` | | Print build metadata |
 
-Ctrl-C, closing the terminal, and SIGTERM cancel cleanly, unwinding in-flight work and persisting state. A second signal exits immediately. Exit codes: `0` success, `1` failure, and `128` plus the signal number when interrupted (`130` for Ctrl-C, `129` for a closed terminal, `143` for SIGTERM). An error that happens after an interrupt — such as failing to revoke a temporary firewall rule — is still printed.
+Ctrl-C, closing the terminal, and SIGTERM cancel cleanly, unwinding in-flight work and persisting state. A second signal exits immediately. Exit codes: `0` success, `1` failure, and `128` plus the signal number when interrupted (`130` for Ctrl-C, `129` for a closed terminal, `143` for SIGTERM). An error that happens after an interrupt — such as failing to revoke a temporary firewall rule — is still printed. Writing to a closed pipe (`codebox ... | head`) fails the command like any other error instead of killing it, so its cleanup still runs.
 
 ### Shell completion
 
