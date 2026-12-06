@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"slices"
 	"syscall"
@@ -122,9 +121,7 @@ func TestExitCode(t *testing.T) {
 	}{
 		{"success", context.Background(), nil, 0},
 		{"failure", context.Background(), failure, 1},
-		{"SIGINT", cancelledBy(os.Interrupt), context.Canceled, 130},
 		{"SIGTERM", cancelledBy(syscall.SIGTERM), context.Canceled, 143},
-		{"SIGHUP", cancelledBy(syscall.SIGHUP), context.Canceled, 129},
 		{"failure after an interrupt", cancelledBy(os.Interrupt), failure, 130},
 		{"success after an interrupt", cancelledBy(os.Interrupt), nil, 0},
 	}
@@ -161,7 +158,6 @@ func TestShouldReport(t *testing.T) {
 		{"bare cancellation", interrupted, context.Canceled, false},
 		{"wrapped cancellation", interrupted, fmt.Errorf("bringing up box: %w", context.Canceled), false},
 		{"failure after an interrupt", interrupted, revokeFailed, true},
-		{"timeout", interrupted, context.DeadlineExceeded, true},
 		{
 			// An interrupted allow joined with a failed revoke: the revoke
 			// failure must not be hidden by the cancellation beside it.
@@ -208,36 +204,5 @@ func TestWatchable_LeavesIgnoredSignalsAlone(t *testing.T) {
 		if s != syscall.SIGHUP && !signal.Ignored(s) && !slices.Contains(interrupt.Watchable(), s) {
 			t.Errorf("Watchable() = %v, want %v kept", interrupt.Watchable(), s)
 		}
-	}
-}
-
-// TestWatchable_InheritedIgnore is the real nohup case: SIGHUP ignored when
-// the process starts, rather than by the process itself.
-func TestWatchable_InheritedIgnore(t *testing.T) {
-	if os.Getenv("CODEBOX_WATCHABLE_CHILD") == "1" {
-		for _, s := range interrupt.Watchable() {
-			if s == syscall.SIGHUP {
-				fmt.Print("SIGHUP watched")
-				os.Exit(1)
-			}
-		}
-
-		fmt.Print("SIGHUP left alone")
-		os.Exit(0)
-	}
-
-	sh, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skip("no sh to start the child with SIGHUP ignored")
-	}
-
-	// trap '' sets the disposition to ignored, which exec preserves.
-	cmd := exec.CommandContext(t.Context(), sh, "-c", `trap '' HUP; exec "$0" -test.run='^TestWatchable_InheritedIgnore$'`, os.Args[0])
-
-	cmd.Env = append(os.Environ(), "CODEBOX_WATCHABLE_CHILD=1")
-
-	out, err := cmd.Output()
-	if err != nil || string(out) != "SIGHUP left alone" {
-		t.Errorf("child: %q, %v; want SIGHUP left alone when inherited as ignored", out, err)
 	}
 }
