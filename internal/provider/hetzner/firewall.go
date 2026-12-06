@@ -293,7 +293,7 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ru
 		return err
 	}
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -326,7 +326,7 @@ func (h *hetznerProvider) RevokeSSH(ctx context.Context, req provider.Request, c
 		return err
 	}
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -354,7 +354,7 @@ func (h *hetznerProvider) RevokeSSH(ctx context.Context, req provider.Request, c
 
 // ListSSHRules implements provider.Firewaller.
 func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]provider.FirewallRule, error) {
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return nil, fmt.Errorf("creating hcloud client: %w", err)
 	}

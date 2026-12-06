@@ -37,6 +37,32 @@ func New(log *slog.Logger) provider.Provider {
 // hetznerProvider implements provider.Provider using the Hetzner Cloud API.
 type hetznerProvider struct {
 	log *slog.Logger
+
+	// newClient builds the API client. It is a field so tests can point the
+	// provider at a fake API; production wiring leaves it nil and the client
+	// is built from HCLOUD_TOKEN.
+	newClient func() (*hcloud.Client, error)
+
+	// timing overrides polling intervals and deadlines. The zero value
+	// selects the production defaults.
+	timing timing
+}
+
+// timing holds the intervals and deadlines the provider polls with.
+type timing struct {
+	statusPoll     time.Duration
+	statusDeadline time.Duration
+	gonePoll       time.Duration
+	goneMaxPoll    time.Duration
+	goneDeadline   time.Duration
+}
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+
+	return def
 }
 
 // getServer fetches the server identified by the "server_id" entry in
@@ -147,10 +173,8 @@ func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Clien
 
 // waitForStableStatus polls until a server leaves a transient status.
 func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
-	const (
-		pollInterval = 3 * time.Second
-		maxWait      = 5 * time.Minute
-	)
+	pollInterval := orDefault(h.timing.statusPoll, 3*time.Second)
+	maxWait := orDefault(h.timing.statusDeadline, 5*time.Minute)
 
 	deadline := time.Now().Add(maxWait)
 
@@ -185,7 +209,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -308,7 +332,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -344,7 +368,7 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -381,7 +405,7 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -453,14 +477,11 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 // API error as success, so an expired token or a rate limit was silently
 // reported as "deleted".
 func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.Client, serverID int64) error {
-	const (
-		initialInterval = 500 * time.Millisecond
-		maxInterval     = 8 * time.Second
-		maxWait         = 2 * time.Minute
-	)
+	interval := orDefault(h.timing.gonePoll, 500*time.Millisecond)
+	maxInterval := orDefault(h.timing.goneMaxPoll, 8*time.Second)
+	maxWait := orDefault(h.timing.goneDeadline, 2*time.Minute)
 
 	deadline := time.Now().Add(maxWait)
-	interval := initialInterval
 
 	for {
 		s, _, err := client.Server.GetByID(ctx, serverID)
@@ -498,7 +519,7 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := getClient()
+	client, err := h.client()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}

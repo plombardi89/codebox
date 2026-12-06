@@ -85,9 +85,18 @@ func configFrom(req provider.Request) (*Config, error) {
 	return cfg, nil
 }
 
-// getClient creates a new hcloud client from the HCLOUD_TOKEN environment
+// client returns the hcloud client used for every API call.
+func (h *hetznerProvider) client() (*hcloud.Client, error) {
+	if h.newClient != nil {
+		return h.newClient()
+	}
+
+	return clientFromEnv()
+}
+
+// clientFromEnv creates a new hcloud client from the HCLOUD_TOKEN environment
 // variable. It returns an error if the token is not set.
-func getClient() (*hcloud.Client, error) {
+func clientFromEnv() (*hcloud.Client, error) {
 	token := os.Getenv("HCLOUD_TOKEN")
 	if token == "" {
 		return nil, fmt.Errorf("HCLOUD_TOKEN environment variable is not set")
