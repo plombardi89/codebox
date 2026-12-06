@@ -1029,6 +1029,21 @@ func (f *fakeAzure) vmSettings(rg string) (location, size string) {
 	return location, size
 }
 
+// osDiskDeleteOption returns what the box's VM was created to do with its OS
+// disk when the VM is deleted.
+func (f *fakeAzure) osDiskDeleteOption(rg string) armcompute.DiskDeleteOptionTypes {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	v, ok := f.vms[key(rg, boxVMName)]
+	if !ok || v.vm.Properties == nil || v.vm.Properties.StorageProfile == nil ||
+		v.vm.Properties.StorageProfile.OSDisk == nil || v.vm.Properties.StorageProfile.OSDisk.DeleteOption == nil {
+		return ""
+	}
+
+	return *v.vm.Properties.StorageProfile.OSDisk.DeleteOption
+}
+
 // deleteVM removes the box's VM, as if deleted out of band.
 func (f *fakeAzure) deleteVM(rg string) {
 	f.mu.Lock()

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/azureutil"
@@ -93,6 +94,10 @@ func TestUp_CreatesBox(t *testing.T) {
 
 	if power, ok := f.vm(rg); !ok || power != "running" {
 		t.Errorf("VM present=%v power=%q, want running", ok, power)
+	}
+
+	if got := f.osDiskDeleteOption(rg); got != armcompute.DiskDeleteOptionTypesDelete {
+		t.Errorf("OS disk DeleteOption = %q, want %q so the disk goes with the VM", got, armcompute.DiskDeleteOptionTypesDelete)
 	}
 
 	if got, ok := f.secret(want[KeyKeyVaultName], azureutil.SSHPrivateKeySecretName); !ok || got != testPrivateKey {

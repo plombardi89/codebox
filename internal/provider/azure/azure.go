@@ -758,6 +758,9 @@ func (a *azureProvider) createVM(
 				},
 				OSDisk: &armcompute.OSDisk{
 					CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage),
+					// Azure deletes the disk with the VM, so an interrupted
+					// DestroyVM cannot leave an orphaned disk still billed.
+					DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDelete),
 					ManagedDisk: &armcompute.ManagedDiskParameters{
 						StorageAccountType: to.Ptr(armcompute.StorageAccountTypesStandardSSDLRS),
 					},
@@ -987,7 +990,8 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 
 	a.log.Info("VM deleted", "resource_group", rg, "vm_name", vmName)
 
-	// Delete the OS disk (not removed automatically by VM deletion).
+	// Delete the OS disk explicitly: a VM created without
+	// DeleteOption=Delete keeps it when the VM is deleted.
 	if osDiskName != "" {
 		a.log.Info("deleting OS disk", "resource_group", rg, "disk_name", osDiskName)
 
