@@ -88,6 +88,15 @@ func newFirewallLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 			}
 
 			rules, err := fw.ListSSHRules(cmd.Context(), req)
+			if errors.Is(err, provider.ErrNoFirewall) {
+				_, err := fmt.Fprintf(cmd.ErrOrStderr(),
+					"No cloud firewall protects %s: every port on its public address is reachable.\n"+
+						"Run 'codebox firewall allow %s' to attach one that permits SSH only from this machine.\n",
+					args[0], args[0])
+
+				return err
+			}
+
 			if err != nil {
 				return fmt.Errorf("listing firewall rules: %w", err)
 			}

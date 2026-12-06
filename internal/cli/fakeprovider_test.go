@@ -119,6 +119,9 @@ type fakeFirewaller struct {
 	// allowFailsAfterApplying makes AllowSSH add the rule and then report
 	// this error, as a provider can when it fails after the change lands.
 	allowFailsAfterApplying error
+
+	// listErr, when set, is returned by ListSSHRules.
+	listErr error
 }
 
 // Rules returns a copy of the current rule set.
@@ -189,6 +192,10 @@ func (f *fakeFirewaller) RevokeAllSSH(context.Context, provider.Request) ([]stri
 func (f *fakeFirewaller) ListSSHRules(context.Context, provider.Request) ([]string, error) {
 	if f.err != nil {
 		return nil, f.err
+	}
+
+	if f.listErr != nil {
+		return nil, f.listErr
 	}
 
 	return f.Rules(), nil

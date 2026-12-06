@@ -93,11 +93,12 @@ func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 	}
 }
 
-// existingBox returns a request for a box whose server already exists.
-func existingBox(name string, serverID int64) provider.Request {
+// existingBox returns a request for the box "mybox", whose server already
+// exists.
+func existingBox(serverID int64) provider.Request {
 	return provider.Request{
 		Box: &state.Box{
-			Name:         name,
+			Name:         "mybox",
 			Provider:     Name,
 			ProviderData: map[string]string{KeyServerID: strconv.FormatInt(serverID, 10)},
 		},
@@ -109,7 +110,7 @@ func TestUp_PowersOnStoppedServer(t *testing.T) {
 
 	p, api := newTestProvider(t)
 	id := api.addServer("mybox", "off", nil)
-	req := existingBox("mybox", id)
+	req := existingBox(id)
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
@@ -164,7 +165,7 @@ func TestStatus_ReflectsServerState(t *testing.T) {
 
 	p, api := newTestProvider(t)
 	id := api.addServer("mybox", "running", nil)
-	req := existingBox("mybox", id)
+	req := existingBox(id)
 
 	if err := p.Status(context.Background(), req); err != nil {
 		t.Fatalf("Status: %v", err)
@@ -250,7 +251,7 @@ func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 		return false
 	})
 
-	req := existingBox("mybox", id)
+	req := existingBox(id)
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)

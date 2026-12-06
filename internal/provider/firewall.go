@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 )
@@ -25,6 +26,11 @@ func CoversEverything(cidr string) bool {
 	return err == nil && p.Bits() == 0
 }
 
+// ErrNoFirewall is returned by Firewaller.ListSSHRules when no cloud firewall
+// protects the box. That is not the same as a firewall with no SSH
+// allowances: without a firewall, every port on the public address is open.
+var ErrNoFirewall = errors.New("no cloud firewall is attached to the box")
+
 // Firewaller is implemented by providers whose SSH exposure can be adjusted
 // after a box is created.
 //
@@ -45,7 +51,8 @@ type Firewaller interface {
 	// sources take, and returns what was removed.
 	RevokeAllSSH(ctx context.Context, req Request) (removed []string, err error)
 
-	// ListSSHRules returns the source ranges currently permitted to reach SSH.
+	// ListSSHRules returns the source ranges currently permitted to reach SSH,
+	// or ErrNoFirewall if no firewall protects the box.
 	ListSSHRules(ctx context.Context, req Request) ([]string, error)
 }
 

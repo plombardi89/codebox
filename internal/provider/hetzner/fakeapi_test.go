@@ -888,3 +888,13 @@ func (f *fakeAPI) attach(firewallID, serverID int64) {
 		f.attachLocked(fw, serverID)
 	}
 }
+
+// detach removes a stored firewall from a stored server.
+func (f *fakeAPI) detach(firewallID, serverID int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if fw, ok := f.firewalls[firewallID]; ok {
+		f.detachLocked(fw, serverID)
+	}
+}

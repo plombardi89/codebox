@@ -2,6 +2,7 @@ package hetzner
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -196,13 +197,10 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 
 	req := provider.Request{Box: &state.Box{Name: "mybox", ProviderData: map[string]string{}}}
 
+	// The box has no firewall of its own, and must not report another's.
 	rules, err := p.ListSSHRules(context.Background(), req)
-	if err != nil {
-		t.Fatalf("ListSSHRules: %v", err)
-	}
-
-	if len(rules) != 0 {
-		t.Errorf("ListSSHRules reported another box's rules: %v", rules)
+	if !errors.Is(err, provider.ErrNoFirewall) || len(rules) != 0 {
+		t.Errorf("ListSSHRules = (%v, %v), want ErrNoFirewall and no rules", rules, err)
 	}
 
 	if _, err := p.RevokeSSH(context.Background(), req, "198.51.100.0/24"); err != nil {

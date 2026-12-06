@@ -424,3 +424,20 @@ func TestFirewallAllow_IPv6AnyRequiresConfirmation(t *testing.T) {
 		t.Fatalf("allow ::/0 --yes: %v", err)
 	}
 }
+
+func TestFirewallLs_ReportsAMissingFirewall(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.listErr = provider.ErrNoFirewall
+
+	if err := env.run("firewall", "ls", "mybox"); err != nil {
+		t.Fatalf("firewall ls: %v", err)
+	}
+
+	if !strings.Contains(env.errOut.String(), "every port on its public address is reachable") {
+		t.Errorf("stderr = %q, want a warning that the box is unprotected", env.errOut)
+	}
+
+	if strings.Contains(env.errOut.String(), "Tailscale only") {
+		t.Error("an unprotected box was described as tailnet-only")
+	}
+}

@@ -2,8 +2,12 @@ package hetzner
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"strconv"
 	"testing"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 func TestFirewaller_ReportsWhatChanged(t *testing.T) {
@@ -73,5 +77,80 @@ func TestRevokeAllSSH(t *testing.T) {
 	removed, err = p.RevokeAllSSH(ctx, req)
 	if err != nil || len(removed) != 0 {
 		t.Errorf("second RevokeAllSSH = (%v, %v), want nothing removed", removed, err)
+	}
+}
+
+// TestListSSHRules_ReportsAMissingFirewall guards the most misleading output
+// the tool could give: a box with no firewall was reported as "reachable over
+// Tailscale only" while every port on its public address was open.
+func TestListSSHRules_ReportsAMissingFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+
+	_, err := p.ListSSHRules(context.Background(), existingBox(id))
+	if !errors.Is(err, provider.ErrNoFirewall) {
+		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall", err)
+	}
+}
+
+func TestListSSHRules_ReportsADetachedFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	fwID, _ := strconv.ParseInt(req.Box.ProviderData[KeyFirewallID], 10, 64)
+	serverID, _ := strconv.ParseInt(req.Box.ProviderData[KeyServerID], 10, 64)
+	api.detach(fwID, serverID)
+
+	if _, err := p.ListSSHRules(context.Background(), req); !errors.Is(err, provider.ErrNoFirewall) {
+		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall", err)
+	}
+}
+
+// TestRevokeSSH_NeverCreatesAFirewall ensures a revoke on an unprotected box
+// does not start denying traffic the caller did not ask to change.
+func TestRevokeSSH_NeverCreatesAFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+
+	removed, err := p.RevokeSSH(context.Background(), existingBox(id), "203.0.113.7")
+	if err != nil || removed {
+		t.Errorf("RevokeSSH = (%v, %v), want nothing removed", removed, err)
+	}
+
+	if api.firewallCount() != 0 {
+		t.Error("RevokeSSH created a firewall")
+	}
+}
+
+// TestAllowSSH_AttachesAFirewallWhenNoneExists documents that allowing access
+// to an unprotected box protects it: the new firewall permits only the range.
+func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "running", nil)
+	req := existingBox(id)
+
+	if _, err := p.AllowSSH(context.Background(), req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	rules, err := p.ListSSHRules(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ListSSHRules: %v", err)
+	}
+
+	if len(rules) != 1 || rules[0] != "203.0.113.7/32" {
+		t.Errorf("rules = %v, want only the allowed range", rules)
 	}
 }

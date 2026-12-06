@@ -171,6 +171,10 @@ func (a *azureProvider) fetchNSG(ctx context.Context, subID string, cred azcore.
 
 	resp, err := client.Get(ctx, rg, nsgName, nil)
 	if err != nil {
+		if isNotFound(err) {
+			return nil, fmt.Errorf("network security group %s/%s: %w", rg, nsgName, provider.ErrNoFirewall)
+		}
+
 		return nil, fmt.Errorf("getting network security group: %w", err)
 	}
 

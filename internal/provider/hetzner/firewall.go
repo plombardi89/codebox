@@ -163,10 +163,8 @@ func (h *hetznerProvider) attachFirewall(
 		return fmt.Errorf("box %q has no server recorded in its local state", st.Name)
 	}
 
-	for _, applied := range fw.AppliedTo {
-		if applied.Server != nil && applied.Server.ID == serverID {
-			return nil
-		}
+	if appliedTo(fw, serverID) {
+		return nil
 	}
 
 	h.log.Warn("re-attaching the box's firewall, which had been detached; "+
@@ -471,5 +469,27 @@ func (h *hetznerProvider) ListSSHRules(ctx context.Context, req provider.Request
 		return nil, err
 	}
 
+	// An absent or detached firewall used to be reported as "no allowances",
+	// which the CLI rendered as "reachable over Tailscale only" for a box
+	// whose every port was open.
+	if fw == nil {
+		return nil, provider.ErrNoFirewall
+	}
+
+	if serverID := recordedServerID(req.Box); serverID != 0 && !appliedTo(fw, serverID) {
+		return nil, fmt.Errorf("firewall %s is not attached to the box's server: %w", fw.Name, provider.ErrNoFirewall)
+	}
+
 	return currentSSHCIDRs(fw), nil
+}
+
+// appliedTo reports whether a firewall is attached to the given server.
+func appliedTo(fw *hcloud.Firewall, serverID int64) bool {
+	for _, applied := range fw.AppliedTo {
+		if applied.Server != nil && applied.Server.ID == serverID {
+			return true
+		}
+	}
+
+	return false
 }
