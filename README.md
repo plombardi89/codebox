@@ -77,7 +77,7 @@ codebox firewall allow mybox 203.0.113.0/24    # allow a specific range
 codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
 ```
 
-Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. With `--ttl`, codebox stays running and revokes the rule when the time expires or when you press Ctrl-C. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
+Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires or when you press Ctrl-C. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
 
 ### Tailscale keys
 

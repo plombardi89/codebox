@@ -24,8 +24,37 @@ const AllowAnyCIDR = "0.0.0.0/0"
 // without the confirmation that guards 0.0.0.0/0.
 func CoversEverything(cidr string) bool {
 	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return false
+	}
 
-	return err == nil && p.Bits() == 0
+	if v4, ok := unmapPrefix(p); ok {
+		p = v4
+	}
+
+	return p.Bits() == 0
+}
+
+// mappedPrefixBits is the length of the IPv4-mapped IPv6 prefix ::ffff:0:0/96.
+const mappedPrefixBits = 96
+
+// unmapPrefix converts an IPv4-mapped IPv6 prefix, such as
+// ::ffff:203.0.113.0/120, to the IPv4 prefix it denotes, 203.0.113.0/24. Any
+// other prefix is returned unchanged. ok is false for a mapped prefix shorter
+// than /96, which reaches beyond the mapped range and has no IPv4 equivalent.
+//
+// Left mapped, ::ffff:0.0.0.0/96 has 96 bits and does not look like the
+// whole internet -- yet a provider may apply it as 0.0.0.0/0.
+func unmapPrefix(p netip.Prefix) (netip.Prefix, bool) {
+	if !p.Addr().Is4In6() {
+		return p, true
+	}
+
+	if p.Bits() < mappedPrefixBits {
+		return p, false
+	}
+
+	return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-mappedPrefixBits), true
 }
 
 // ErrNoFirewall is returned by Firewaller.ListSSHRules when no cloud firewall
@@ -62,7 +91,9 @@ type Firewaller interface {
 // canonical CIDR form.
 //
 // A bare address is widened to a single-host prefix, so "203.0.113.7" and
-// "203.0.113.7/32" are equivalent.
+// "203.0.113.7/32" are equivalent. An IPv4-mapped IPv6 address or range is
+// converted to the IPv4 form it denotes ("::ffff:203.0.113.7" is
+// "203.0.113.7/32"), so it is checked and recorded as what it grants.
 //
 // A prefix with host bits set, such as "203.0.113.7/24", is rejected rather
 // than masked. Silently turning it into 203.0.113.0/24 would grant SSH to 256
@@ -74,12 +105,20 @@ func NormaliseCIDR(s string) (string, error) {
 	}
 
 	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
+
 		return netip.PrefixFrom(addr, addr.BitLen()).String(), nil
 	}
 
 	prefix, err := netip.ParsePrefix(s)
 	if err != nil {
 		return "", fmt.Errorf("%q is not a valid IP address or CIDR range: %w", s, err)
+	}
+
+	prefix, ok := unmapPrefix(prefix)
+	if !ok {
+		return "", fmt.Errorf("%q is an IPv4-mapped range shorter than /%d, so it is neither IPv4 nor "+
+			"a meaningful IPv6 range; pass the IPv4 or IPv6 range you meant", s, mappedPrefixBits)
 	}
 
 	if masked := prefix.Masked(); masked != prefix {

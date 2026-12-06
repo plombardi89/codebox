@@ -84,8 +84,9 @@ func TestFirewallAllow_AnyRequiresConfirmation(t *testing.T) {
 		args []string
 		want string
 	}{
-		"--allow-any": {args: []string{"--allow-any"}, want: provider.AllowAnyCIDR},
-		"::/0":        {args: []string{"::/0"}, want: "::/0"},
+		"--allow-any":       {args: []string{"--allow-any"}, want: provider.AllowAnyCIDR},
+		"::/0":              {args: []string{"::/0"}, want: "::/0"},
+		"::ffff:0.0.0.0/96": {args: []string{"::ffff:0.0.0.0/96"}, want: provider.AllowAnyCIDR},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, fw := newFirewallEnv(t)
