@@ -74,35 +74,6 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 	return cfg, nil
 }
 
-// configFrom extracts this provider's configuration from a request, falling
-// back to defaults when a caller supplied none (for example Down, which needs
-// no settings).
-func configFrom(req provider.Request) (*Config, error) {
-	if req.Config == nil {
-		return &Config{
-			ServerType: DefaultServerType,
-			Location:   DefaultLocation,
-			Image:      DefaultImage,
-		}, nil
-	}
-
-	cfg, ok := req.Config.(*Config)
-	if !ok {
-		return nil, fmt.Errorf("hetzner: unexpected config type %T", req.Config)
-	}
-
-	return cfg, nil
-}
-
-// client returns the hcloud client used for every API call.
-func (h *hetznerProvider) client() (*hcloud.Client, error) {
-	if h.newClient != nil {
-		return h.newClient()
-	}
-
-	return clientFromEnv()
-}
-
 // clientFromEnv creates a new hcloud client from the HCLOUD_TOKEN environment
 // variable. It returns an error if the token is not set.
 func clientFromEnv() (*hcloud.Client, error) {

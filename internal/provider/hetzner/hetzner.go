@@ -36,7 +36,16 @@ const Name = "hetzner"
 
 // New returns a new Hetzner provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
-	return &hetznerProvider{log: log}
+	return &hetznerProvider{
+		log:       log,
+		newClient: clientFromEnv,
+		timing: timing{
+			statusPoll:     3 * time.Second,
+			statusDeadline: 5 * time.Minute,
+			gonePoll:       time.Second,
+			goneDeadline:   2 * time.Minute,
+		},
+	}
 }
 
 // hetznerProvider implements provider.Provider using the Hetzner Cloud API.
@@ -44,12 +53,10 @@ type hetznerProvider struct {
 	log *slog.Logger
 
 	// newClient builds the API client. It is a field so tests can point the
-	// provider at a fake API; production wiring leaves it nil and the client
-	// is built from HCLOUD_TOKEN.
+	// provider at a fake API.
 	newClient func() (*hcloud.Client, error)
 
-	// timing overrides polling intervals and deadlines. The zero value
-	// selects the production defaults.
+	// timing is a field so tests can poll without waiting.
 	timing timing
 }
 
@@ -58,16 +65,7 @@ type timing struct {
 	statusPoll     time.Duration
 	statusDeadline time.Duration
 	gonePoll       time.Duration
-	goneMaxPoll    time.Duration
 	goneDeadline   time.Duration
-}
-
-func orDefault(d, def time.Duration) time.Duration {
-	if d > 0 {
-		return d
-	}
-
-	return def
 }
 
 // getServer fetches the server identified by the "server_id" entry in
@@ -183,10 +181,7 @@ func (h *hetznerProvider) powerOn(ctx context.Context, client *hcloud.Client, st
 
 // waitForStableStatus polls until a server leaves a transient status.
 func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
-	pollInterval := orDefault(h.timing.statusPoll, 3*time.Second)
-	maxWait := orDefault(h.timing.statusDeadline, 5*time.Minute)
-
-	deadline := time.Now().Add(maxWait)
+	deadline := time.Now().Add(h.timing.statusDeadline)
 
 	for {
 		server, err := getServer(ctx, client, st)
@@ -200,13 +195,13 @@ func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hclou
 		}
 
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("server stuck in status %s after %s", server.Status, maxWait)
+			return nil, fmt.Errorf("server stuck in status %s after %s", server.Status, h.timing.statusDeadline)
 		}
 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(pollInterval):
+		case <-time.After(h.timing.statusPoll):
 		}
 	}
 }
@@ -235,17 +230,10 @@ func settingsFor(cfg *Config, st *state.Box) (serverType, location, image string
 func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	cfg, err := configFrom(req)
-	if err != nil {
-		return err
-	}
-
-	client, err := h.client()
+	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
-
-	serverType, location, image := settingsFor(cfg, st)
 
 	// If a server already exists, handle idempotently.
 	if _, ok := st.ProviderData[KeyServerID]; ok {
@@ -274,6 +262,13 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	if req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
 	}
+
+	cfg, ok := req.Config.(*Config)
+	if !ok {
+		return fmt.Errorf("hetzner: unexpected config type %T", req.Config)
+	}
+
+	serverType, location, image := settingsFor(cfg, st)
 
 	st.EnsureProviderData()
 
@@ -461,7 +456,7 @@ func (h *hetznerProvider) ensureSSHKey(
 func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := h.client()
+	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -497,7 +492,7 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := h.client()
+	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -543,7 +538,7 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := h.client()
+	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
@@ -681,21 +676,13 @@ func (h *hetznerProvider) deleteSSHKey(ctx context.Context, client *hcloud.Clien
 // API error as success, so an expired token or a rate limit was silently
 // reported as "deleted".
 func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.Client, serverID int64) error {
-	interval := orDefault(h.timing.gonePoll, 500*time.Millisecond)
-	maxInterval := orDefault(h.timing.goneMaxPoll, 8*time.Second)
-	maxWait := orDefault(h.timing.goneDeadline, 2*time.Minute)
-
-	deadline := time.Now().Add(maxWait)
+	deadline := time.Now().Add(h.timing.goneDeadline)
 
 	for {
+		// GetByID reports a server that no longer exists as nil, so any
+		// error is a real failure and must not be mistaken for deletion.
 		s, _, err := client.Server.GetByID(ctx, serverID)
 		if err != nil {
-			// A 404 is the expected terminal state; anything else is a real
-			// failure and must not be mistaken for successful deletion.
-			if hcloud.IsError(err, hcloud.ErrorCodeNotFound) {
-				return nil
-			}
-
 			return fmt.Errorf("waiting for server %d to be deleted: %w", serverID, err)
 		}
 
@@ -704,18 +691,13 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 		}
 
 		if time.Now().After(deadline) {
-			return fmt.Errorf("server %d still present %s after deletion was requested", serverID, maxWait)
+			return fmt.Errorf("server %d still present %s after deletion was requested", serverID, h.timing.goneDeadline)
 		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(interval):
-		}
-
-		// Back off to avoid hammering the API and tripping rate limits.
-		if interval < maxInterval {
-			interval *= 2
+		case <-time.After(h.timing.gonePoll):
 		}
 	}
 }
@@ -723,7 +705,7 @@ func (h *hetznerProvider) waitForServerGone(ctx context.Context, client *hcloud.
 func (h *hetznerProvider) Status(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
-	client, err := h.client()
+	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}

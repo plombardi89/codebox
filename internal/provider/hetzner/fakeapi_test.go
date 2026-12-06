@@ -102,10 +102,10 @@ func newTestProvider(t *testing.T) (*hetznerProvider, *fakeAPI) {
 		log:       slog.New(slog.DiscardHandler),
 		newClient: func() (*hcloud.Client, error) { return api.client(), nil },
 		timing: timing{
-			statusPoll:   time.Millisecond,
-			gonePoll:     time.Millisecond,
-			goneMaxPoll:  time.Millisecond,
-			goneDeadline: time.Second,
+			statusPoll:     time.Millisecond,
+			statusDeadline: time.Second,
+			gonePoll:       time.Millisecond,
+			goneDeadline:   time.Second,
 		},
 	}
 
