@@ -169,7 +169,8 @@ func newFirewallAllowCmd(reg *provider.Registry, dataDir *string, log *slog.Logg
 	cmd.Flags().Bool("allow-any", false,
 		"allow SSH from the entire internet (0.0.0.0/0) instead of a specific range")
 	cmd.Flags().Duration("ttl", 0,
-		"revoke the allowance automatically after this duration; codebox stays running until then")
+		"revoke the allowance automatically after this duration; codebox stays running until then "+
+			"(0, the default, means no time limit)")
 
 	addConfirmFlag(cmd)
 	registerProviderFlags(cmd, reg)
@@ -182,6 +183,12 @@ func runFirewallAllow(
 ) error {
 	name := args[0]
 	ttl := mustFlag(cmd.Flags().GetDuration("ttl"))
+
+	// Zero means no time limit; a negative TTL would be read the same way and
+	// make a grant meant to be temporary permanent.
+	if ttl < 0 {
+		return fmt.Errorf("invalid --ttl %s: it must not be negative (0 means no time limit)", ttl)
+	}
 
 	release, err := lockBox(dataDir, name, log)
 	if err != nil {

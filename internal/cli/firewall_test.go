@@ -163,6 +163,21 @@ func TestFirewallAllow_TTLRevokesAtExpiry(t *testing.T) {
 	}
 }
 
+// TestFirewallAllow_RejectsANegativeTTL: a negative --ttl would otherwise be
+// treated like no TTL at all, and the grant would be permanent.
+func TestFirewallAllow_RejectsANegativeTTL(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+
+	err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl=-1h")
+	if err == nil || !strings.Contains(err.Error(), "--ttl") {
+		t.Errorf("error = %v, want the negative --ttl refused", err)
+	}
+
+	if len(fw.Rules()) != 0 {
+		t.Error("a rule was added for a negative --ttl")
+	}
+}
+
 // TestFirewallAllow_TTLLeavesAnExistingAllowance covers the rule a
 // --no-tailscale box is created with: a --ttl grant from the same address
 // must not revoke it at expiry, cutting off the only way into the box.
