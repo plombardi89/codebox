@@ -1,10 +1,13 @@
 package sshconfig_test
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +21,8 @@ import (
 const testKeyID = "0123456789abcdef"
 
 func TestWriteBoxEntry_NewFile(t *testing.T) {
+	sshconfig.SetSSHKnowsKnownHostsCommand(t, true)
+
 	dataDir := t.TempDir()
 
 	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", 2222); err != nil {
@@ -43,13 +48,19 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 		`UserKnownHostsFile "` + filepath.Join(dataDir, "mybox", "ssh", "known_hosts") + `"`,
 		"HostKeyAlias codebox-mybox\n",
 		"StrictHostKeyChecking accept-new",
+		// Nothing else vouches for a key, and no shared connection skips
+		// the check.
+		"GlobalKnownHostsFile /dev/null\n",
+		"KnownHostsCommand none\n",
+		"ControlMaster no\n",
+		"ControlPath none\n",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("config should contain %q, got:\n%s", want, s)
 		}
 	}
 
-	for _, unwanted := range []string{"StrictHostKeyChecking no", "/dev/null"} {
+	for _, unwanted := range []string{"StrictHostKeyChecking no", "UserKnownHostsFile /dev/null"} {
 		if strings.Contains(s, unwanted) {
 			t.Errorf("config should not contain %q, got:\n%s", unwanted, s)
 		}
@@ -468,6 +479,145 @@ func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
 
 	if got := sshG(t, sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+testKeyID))["hostname"]; got != "192.0.2.2" {
 		t.Errorf("dev-%s's alias leads to %s, want its address 192.0.2.2", testKeyID, got)
+	}
+}
+
+// TestWriteBoxEntry_OnlyThePinVouchesForTheBox runs ssh -G with the box's
+// entry followed by settings of the user's or the system's own that would
+// otherwise apply to every host: a global known_hosts file, which could hold
+// another key under the box's alias, a KnownHostsCommand, which could supply
+// one, and connection sharing, where a session over an existing connection
+// makes no host key check of its own. None of them may apply to the box.
+func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
+	dataDir := t.TempDir()
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	entry, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		t.Fatalf("reading ssh_config: %v", err)
+	}
+
+	ambient := "\nHost *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
+		"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n"
+	if strings.Contains(string(entry), "\n    KnownHostsCommand ") {
+		ambient += "    KnownHostsCommand /bin/cat /etc/ssh/ssh_known_hosts\n"
+	}
+
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, append(entry, ambient...), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	for _, alias := range []string{sshconfig.HostAlias("mybox"), sshconfig.InternalAlias("mybox", testKeyID)} {
+		config := sshG(t, path, alias)
+
+		for keyword, want := range map[string]string{
+			"hostname":             "192.0.2.1",
+			"hostkeyalias":         "codebox-mybox",
+			"globalknownhostsfile": "/dev/null",
+			"controlmaster":        "false",
+			"controlpath":          "",
+			"knownhostscommand":    "",
+		} {
+			if got := config[keyword]; got != want {
+				t.Errorf("ssh -G %s: %s = %q, want %q", alias, keyword, got, want)
+			}
+		}
+	}
+}
+
+// TestWriteBoxEntry_LeavesOutKnownHostsCommandForAnOlderSSH covers ssh older
+// than OpenSSH 8.5. It has no KnownHostsCommand to disable, and refuses any
+// config file that names one, so with the keyword in the entry no ssh
+// connection reading ~/.ssh/config could be made at all.
+func TestWriteBoxEntry_LeavesOutKnownHostsCommandForAnOlderSSH(t *testing.T) {
+	sshconfig.SetSSHKnowsKnownHostsCommand(t, false)
+
+	dataDir := t.TempDir()
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+
+	if strings.Contains(string(content), "\n    KnownHostsCommand ") {
+		t.Errorf("config = %q, want no KnownHostsCommand", content)
+	}
+
+	for _, want := range []string{"GlobalKnownHostsFile /dev/null\n", "ControlMaster no\n", "ControlPath none\n"} {
+		if !strings.Contains(string(content), want) {
+			t.Errorf("config = %q, want %q", content, want)
+		}
+	}
+}
+
+// TestSSHAccepts asks a stand-in for the ssh on PATH, as WriteBoxEntry does
+// to learn whether ssh knows KnownHostsCommand.
+func TestSSHAccepts(t *testing.T) {
+	for name, tt := range map[string]struct {
+		script string
+		want   bool
+	}{
+		"an ssh that knows the option": {`[ "$*" = "-G -F /dev/null -o KnownHostsCommand=none codebox" ]`, true},
+		"an ssh that does not": {
+			"echo 'command-line line 0: Bad configuration option: knownhostscommand' >&2; exit 255", false,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+
+			if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\n"+tt.script+"\n"), 0o700); err != nil {
+				t.Fatalf("writing ssh: %v", err)
+			}
+
+			t.Setenv("PATH", dir)
+
+			if got := sshconfig.SSHAccepts("KnownHostsCommand=none"); got != tt.want {
+				t.Errorf("SSHAccepts = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("no ssh", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+
+		if sshconfig.SSHAccepts("KnownHostsCommand=none") {
+			t.Error("SSHAccepts = true without an ssh")
+		}
+	})
+}
+
+// TestSSHAccepts_KnownHostsCommandFromOpenSSH85 asks the ssh installed here,
+// if it is OpenSSH, and checks the answer against its version.
+func TestSSHAccepts_KnownHostsCommandFromOpenSSH85(t *testing.T) {
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("ssh is not installed")
+	}
+
+	version, err := exec.CommandContext(t.Context(), sshPath, "-V").CombinedOutput()
+	if err != nil {
+		t.Fatalf("ssh -V: %v", err)
+	}
+
+	m := regexp.MustCompile(`^OpenSSH_(\d+)\.(\d+)`).FindSubmatch(version)
+	if m == nil {
+		t.Skipf("ssh is not OpenSSH: %s", version)
+	}
+
+	major, _ := strconv.Atoi(string(m[1]))
+	minor, _ := strconv.Atoi(string(m[2]))
+	want := major > 8 || major == 8 && minor >= 5
+
+	if got := sshconfig.SSHAccepts("KnownHostsCommand=none"); got != want {
+		t.Errorf("SSHAccepts(KnownHostsCommand=none) = %v for %s, want %v", got, bytes.TrimSpace(version), want)
 	}
 }
 

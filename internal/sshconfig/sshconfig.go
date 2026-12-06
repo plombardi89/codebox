@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -103,7 +105,7 @@ func WriteBoxEntry(dataDir, name, keyID, ip string, port int) (err error) {
 		patterns += " " + InternalAlias(name, keyID)
 	}
 
-	entry := formatEntry(patterns, ip, port, keyPath, knownHosts, hostkey.Alias(name))
+	entry := formatEntry(patterns, ip, port, keyPath, knownHosts, hostkey.Alias(name), sshKnowsKnownHostsCommand())
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -340,11 +342,55 @@ func readIfExists(path string) ([]byte, error) {
 // The host key is checked against the box's own known_hosts file, under
 // hostKeyAlias rather than the address, which changes. ssh pins the key there
 // if none is pinned yet, and refuses a different one.
-func formatEntry(patterns, ip string, port int, keyPath, knownHosts, hostKeyAlias string) string {
-	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
+//
+// Nor may anything else vouch for the key or skip the check. ssh takes each
+// option from the first place that sets it, and the rest of the user's and
+// the system's configuration comes after this entry, so the entry sets
+// these: no global known_hosts file, where an entry under the alias would let
+// another key in, no KnownHostsCommand, which could supply one, and no
+// connection sharing, since a session over an existing master connection
+// makes no host key check of its own. knownHostsCommand says whether the
+// local ssh knows that keyword at all; see sshKnowsKnownHostsCommand.
+func formatEntry(patterns, ip string, port int, keyPath, knownHosts, hostKeyAlias string, knownHostsCommand bool) string {
+	entry := fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
 		"    IdentitiesOnly yes\n    UserKnownHostsFile %s\n    HostKeyAlias %s\n"+
-		"    StrictHostKeyChecking accept-new\n",
+		"    StrictHostKeyChecking accept-new\n    GlobalKnownHostsFile /dev/null\n",
 		patterns, ip, port, state.DefaultUser, keyPath, knownHosts, hostKeyAlias)
+
+	if knownHostsCommand {
+		entry += "    KnownHostsCommand none\n"
+	}
+
+	return entry + "    ControlMaster no\n    ControlPath none\n"
+}
+
+// probeTimeout bounds the 'ssh -G' run that sshKnowsKnownHostsCommand makes.
+const probeTimeout = 10 * time.Second
+
+// sshKnowsKnownHostsCommand reports whether the ssh on PATH, which file sync
+// and the user run, knows the KnownHostsCommand keyword, which OpenSSH added
+// in 8.5.
+//
+// An older ssh has no such command to disable, and it rejects every config
+// file with a keyword it does not know -- in any Host block, not only one it
+// applies -- so writing it there would stop ssh connecting anywhere at all,
+// through the Include in ~/.ssh/config. It is asked once, with 'ssh -G',
+// which parses an option as it would a line of its config file and connects
+// nowhere. With no ssh to ask, the keyword is left out.
+//
+//nolint:gochecknoglobals // Asked once per process; tests replace it.
+var sshKnowsKnownHostsCommand = sync.OnceValue(func() bool {
+	return sshAccepts("KnownHostsCommand=none")
+})
+
+// sshAccepts reports whether the ssh on PATH accepts option, given as for
+// 'ssh -o'. The user's and the system's config files are not read.
+func sshAccepts(option string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+
+	// G204: the arguments are fixed but for option, which is ssh's to parse.
+	return exec.CommandContext(ctx, "ssh", "-G", "-F", os.DevNull, "-o", option, "codebox").Run() == nil //nolint:gosec // See note above.
 }
 
 // hostBlockPattern matches a "Host <alias>" line.
