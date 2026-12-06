@@ -430,3 +430,73 @@ func TestUp_ResumeOfAMissingServerAsksForACreate(t *testing.T) {
 		t.Error("resources were created without a create request")
 	}
 }
+
+// TestUp_RebuildKeepsTheServerTypeAndLocation covers rebuilding a box without
+// repeating the flags it was created with: it was silently rebuilt in the
+// default location, on the default server type.
+func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	req.Config = &Config{
+		ServerType: "cpx31", ServerTypeSet: true,
+		Location: "fsn1", LocationSet: true,
+		Image: DefaultImage,
+	}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if err := p.DestroyVM(context.Background(), req); err != nil {
+		t.Fatalf("DestroyVM: %v", err)
+	}
+
+	req.Config = &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("rebuilding Up: %v", err)
+	}
+
+	server := api.server(recordedServerID(req.Box))
+	if server.ServerType.Name != "cpx31" || server.Location.Name != "fsn1" {
+		t.Errorf("rebuilt server type=%q location=%q, want cpx31 in fsn1",
+			server.ServerType.Name, server.Location.Name)
+	}
+}
+
+func TestUp_ExplicitSettingsChangeARebuiltServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if err := p.DestroyVM(context.Background(), req); err != nil {
+		t.Fatalf("DestroyVM: %v", err)
+	}
+
+	req.Config = &Config{
+		ServerType: "cpx41", ServerTypeSet: true,
+		Location: "nbg1", LocationSet: true,
+		Image: DefaultImage,
+	}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("rebuilding Up: %v", err)
+	}
+
+	server := api.server(recordedServerID(req.Box))
+	if server.ServerType.Name != "cpx41" || server.Location.Name != "nbg1" {
+		t.Errorf("rebuilt server type=%q location=%q, want the explicit cpx41 in nbg1",
+			server.ServerType.Name, server.Location.Name)
+	}
+
+	if req.Box.ProviderData[KeyLocation] != "nbg1" || req.Box.ProviderData[KeyServerType] != "cpx41" {
+		t.Errorf("recorded %v, want the new settings", req.Box.ProviderData)
+	}
+}

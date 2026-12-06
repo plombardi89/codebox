@@ -796,6 +796,8 @@ func (f *fakeAPI) createServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := f.addServerLocked(req.Name, "running", labels)
+	f.servers[id].ServerType = schema.ServerType{Name: req.ServerType.Name}
+	f.servers[id].Location = schema.Location{Name: req.Location}
 
 	for _, fwReq := range req.Firewalls {
 		if fw, ok := f.firewalls[fwReq.Firewall]; ok {

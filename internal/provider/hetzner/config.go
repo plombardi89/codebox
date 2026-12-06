@@ -30,6 +30,12 @@ type Config struct {
 	ServerType string
 	Location   string
 	Image      string
+
+	// ServerTypeSet and LocationSet record whether the values were given
+	// explicitly, rather than being defaults: an explicit value replaces
+	// the one a box was created with when its server is rebuilt.
+	ServerTypeSet bool
+	LocationSet   bool
 }
 
 // Name implements provider.Provider.
@@ -61,6 +67,9 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 
 		*f.dest = v
 	}
+
+	cfg.ServerTypeSet = fs.Changed("hetzner-server-type")
+	cfg.LocationSet = fs.Changed("hetzner-location")
 
 	return cfg, nil
 }

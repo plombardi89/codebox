@@ -23,6 +23,11 @@ var errServerNotFound = errors.New("server not found")
 const (
 	KeyServerID = "server_id"
 	KeySSHKeyID = "ssh_key_id"
+
+	// KeyServerType and KeyLocation are what the box's server was created
+	// with, reused when it is rebuilt.
+	KeyServerType = "server_type"
+	KeyLocation   = "location"
 )
 
 // Name is the identifier under which this provider is registered and the
@@ -206,6 +211,27 @@ func (h *hetznerProvider) waitForStableStatus(ctx context.Context, client *hclou
 	}
 }
 
+// settingsFor resolves what to create a box's server with.
+//
+// A server rebuilt -- by --recreate, or after it was deleted out of band --
+// keeps the type and location it was created with unless others are given
+// explicitly. Without them recorded, a box created with --hetzner-location
+// fsn1 was silently rebuilt in the default location, on the default type.
+// The image follows the flags, so a rebuild picks up a newer default.
+func settingsFor(cfg *Config, st *state.Box) (serverType, location, image string) {
+	serverType, location, image = cfg.ServerType, cfg.Location, cfg.Image
+
+	if rec := st.ProviderData[KeyServerType]; rec != "" && !cfg.ServerTypeSet {
+		serverType = rec
+	}
+
+	if rec := st.ProviderData[KeyLocation]; rec != "" && !cfg.LocationSet {
+		location = rec
+	}
+
+	return serverType, location, image
+}
+
 func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	st := req.Box
 
@@ -219,7 +245,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	serverType, location, image := cfg.ServerType, cfg.Location, cfg.Image
+	serverType, location, image := settingsFor(cfg, st)
 
 	// If a server already exists, handle idempotently.
 	if _, ok := st.ProviderData[KeyServerID]; ok {
@@ -323,6 +349,8 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	// during them would otherwise leave a running, billed server that no
 	// local record names, and whose name blocks creating a replacement.
 	st.ProviderData[KeyServerID] = strconv.FormatInt(result.Server.ID, 10)
+	st.ProviderData[KeyServerType] = serverType
+	st.ProviderData[KeyLocation] = location
 
 	// Wait for the create action to complete.
 	if err := client.Action.WaitFor(ctx, result.Action); err != nil {

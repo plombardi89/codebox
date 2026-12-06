@@ -128,8 +128,8 @@ If a box's VM has been deleted outside codebox, `up` creates a new one, and only
 | `--no-tailscale` | `false` | Reach the box over its public IP; creation only |
 | `--ssh-allow-cidr` | | Source range for SSH with `--no-tailscale`; creation only |
 | `--wait` | `5m` | Wait for SSH after the VM is ready (`0` to disable) |
-| `--hetzner-server-type` | `cx33` | Hetzner server type |
-| `--hetzner-location` | `hel1` | Hetzner datacenter location |
+| `--hetzner-server-type` | `cx33` | Hetzner server type; on a rebuild, an explicit value changes it |
+| `--hetzner-location` | `hel1` | Hetzner datacenter location; on a rebuild, an explicit value moves the box |
 | `--hetzner-image` | `fedora-43` | Hetzner OS image |
 | `--azure-vm-size` | `standard_d2ads_v6` | Azure VM size; on `--recreate`, an explicit value resizes the box |
 | `--azure-location` | `canadacentral` | Azure region; fixed once a box exists |
