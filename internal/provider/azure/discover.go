@@ -200,6 +200,15 @@ func (a *azureProvider) syncBox(
 		box.ProviderData[KeyVMSize] = string(*vm.Properties.HardwareProfile.VMSize)
 	}
 
+	// The tag can be edited in the portal like any other, so it is used only
+	// if it is a valid range, and only by a public box, the one kind that has
+	// such a range.
+	if cidr := tagValue(tags, tagSSHAllowCIDR); cidr != "" && network == state.NetworkPublic {
+		if box.SSHAllowCIDR, err = provider.NormaliseCIDR(cidr); err != nil {
+			a.log.Warn("ignoring the box's recorded SSH source range", "name", name, "error", err)
+		}
+	}
+
 	return provider.DiscoveredBox{Box: box, PrivateKey: provider.NewSecret(string(privKeyPEM))}, nil
 }
 

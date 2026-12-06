@@ -72,6 +72,10 @@ const (
 	// tagKey identifies the box's key pair (see provider.KeyID), telling a
 	// box's group apart from that of a same-named box on another machine.
 	tagKey = "codebox-key"
+
+	// tagSSHAllowCIDR is the source range a public box was created to
+	// admit, when one was chosen with --ssh-allow-cidr.
+	tagSSHAllowCIDR = "codebox-ssh-allow-cidr"
 )
 
 // New returns a new Azure provider that logs to log.
@@ -596,6 +600,13 @@ func (a *azureProvider) createNetworkPrereqs(
 
 	if st.Profile != "" {
 		tags[tagProfile] = to.Ptr(st.Profile)
+	}
+
+	// A rebuilt public box admits the range it was created for again, so an
+	// adopted box needs it, or a rebuild there would admit that machine's
+	// address instead.
+	if st.SSHAllowCIDR != "" {
+		tags[tagSSHAllowCIDR] = to.Ptr(st.SSHAllowCIDR)
 	}
 
 	_, err = c.groups.CreateOrUpdate(ctx, rgName, armresources.ResourceGroup{

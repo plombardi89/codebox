@@ -339,6 +339,79 @@ func TestDiscover_RecoversBoxes(t *testing.T) {
 	}
 }
 
+// TestSync_KeepsTheChosenSSHRange covers a --no-tailscale box created with
+// --ssh-allow-cidr and adopted on another machine. A rebuild admits the range
+// the box was created for again, so discovery must recover it; without it,
+// 'up --recreate' there would admit that machine's address instead, which may
+// lock out the range that was chosen.
+func TestSync_KeepsTheChosenSSHRange(t *testing.T) {
+	t.Parallel()
+
+	const cidr = "198.51.100.0/24"
+
+	p, f := newTestProvider(t)
+	req := createRequest("pubbox")
+	req.Box.Network = state.NetworkPublic
+	req.Box.SSHAllowCIDR = cidr
+	req.AllowedSSHCIDRs = []string{cidr}
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if got := f.resourceGroupTags(rgPrefix + "pubbox")[tagSSHAllowCIDR]; got != cidr {
+		t.Errorf("%s tag = %q, want %q", tagSSHAllowCIDR, got, cidr)
+	}
+
+	found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
+	if err != nil || len(found) != 1 {
+		t.Fatalf("Discover = (%d boxes, %v), want the box", len(found), err)
+	}
+
+	if got := found[0].Box.SSHAllowCIDR; got != cidr {
+		t.Errorf("SSHAllowCIDR = %q, want %q", got, cidr)
+	}
+}
+
+// TestDiscover_ReadsTheChosenSSHRangeWithCare covers the range tag as edited
+// in the portal: it is a tag, not proof of a valid range, and applies only to
+// a box reached on its public address.
+func TestDiscover_ReadsTheChosenSSHRangeWithCare(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		network, tag, want string
+	}{
+		"a single address": {state.NetworkPublic, "203.0.113.7", "203.0.113.7/32"},
+		"not a range":      {state.NetworkPublic, "my office", ""},
+		"on a tailnet box": {state.NetworkTailscale, "198.51.100.0/24", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			rg := rgPrefix + "mybox"
+
+			tags := groupTags(t, testPublicKey)
+			tags[tagNetwork] = to.Ptr(tc.network)
+			tags[tagSSHAllowCIDR] = to.Ptr(tc.tag)
+
+			f.addResourceGroup(rg, tags)
+			f.addVM(rg, "deallocated")
+			f.setEscrowedKey(keyVaultName(resourceGroupID(testSubscription, rg)), testPrivateKey)
+
+			found, err := p.Discover(context.Background(), &Config{SubscriptionID: testSubscription})
+			if err != nil || len(found) != 1 {
+				t.Fatalf("Discover = (%d boxes, %v), want the box", len(found), err)
+			}
+
+			if got := found[0].Box.SSHAllowCIDR; got != tc.want {
+				t.Errorf("SSHAllowCIDR = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDiscover_ReturnsPartialResults ensures one box's failure neither hides
 // the boxes that were found nor goes unreported.
 func TestDiscover_ReturnsPartialResults(t *testing.T) {
