@@ -16,11 +16,11 @@ func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // TestGenerate_Order pins the steps that depend on the ones before them.
 // semanage must label port 2222 before sshd is moved there and restarted;
-// OpenCode must be installed before its service is enabled; profile packages
-// come after SSH and OpenCode so that a bad one cannot hold them up; the
-// upgrade starts after the rest, and the failed steps are reported once every
-// step has run. The prompt is added to the .zshrc that sets the theme, before
-// zsh becomes the login shell.
+// OpenCode must be installed, and its binary found, before its service is
+// enabled; profile packages come after SSH and OpenCode so that a bad one
+// cannot hold them up; the upgrade starts after the rest, and the failed
+// steps are reported once every step has run. The prompt is added to the
+// .zshrc that sets the theme, before zsh becomes the login shell.
 func TestGenerate_Order(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     pubKey,
@@ -41,6 +41,7 @@ func TestGenerate_Order(t *testing.T) {
 		"printf 'Port 2222",
 		"systemctl restart sshd",
 		"opencode.ai/install",
+		"test -x ~/.opencode/bin/opencode",
 		"loginctl enable-linger dev",
 		"systemctl --user enable --now opencode-serve.service",
 		"dnf install -y --skip-unavailable",

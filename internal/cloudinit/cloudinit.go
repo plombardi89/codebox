@@ -72,6 +72,9 @@ var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"
 //     when it fails, and the last entry names them on stderr and exits
 //     non-zero, which 'cloud-init status' reports as an error. Go, the zsh
 //     setup and profile packages are best-effort and are not tracked.
+//   - The OpenCode install checks for the binary its service runs. Piping
+//     curl to bash exits 0 when the download fails, and so does starting a
+//     service whose binary is missing.
 //   - A full upgrade starts last, before the failures are reported, detached
 //     with systemd-run so that it outlives cloud-init: it takes minutes, and
 //     the box is usable without it.
@@ -133,7 +136,7 @@ runcmd:
   - su - dev -c 'echo "source ~/.codebox-prompt.zsh" >> ~/.zshrc'
 {{- end}}
   - chsh -s /usr/bin/zsh dev
-  - su - dev -c 'curl -fsSL https://opencode.ai/install | bash' || codebox_failed="$codebox_failed opencode-install"
+  - su - dev -c 'curl -fsSL https://opencode.ai/install | bash && test -x ~/.opencode/bin/opencode' || codebox_failed="$codebox_failed opencode-install"
   - loginctl enable-linger dev || codebox_failed="$codebox_failed opencode-linger"
   - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service' || codebox_failed="$codebox_failed opencode-unit"
   - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service' || codebox_failed="$codebox_failed opencode-service"
