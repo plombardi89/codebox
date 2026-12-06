@@ -71,9 +71,9 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 var errAborted = errors.New("aborted")
 
 // createOnlyFlags configure a box when it is created. Starting an existing
-// box refuses them unless they ask for what it already has: they cannot
-// change it, and ignoring them would let codebox look for a box where it is
-// not -- probing a box created without Tailscale over a tailnet, say.
+// box refuses them unless they ask for what it already has: applied to it,
+// they would change only how codebox reaches the box -- probing one created
+// without Tailscale over a tailnet, say -- and not the box itself.
 var createOnlyFlags = []string{"no-tailscale", "ssh-allow-cidr", "profile"}
 
 func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) (err error) {
