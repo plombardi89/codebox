@@ -99,6 +99,7 @@ func buildRequest(
 		}
 
 		allowedSSH = []string{cidr}
+		st.Network = state.NetworkPublic
 
 		log.Warn("provisioning without Tailscale; SSH will be reachable from the public internet",
 			"allowed_from", cidr)
@@ -114,6 +115,7 @@ func buildRequest(
 		}
 
 		ciCfg.TailScaleAuth = authKey
+		st.Network = state.NetworkTailscale
 		st.TailscaleHost = cloudinit.TailscaleHostname(boxName)
 	}
 

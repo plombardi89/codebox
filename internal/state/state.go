@@ -30,6 +30,24 @@ const (
 	// It is written before the provider is called so that an interrupted or
 	// failed creation still leaves a record to clean up from.
 	StatusProvisioning = "provisioning"
+
+	// StatusDeleted marks a box whose cloud resources were deleted while its
+	// local state and SSH keys were kept ('rm --keep-local'). 'up' creates
+	// it afresh.
+	StatusDeleted = "deleted"
+)
+
+// Network modes record how a box is reached. The mode is chosen when a box is
+// created and never inferred from later flags: resuming a box must not change
+// how it is reached.
+const (
+	// NetworkTailscale boxes join the tailnet and are reached by their
+	// MagicDNS name; their cloud firewall denies public SSH.
+	NetworkTailscale = "tailscale"
+
+	// NetworkPublic boxes are reached on their public IP, with the firewall
+	// scoped to the addresses allowed at creation.
+	NetworkPublic = "public"
 )
 
 // Well-known defaults shared across providers and CLI.
@@ -71,8 +89,13 @@ type Box struct {
 	Profile       string            `json:"profile"`
 	ProviderData  map[string]string `json:"provider_data"`
 
-	// TailscaleHost is the box's MagicDNS name, set when it was provisioned
-	// with Tailscale. It is preferred over IP for every connection.
+	// Network is how the box is reached: NetworkTailscale or NetworkPublic.
+	Network string `json:"network"`
+
+	// TailscaleHost is the box's MagicDNS name on the tailnet, as last
+	// resolved. It can differ from the name the box asked for: a recreated
+	// box joins as codebox-<name>-1 while its predecessor still holds the
+	// name.
 	TailscaleHost string `json:"tailscale_host"`
 
 	CreatedAt time.Time `json:"created_at"`
@@ -81,15 +104,26 @@ type Box struct {
 
 // Host returns the address to connect to.
 //
-// The tailnet name is preferred: it is stable across stop/start cycles, works
-// while the cloud firewall denies public inbound SSH, and does not depend on
-// the box having a public address at all. The public IP is a fallback for
-// boxes created without Tailscale.
+// A tailnet box is reached only over the tailnet: by its resolved MagicDNS
+// name, or the name it asked for until one has been resolved. It never falls
+// back to the public IP, which its firewall denies -- that fallback made
+// every command hang on a connect that could not succeed. A public box is
+// reached on its IP.
 func (s *Box) Host() string {
-	if s.TailscaleHost != "" {
-		return s.TailscaleHost
+	if s.Network == NetworkTailscale {
+		if s.TailscaleHost != "" {
+			return s.TailscaleHost
+		}
+
+		return boxname.HostPrefix + s.Name
 	}
 
+	return s.IP
+}
+
+// PublicHost returns the box's public address, for break-glass access when
+// the tailnet is unavailable.
+func (s *Box) PublicHost() string {
 	return s.IP
 }
 
@@ -156,6 +190,16 @@ func Load(stateFile string) (*Box, error) {
 	case s.SchemaVersion < 1:
 		return nil, fmt.Errorf("%w: %s has no schema_version and was not written by this version of codebox",
 			ErrSchemaUnsupported, stateFile)
+	}
+
+	// Boxes created before the network mode was recorded were on the tailnet
+	// exactly when a tailnet name was recorded for them.
+	if s.Network == "" {
+		if s.TailscaleHost != "" {
+			s.Network = NetworkTailscale
+		} else {
+			s.Network = NetworkPublic
+		}
 	}
 
 	return &s, nil

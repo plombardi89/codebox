@@ -386,3 +386,87 @@ func TestSetUp_PreservesNonDefaultPort(t *testing.T) {
 		t.Errorf("SSHPort = %d, want the default %d applied", fresh.SSHPort, state.DefaultSSHPort)
 	}
 }
+
+func TestHost_FollowsTheNetworkMode(t *testing.T) {
+	tests := []struct {
+		name string
+		box  state.Box
+		want string
+	}{
+		{
+			name: "tailnet box uses its resolved name",
+			box:  state.Box{Name: "mybox", Network: state.NetworkTailscale, TailscaleHost: "codebox-mybox-1.tail.ts.net", IP: "192.0.2.1"},
+			want: "codebox-mybox-1.tail.ts.net",
+		},
+		{
+			// The public IP is firewalled for a tailnet box, so falling back
+			// to it made every command hang on an impossible connect.
+			name: "tailnet box never falls back to its public IP",
+			box:  state.Box{Name: "mybox", Network: state.NetworkTailscale, IP: "192.0.2.1"},
+			want: "codebox-mybox",
+		},
+		{
+			name: "public box uses its IP",
+			box:  state.Box{Name: "mybox", Network: state.NetworkPublic, IP: "192.0.2.1"},
+			want: "192.0.2.1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.box.Host(); got != tt.want {
+				t.Errorf("Host() = %q, want %q", got, tt.want)
+			}
+
+			if got := tt.box.PublicHost(); got != tt.box.IP {
+				t.Errorf("PublicHost() = %q, want the IP %q", got, tt.box.IP)
+			}
+		})
+	}
+}
+
+// TestLoad_InfersTheNetworkMode covers state written before the mode was
+// recorded: such a box was on the tailnet exactly when it had a tailnet name.
+func TestLoad_InfersTheNetworkMode(t *testing.T) {
+	for _, tt := range []struct {
+		tailscaleHost string
+		want          string
+	}{
+		{"codebox-mybox", state.NetworkTailscale},
+		{"", state.NetworkPublic},
+	} {
+		path := state.Path(t.TempDir())
+
+		box := &state.Box{Name: "mybox", TailscaleHost: tt.tailscaleHost}
+		if err := state.Save(path, box, discardLogger()); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := state.Load(path)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+
+		if got.Network != tt.want {
+			t.Errorf("TailscaleHost %q: Network = %q, want %q", tt.tailscaleHost, got.Network, tt.want)
+		}
+	}
+}
+
+func TestLoad_KeepsARecordedNetworkMode(t *testing.T) {
+	path := state.Path(t.TempDir())
+
+	box := &state.Box{Name: "mybox", Network: state.NetworkTailscale}
+	if err := state.Save(path, box, discardLogger()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got, err := state.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	if got.Network != state.NetworkTailscale {
+		t.Errorf("Network = %q, want it preserved", got.Network)
+	}
+}
