@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -21,8 +23,6 @@ import (
 
 // resolveTailnet finds a machine on the tailnet. It is a variable so tests can
 // stand in for the local Tailscale client.
-//
-//nolint:gochecknoglobals // Test seam.
 var resolveTailnet = tailnet.Resolve
 
 // boxAddress returns the address to reach a box at right now.
@@ -140,8 +140,6 @@ const tailnetAdminURL = "https://login.tailscale.com/admin/machines"
 
 // logoutTailnet logs a box out of the tailnet before its VM is destroyed. It
 // is a variable so tests can observe it without a box to log out of.
-//
-//nolint:gochecknoglobals // Test seam.
 var logoutTailnet = logoutTailnetOverSSH
 
 // leaveTailnet logs a running tailnet box out of the tailnet, best effort,
@@ -214,8 +212,6 @@ func liveStatus(ctx context.Context, p provider.Provider, req provider.Request) 
 }
 
 // Timing of a tailnet logout. Variables for tests.
-//
-//nolint:gochecknoglobals // Test seams.
 var (
 	// logoutReplyWait bounds the wait for 'tailscale logout' to report
 	// back. The reply usually never arrives: the session runs over the
@@ -319,4 +315,144 @@ func confirmLeftTailnet(ctx context.Context, st *state.Box) error {
 		case <-time.After(logoutConfirmPoll):
 		}
 	}
+}
+
+// sshPollInterval is how often waitForSSH retries. A variable for tests.
+var sshPollInterval = 5 * time.Second
+
+// waitForSSH polls until an SSH connection with key auth succeeds, for up to
+// timeout, and returns the address that worked.
+//
+// The address is looked up again on every attempt: a box that has just been
+// created joins the tailnet some time into its boot, and only then can it be
+// found.
+func waitForSSH(
+	ctx context.Context, progress io.Writer, keyPath string, port int,
+	timeout time.Duration, log *slog.Logger, address func(context.Context) (string, error),
+) (string, error) {
+	cfg, err := sshClientConfig(keyPath)
+	if err != nil {
+		return "", err
+	}
+
+	deadline := time.Now().Add(timeout)
+
+	var lastErr error
+
+	writeProgress(progress, "Waiting for SSH to become ready...")
+	defer writeProgress(progress, "\n")
+
+	for attempt := 1; ; attempt++ {
+		host, err := address(ctx)
+		if err == nil {
+			addr := net.JoinHostPort(host, strconv.Itoa(port))
+			log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
+
+			if err = probeSSH(ctx, addr, cfg); err == nil {
+				writeProgress(progress, " ready")
+
+				return host, nil
+			}
+		}
+
+		lastErr = err
+
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("SSH not ready after %s: %w", timeout, lastErr)
+		}
+
+		writeProgress(progress, ".")
+
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(min(sshPollInterval, time.Until(deadline)+time.Millisecond)):
+		}
+	}
+}
+
+// sshClientConfig returns the client configuration for codebox's own SSH
+// connections to a box, authenticating with the key at keyPath.
+func sshClientConfig(keyPath string) (*ssh.ClientConfig, error) {
+	keyData, err := os.ReadFile(keyPath) //nolint:gosec // G304: path is built from the data dir and a validated box name.
+	if err != nil {
+		return nil, fmt.Errorf("reading private key: %w", err)
+	}
+
+	signer, err := ssh.ParsePrivateKey(keyData)
+	if err != nil {
+		return nil, fmt.Errorf("parsing private key: %w", err)
+	}
+
+	return &ssh.ClientConfig{
+		User: state.DefaultUser,
+		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		// G106: host key verification is not implemented. These connections
+		// go to a VM whose host key codebox has never seen; the readiness
+		// probe carries no payload, and logging out of the tailnet sends
+		// nothing secret.
+		//
+		// The interactive paths (ssh, opencode, and the generated ssh_config)
+		// are likewise unverified, which matters most on the break-glass
+		// public path where the network is hostile by assumption. See the
+		// Security notes in the README.
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // See note above.
+		Timeout:         5 * time.Second,
+	}, nil
+}
+
+// ignoreErr discards an error that cannot affect the outcome, explicitly.
+func ignoreErr(error) {}
+
+// dialSSH opens an SSH client connection. Unlike ssh.Dial it honours ctx, so
+// an interrupt does not wait out the dial or the handshake.
+func dialSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) (*ssh.Client, func(), error) {
+	dialer := net.Dialer{Timeout: cfg.Timeout}
+
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Closing the connection is how an interrupt aborts it; its own error is
+	// irrelevant, since the caller reports ctx.Err().
+	stop := context.AfterFunc(ctx, func() { ignoreErr(conn.Close()) })
+
+	if err := conn.SetDeadline(time.Now().Add(cfg.Timeout)); err != nil {
+		stop()
+
+		return nil, nil, errors.Join(err, conn.Close())
+	}
+
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		stop()
+
+		return nil, nil, errors.Join(err, conn.Close())
+	}
+
+	// The handshake deadline must not cut off a command that follows it.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		stop()
+
+		return nil, nil, errors.Join(err, conn.Close())
+	}
+
+	return ssh.NewClient(c, chans, reqs), func() { stop() }, nil
+}
+
+// probeSSH completes one SSH handshake with key authentication.
+func probeSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) error {
+	client, stop, err := dialSSH(ctx, addr, cfg)
+	if err != nil {
+		return err
+	}
+
+	defer stop()
+
+	return client.Close()
 }

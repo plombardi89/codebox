@@ -279,7 +279,8 @@ func runFirewallAllow(
 					"automatically: check with 'codebox firewall ls %s'", cidr, listErr, name))
 		}
 
-		ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
+		// Detached: an interrupt may be what failed the allow.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 2*time.Minute)
 		defer cancel()
 
 		_, revokeErr := revokeGrant(ctx, fw, req, name, cidr, out)
@@ -349,7 +350,7 @@ func waitAndRevoke(
 
 	// The command context may already be cancelled, so the revoke gets a
 	// fresh bounded context of its own; otherwise the box would stay exposed.
-	ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 2*time.Minute)
 	defer cancel()
 
 	release, err := lockBoxWait(ctx, dataDir, name, log)

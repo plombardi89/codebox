@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -68,17 +67,6 @@ func waitTimeout(cmd *cobra.Command) (time.Duration, error) {
 func addWaitFlag(cmd *cobra.Command, defaultValue string) {
 	cmd.Flags().String("wait", defaultValue,
 		`wait for SSH to become ready, e.g. "30s" or "5m"; "0" disables waiting`)
-}
-
-// contextWithTimeoutDetached returns a context that carries the values of
-// parent but not its cancellation, bounded by timeout.
-//
-// It is used for cleanup that must still run after the command context has
-// been cancelled, such as revoking a firewall allowance on Ctrl-C. Without it
-// the revoke call would be cancelled before it started and the box would stay
-// exposed.
-func contextWithTimeoutDetached(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(parent), timeout)
 }
 
 // registerProviderFlags registers every provider's flags on cmd, so a command
