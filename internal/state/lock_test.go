@@ -251,15 +251,26 @@ func TestLockSSHConfig_Excludes(t *testing.T) {
 		t.Errorf("second LockSSHConfig error = %v, want ErrLocked", err)
 	}
 
+	// Box locks are separate from the SSH config lock: one can be taken
+	// while the other is held.
+	boxUnlock, err := state.LockBox(dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("LockBox while the SSH config lock is held: %v", err)
+	}
+
+	if err := boxUnlock(); err != nil {
+		t.Fatalf("box unlock: %v", err)
+	}
+
 	if err := unlock(); err != nil {
 		t.Fatalf("unlock: %v", err)
 	}
 
-	// Box locks are separate from the SSH config lock.
-	boxUnlock, err := state.LockBox(dataDir, "mybox")
+	// And once released, the SSH config lock can be taken again.
+	again, err := state.LockSSHConfig(context.Background(), dataDir)
 	if err != nil {
-		t.Fatalf("LockBox: %v", err)
+		t.Fatalf("LockSSHConfig after release: %v", err)
 	}
 
-	_ = boxUnlock()
+	_ = again()
 }
