@@ -50,13 +50,19 @@ func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
+	req := createRequest(t, "devbox")
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
 	st := req.Box
+
+	if fw, ok := api.firewallByName("codebox-devbox"); !ok {
+		t.Error("firewall codebox-devbox was not created")
+	} else if fw.Labels["codebox-box"] != "devbox" {
+		t.Errorf("firewall labels = %v, want codebox-box=devbox", fw.Labels)
+	}
 
 	for _, key := range []string{KeyServerID, KeySSHKeyID, KeyFirewallID} {
 		if st.ProviderData[key] == "" {
@@ -109,7 +115,7 @@ func TestUp_PowersOnStoppedServer(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if s, _ := api.server(id); s.Status != "running" {
+	if s := api.server(id); s.Status != "running" {
 		t.Errorf("server status = %q, want running", s.Status)
 	}
 
@@ -176,5 +182,169 @@ func TestStatus_ReflectsServerState(t *testing.T) {
 
 	if req.Box.Status != state.StatusDown {
 		t.Errorf("Status = %q, want down", req.Box.Status)
+	}
+}
+
+// TestUp_RecordsServerBeforeWaiting is the orphaned-VM case: an interrupt
+// while waiting for the create action used to return before server_id was
+// recorded, leaving a running, billed server with no local record.
+func TestUp_RecordsServerBeforeWaiting(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	api.pendingActions = true
+	api.blockOn("GET /actions")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Up error = %v, want context.DeadlineExceeded", err)
+	}
+
+	if api.serverCount() != 1 {
+		t.Fatalf("servers = %d, want the one created before the interrupt", api.serverCount())
+	}
+
+	if req.Box.ProviderData[KeyServerID] == "" {
+		t.Error("server_id was not recorded before waiting; the created server is orphaned")
+	}
+}
+
+func TestUp_RecordsServerWhenANextActionFails(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	api.nextActionStatus = "error"
+
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err == nil {
+		t.Fatal("Up succeeded despite a failed next action")
+	}
+
+	if req.Box.ProviderData[KeyServerID] == "" {
+		t.Error("server_id was not recorded; the created server is orphaned")
+	}
+}
+
+// TestUp_PowersOnServerThatSettlesOff covers an 'up' issued while a 'down' is
+// still in progress: the server passes through "stopping" and settles "off",
+// which used to fail instead of being started.
+func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	id := api.addServer("mybox", "stopping", nil)
+
+	var gets int
+
+	api.hook("GET /servers/{id}", func(http.ResponseWriter, *http.Request) bool {
+		gets++
+		if gets == 2 {
+			api.setServerStatus(id, "off")
+		}
+
+		return false
+	})
+
+	req := existingBox("mybox", id)
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if s := api.server(id); s.Status != "running" {
+		t.Errorf("server status = %q, want running", s.Status)
+	}
+}
+
+// TestDelete_CleansUpWithoutAServer covers a box whose creation failed after
+// its SSH key and firewall existed but before the server did. Delete used to
+// fail with "server_id not found", leaving both resources orphaned and the
+// box impossible to remove.
+func TestDelete_CleansUpWithoutAServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	key := api.addSSHKey("codebox-mybox", testPublicKey(t), nil)
+	fwID := api.addFirewall("codebox-mybox", nil, nil)
+
+	req := provider.Request{Box: &state.Box{
+		Name: "mybox",
+		ProviderData: map[string]string{
+			KeySSHKeyID:   strconv.FormatInt(key.ID, 10),
+			KeyFirewallID: strconv.FormatInt(fwID, 10),
+		},
+	}}
+
+	if err := p.Delete(context.Background(), req); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if api.sshKeyCount() != 0 || api.firewallCount() != 0 {
+		t.Errorf("keys=%d firewalls=%d after Delete, want 0", api.sshKeyCount(), api.firewallCount())
+	}
+
+	if len(req.Box.ProviderData) != 0 {
+		t.Errorf("ProviderData = %v after Delete, want empty", req.Box.ProviderData)
+	}
+}
+
+// TestDelete_ReportsIncompleteCleanup ensures a failure to remove the firewall
+// is returned rather than logged, so the caller keeps the local record needed
+// to retry.
+func TestDelete_ReportsIncompleteCleanup(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	api.failOn("DELETE /firewalls/{id}", http.StatusConflict, "conflict")
+
+	if err := p.Delete(context.Background(), req); err == nil {
+		t.Fatal("Delete succeeded although the firewall could not be removed")
+	}
+
+	if req.Box.ProviderData[KeyFirewallID] == "" {
+		t.Error("firewall_id was cleared although the firewall still exists")
+	}
+
+	if req.Box.ProviderData[KeyServerID] != "" {
+		t.Error("server_id was kept although the server was deleted")
+	}
+}
+
+// TestDestroyVM_WaitsForServerToDisappear covers --recreate: Up runs straight
+// after DestroyVM and reuses the server name, which Hetzner rejects while the
+// old server is still listed.
+func TestDestroyVM_WaitsForServerToDisappear(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	api.lingerAfterDelete = 3
+
+	if err := p.DestroyVM(context.Background(), req); err != nil {
+		t.Fatalf("DestroyVM: %v", err)
+	}
+
+	if api.serverCount() != 0 {
+		t.Fatal("DestroyVM returned while the server still existed")
+	}
+
+	if req.Box.ProviderData[KeyServerID] != "" {
+		t.Error("server_id was kept after DestroyVM")
 	}
 }

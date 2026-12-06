@@ -67,10 +67,14 @@ func orDefault(d, def time.Duration) time.Duration {
 
 // getServer fetches the server identified by the "server_id" entry in
 // st.ProviderData.
+//
+// A box with no recorded server is reported as errServerNotFound, the same as
+// one whose server has been deleted: in both cases there is no server to act
+// on, and cleanup of the box's other resources must still proceed.
 func getServer(ctx context.Context, client *hcloud.Client, st *state.Box) (*hcloud.Server, error) {
-	raw, ok := st.ProviderData[KeyServerID]
-	if !ok {
-		return nil, fmt.Errorf("server_id not found in provider data")
+	raw := st.ProviderData[KeyServerID]
+	if raw == "" {
+		return nil, fmt.Errorf("box %q has no server recorded: %w", st.Name, errServerNotFound)
 	}
 
 	id, err := strconv.ParseInt(raw, 10, 64)
@@ -115,6 +119,20 @@ func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Clien
 	}
 
 	switch server.Status {
+	case hcloud.ServerStatusInitializing, hcloud.ServerStatusStarting,
+		hcloud.ServerStatusStopping, hcloud.ServerStatusMigrating,
+		hcloud.ServerStatusRebuilding:
+		// Transient states settle on their own. Waiting is far friendlier
+		// than failing a command the user will simply retry.
+		h.log.Info("waiting for server to settle", "name", st.Name, "status", server.Status)
+
+		server, err = h.waitForStableStatus(ctx, client, st)
+		if err != nil {
+			return err
+		}
+	}
+
+	switch server.Status {
 	case hcloud.ServerStatusRunning:
 		h.log.Debug("server already running", "name", st.Name)
 		st.SetUp(publicIPv4(server))
@@ -123,52 +141,39 @@ func (h *hetznerProvider) resumeServer(ctx context.Context, client *hcloud.Clien
 		return nil
 
 	case hcloud.ServerStatusOff:
-		h.log.Info("powering on server", "name", st.Name)
-
-		action, _, err := client.Server.Poweron(ctx, server)
-		if err != nil {
-			return fmt.Errorf("powering on server: %w", err)
-		}
-
-		if err := client.Action.WaitFor(ctx, action); err != nil {
-			return fmt.Errorf("waiting for power on: %w", err)
-		}
-
-		// Re-fetch: the address is assigned as part of powering on, so the
-		// pre-power-on copy may not carry it yet.
-		server, err = getServer(ctx, client, st)
-		if err != nil {
-			return err
-		}
-
-		st.SetUp(publicIPv4(server))
-		h.log.Debug("server IP", "ip", st.IP)
-
-		return nil
-
-	case hcloud.ServerStatusInitializing, hcloud.ServerStatusStarting,
-		hcloud.ServerStatusStopping, hcloud.ServerStatusMigrating,
-		hcloud.ServerStatusRebuilding:
-		// Transient states settle on their own. Waiting is far friendlier
-		// than failing a command the user will simply retry.
-		h.log.Info("waiting for server to settle", "name", st.Name, "status", server.Status)
-
-		settled, err := h.waitForStableStatus(ctx, client, st)
-		if err != nil {
-			return err
-		}
-
-		if settled.Status != hcloud.ServerStatusRunning {
-			return fmt.Errorf("server settled in status %s, expected running", settled.Status)
-		}
-
-		st.SetUp(publicIPv4(settled))
-
-		return nil
+		// Also reached when a server that was stopping settles: an 'up'
+		// issued right after a 'down' must still start it.
+		return h.powerOn(ctx, client, st, server)
 
 	default:
 		return fmt.Errorf("server is in unexpected status: %s", server.Status)
 	}
+}
+
+// powerOn starts a stopped server and records its address.
+func (h *hetznerProvider) powerOn(ctx context.Context, client *hcloud.Client, st *state.Box, server *hcloud.Server) error {
+	h.log.Info("powering on server", "name", st.Name)
+
+	action, _, err := client.Server.Poweron(ctx, server)
+	if err != nil {
+		return fmt.Errorf("powering on server: %w", err)
+	}
+
+	if err := client.Action.WaitFor(ctx, action); err != nil {
+		return fmt.Errorf("waiting for power on: %w", err)
+	}
+
+	// Re-fetch: the address is assigned as part of powering on, so the
+	// pre-power-on copy may not carry it yet.
+	server, err = getServer(ctx, client, st)
+	if err != nil {
+		return err
+	}
+
+	st.SetUp(publicIPv4(server))
+	h.log.Debug("server IP", "ip", st.IP)
+
+	return nil
 }
 
 // waitForStableStatus polls until a server leaves a transient status.
@@ -299,6 +304,16 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		return fmt.Errorf("creating server: %w", err)
 	}
 
+	if result.Server == nil {
+		return fmt.Errorf("server creation reported success but returned no server")
+	}
+
+	// Record the server the moment it exists, before waiting on anything.
+	// The waits below take tens of seconds; an interrupt or a failed action
+	// during them would otherwise leave a running, billed server that no
+	// local record names, and whose name blocks creating a replacement.
+	st.ProviderData[KeyServerID] = strconv.FormatInt(result.Server.ID, 10)
+
 	// Wait for the create action to complete.
 	if err := client.Action.WaitFor(ctx, result.Action); err != nil {
 		return fmt.Errorf("waiting for server creation: %w", err)
@@ -312,11 +327,6 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 		}
 	}
 
-	if result.Server == nil {
-		return fmt.Errorf("server creation reported success but returned no server")
-	}
-
-	st.ProviderData[KeyServerID] = fmt.Sprintf("%d", result.Server.ID)
 	st.SetUp(publicIPv4(result.Server))
 	st.Image = image
 
@@ -377,6 +387,8 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 	if err != nil {
 		if errors.Is(err, errServerNotFound) {
 			h.log.Info("server already gone, skipping deletion", "name", st.Name)
+			delete(st.ProviderData, KeyServerID)
+
 			return nil
 		}
 
@@ -396,6 +408,13 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 		}
 	}
 
+	// The delete action completing does not mean the name is free yet. Up
+	// runs straight after this on --recreate and creates a server with the
+	// same name, which fails while the old one is still listed.
+	if err := h.waitForServerGone(ctx, client, server.ID); err != nil {
+		return err
+	}
+
 	// Clear server ID so Up() creates a new one.
 	delete(st.ProviderData, KeyServerID)
 
@@ -411,13 +430,15 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	}
 
 	server, err := getServer(ctx, client, st)
-	if err != nil {
-		if errors.Is(err, errServerNotFound) {
-			h.log.Info("server already gone, skipping deletion", "name", st.Name)
-		} else {
-			return fmt.Errorf("fetching server for deletion: %w", err)
-		}
-	} else {
+
+	switch {
+	case errors.Is(err, errServerNotFound):
+		h.log.Info("no server to delete", "name", st.Name)
+
+	case err != nil:
+		return fmt.Errorf("fetching server for deletion: %w", err)
+
+	default:
 		h.log.Info("deleting server", "name", st.Name)
 
 		result, _, err := client.Server.DeleteWithResult(ctx, server)
@@ -439,33 +460,55 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		}
 	}
 
-	// Clean up the SSH key.
-	if raw, ok := st.ProviderData[KeySSHKeyID]; ok {
-		id, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
-			h.log.Warn("could not parse SSH key ID for cleanup", "ssh_key_id", raw, "error", err)
-		} else {
-			sshKey, _, err := client.SSHKey.GetByID(ctx, id)
-			if err != nil {
-				h.log.Warn("could not fetch SSH key for cleanup", "ssh_key_id", id, "error", err)
-			} else if sshKey != nil {
-				if _, err := client.SSHKey.Delete(ctx, sshKey); err != nil {
-					h.log.Warn("could not delete SSH key", "ssh_key_id", id, "error", err)
-				}
-			}
+	// The server is gone, so its identifier is now meaningless. Leaving it
+	// behind made a later Up fetch a deleted server.
+	delete(st.ProviderData, KeyServerID)
+
+	// The SSH key and firewall outlive the server. A failure to remove either
+	// is returned rather than logged, so the caller keeps local state -- the
+	// only record of what is left to clean up -- and a retry can finish.
+	var errs []error
+
+	if err := h.deleteSSHKey(ctx, client, st); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := h.deleteFirewall(ctx, client, st); err != nil {
+		errs = append(errs, err)
+	}
+
+	if len(errs) > 0 {
+		return fmt.Errorf("the server was deleted but cleanup is incomplete: %w", errors.Join(errs...))
+	}
+
+	return nil
+}
+
+// deleteSSHKey removes the box's SSH key and clears its recorded ID.
+func (h *hetznerProvider) deleteSSHKey(ctx context.Context, client *hcloud.Client, st *state.Box) error {
+	raw := st.ProviderData[KeySSHKeyID]
+	if raw == "" {
+		return nil
+	}
+
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parsing ssh_key_id %q: %w", raw, err)
+	}
+
+	sshKey, _, err := client.SSHKey.GetByID(ctx, id)
+	if err != nil {
+		return fmt.Errorf("fetching SSH key %d: %w", id, err)
+	}
+
+	if sshKey != nil {
+		h.log.Info("deleting SSH key", "ssh_key_id", id)
+
+		if _, err := client.SSHKey.Delete(ctx, sshKey); err != nil {
+			return fmt.Errorf("deleting SSH key %d: %w", id, err)
 		}
 	}
 
-	// Remove the firewall once the server is gone; an orphan would otherwise
-	// count against the project quota forever.
-	if err := h.deleteFirewall(ctx, client, st); err != nil {
-		h.log.Warn("could not delete firewall", "name", st.Name, "error", err)
-	}
-
-	// Drop the identifiers of resources that no longer exist. Leaving them
-	// behind made a later Up fetch a deleted server and fail permanently,
-	// with no way to recover short of deleting the local box directory.
-	delete(st.ProviderData, KeyServerID)
 	delete(st.ProviderData, KeySSHKeyID)
 
 	return nil

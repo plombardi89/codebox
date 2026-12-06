@@ -122,43 +122,44 @@ func (h *hetznerProvider) attachFirewall(
 // deleteFirewall removes the box's firewall and clears its recorded ID.
 //
 // Without this, every deleted box left an orphaned firewall counting against
-// the project quota, and firewall_id lingered in state pointing at it.
+// the project quota, and firewall_id lingered in state pointing at it. The ID
+// is cleared only once the firewall is actually gone, so a failed cleanup can
+// be retried.
 func (h *hetznerProvider) deleteFirewall(ctx context.Context, client *hcloud.Client, st *state.Box) error {
-	defer delete(st.ProviderData, KeyFirewallID)
-
 	fw, _, err := client.Firewall.GetByName(ctx, firewallName(st.Name))
 	if err != nil {
 		return fmt.Errorf("looking up firewall for deletion: %w", err)
 	}
 
 	if fw == nil {
+		delete(st.ProviderData, KeyFirewallID)
 		return nil
 	}
 
 	// A firewall still applied to resources cannot be deleted, so detach
 	// first. The server is already gone by this point, but the association
 	// may not have been cleaned up yet.
-	if len(fw.AppliedTo) > 0 {
-		resources := make([]hcloud.FirewallResource, 0, len(fw.AppliedTo))
+	resources := make([]hcloud.FirewallResource, 0, len(fw.AppliedTo))
 
-		for _, applied := range fw.AppliedTo {
-			if applied.Server == nil {
-				continue
-			}
-
-			resources = append(resources, hcloud.FirewallResource{
-				Type:   hcloud.FirewallResourceTypeServer,
-				Server: &hcloud.FirewallResourceServer{ID: applied.Server.ID},
-			})
+	for _, applied := range fw.AppliedTo {
+		if applied.Server == nil {
+			continue
 		}
 
-		if len(resources) > 0 {
-			actions, _, err := client.Firewall.RemoveResources(ctx, fw, resources)
-			if err != nil {
-				h.log.Warn("could not detach firewall before deletion", "name", fw.Name, "error", err)
-			} else if err := waitForActions(ctx, client, actions); err != nil {
-				h.log.Warn("waiting for firewall detach", "name", fw.Name, "error", err)
-			}
+		resources = append(resources, hcloud.FirewallResource{
+			Type:   hcloud.FirewallResourceTypeServer,
+			Server: &hcloud.FirewallResourceServer{ID: applied.Server.ID},
+		})
+	}
+
+	if len(resources) > 0 {
+		actions, _, err := client.Firewall.RemoveResources(ctx, fw, resources)
+		if err != nil {
+			return fmt.Errorf("detaching firewall %s before deletion: %w", fw.Name, err)
+		}
+
+		if err := waitForActions(ctx, client, actions); err != nil {
+			return err
 		}
 	}
 
@@ -167,6 +168,8 @@ func (h *hetznerProvider) deleteFirewall(ctx context.Context, client *hcloud.Cli
 	if _, err := client.Firewall.Delete(ctx, fw); err != nil {
 		return fmt.Errorf("deleting firewall %s: %w", fw.Name, err)
 	}
+
+	delete(st.ProviderData, KeyFirewallID)
 
 	return nil
 }

@@ -48,6 +48,10 @@ type fakeAPI struct {
 	// create. Empty means success.
 	nextActionStatus string
 
+	// pendingActions makes new actions start out running, so clients have to
+	// poll for them; they complete on the first poll.
+	pendingActions bool
+
 	// lingerAfterDelete is how many GETs a deleted server keeps answering
 	// before it disappears, mimicking asynchronous deletion.
 	lingerAfterDelete int
@@ -254,6 +258,15 @@ func (f *fakeAPI) newActionLocked(command, status string) schema.Action {
 	}
 
 	f.actions[a.ID] = &a
+
+	if f.pendingActions && status == "success" {
+		running := a
+		running.Status = "running"
+		running.Progress = 0
+		running.Finished = nil
+
+		return running
+	}
 
 	return a
 }
@@ -687,17 +700,16 @@ func (f *fakeAPI) addServerLocked(name, status string, labels map[string]string)
 	return id
 }
 
-// server returns a copy of a stored server.
-func (f *fakeAPI) server(id int64) (schema.Server, bool) {
+// server returns a copy of a stored server, or the zero value if absent.
+func (f *fakeAPI) server(id int64) schema.Server {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	s, ok := f.servers[id]
-	if !ok {
-		return schema.Server{}, false
+	if s, ok := f.servers[id]; ok {
+		return *s
 	}
 
-	return *s, true
+	return schema.Server{}
 }
 
 // setServerStatus changes a stored server's status.
