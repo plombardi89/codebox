@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -37,12 +38,18 @@ type Unlock func() error
 // processes. It is released when Unlock is called or when the process exits,
 // so a crash cannot leave a box permanently locked.
 func LockBox(dataDir, name string) (Unlock, error) {
+	return tryLock(dataDir, name+".lock", name)
+}
+
+// tryLock takes an exclusive, non-blocking flock on <dataDir>/.locks/<file>.
+// label names what is locked in ErrLocked.
+func tryLock(dataDir, file, label string) (Unlock, error) {
 	lockDir := filepath.Join(dataDir, lockDirName)
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating lock directory: %w", err)
 	}
 
-	lockPath := filepath.Join(lockDir, name+".lock")
+	lockPath := filepath.Join(lockDir, file)
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: path is derived from a validated box name.
 	if err != nil {
@@ -58,7 +65,7 @@ func LockBox(dataDir, name string) (Unlock, error) {
 		closeErr := f.Close()
 
 		if errors.Is(err, unix.EWOULDBLOCK) {
-			return nil, errors.Join(fmt.Errorf("%w: %s", ErrLocked, name), closeErr)
+			return nil, errors.Join(fmt.Errorf("%w: %s", ErrLocked, label), closeErr)
 		}
 
 		return nil, errors.Join(fmt.Errorf("locking %s: %w", lockPath, err), closeErr)
@@ -89,23 +96,45 @@ func LockBox(dataDir, name string) (Unlock, error) {
 // is for work that must happen once the box is free, such as revoking a
 // temporary firewall grant after its time limit.
 func LockBoxWait(ctx context.Context, dataDir, name string) (Unlock, error) {
+	return waitForLock(ctx, name, func() (Unlock, error) { return LockBox(dataDir, name) })
+}
+
+// LockSSHConfig takes the lock on codebox's shared SSH configuration, waiting
+// while another codebox process holds it, until ctx is done.
+//
+// <dataDir>/ssh_config holds every box's entry, and the edits to it -- and to
+// ~/.ssh/config -- are read-modify-write. Per-box locks do not cover it, so
+// two commands on different boxes could each read it, add their own entry,
+// and the second write drop the first's.
+func LockSSHConfig(ctx context.Context, dataDir string) (Unlock, error) {
+	// Box names cannot contain "_", so this cannot collide with a box's lock.
+	const file = "ssh_config.lock"
+
+	return waitForLock(ctx, "ssh_config", func() (Unlock, error) { return tryLock(dataDir, file, "ssh_config") })
+}
+
+// waitForLock retries try while the lock is held elsewhere, until ctx is done.
+func waitForLock(ctx context.Context, label string, try func() (Unlock, error)) (Unlock, error) {
 	const (
-		initialBackoff = 50 * time.Millisecond
-		maxBackoff     = 2 * time.Second
+		initialBackoff = 10 * time.Millisecond
+		maxBackoff     = 250 * time.Millisecond
 	)
 
 	backoff := initialBackoff
 
 	for {
-		unlock, err := LockBox(dataDir, name)
+		unlock, err := try()
 		if !errors.Is(err, ErrLocked) {
 			return unlock, err
 		}
 
+		// Jitter keeps waiters from retrying in lockstep.
+		wait := backoff/2 + rand.N(backoff) //nolint:gosec // G404: jitter needs no cryptographic randomness.
+
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("waiting for the lock on %s: %w", name, errors.Join(err, ctx.Err()))
-		case <-time.After(backoff):
+			return nil, fmt.Errorf("waiting for the lock on %s: %w", label, errors.Join(err, ctx.Err()))
+		case <-time.After(wait):
 		}
 
 		backoff = min(backoff*2, maxBackoff)

@@ -1,9 +1,11 @@
 package sshconfig_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/sshconfig"
@@ -444,5 +446,37 @@ func TestWriteBoxEntry_Permissions(t *testing.T) {
 
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Errorf("ssh_config perm = %04o, want 0600", perm)
+	}
+}
+
+// TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry covers the shared file
+// that per-box locks did not protect: two commands on different boxes could
+// each read it, add their entry, and the later write drop the earlier one's.
+func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
+	dataDir := t.TempDir()
+
+	const boxes = 20
+
+	var wg sync.WaitGroup
+
+	for i := range boxes {
+		wg.Go(func() {
+			if err := sshconfig.WriteBoxEntry(dataDir, fmt.Sprintf("box%02d", i), "192.0.2.1", 2222); err != nil {
+				t.Errorf("WriteBoxEntry: %v", err)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+
+	for i := range boxes {
+		if alias := fmt.Sprintf("Host codebox-box%02d\n", i); !strings.Contains(string(content), alias) {
+			t.Errorf("entry %q was lost to a concurrent write", alias)
+		}
 	}
 }

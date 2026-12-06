@@ -5,6 +5,7 @@ package sshconfig
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
 	"github.com/plombardi89/codebox/internal/boxname"
@@ -38,9 +40,28 @@ func ConfigPath(dataDir string) string {
 	return filepath.Join(dataDir, "ssh_config")
 }
 
+// lockTimeout bounds how long an edit waits for another codebox process to
+// finish editing the SSH configuration.
+const lockTimeout = 30 * time.Second
+
+// lock takes the lock on the shared SSH configuration.
+func lock(dataDir string) (state.Unlock, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), lockTimeout)
+	defer cancel()
+
+	return state.LockSSHConfig(ctx, dataDir)
+}
+
 // WriteBoxEntry writes or updates a Host entry for the given box in the
 // codebox SSH config file at <dataDir>/ssh_config.
-func WriteBoxEntry(dataDir, name, ip string, port int) error {
+func WriteBoxEntry(dataDir, name, ip string, port int) (err error) {
+	unlock, err := lock(dataDir)
+	if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, unlock()) }()
+
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
 
@@ -69,7 +90,14 @@ func WriteBoxEntry(dataDir, name, ip string, port int) error {
 
 // RemoveBoxEntry removes the Host entry for a box from the codebox SSH config
 // file. If the file does not exist or the entry is not found, this is a no-op.
-func RemoveBoxEntry(dataDir, name string) error {
+func RemoveBoxEntry(dataDir, name string) (err error) {
+	unlock, err := lock(dataDir)
+	if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, unlock()) }()
+
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
 
@@ -99,7 +127,14 @@ func RemoveBoxEntry(dataDir, name string) error {
 // This modifies a file the user owns and that codebox did not create, so the
 // previous contents are backed up once before the first modification and the
 // rewrite itself is atomic.
-func EnsureInclude(dataDir string) error {
+func EnsureInclude(dataDir string) (err error) {
+	unlock, err := lock(dataDir)
+	if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, unlock()) }()
+
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("determining home directory: %w", err)

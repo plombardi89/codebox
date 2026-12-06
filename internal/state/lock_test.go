@@ -235,3 +235,31 @@ func TestLockBoxWait_GivesUpWhenTheContextEnds(t *testing.T) {
 		t.Errorf("error = %v, want ErrLocked and DeadlineExceeded", err)
 	}
 }
+
+func TestLockSSHConfig_Excludes(t *testing.T) {
+	dataDir := t.TempDir()
+
+	unlock, err := state.LockSSHConfig(context.Background(), dataDir)
+	if err != nil {
+		t.Fatalf("LockSSHConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	if _, err := state.LockSSHConfig(ctx, dataDir); !errors.Is(err, state.ErrLocked) {
+		t.Errorf("second LockSSHConfig error = %v, want ErrLocked", err)
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+
+	// Box locks are separate from the SSH config lock.
+	boxUnlock, err := state.LockBox(dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("LockBox: %v", err)
+	}
+
+	_ = boxUnlock()
+}
