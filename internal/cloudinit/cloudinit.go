@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"slices"
+	"strings"
 	"text/template"
 
 	"gopkg.in/yaml.v3"
@@ -37,6 +40,15 @@ func TailscaleHostname(boxName string) string {
 	return boxname.HostPrefix + boxName
 }
 
+// authKeyPath is where the Tailscale auth key is written for 'tailscale up'.
+// /run is a tmpfs, so the key never reaches the disk.
+const authKeyPath = "/run/codebox/ts-authkey"
+
+// basePackages are installed on every box.
+//
+//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
+var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld", "policycoreutils-python-utils"}
+
 const cloudInitTemplate = `#cloud-config
 disable_root: true
 ssh_pwauth: false
@@ -50,26 +62,19 @@ users:
     ssh_authorized_keys:
       - "{{.SSHPubKey}}"
 
-packages:
-  - zsh
-  - git
-  - curl
-  - tar
-  - fail2ban
-  - firewalld
-  - policycoreutils-python-utils
-{{- range .ExtraPackages}}
-  - {{.}}
-{{- end}}
-package_update: true
-# Deliberately false. cloud-init runs package_upgrade to completion before any
-# runcmd, so leaving it on delayed the tailnet join behind a full distro
-# upgrade -- and with the firewall denying public SSH, the box was unreachable
-# for that whole window, so 'codebox up --wait' had no target. The upgrade is
-# instead kicked off in the background at the end of runcmd.
-package_upgrade: false
+# Packages are installed from runcmd, after the tailnet join, rather than
+# through the packages module: cloud-init installs those before any runcmd
+# starts, which held the join -- the only way to reach the box -- behind every
+# package in the profile. A full upgrade is started in the background last.
 
 write_files:
+{{- if .TailScaleAuth}}
+  # The key is written to tmpfs, readable only by root, and deleted once used.
+  # On the command line it was visible to every process on the box.
+  - path: ` + authKeyPath + `
+    permissions: "0600"
+    content: "{{.TailScaleAuth}}"
+{{- end}}
   - path: /etc/fail2ban/jail.d/codebox.conf
     content: |
       [sshd]
@@ -82,10 +87,17 @@ write_files:
 runcmd:
 {{- if .TailScaleAuth}}
   # First: the tailnet is how the box is reached. The cloud firewall denies
-  # public SSH, so nothing else can be verified until this succeeds.
-  - curl -fsSL https://tailscale.com/install.sh | sh
-  - tailscale up --authkey={{.TailScaleAuth}} --hostname={{.TailscaleHostname}} --ssh=false
+  # public SSH, so nothing else can be verified until this succeeds. Each step
+  # retries, because a transient failure here leaves the box unreachable.
+  - curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/tailscale-install.sh https://tailscale.com/install.sh && sh /tmp/tailscale-install.sh
+  - |
+    for attempt in 1 2 3 4 5; do
+      tailscale up --auth-key=file:` + authKeyPath + ` --hostname={{.TailscaleHostname}} --ssh=false --timeout=60s && break
+      sleep 10
+    done
+  - rm -f ` + authKeyPath + `
 {{- end}}
+  - dnf install -y{{range .Packages}} {{shellQuote .}}{{end}}
   - systemctl mask systemd-binfmt.service
   - systemctl enable --now firewalld
   - firewall-cmd --permanent --add-port=2222/tcp
@@ -114,7 +126,45 @@ runcmd:
   - systemd-run --unit=codebox-upgrade --description="codebox deferred package upgrade" dnf -y upgrade
 `
 
-var tmpl = template.Must(template.New("cloud-init").Parse(cloudInitTemplate))
+var tmpl = template.Must(template.New("cloud-init").Funcs(template.FuncMap{
+	"shellQuote": func(s string) string { return "'" + s + "'" },
+}).Parse(cloudInitTemplate))
+
+// authKeyPattern matches a Tailscale auth key: "tskey-" followed by letters,
+// digits and dashes.
+var authKeyPattern = regexp.MustCompile(`^tskey-[A-Za-z0-9-]+$`)
+
+// ValidateAuthKey reports whether key is a Tailscale auth key codebox can use.
+//
+// The key is written into the cloud-init document, so its form is checked
+// strictly rather than escaped: anything else is a mistake worth reporting
+// before a box is created around it.
+func ValidateAuthKey(key string) error {
+	if strings.HasPrefix(key, "tskey-client-") {
+		return errors.New("TAILSCALE_AUTHKEY holds an OAuth client secret, which codebox does not support; " +
+			"generate a pre-authorized auth key in the Tailscale admin console instead")
+	}
+
+	if !authKeyPattern.MatchString(key) {
+		return errors.New("TAILSCALE_AUTHKEY does not look like a Tailscale auth key (expected tskey-auth-...)")
+	}
+
+	return nil
+}
+
+// packagePattern matches an installable package or group name. It admits
+// what dnf accepts in practice -- including "@group" and "gcc-c++" -- and
+// nothing a shell would interpret. A leading dash would be read as an option.
+var packagePattern = regexp.MustCompile(`^[A-Za-z0-9@_][A-Za-z0-9@._+:-]*$`)
+
+// ValidatePackage reports whether name can be installed from cloud-init.
+func ValidatePackage(name string) error {
+	if !packagePattern.MatchString(name) {
+		return fmt.Errorf("%q is not a valid package name", name)
+	}
+
+	return nil
+}
 
 // MaxUserDataBytes is the largest cloud-init document codebox will emit.
 //
@@ -131,6 +181,18 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 		return "", errors.New("SSHPubKey must not be empty")
 	}
 
+	if cfg.TailScaleAuth != "" {
+		if err := ValidateAuthKey(cfg.TailScaleAuth); err != nil {
+			return "", err
+		}
+	}
+
+	for _, pkg := range cfg.ExtraPackages {
+		if err := ValidatePackage(pkg); err != nil {
+			return "", fmt.Errorf("profile package: %w", err)
+		}
+	}
+
 	log.Debug("generating cloud-init")
 
 	if len(cfg.ExtraPackages) > 0 {
@@ -143,8 +205,18 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 		log.Debug("tailscale disabled")
 	}
 
+	data := struct {
+		Config
+		TailscaleHostname string
+		Packages          []string
+	}{
+		Config:            cfg,
+		TailscaleHostname: cfg.TailscaleHostname(),
+		Packages:          append(slices.Clone(basePackages), cfg.ExtraPackages...),
+	}
+
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, cfg); err != nil {
+	if err := tmpl.Execute(&buf, data); err != nil {
 		return "", err
 	}
 

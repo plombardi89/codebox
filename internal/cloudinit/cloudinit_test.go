@@ -121,6 +121,7 @@ func TestGenerate_WithTailScale(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... test@host",
 		TailScaleAuth: "tskey-auth-abc123",
+		BoxName:       "mybox",
 	}
 
 	out, err := cloudinit.Generate(cfg, discardLogger())
@@ -128,12 +129,91 @@ func TestGenerate_WithTailScale(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if !strings.Contains(out, "tailscale up --authkey=tskey-auth-abc123") {
-		t.Error("output should contain tailscale up --authkey=tskey-auth-abc123")
+	for _, want := range []string{
+		"tailscale.com/install.sh",
+		"--auth-key=file:/run/codebox/ts-authkey",
+		"--hostname=codebox-mybox",
+		// Without a timeout, a key that needs device approval blocked the
+		// rest of runcmd forever.
+		"--timeout=",
+		"rm -f /run/codebox/ts-authkey",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output should contain %q", want)
+		}
+	}
+}
+
+// TestGenerate_AuthKeyStaysOffTheCommandLine covers the key's exposure on the
+// box: as an argument to 'tailscale up' it was visible in the process list to
+// every process. It is now delivered in a root-only file on tmpfs.
+func TestGenerate_AuthKeyStaysOffTheCommandLine(t *testing.T) {
+	cfg := cloudinit.Config{
+		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+		TailScaleAuth: "tskey-auth-k1234-secret",
 	}
 
-	if !strings.Contains(out, "tailscale.com/install.sh") {
-		t.Error("output should contain tailscale.com/install.sh")
+	out, err := cloudinit.Generate(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	var doc struct {
+		WriteFiles []struct {
+			Path        string `yaml:"path"`
+			Permissions string `yaml:"permissions"`
+			Content     string `yaml:"content"`
+		} `yaml:"write_files"`
+		RunCmd []string `yaml:"runcmd"`
+	}
+
+	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("parsing output: %v", err)
+	}
+
+	var found bool
+
+	for _, f := range doc.WriteFiles {
+		if f.Path != "/run/codebox/ts-authkey" {
+			continue
+		}
+
+		found = true
+
+		if f.Permissions != "0600" {
+			t.Errorf("auth key file permissions = %q, want 0600", f.Permissions)
+		}
+
+		if f.Content != cfg.TailScaleAuth {
+			t.Errorf("auth key file content = %q, want the key", f.Content)
+		}
+	}
+
+	if !found {
+		t.Fatal("the auth key file is missing from write_files")
+	}
+
+	for _, cmd := range doc.RunCmd {
+		if strings.Contains(cmd, cfg.TailScaleAuth) {
+			t.Errorf("the auth key appears in a runcmd command: %q", cmd)
+		}
+	}
+}
+
+func TestValidateAuthKey(t *testing.T) {
+	for key, wantErr := range map[string]bool{
+		"tskey-auth-kAbC123-xyz789":   false,
+		"tskey-0123456789abcdef":      false,
+		"tskey-client-abc-secret":     true,
+		"tskey-auth-abc?ephemeral=1":  true,
+		"tskey-auth-abc & rm -rf /":   true,
+		"not-a-key":                   true,
+		"":                            true,
+		"tskey-auth-abc\nruncmd: [x]": true,
+	} {
+		if err := cloudinit.ValidateAuthKey(key); (err != nil) != wantErr {
+			t.Errorf("ValidateAuthKey(%q) = %v, want error: %v", key, err, wantErr)
+		}
 	}
 }
 
@@ -235,7 +315,7 @@ func TestGenerate_HardeningConfig(t *testing.T) {
 func TestGenerate_WithExtraPackages(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... test@host",
-		ExtraPackages: []string{"nodejs", "docker", "python3"},
+		ExtraPackages: []string{"nodejs", "@development-tools", "gcc-c++"},
 	}
 
 	out, err := cloudinit.Generate(cfg, discardLogger())
@@ -243,24 +323,52 @@ func TestGenerate_WithExtraPackages(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	for _, pkg := range cfg.ExtraPackages {
-		if !strings.Contains(out, "  - "+pkg) {
-			t.Errorf("output should contain package %q", pkg)
+	install := dnfInstallLine(t, out)
+
+	// Profile packages and the baseline set are installed together.
+	for _, pkg := range append([]string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"}, cfg.ExtraPackages...) {
+		if !strings.Contains(install, "'"+pkg+"'") {
+			t.Errorf("dnf install line %q does not install %q", install, pkg)
 		}
 	}
 
-	// Baseline packages must still be present.
-	for _, pkg := range []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"} {
-		if !strings.Contains(out, "  - "+pkg) {
-			t.Errorf("output should still contain baseline package %q", pkg)
-		}
-	}
-
-	// Validate YAML.
+	// "@development-tools" is not a valid YAML plain scalar at the start of a
+	// list item; it used to break the document.
 	var parsed any
 	if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
 		t.Errorf("output is not valid YAML: %v", err)
 	}
+}
+
+// TestGenerate_RejectsUnsafePackageNames ensures a profile cannot inject shell
+// into the root-run install command, and that a mistake is reported before a
+// box is created around it.
+func TestGenerate_RejectsUnsafePackageNames(t *testing.T) {
+	for _, pkg := range []string{"vim; rm -rf /", "$(curl x)", "-y", "two words", "it's", ""} {
+		cfg := cloudinit.Config{
+			SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
+			ExtraPackages: []string{pkg},
+		}
+
+		if _, err := cloudinit.Generate(cfg, discardLogger()); err == nil {
+			t.Errorf("Generate accepted package %q", pkg)
+		}
+	}
+}
+
+// dnfInstallLine returns the runcmd entry that installs packages.
+func dnfInstallLine(t *testing.T, out string) string {
+	t.Helper()
+
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "dnf install -y") {
+			return line
+		}
+	}
+
+	t.Fatal("no dnf install command in the output")
+
+	return ""
 }
 
 func TestGenerate_EmptyExtraPackages(t *testing.T) {
@@ -414,14 +522,14 @@ func TestGenerate_TypicalProfileIsWellUnderLimit(t *testing.T) {
 
 // TestGenerate_TailscaleRunsBeforeSlowSetup pins the ordering that makes
 // `codebox up --wait` viable. The cloud firewall denies public SSH, so the box
-// is unreachable until it joins the tailnet. tailscale up was previously the
-// last runcmd, behind a Go tarball download, oh-my-zsh and the opencode
-// installer, so readiness could not be observed for many minutes.
+// is unreachable until it joins the tailnet. Package installation is part of
+// the slow setup: through the packages module it ran before any runcmd.
 func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
 		BoxName:       "mybox",
 		TailScaleAuth: "tskey-auth-example",
+		ExtraPackages: []string{"python3"},
 	}
 
 	out, err := cloudinit.Generate(cfg, discardLogger())
@@ -435,6 +543,7 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 	}
 
 	for _, slow := range []string{
+		"dnf install",
 		"go.dev/dl/",
 		"ohmyzsh",
 		"opencode.ai/install",
@@ -452,13 +561,14 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 	}
 }
 
-// TestGenerate_DoesNotBlockBootOnFullUpgrade guards the other half of the same
-// problem: cloud-init runs package_upgrade to completion before any runcmd, so
-// leaving it enabled delays the tailnet join regardless of runcmd ordering.
-func TestGenerate_DoesNotBlockBootOnFullUpgrade(t *testing.T) {
+// TestGenerate_DoesNotUsePackageModules guards the other half of the same
+// problem: cloud-init runs the package modules to completion before any
+// runcmd, so using them delays the tailnet join whatever runcmd's order.
+func TestGenerate_DoesNotUsePackageModules(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example",
 		TailScaleAuth: "tskey-auth-example",
+		ExtraPackages: []string{"python3"},
 	}
 
 	out, err := cloudinit.Generate(cfg, discardLogger())
@@ -466,8 +576,15 @@ func TestGenerate_DoesNotBlockBootOnFullUpgrade(t *testing.T) {
 		t.Fatalf("Generate: %v", err)
 	}
 
-	if strings.Contains(out, "package_upgrade: true") {
-		t.Error("package_upgrade is enabled; it runs before any runcmd and delays the tailnet join")
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("parsing output: %v", err)
+	}
+
+	for _, module := range []string{"packages", "package_update", "package_upgrade"} {
+		if _, ok := doc[module]; ok {
+			t.Errorf("the %s module runs before runcmd and delays the tailnet join", module)
+		}
 	}
 
 	// The upgrade must still happen, just detached.
