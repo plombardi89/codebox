@@ -65,32 +65,6 @@ func TestKeyVaultName_EntropyWidth(t *testing.T) {
 	}
 }
 
-// TestLegacyKeyVaultName lets read paths still find vaults created before the
-// hash was widened.
-func TestLegacyKeyVaultName(t *testing.T) {
-	rgID := "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/codebox-mybox"
-
-	legacy := azureutil.LegacyKeyVaultName(rgID)
-	if len(legacy) != 11 {
-		t.Errorf("LegacyKeyVaultName() length = %d, want 11", len(legacy))
-	}
-
-	if !strings.HasPrefix(legacy, "cb-") {
-		t.Errorf("LegacyKeyVaultName() = %q, want prefix %q", legacy, "cb-")
-	}
-
-	if legacy == azureutil.KeyVaultName(rgID) {
-		t.Error("legacy and current names must differ, or the fallback is pointless")
-	}
-
-	// The legacy name must remain a prefix of the current one: both hash the
-	// same input, so the shorter is a truncation of the longer.
-	if !strings.HasPrefix(azureutil.KeyVaultName(rgID), legacy) {
-		t.Errorf("KeyVaultName(%q) = %q, want it to start with the legacy name %q",
-			rgID, azureutil.KeyVaultName(rgID), legacy)
-	}
-}
-
 func TestKeyVaultName_DifferentInputsDifferentNames(t *testing.T) {
 	name1 := azureutil.KeyVaultName("/subscriptions/sub1/resourceGroups/codebox-a")
 	name2 := azureutil.KeyVaultName("/subscriptions/sub1/resourceGroups/codebox-b")

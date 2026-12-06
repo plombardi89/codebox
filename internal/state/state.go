@@ -40,9 +40,8 @@ const (
 
 // SchemaVersion is the current on-disk format version.
 //
-// Version 0 denotes files written before versioning existed; they are upgraded
-// in place on load. Increment this whenever the meaning of a field changes and
-// add the corresponding step to migrate.
+// Increment this whenever the meaning of a field changes, and teach Load to
+// read the previous version.
 const SchemaVersion = 1
 
 // filePerm keeps state files owner-only: ProviderData holds cloud resource
@@ -51,6 +50,10 @@ const filePerm = 0o600
 
 // ErrSchemaTooNew is returned when a state file was written by a newer codebox.
 var ErrSchemaTooNew = errors.New("state file was written by a newer version of codebox")
+
+// ErrSchemaUnsupported is returned for a state file without a schema version,
+// which this version of codebox never writes.
+var ErrSchemaUnsupported = errors.New("unsupported state file")
 
 // Box represents the persisted state of a box.
 //
@@ -132,90 +135,27 @@ func Path(boxDir string) string {
 	return filepath.Join(boxDir, "state.json")
 }
 
-// boxV0 mirrors the on-disk layout used before schema versioning existed.
-//
-// That format had no struct tags, so its JSON keys are the Go field names
-// ("ProviderData", "SSHPort", "CreatedAt"). Those do not bind to the current
-// snake_case tags: encoding/json accepts a case-insensitive match but not one
-// across a separator, so "ProviderData" and "provider_data" are unrelated keys.
-// Decoding a v0 file through the current struct therefore silently yields an
-// empty ProviderData, discarding the cloud resource identifiers that are the
-// only way to find and delete a running VM.
-type boxV0 struct {
-	Name         string
-	Provider     string
-	Status       string
-	IP           string
-	SSHPort      int
-	Image        string
-	Profile      string
-	ProviderData map[string]string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-}
-
-// toBox converts a v0 record to the current representation.
-func (v boxV0) toBox() *Box {
-	b := &Box{
-		SchemaVersion: SchemaVersion,
-		Name:          v.Name,
-		Provider:      v.Provider,
-		Status:        v.Status,
-		IP:            v.IP,
-		SSHPort:       v.SSHPort,
-		Image:         v.Image,
-		Profile:       v.Profile,
-		ProviderData:  v.ProviderData,
-		CreatedAt:     v.CreatedAt,
-		UpdatedAt:     v.UpdatedAt,
-	}
-
-	// v0 predates Tailscale support, so such boxes are reached by IP.
-	if b.SSHPort == 0 {
-		b.SSHPort = DefaultSSHPort
-	}
-
-	if b.Status == "" {
-		b.Status = StatusUnknown
-	}
-
-	return b
-}
-
-// Load reads and unmarshals a state file, migrating older schema versions.
+// Load reads and unmarshals a state file.
 func Load(stateFile string) (*Box, error) {
 	data, err := os.ReadFile(stateFile) //nolint:gosec // G304: path is built from the data dir and a validated box name.
 	if err != nil {
 		return nil, fmt.Errorf("reading state file: %w", err)
 	}
 
-	// Read the version first: the field layout to decode into depends on it.
-	var probe struct {
-		SchemaVersion int `json:"schema_version"`
-	}
-
-	if err := json.Unmarshal(data, &probe); err != nil {
+	var s Box
+	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, fmt.Errorf("unmarshaling state: %w", err)
 	}
 
 	switch {
-	case probe.SchemaVersion > SchemaVersion:
+	case s.SchemaVersion > SchemaVersion:
+		// Decoding it anyway would drop unknown fields on the next Save.
 		return nil, fmt.Errorf("%w: file reports version %d, this build supports %d",
-			ErrSchemaTooNew, probe.SchemaVersion, SchemaVersion)
+			ErrSchemaTooNew, s.SchemaVersion, SchemaVersion)
 
-	case probe.SchemaVersion == 0:
-		// No version field: a pre-versioning file.
-		var v0 boxV0
-		if err := json.Unmarshal(data, &v0); err != nil {
-			return nil, fmt.Errorf("unmarshaling v0 state: %w", err)
-		}
-
-		return v0.toBox(), nil
-	}
-
-	var s Box
-	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("unmarshaling state: %w", err)
+	case s.SchemaVersion < 1:
+		return nil, fmt.Errorf("%w: %s has no schema_version and was not written by this version of codebox",
+			ErrSchemaUnsupported, stateFile)
 	}
 
 	return &s, nil

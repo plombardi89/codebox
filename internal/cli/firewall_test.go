@@ -110,22 +110,6 @@ func TestFirewallRevokeAll(t *testing.T) {
 	}
 }
 
-// TestFirewallRevokeAll_ClosesLegacyWildcard is the end-to-end form of the
-// blocker: a box created before deny-by-default carries the NSG wildcard, and
-// revoke must be able to act on the value ListSSHRules returns.
-func TestFirewallRevokeAll_ClosesLegacyWildcard(t *testing.T) {
-	env, fw := newFirewallEnv(t)
-	fw.SetRules([]provider.FirewallRule{{CIDR: provider.AllowAnyCIDR}})
-
-	if err := env.run("firewall", "revoke", "mybox", "--all"); err != nil {
-		t.Fatalf("revoke --all on a wide-open legacy box: %v", err)
-	}
-
-	if len(fw.Rules()) != 0 {
-		t.Error("the legacy wide-open rule could not be revoked")
-	}
-}
-
 // TestFirewallAllowAny_RequiresConfirmation guards the most dangerous action
 // the tool offers. With a non-terminal stdin it must refuse rather than block.
 func TestFirewallAllowAny_RequiresConfirmation(t *testing.T) {

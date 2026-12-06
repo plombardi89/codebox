@@ -84,24 +84,6 @@ func mergeSSHRules(nsg *armnetwork.SecurityGroup, allowed []string) []*armnetwor
 	return append(merged, sshSecurityRules(allowed)...)
 }
 
-// normaliseSourcePrefix converts an NSG source prefix into a CIDR.
-//
-// Boxes created before the deny-by-default change carry the NSG wildcard "*",
-// which means every source address. provider.NormaliseCIDR rejects it, so
-// 'firewall revoke --all' errored on the very value ListSSHRules had just
-// returned and a legacy box could not be closed except by recreating it.
-//
-// The translation is deliberately confined to this read boundary rather than
-// being added to NormaliseCIDR: accepting "*" as user input would let
-// 'firewall allow <box> "*"' bypass the --allow-any confirmation.
-func normaliseSourcePrefix(prefix string) string {
-	if prefix == "*" {
-		return provider.AllowAnyCIDR
-	}
-
-	return prefix
-}
-
 // isCodeboxSSHRule reports whether a rule is the one codebox manages.
 func isCodeboxSSHRule(rule *armnetwork.SecurityRule) bool {
 	return rule != nil && rule.Name != nil && *rule.Name == sshRuleName
@@ -119,13 +101,13 @@ func currentSSHCIDRs(nsg *armnetwork.SecurityGroup) []string {
 		}
 
 		if p := rule.Properties.SourceAddressPrefix; p != nil && *p != "" {
-			return []string{normaliseSourcePrefix(*p)}
+			return []string{*p}
 		}
 
 		out := make([]string, 0, len(rule.Properties.SourceAddressPrefixes))
 		for _, p := range rule.Properties.SourceAddressPrefixes {
 			if p != nil {
-				out = append(out, normaliseSourcePrefix(*p))
+				out = append(out, *p)
 			}
 		}
 

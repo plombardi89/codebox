@@ -240,30 +240,3 @@ func TestMergeSSHRules_RevokeToEmptyKeepsForeignRules(t *testing.T) {
 		t.Errorf("revoke-to-empty produced %d rules, want only the foreign one", len(merged))
 	}
 }
-
-// TestCurrentSSHCIDRs_TranslatesLegacyWildcard covers boxes created before the
-// deny-by-default change, whose rule carries SourceAddressPrefix "*".
-// NormaliseCIDR rejects "*", so without translating it here, 'firewall revoke
-// --all' errored on the very value ListSSHRules had just returned, leaving no
-// way to close a legacy box short of recreating it.
-func TestCurrentSSHCIDRs_TranslatesLegacyWildcard(t *testing.T) {
-	t.Parallel()
-
-	nsg := &armnetwork.SecurityGroup{Properties: &armnetwork.SecurityGroupPropertiesFormat{
-		SecurityRules: []*armnetwork.SecurityRule{{
-			Name: to.Ptr(sshRuleName),
-			Properties: &armnetwork.SecurityRulePropertiesFormat{
-				SourceAddressPrefix: to.Ptr("*"),
-			},
-		}},
-	}}
-
-	got := currentSSHCIDRs(nsg)
-	if len(got) != 1 {
-		t.Fatalf("got %d ranges, want 1", len(got))
-	}
-
-	if got[0] != "0.0.0.0/0" {
-		t.Errorf(`legacy "*" rendered as %q, want 0.0.0.0/0 so revoke can act on it`, got[0])
-	}
-}

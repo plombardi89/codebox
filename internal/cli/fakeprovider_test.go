@@ -54,8 +54,9 @@ func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
 func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 	f.upCalls++
 
-	// Record identifiers first, exactly as the real providers do: each one is
-	// written as soon as the resource it names exists.
+	// Record identifiers before failing, as the provider contract requires:
+	// each one is written as soon as the resource it names exists. The real
+	// providers are held to this by their own tests.
 	if len(f.idsBeforeFailure) > 0 {
 		req.Box.EnsureProviderData()
 

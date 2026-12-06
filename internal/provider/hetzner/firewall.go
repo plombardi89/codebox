@@ -28,11 +28,9 @@ const sshRuleDescription = "codebox ssh"
 // ensureFirewall creates or updates the box's firewall so that inbound SSH is
 // permitted only from allowed.
 //
-// Hetzner servers previously had no cloud firewall whatsoever: every port on
-// the public IPv4 and IPv6 address was reachable, and the only protection was
-// in-guest firewalld, which cloud-init does not configure until after a full
-// package upgrade has completed. During that window a fresh box ran stock sshd
-// on port 22, exposed to the internet, with fail2ban not yet installed.
+// Without a cloud firewall every port on the public IPv4 and IPv6 address is
+// reachable, and the only protection is in-guest firewalld, which cloud-init
+// configures late in boot.
 func (h *hetznerProvider) ensureFirewall(
 	ctx context.Context, client *hcloud.Client, st *state.Box, allowed []string,
 ) (*hcloud.Firewall, error) {
@@ -85,9 +83,9 @@ func (h *hetznerProvider) ensureFirewall(
 // applied.
 //
 // A firewall only takes effect once attached. On the create path attachment
-// happens through ServerCreateOpts, but for a box created before firewalls
-// existed -- or one whose firewall was removed -- rule changes alone would
-// have no effect, so 'firewall allow' reported success while changing nothing.
+// happens through ServerCreateOpts, but if the firewall was detached out of
+// band, rule changes alone would have no effect and 'firewall allow' would
+// report success while changing nothing.
 func (h *hetznerProvider) attachFirewall(
 	ctx context.Context, client *hcloud.Client, st *state.Box, fw *hcloud.Firewall,
 ) error {
@@ -107,8 +105,8 @@ func (h *hetznerProvider) attachFirewall(
 		}
 	}
 
-	h.log.Warn("attaching firewall to a server that had none; "+
-		"inbound traffic other than SSH will now be denied", "name", fw.Name, "server_id", serverID)
+	h.log.Warn("re-attaching the box's firewall, which had been detached; "+
+		"inbound traffic it does not permit will be denied", "name", fw.Name, "server_id", serverID)
 
 	actions, _, err := client.Firewall.ApplyResources(ctx, fw, []hcloud.FirewallResource{{
 		Type:   hcloud.FirewallResourceTypeServer,

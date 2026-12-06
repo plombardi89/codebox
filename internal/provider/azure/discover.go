@@ -258,57 +258,31 @@ func (a *azureProvider) syncBox(
 }
 
 // fetchSSHPrivateKey retrieves a box's SSH private key from its Key Vault,
-// returning the vault name that actually served it.
-//
-// Vault names are derived from a hash of the resource group ID. The hash was
-// widened from 32 to 64 bits, so a vault created by an older codebox lives
-// under the legacy name. The current name is tried first and the legacy name
-// is used as a fallback, which keeps existing boxes recoverable.
+// returning the vault's name.
 func (a *azureProvider) fetchSSHPrivateKey(
 	ctx context.Context,
 	cred azcore.TokenCredential,
 	rgID string,
 ) (kvName string, privKeyPEM []byte, err error) {
-	log := a.log
+	kvName = azureutil.KeyVaultName(rgID)
 
-	candidates := []struct {
-		name   string
-		legacy bool
-	}{
-		{name: azureutil.KeyVaultName(rgID)},
-		{name: azureutil.LegacyKeyVaultName(rgID), legacy: true},
+	a.log.Info("retrieving SSH key from Key Vault", "vault", kvName)
+
+	secretClient, err := azsecrets.NewClient(azureutil.KeyVaultURL(kvName), cred, a.secretsOptions)
+	if err != nil {
+		return "", nil, fmt.Errorf("creating Key Vault secrets client: %w", err)
 	}
 
-	var errs []error
-
-	for _, c := range candidates {
-		log.Info("retrieving SSH key from Key Vault", "vault", c.name, "legacy_name", c.legacy)
-
-		secretClient, clientErr := azsecrets.NewClient(azureutil.KeyVaultURL(c.name), cred, a.secretsOptions)
-		if clientErr != nil {
-			return "", nil, fmt.Errorf("creating Key Vault secrets client: %w", clientErr)
-		}
-
-		resp, getErr := secretClient.GetSecret(ctx, azureutil.SSHPrivateKeySecretName, "", nil)
-		if getErr != nil {
-			errs = append(errs, fmt.Errorf("vault %s: %w", c.name, getErr))
-			continue
-		}
-
-		if resp.Value == nil {
-			errs = append(errs, fmt.Errorf("vault %s: SSH private key secret has no value", c.name))
-			continue
-		}
-
-		if c.legacy {
-			log.Warn("found SSH key under the legacy Key Vault name; "+
-				"recreate this box to migrate it to the current name", "vault", c.name)
-		}
-
-		return c.name, []byte(*resp.Value), nil
+	resp, err := secretClient.GetSecret(ctx, azureutil.SSHPrivateKeySecretName, "", nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("retrieving SSH private key from Key Vault %s: %w", kvName, err)
 	}
 
-	return "", nil, fmt.Errorf("retrieving SSH private key from Key Vault: %w", errors.Join(errs...))
+	if resp.Value == nil {
+		return "", nil, fmt.Errorf("the SSH private key secret in Key Vault %s has no value", kvName)
+	}
+
+	return kvName, []byte(*resp.Value), nil
 }
 
 // parseSSHPortTag reads the SSH port from a resource group tag.

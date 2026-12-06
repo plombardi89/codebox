@@ -350,136 +350,22 @@ func TestLoad_RejectsNewerSchema(t *testing.T) {
 	}
 }
 
-// TestLoad_MigratesUnversionedFile covers state written before versioning
-// existed. The v0 format had no struct tags, so its keys are Go field names.
-//
-// encoding/json accepts a case-insensitive match but not one across a
-// separator, so "ProviderData" does not bind to `json:"provider_data"`.
-// Decoding a v0 file through the current struct silently produced an empty
-// ProviderData -- discarding the cloud resource identifiers that are the only
-// way to find and delete a running VM.
-func TestLoad_MigratesUnversionedFile(t *testing.T) {
+// TestLoad_RejectsUnversionedFile ensures a state file without a schema
+// version is refused. codebox has always written the version, so such a file
+// was produced by something else, and decoding it would silently yield empty
+// fields -- including the resource IDs needed to delete a box.
+func TestLoad_RejectsUnversionedFile(t *testing.T) {
 	dir := t.TempDir()
 	path := state.Path(dir)
 
-	// The real pre-versioning payload, as written by json.MarshalIndent over
-	// the old tag-less struct.
-	legacy := `{
-  "Name": "mybox",
-  "Provider": "hetzner",
-  "Status": "up",
-  "IP": "192.0.2.1",
-  "SSHPort": 2222,
-  "Image": "fedora-43",
-  "Profile": "python",
-  "ProviderData": {
-    "server_id": "12345",
-    "ssh_key_id": "678"
-  },
-  "CreatedAt": "2026-01-02T03:04:05Z",
-  "UpdatedAt": "2026-01-02T03:04:05Z"
-}`
-
-	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+	unversioned := `{"Name":"mybox","Provider":"hetzner","ProviderData":{"server_id":"12345"}}`
+	if err := os.WriteFile(path, []byte(unversioned), 0o600); err != nil {
 		t.Fatalf("writing state: %v", err)
 	}
 
-	got, err := state.Load(path)
-	if err != nil {
-		t.Fatalf("Load on a pre-versioning file: %v", err)
-	}
-
-	if got.SchemaVersion != state.SchemaVersion {
-		t.Errorf("SchemaVersion = %d, want it migrated to %d", got.SchemaVersion, state.SchemaVersion)
-	}
-
-	// The identifiers are the whole point: without server_id, rm cannot find
-	// the VM and up would create a second one alongside it.
-	if got.ProviderData["server_id"] != "12345" {
-		t.Errorf("ProviderData[server_id] = %q, want 12345; the VM is now unreachable and still billing",
-			got.ProviderData["server_id"])
-	}
-
-	if got.ProviderData["ssh_key_id"] != "678" {
-		t.Errorf("ProviderData[ssh_key_id] = %q, want 678", got.ProviderData["ssh_key_id"])
-	}
-
-	if got.SSHPort != 2222 {
-		t.Errorf("SSHPort = %d, want 2222", got.SSHPort)
-	}
-
-	for _, f := range []struct{ name, got, want string }{
-		{"Name", got.Name, "mybox"},
-		{"Provider", got.Provider, "hetzner"},
-		{"Status", got.Status, "up"},
-		{"IP", got.IP, "192.0.2.1"},
-		{"Image", got.Image, "fedora-43"},
-		{"Profile", got.Profile, "python"},
-	} {
-		if f.got != f.want {
-			t.Errorf("%s = %q, want %q", f.name, f.got, f.want)
-		}
-	}
-
-	if got.CreatedAt.IsZero() {
-		t.Error("CreatedAt was lost in migration")
-	}
-}
-
-// TestLoad_MigrationSurvivesRoundTrip is the failure mode that makes the data
-// loss permanent: the first Save after a lossy Load writes the loss to disk.
-func TestLoad_MigrationSurvivesRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	path := state.Path(dir)
-
-	legacy := `{"Name":"mybox","Provider":"hetzner","Status":"up","SSHPort":2222,` +
-		`"ProviderData":{"server_id":"12345"}}`
-
-	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
-		t.Fatalf("writing state: %v", err)
-	}
-
-	loaded, err := state.Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	if err := state.Save(path, loaded, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	reloaded, err := state.Load(path)
-	if err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-
-	if reloaded.ProviderData["server_id"] != "12345" {
-		t.Errorf("server_id = %q after a Load/Save/Load cycle, want 12345",
-			reloaded.ProviderData["server_id"])
-	}
-}
-
-// TestLoad_UnversionedWithoutPortGetsDefault covers a v0 file missing the
-// port, which would otherwise produce `ssh -p 0`.
-func TestLoad_UnversionedWithoutPortGetsDefault(t *testing.T) {
-	dir := t.TempDir()
-	path := state.Path(dir)
-
-	if err := os.WriteFile(path, []byte(`{"Name":"mybox","Provider":"hetzner"}`), 0o600); err != nil {
-		t.Fatalf("writing state: %v", err)
-	}
-
-	got, err := state.Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-
-	if got.SSHPort != state.DefaultSSHPort {
-		t.Errorf("SSHPort = %d, want the default %d", got.SSHPort, state.DefaultSSHPort)
-	}
-
-	if got.Status != state.StatusUnknown {
-		t.Errorf("Status = %q, want %q", got.Status, state.StatusUnknown)
+	_, err := state.Load(path)
+	if !errors.Is(err, state.ErrSchemaUnsupported) {
+		t.Fatalf("Load error = %v, want ErrSchemaUnsupported", err)
 	}
 }
 

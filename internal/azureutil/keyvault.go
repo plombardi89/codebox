@@ -20,24 +20,13 @@ const namePrefix = "cb-"
 //
 // Key Vault names are globally unique across all of Azure, not per
 // subscription, so the hash must be wide enough to make collisions with
-// unrelated tenants negligible. 64 bits gives that margin; an earlier version
-// used 32 bits, where a collision becomes likely at a few tens of thousands of
-// vaults platform-wide. A collision is not merely inconvenient: vault creation
-// fails, and the purge path would target a vault belonging to someone else.
+// unrelated tenants negligible; 64 bits gives that margin, where 32 bits would
+// make a collision likely at a few tens of thousands of vaults platform-wide.
+// A collision is not merely inconvenient: vault creation fails, and the purge
+// path would target a vault belonging to someone else.
 func KeyVaultName(resourceGroupID string) string {
 	h := sha256.Sum256([]byte(strings.ToLower(resourceGroupID)))
 	return fmt.Sprintf("%s%x", namePrefix, h[:8]) // 8 bytes = 16 hex chars
-}
-
-// LegacyKeyVaultName returns the 32-bit name format used before the width was
-// increased.
-//
-// Read paths should fall back to this so that vaults created by an earlier
-// version of codebox remain discoverable. Nothing should create new vaults
-// with this name.
-func LegacyKeyVaultName(resourceGroupID string) string {
-	h := sha256.Sum256([]byte(strings.ToLower(resourceGroupID)))
-	return fmt.Sprintf("%s%x", namePrefix, h[:4]) // 4 bytes = 8 hex chars
 }
 
 // KeyVaultURL returns the HTTPS URL for the given Key Vault name.
