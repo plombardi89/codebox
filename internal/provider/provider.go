@@ -132,7 +132,10 @@ type Provider interface {
 	// empty.
 	Up(ctx context.Context, req Request) error
 
-	// Down stops the box, leaving its resources in place.
+	// Down stops the box, leaving its resources in place. It is idempotent:
+	// the CLI calls it whatever the box's recorded status, so stopping a box
+	// that is already stopped must succeed, and must still release anything
+	// a stopped VM keeps billing for.
 	Down(ctx context.Context, req Request) error
 
 	// Delete removes all remote resources belonging to the box.

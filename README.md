@@ -139,7 +139,7 @@ Provider flags are contributed by the providers themselves and are available on 
 
 ### `codebox down <name>`
 
-Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. A box recorded as stopped is checked with the provider first, so one started from the cloud console is still stopped.
+Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. The provider is always asked to stop the VM, even one recorded as stopped: the record can be stale (a box started from the cloud console), and an Azure VM shut down from inside the guest is stopped but still allocated and billed until it is deallocated. A provider that cannot be reached is an error, never "already stopped".
 
 ### `codebox rm <name>`
 

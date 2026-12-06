@@ -54,24 +54,10 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 		return err
 	}
 
-	// The cached status can be stale: a box started from the cloud console
-	// or another machine must not be called "already stopped" and left
-	// running and billing.
-	if st.Status == state.StatusDown {
-		status, err := liveStatus(cmd.Context(), p, provider.Request{Box: st, Config: cfg})
-		if err != nil {
-			log.Warn("could not confirm the box is stopped", "name", name, "error", err)
-		}
-
-		if status != state.StatusUp {
-			_, err := fmt.Fprintf(cmd.ErrOrStderr(), "codebox %s is already stopped.\n", name)
-
-			return err
-		}
-
-		log.Info("box is recorded as stopped but is running; stopping it", "name", name)
-	}
-
+	// The provider is asked even for a box recorded as stopped: the record
+	// can be stale -- a box started from the cloud console -- and a status of
+	// "stopped" does not say whether the VM is still billed, as an Azure VM
+	// stopped from inside the guest stays allocated. Down is idempotent.
 	log.Info("stopping box", "name", name)
 
 	stopSyncSessions(cmd, name, log)

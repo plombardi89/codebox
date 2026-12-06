@@ -236,16 +236,17 @@ func TestNotRunningErrorNamesStatusAndRemedy(t *testing.T) {
 	}
 }
 
-// TestDown asks the provider before trusting a cached "down": a box started
-// from the cloud console or another machine must still be stopped.
+// TestDown always asks the provider to stop the box, whatever its cached
+// status: a box started from the cloud console or another machine must still
+// be stopped, and on Azure a VM that is stopped but still allocated -- and
+// billed -- reads as "down" until it is deallocated.
 func TestDown(t *testing.T) {
 	for name, tt := range map[string]struct {
 		recorded, live string
-		wantStop       bool
 	}{
-		"a running box":                     {recorded: state.StatusUp, wantStop: true},
+		"a running box":                     {recorded: state.StatusUp},
 		"a stopped box":                     {recorded: state.StatusDown},
-		"a stopped box started out of band": {recorded: state.StatusDown, live: state.StatusUp, wantStop: true},
+		"a stopped box started out of band": {recorded: state.StatusDown, live: state.StatusUp},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t)
@@ -256,18 +257,30 @@ func TestDown(t *testing.T) {
 				t.Fatalf("down: %v", err)
 			}
 
-			if stopped := env.provider.downCalls == 1; stopped != tt.wantStop {
-				t.Errorf("stopped = %v, want %v", stopped, tt.wantStop)
-			}
-
-			if !tt.wantStop && !strings.Contains(env.errOut.String(), "already stopped") {
-				t.Errorf("stderr = %q, want it to say the box is already stopped", env.errOut)
+			if env.provider.downCalls != 1 {
+				t.Errorf("provider.Down called %d times, want 1", env.provider.downCalls)
 			}
 
 			if st := loadState(t, env, "mybox"); st.Status != state.StatusDown {
 				t.Errorf("persisted status = %q, want %q", st.Status, state.StatusDown)
 			}
 		})
+	}
+}
+
+// TestDown_ReportsAProviderFailure covers a box recorded as stopped whose
+// provider cannot be reached: that is a failure, not "already stopped".
+func TestDown_ReportsAProviderFailure(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+	env.provider.err = errFakeProvider
+
+	if err := env.run("down", "mybox"); !errors.Is(err, errFakeProvider) {
+		t.Errorf("error = %v, want the provider's failure", err)
+	}
+
+	if strings.Contains(env.errOut.String(), "already stopped") {
+		t.Errorf("stderr = %q, claims the box is stopped although the provider failed", env.errOut)
 	}
 }
 
