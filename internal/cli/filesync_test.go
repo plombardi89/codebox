@@ -8,13 +8,12 @@ import (
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-// fakeMutagen puts a mutagen stand-in on PATH that reports a supported
-// version and accepts every other command.
+// fakeMutagen puts a mutagen stand-in on PATH that accepts every command.
 func fakeMutagen(t *testing.T) {
 	t.Helper()
 
 	bin := t.TempDir()
-	script := "#!/bin/sh\nif [ \"$1\" = version ]; then echo 0.18.1; fi\nexit 0\n"
+	script := "#!/bin/sh\nexit 0\n"
 
 	if err := os.WriteFile(filepath.Join(bin, "mutagen"), []byte(script), 0o700); err != nil {
 		t.Fatalf("writing fake mutagen: %v", err)

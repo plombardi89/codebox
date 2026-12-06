@@ -58,7 +58,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 	name := args[0]
 	pathArgs := args[1:]
 
-	if err := mutagen.EnsureInstalled(cmd.Context()); err != nil {
+	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 
@@ -181,7 +181,7 @@ func newFileSyncStopCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func runFileSyncStop(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	if err := mutagen.EnsureInstalled(cmd.Context()); err != nil {
+	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 
@@ -215,7 +215,7 @@ func newFileSyncPauseCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func runFileSyncPause(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	if err := mutagen.EnsureInstalled(cmd.Context()); err != nil {
+	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 
@@ -249,7 +249,7 @@ func newFileSyncResumeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func runFileSyncResume(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	if err := mutagen.EnsureInstalled(cmd.Context()); err != nil {
+	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 
@@ -283,7 +283,7 @@ func newFileSyncStatusCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func runFileSyncStatus(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	if err := mutagen.EnsureInstalled(cmd.Context()); err != nil {
+	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 
@@ -316,7 +316,7 @@ func newFileSyncLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 }
 
 func runFileSyncLs(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
-	if err := mutagen.EnsureInstalled(cmd.Context()); err != nil {
+	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 

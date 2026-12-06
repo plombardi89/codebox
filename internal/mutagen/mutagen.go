@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/plombardi89/codebox/internal/boxname"
@@ -57,73 +56,18 @@ func ValidateSyncMode(mode string) error {
 	return fmt.Errorf("invalid sync mode %q: valid modes are %s", mode, strings.Join(SyncModes, ", "))
 }
 
-// MinVersion is the oldest mutagen release codebox supports. The commands here
-// depend on --label-selector, which was introduced in v0.12.
-const MinVersion = "0.12"
-
-// EnsureInstalled checks that a usable mutagen binary is available in PATH.
-func EnsureInstalled(ctx context.Context) error {
-	path, err := exec.LookPath("mutagen")
-	if err != nil {
+// EnsureInstalled checks that a mutagen binary is available in PATH.
+//
+// It does not check the version: the oldest usable release is 0.12, and an
+// older one fails at once on the first --label-selector with its own error.
+func EnsureInstalled() error {
+	if _, err := exec.LookPath("mutagen"); err != nil {
 		return fmt.Errorf(
 			"mutagen is not installed or not in PATH; install it from https://mutagen.io: %w", err,
 		)
 	}
 
-	// A too-old mutagen fails with an opaque "unknown flag" error deep inside
-	// a sync command, so check up front.
-	out, err := exec.CommandContext(ctx, path, "version").Output() //nolint:gosec // path comes from exec.LookPath.
-	if err != nil {
-		return fmt.Errorf("running 'mutagen version' (is the mutagen daemon available?): %w", err)
-	}
-
-	version := strings.TrimSpace(string(out))
-	if !versionAtLeast(version, MinVersion) {
-		return fmt.Errorf("mutagen %s is too old; codebox requires %s or newer", version, MinVersion)
-	}
-
 	return nil
-}
-
-// versionAtLeast reports whether a dotted version string is >= min.
-// Unparseable input is accepted rather than blocking on a format change.
-func versionAtLeast(version, minimum string) bool {
-	parse := func(v string) []int {
-		// Tolerate suffixes such as "0.18.1-beta".
-		if i := strings.IndexAny(v, "-+ "); i >= 0 {
-			v = v[:i]
-		}
-
-		var out []int
-
-		for _, part := range strings.Split(v, ".") {
-			n, err := strconv.Atoi(part)
-			if err != nil {
-				return nil
-			}
-
-			out = append(out, n)
-		}
-
-		return out
-	}
-
-	got, want := parse(version), parse(minimum)
-	if got == nil || want == nil {
-		return true
-	}
-
-	for i := range want {
-		if i >= len(got) {
-			return false
-		}
-
-		if got[i] != want[i] {
-			return got[i] > want[i]
-		}
-	}
-
-	return true
 }
 
 // SessionName returns a deterministic session name for a box + path pair.

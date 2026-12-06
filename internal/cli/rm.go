@@ -172,7 +172,7 @@ func deleteRemote(
 
 	// Terminate file sync sessions first: left running they retry against a
 	// host that is about to disappear.
-	if err := mutagen.EnsureInstalled(cmd.Context()); err == nil {
+	if err := mutagen.EnsureInstalled(); err == nil {
 		if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
 			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
 		}
@@ -236,7 +236,7 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 		return err
 	}
 
-	if err := mutagen.EnsureInstalled(cmd.Context()); err == nil {
+	if err := mutagen.EnsureInstalled(); err == nil {
 		if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
 			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
 		}

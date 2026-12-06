@@ -86,7 +86,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 
 	// Best-effort: terminate any mutagen file sync sessions for this box.
 	// Sessions left running retry against a stopped host indefinitely.
-	if err := mutagen.EnsureInstalled(cmd.Context()); err == nil {
+	if err := mutagen.EnsureInstalled(); err == nil {
 		if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), name, log); err != nil {
 			log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
 		}
