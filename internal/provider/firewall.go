@@ -69,9 +69,12 @@ var ErrNoFirewall = errors.New("no cloud firewall is attached to the box")
 // SSH by default. These methods exist as a break-glass path for when the
 // tailnet is unavailable and the box must be reached over its public address.
 type Firewaller interface {
-	// AllowSSH permits inbound SSH from a CIDR. added is false when the range
-	// was already permitted, so a caller that grants access temporarily knows
-	// not to revoke an allowance it did not create.
+	// AllowSSH permits inbound SSH from a CIDR. added reports whether this
+	// call wrote the rule: false when the range was already permitted, so a
+	// caller that grants access temporarily knows not to revoke an allowance
+	// it did not create. It is true whenever the rule was written, even if a
+	// later step, such as attaching the firewall, then fails, so that caller
+	// can roll back what this call did.
 	AllowSSH(ctx context.Context, req Request, cidr string) (added bool, err error)
 
 	// RevokeSSH removes an allowance. removed is false when the range was not

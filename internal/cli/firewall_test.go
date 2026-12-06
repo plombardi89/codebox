@@ -459,7 +459,7 @@ func TestFirewallAllow_TTLKeepsAnExistingRuleWhenAllowFails(t *testing.T) {
 func TestFirewallAllow_TTLLeavesAnUnverifiableRule(t *testing.T) {
 	env, fw := newFirewallEnv(t)
 	fw.listErr = errors.New("listing failed")
-	fw.allowFailsAfterApplying = context.Canceled
+	fw.allowOutcomeUnknown = context.Canceled
 
 	interrupted, cancel := context.WithCancelCause(context.Background())
 	cancel(&interrupt.SignalError{Signal: os.Interrupt})
@@ -475,6 +475,65 @@ func TestFirewallAllow_TTLLeavesAnUnverifiableRule(t *testing.T) {
 
 	if len(fw.Rules()) != 1 {
 		t.Error("a rule of unknown origin was revoked")
+	}
+}
+
+// TestFirewallAllow_TTLRollbackOfAFailedAllow decides, for an allow that
+// failed, whether --ttl revokes the range: only if the provider says it wrote
+// the rule, or if that is unknown but the range was positively absent before.
+// A range already in a firewall that had come detached from the box -- which
+// lists as no firewall at all -- belongs to whoever put it there, and a
+// failure to re-attach the firewall must not take it away.
+func TestFirewallAllow_TTLRollbackOfAFailedAllow(t *testing.T) {
+	detached := fmt.Errorf("firewall 42 is not attached to the server: %w", provider.ErrNoFirewall)
+	attachFailed := errors.New("attaching the firewall failed")
+
+	for name, tt := range map[string]struct {
+		before          []string
+		listErr         error
+		appliedFailure  error
+		unknownFailure  error
+		wantRules       []string
+		wantCheckAdvice bool
+	}{
+		"range already in a detached firewall": {
+			before: []string{"203.0.113.7/32"}, listErr: detached, appliedFailure: attachFailed,
+			wantRules: []string{"203.0.113.7/32"}, wantCheckAdvice: true,
+		},
+		"rule written to a detached firewall": {
+			listErr: detached, appliedFailure: attachFailed,
+		},
+		"rule written although the rules could not be listed": {
+			listErr: errors.New("listing failed"), appliedFailure: attachFailed,
+		},
+		"unknown outcome, range absent before": {
+			unknownFailure: errors.New("request timed out"),
+		},
+		"unknown outcome on a detached firewall": {
+			listErr: detached, unknownFailure: errors.New("request timed out"),
+			wantRules: []string{"203.0.113.7/32"}, wantCheckAdvice: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, fw := newFirewallEnv(t)
+			fw.SetRules(tt.before...)
+			fw.listErr = tt.listErr
+			fw.allowFailsAfterApplying = tt.appliedFailure
+			fw.allowOutcomeUnknown = tt.unknownFailure
+
+			err := env.run("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+			if err == nil {
+				t.Fatal("allow --ttl succeeded although the allow failed")
+			}
+
+			if !slices.Equal(fw.Rules(), tt.wantRules) {
+				t.Errorf("rules = %v, want %v", fw.Rules(), tt.wantRules)
+			}
+
+			if advised := strings.Contains(err.Error(), "codebox firewall ls mybox"); advised != tt.wantCheckAdvice {
+				t.Errorf("error = %v; advice to check the rules = %v, want %v", err, advised, tt.wantCheckAdvice)
+			}
+		})
 	}
 }
 

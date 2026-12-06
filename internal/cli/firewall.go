@@ -231,10 +231,11 @@ func runFirewallAllow(
 	}
 
 	// Whether the range was already allowed decides what --ttl may revoke
-	// if the allow fails partway. A failed list means it cannot be known.
+	// if the allow fails partway. Only a successful list says: a failed one
+	// says nothing, and neither does ErrNoFirewall, which a firewall that
+	// exists but has come detached from the box also reports -- the range
+	// may be in it already.
 	before, listErr := fw.ListSSHRules(cmd.Context(), req)
-	knownBefore := listErr == nil || errors.Is(listErr, provider.ErrNoFirewall)
-	allowedBefore := listErr == nil && containsCIDR(before, cidr)
 
 	log.Info("permitting public SSH", "box", name, "cidr", cidr)
 
@@ -277,24 +278,28 @@ func runFirewallAllow(
 	}
 
 	// A failed or interrupted allow may still have taken effect: the rule
-	// can be applied before the provider's call returns its error. Revoke it
-	// then -- but only if the range was known not to be allowed before, or
-	// this would remove a grant someone else made, such as the only way into
-	// a --no-tailscale box.
+	// can be written before a later step fails, or before the call is cut
+	// off. It is this command's to revoke if the provider says it wrote it,
+	// or if that is unknown but the range was positively absent before.
+	// Anything else would risk removing a grant someone else made, such as
+	// the only way into a --no-tailscale box.
 	if allowErr != nil {
 		allowErr = fmt.Errorf("allowing SSH from %s: %w", cidr, allowErr)
 
-		if allowedBefore {
-			return allowErr
-		}
+		if !added && (listErr != nil || containsCIDR(before, cidr)) {
+			// It was allowed before, and still is.
+			if listErr == nil {
+				return allowErr
+			}
 
-		// The warning is an error of its own, not a wrapper: after Ctrl-C an
-		// error made only of cancellations is not printed, and this one
-		// must be -- the grant may be open with nothing set to close it.
-		if !knownBefore {
+			// The warning is an error of its own, not a wrapper: after
+			// Ctrl-C an error made only of cancellations is not printed, and
+			// this one must be -- the grant may be open with nothing set to
+			// close it.
 			return errors.Join(allowErr, fmt.Errorf(
-				"it could not be checked whether %s was allowed before (%v), so it was not revoked "+
-					"automatically: check with 'codebox firewall ls %s'", cidr, listErr, name))
+				"it is not known whether a rule for %s was written, nor whether %s was allowed before (%v), "+
+					"so nothing was revoked automatically: check with 'codebox firewall ls %s'",
+				cidr, cidr, listErr, name))
 		}
 
 		// Detached: an interrupt may be what failed the allow.

@@ -168,9 +168,16 @@ type fakeFirewaller struct {
 	mu    sync.Mutex
 	rules []string
 
-	// allowFailsAfterApplying makes AllowSSH add the rule and then report
-	// this error, as a provider can when it fails after the change lands.
+	// allowFailsAfterApplying makes AllowSSH add the rule if it is missing
+	// and then report this error, as a provider does when a later step --
+	// attaching the firewall, say -- fails. It reports whether it wrote the
+	// rule, as the Firewaller contract requires.
 	allowFailsAfterApplying error
+
+	// allowOutcomeUnknown makes AllowSSH add the rule and then report this
+	// error without saying it did, as when a request is cut off and the
+	// provider cannot tell whether it landed.
+	allowOutcomeUnknown error
 
 	// listErr, when set, is returned by ListSSHRules.
 	listErr error
@@ -216,17 +223,19 @@ func (f *fakeFirewaller) AllowSSH(_ context.Context, req provider.Request, cidr 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if slices.Contains(f.rules, cidr) {
-		return false, nil
+	added := !slices.Contains(f.rules, cidr)
+	if added {
+		f.rules = append(f.rules, cidr)
 	}
 
-	f.rules = append(f.rules, cidr)
-
-	if f.allowFailsAfterApplying != nil {
-		return false, f.allowFailsAfterApplying
+	switch {
+	case f.allowFailsAfterApplying != nil:
+		return added, f.allowFailsAfterApplying
+	case f.allowOutcomeUnknown != nil:
+		return false, f.allowOutcomeUnknown
 	}
 
-	return true, nil
+	return added, nil
 }
 
 func (f *fakeFirewaller) RevokeSSH(_ context.Context, _ provider.Request, cidr string) (bool, error) {
