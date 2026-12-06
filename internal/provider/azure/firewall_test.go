@@ -2,15 +2,13 @@ package azure
 
 import (
 	"context"
-	"errors"
 	"maps"
+	"net/http"
 	"slices"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
-
-	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // TestFirewaller_ReportsWhatChanged drives the firewall as 'codebox firewall'
@@ -253,10 +251,11 @@ func addNSGRule(t *testing.T, f *fakeAzure, rg string, rule *armnetwork.Security
 }
 
 // TestFirewaller_DetachedNSG covers a security group removed from the box's
-// NIC, after which Azure lets all inbound traffic in. Listing must report no
-// firewall rather than rules that do not apply, and allowing a range -- what
-// 'firewall ls' then advises -- must attach the group, even when the range
-// is already allowed.
+// NIC. The box's public IP is Standard SKU, which admits no inbound traffic
+// that no attached group allows, so the group's rules no longer apply and
+// listing must report no allowances -- neither those rules, nor no firewall,
+// which would read as every port being reachable. Allowing a range must
+// attach the group again, even when the range is already allowed.
 func TestFirewaller_DetachedNSG(t *testing.T) {
 	t.Parallel()
 
@@ -267,8 +266,8 @@ func TestFirewaller_DetachedNSG(t *testing.T) {
 
 	f.detachNSG(rg)
 
-	if _, err := p.ListSSHRules(ctx, req); !errors.Is(err, provider.ErrNoFirewall) {
-		t.Errorf("ListSSHRules error = %v, want ErrNoFirewall for a detached group", err)
+	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 0 {
+		t.Errorf("ListSSHRules = (%v, %v), want no allowances for a detached group", rules, err)
 	}
 
 	if _, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil {
@@ -281,11 +280,40 @@ func TestFirewaller_DetachedNSG(t *testing.T) {
 
 	f.detachNSG(rg)
 
+	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 0 {
+		t.Errorf("ListSSHRules = (%v, %v), want none: the detached group's rule does not apply", rules, err)
+	}
+
 	if added, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil || added {
 		t.Fatalf("AllowSSH again = (%v, %v), want nothing added", added, err)
 	}
 
-	if _, err := p.ListSSHRules(ctx, req); err != nil {
-		t.Errorf("ListSSHRules: %v; the group was not attached", err)
+	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 1 {
+		t.Errorf("ListSSHRules = (%v, %v), want the allowance: the group was not attached", rules, err)
+	}
+}
+
+// TestListSSHRules_MissingNSG covers a box whose security group was deleted.
+// With no group, its Standard SKU public IP admits no inbound traffic at all,
+// so it has no allowances -- not no firewall, which would read as every port
+// being reachable. A group that cannot be read is another matter: what it
+// allows is unknown, and that is an error.
+func TestListSSHRules_MissingNSG(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	ctx := context.Background()
+
+	f.deleteNSG(req.Box.ProviderData[KeyResourceGroup])
+
+	if rules, err := p.ListSSHRules(ctx, req); err != nil || len(rules) != 0 {
+		t.Errorf("ListSSHRules = (%v, %v), want no allowances", rules, err)
+	}
+
+	f.failOn("SecurityGroupsClient.Get", http.StatusForbidden)
+
+	if rules, err := p.ListSSHRules(ctx, req); err == nil {
+		t.Errorf("ListSSHRules = (%v, nil) for a group that cannot be read, want an error", rules)
 	}
 }

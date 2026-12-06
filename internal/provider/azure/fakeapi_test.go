@@ -407,6 +407,15 @@ func (f *fakeAzure) detachNSG(rg string) {
 	}
 }
 
+// deleteNSG removes the box's security group, as someone who first detached
+// it in the portal could; Azure refuses to delete a group still in use.
+func (f *fakeAzure) deleteNSG(rg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	delete(f.nsgs, key(rg, resourceName))
+}
+
 func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

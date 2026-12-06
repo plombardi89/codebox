@@ -2,6 +2,7 @@ package azure
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -188,13 +189,13 @@ func (a *azureProvider) AllowSSH(ctx context.Context, req provider.Request, cidr
 		}
 	}
 
-	// An allowance in a group protecting nothing restricts nothing, and
-	// 'firewall ls' tells the user this command attaches one.
+	// An allowance in a group attached to nothing allows nothing, and
+	// 'firewall ls' tells the user this command attaches the group.
 	return added, a.attachNSG(ctx, fw)
 }
 
 // attachNSG attaches the box's security group to its network interface if
-// the group protects nothing, as after it was detached in the portal.
+// the group is attached to nothing, as after it was detached in the portal.
 func (a *azureProvider) attachNSG(ctx context.Context, fw *boxFirewall) error {
 	if nsgAttached(fw.nsg) {
 		return nil
@@ -280,19 +281,30 @@ func (a *azureProvider) RevokeAllSSH(ctx context.Context, req provider.Request) 
 
 // ListSSHRules implements provider.Firewaller.
 //
-// A security group attached to nothing protects nothing, and Azure lets all
-// inbound traffic reach a NIC with no group. Listing its rules anyway would
-// tell the user the box was reachable over Tailscale only while every port
-// was open, so that is reported as no firewall at all.
+// The box's public IP is Standard SKU, which admits no inbound traffic that
+// no security group allows. A group attached to nothing allows nothing, so
+// its rules are not listed; and a box with no group at all has no allowances
+// either, rather than no firewall -- which would tell the user every port was
+// reachable when none is.
 func (a *azureProvider) ListSSHRules(ctx context.Context, req provider.Request) ([]string, error) {
 	fw, err := a.boxNSG(ctx, req)
+	if errors.Is(err, provider.ErrNoFirewall) {
+		a.log.Warn("the box's network security group does not exist, so its public IP admits no inbound traffic; "+
+			"'codebox up --recreate' creates it again", "name", req.Box.Name)
+
+		return nil, nil
+	}
+
 	if err != nil {
 		return nil, err
 	}
 
 	if !nsgAttached(fw.nsg) {
-		return nil, fmt.Errorf("network security group %s is not attached to the box's network interface: %w",
-			resourceName, provider.ErrNoFirewall)
+		a.log.Warn("the box's network security group is detached, so its rules do not apply and, unless another "+
+			"group was attached in its place, its public IP admits no inbound traffic; "+
+			"'codebox firewall allow' attaches it again", "name", req.Box.Name, "resource_group", fw.rg)
+
+		return nil, nil
 	}
 
 	return currentSSHCIDRs(fw.nsg), nil
