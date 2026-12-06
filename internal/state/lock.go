@@ -18,7 +18,8 @@ import (
 // Locks live beside the box directories rather than inside them so that
 // acquiring a lock does not create a box directory for a box that may never
 // exist, and so that deleting a box does not remove the file its own lock is
-// held on. The leading dot keeps ListAll from treating it as a box.
+// held on. It holds no state file, so ListAll passes over it, and a box name
+// cannot start with a dot, so no box can collide with it.
 const lockDirName = ".locks"
 
 // ErrLocked is returned when another codebox process holds a box's lock.

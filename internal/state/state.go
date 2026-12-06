@@ -205,13 +205,8 @@ func Load(stateFile string) (*Box, error) {
 			ErrSchemaUnsupported, stateFile)
 	}
 
-	// State written before the network mode was recorded came from
-	// pre-release builds of this version, which put a box on the tailnet
-	// unless --no-tailscale was passed, so that is assumed. Whether a
-	// tailnet name was recorded is no guide: those builds cleared it after a
-	// failed wait for SSH, and set it when a box without Tailscale was
-	// resumed. A box created with --no-tailscale by such a build needs
-	// 'codebox up --recreate --no-tailscale'.
+	// Pre-release builds did not record the mode and put boxes on the
+	// tailnet by default; a recorded tailnet name is no guide either way.
 	if s.Network == "" {
 		s.Network = NetworkTailscale
 	}
@@ -256,12 +251,6 @@ func ListAll(dataDir string, log *slog.Logger) ([]*Box, error) {
 
 	for _, entry := range entries {
 		if !entry.IsDir() || boxname.Reserved[entry.Name()] {
-			continue
-		}
-
-		// Hidden directories are not boxes; this also skips the dot-prefixed
-		// temporary files atomicfile creates during a write.
-		if entry.Name()[0] == '.' {
 			continue
 		}
 
