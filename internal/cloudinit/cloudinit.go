@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"slices"
 	"strings"
 	"text/template"
 
@@ -41,7 +40,8 @@ func TailscaleHostname(boxName string) string {
 }
 
 // authKeyPath is where the Tailscale auth key is written for 'tailscale up'.
-// /run is a tmpfs, so the key never reaches the disk.
+// /run is a tmpfs, so this copy never reaches the disk. cloud-init keeps the
+// whole user-data, key included, under /var/lib/cloud, readable only by root.
 const authKeyPath = "/run/codebox/ts-authkey"
 
 // basePackages are installed on every box.
@@ -65,7 +65,8 @@ users:
 # Packages are installed from runcmd, after the tailnet join, rather than
 # through the packages module: cloud-init installs those before any runcmd
 # starts, which held the join -- the only way to reach the box -- behind every
-# package in the profile. A full upgrade is started in the background last.
+# package in the profile. Profile packages come last of all, and a full
+# upgrade is started in the background after them.
 
 write_files:
 {{- if .TailScaleAuth}}
@@ -97,7 +98,7 @@ runcmd:
     done
   - rm -f ` + authKeyPath + `
 {{- end}}
-  - dnf install -y{{range .Packages}} {{shellQuote .}}{{end}}
+  - dnf install -y{{range .BasePackages}} {{shellQuote .}}{{end}}
   - systemctl mask systemd-binfmt.service
   - systemctl enable --now firewalld
   - firewall-cmd --permanent --add-port=2222/tcp
@@ -120,6 +121,14 @@ runcmd:
   - loginctl enable-linger dev
   - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service'
   - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service'
+{{- if .ExtraPackages}}
+  # Profile packages are installed apart from the base set, once SSH and
+  # OpenCode are set up. Installed together, a large profile held up the SSH
+  # setup, and a single unavailable name failed the whole transaction --
+  # semanage included, leaving sshd unable to move to port 2222. An
+  # unavailable package is now skipped rather than failing the rest.
+  - dnf install -y --skip-unavailable{{range .ExtraPackages}} {{shellQuote .}}{{end}}
+{{- end}}
   - systemctl reset-failed
   # Last, and detached: a full upgrade takes minutes and the box is already
   # usable. systemd-run keeps it alive past the end of cloud-init.
@@ -208,11 +217,11 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 	data := struct {
 		Config
 		TailscaleHostname string
-		Packages          []string
+		BasePackages      []string
 	}{
 		Config:            cfg,
 		TailscaleHostname: cfg.TailscaleHostname(),
-		Packages:          append(slices.Clone(basePackages), cfg.ExtraPackages...),
+		BasePackages:      basePackages,
 	}
 
 	var buf bytes.Buffer

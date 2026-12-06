@@ -95,7 +95,7 @@ Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: th
 
 OAuth client secrets (`tskey-client-...`) are not supported.
 
-When a box is deleted or recreated, codebox logs it out of the tailnet first. A logged-out machine created with a non-ephemeral key stays listed in the [admin console](https://login.tailscale.com/admin/machines) and keeps its name until you remove it there; codebox finds the replacement regardless.
+When a running box is deleted or recreated, codebox logs it out of the tailnet first. A logged-out machine created with a non-ephemeral key stays listed in the [admin console](https://login.tailscale.com/admin/machines) and keeps its name until you remove it there; codebox finds the replacement regardless.
 
 ## Commands
 
@@ -272,7 +272,7 @@ The profile is recorded with the box and reused on `--recreate` unless a differe
 VMs are provisioned with cloud-init on Fedora:
 
 - **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterwards
-- **Packages:** the baseline set and profile packages are installed after the tailnet join, so a large profile does not delay reaching the box
+- **Packages:** the baseline set is installed after the tailnet join. Profile packages are installed last, once SSH and OpenCode are set up, so a large profile delays neither; a profile package that is not available is skipped rather than failing the rest
 - **User:** `dev` with passwordless sudo and SSH key auth
 - **Shell:** zsh with Oh My Zsh and the Aphrodite theme
 - **Prompt:** `[codebox:<name>]` prepended to the zsh prompt

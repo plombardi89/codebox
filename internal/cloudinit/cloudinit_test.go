@@ -323,13 +323,36 @@ func TestGenerate_WithExtraPackages(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	install := dnfInstallLine(t, out)
+	base := dnfInstallLine(t, out)
 
-	// Profile packages and the baseline set are installed together.
-	for _, pkg := range append([]string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"}, cfg.ExtraPackages...) {
-		if !strings.Contains(install, "'"+pkg+"'") {
-			t.Errorf("dnf install line %q does not install %q", install, pkg)
+	for _, pkg := range []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld", "policycoreutils-python-utils"} {
+		if !strings.Contains(base, "'"+pkg+"'") {
+			t.Errorf("base install line %q does not install %q", base, pkg)
 		}
+	}
+
+	// Profile packages are installed separately, after SSH is set up, and
+	// an unavailable one is skipped: installed with the base set, one bad
+	// name failed the transaction, semanage with it, and sshd could not
+	// move to port 2222.
+	profile := profileInstallLine(t, out)
+
+	for _, pkg := range cfg.ExtraPackages {
+		if strings.Contains(base, "'"+pkg+"'") {
+			t.Errorf("profile package %q is installed with the base set", pkg)
+		}
+
+		if !strings.Contains(profile, "'"+pkg+"'") {
+			t.Errorf("profile install line %q does not install %q", profile, pkg)
+		}
+	}
+
+	if !strings.Contains(profile, "--skip-unavailable") {
+		t.Errorf("profile install line %q fails on an unavailable package", profile)
+	}
+
+	if strings.Index(out, profile) < strings.Index(out, "systemctl restart sshd") {
+		t.Error("profile packages are installed before SSH is set up")
 	}
 
 	// "@development-tools" is not a valid YAML plain scalar at the start of a
@@ -356,17 +379,30 @@ func TestGenerate_RejectsUnsafePackageNames(t *testing.T) {
 	}
 }
 
-// dnfInstallLine returns the runcmd entry that installs packages.
+// dnfInstallLine returns the runcmd entry that installs the base packages.
 func dnfInstallLine(t *testing.T, out string) string {
 	t.Helper()
 
+	return findLine(t, out, "dnf install -y '")
+}
+
+// profileInstallLine returns the runcmd entry that installs profile packages.
+func profileInstallLine(t *testing.T, out string) string {
+	t.Helper()
+
+	return findLine(t, out, "dnf install -y --skip-unavailable")
+}
+
+func findLine(t *testing.T, out, substr string) string {
+	t.Helper()
+
 	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "dnf install -y") {
+		if strings.Contains(line, substr) {
 			return line
 		}
 	}
 
-	t.Fatal("no dnf install command in the output")
+	t.Fatalf("no line containing %q in the output", substr)
 
 	return ""
 }
@@ -604,5 +640,17 @@ func TestGenerate_NoTailscaleOmitsTheBlock(t *testing.T) {
 
 	if strings.Contains(out, "tailscale") {
 		t.Errorf("tailscale appears in the document despite no auth key:\n%s", out)
+	}
+}
+
+func TestGenerate_NoProfileNoProfileInstall(t *testing.T) {
+	out, err := cloudinit.Generate(cloudinit.Config{SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example"},
+		discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if strings.Contains(out, "--skip-unavailable") {
+		t.Error("a box with no profile has a profile install step")
 	}
 }
