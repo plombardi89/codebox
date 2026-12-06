@@ -173,6 +173,14 @@ func (f *fakeAzure) called(apiName string) bool {
 	return false
 }
 
+// callCount returns how many SDK operations have been invoked.
+func (f *fakeAzure) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return len(f.calls)
+}
+
 // routingTransport sends each request to the fake for its SDK module.
 type routingTransport struct {
 	f        *fakeAzure

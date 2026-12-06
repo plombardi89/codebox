@@ -682,6 +682,66 @@ func TestUp_RefusesToMoveABox(t *testing.T) {
 	}
 }
 
+// The signature 'up --recreate' looks for, as provider.RebuildChecker.
+var _ interface {
+	CheckRebuild(ctx context.Context, req provider.Request) error
+} = (*azureProvider)(nil)
+
+// TestCheckRebuild_RefusesWhatUpWould covers 'up --recreate' with settings
+// the rebuild will refuse: the check runs before the VM is destroyed, so it
+// must report exactly what Up would, and without calling Azure.
+func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		cfg     provider.Config
+		wantErr string
+	}{
+		"no flags":                  {cfg: nil},
+		"a region not asked for":    {cfg: &Config{VMSize: DefaultVMSize, Location: "eastus"}},
+		"the box's own region":      {cfg: &Config{Location: strings.ToUpper(DefaultLocation), LocationSet: true}},
+		"a new size":                {cfg: &Config{VMSize: "standard_d8ads_v6", VMSizeSet: true}},
+		"another region":            {cfg: &Config{Location: "eastus", LocationSet: true}, wantErr: "cannot be moved"},
+		"another subscription":      {cfg: &Config{SubscriptionID: "other"}, wantErr: "lives in subscription"},
+		"another provider's config": {cfg: struct{}{}, wantErr: "unexpected config type"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+			req := upBox(t, p)
+			rg := req.Box.ProviderData[KeyResourceGroup]
+			req.Config = tc.cfg
+
+			calls := f.callCount()
+
+			checkErr := p.CheckRebuild(context.Background(), req)
+
+			if f.callCount() != calls {
+				t.Error("CheckRebuild called Azure")
+			}
+
+			if tc.wantErr == "" {
+				if checkErr != nil {
+					t.Fatalf("CheckRebuild: %v", checkErr)
+				}
+
+				return
+			}
+
+			if checkErr == nil || !strings.Contains(checkErr.Error(), tc.wantErr) {
+				t.Fatalf("CheckRebuild error = %v, want one mentioning %q", checkErr, tc.wantErr)
+			}
+
+			f.deleteVM(rg)
+
+			if upErr := p.Up(context.Background(), req); upErr == nil || upErr.Error() != checkErr.Error() {
+				t.Errorf("Up error = %v, want CheckRebuild's %v", upErr, checkErr)
+			}
+		})
+	}
+}
+
 // TestUp_ResumeOfAMissingVMAsksForACreate covers resuming a box whose VM is
 // gone: without a create request, Up must ask for one rather than create a VM.
 func TestUp_ResumeOfAMissingVMAsksForACreate(t *testing.T) {

@@ -309,6 +309,26 @@ func settingsFor(cfg *Config, st *state.Box) (vmSize, location string, err error
 	return vmSize, location, nil
 }
 
+// CheckRebuild implements provider.RebuildChecker. It returns the error Up
+// would return for rebuilding the box's VM with req's settings -- a config of
+// the wrong type, another subscription, another region -- without calling
+// Azure. 'up --recreate' destroys the VM before calling Up, so a rebuild that
+// is going to be refused must be caught first, while the box is intact.
+func (a *azureProvider) CheckRebuild(_ context.Context, req provider.Request) error {
+	cfg, err := configFrom(req)
+	if err != nil {
+		return err
+	}
+
+	if _, err := resolveSubscriptionID(cfg, req.Box); err != nil {
+		return err
+	}
+
+	_, _, err = settingsFor(cfg, req.Box)
+
+	return err
+}
+
 // errCannotMove refuses to create a box's resources in a region other than
 // the one it lives in.
 func errCannotMove(name, region, requested string) error {
