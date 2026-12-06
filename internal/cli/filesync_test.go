@@ -163,6 +163,7 @@ func TestFileSyncLs_WithNoBoxes(t *testing.T) {
 func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 	env := newTestEnv(t)
 	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	pin(t, env, newHostKey(t).PublicKey())
 	fakeMutagen(t)
 
 	stubTailnet(t, func(context.Context, string) (string, error) { return "codebox-mybox-1.tail.ts.net", nil })
@@ -189,5 +190,36 @@ func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 		if !strings.Contains(string(config), want) {
 			t.Errorf("ssh_config = %q, want %q", config, want)
 		}
+	}
+}
+
+// TestFileSyncStart_LeavesABoxRebuiltMeanwhile: the box is looked up, and its
+// host key pinned, without its lock, which is taken only to write its SSH
+// config entry. A box rebuilt in between is not pointed at what was found.
+func TestFileSyncStart_LeavesABoxRebuiltMeanwhile(t *testing.T) {
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	pin(t, env, newHostKey(t).PublicKey())
+	fakeMutagen(t)
+
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		st := loadState(t, env, "mybox")
+		st.VMID = "vm-2"
+		env.writeBox(t, st)
+
+		return "codebox-mybox-1.tail.ts.net", nil
+	})
+
+	err := env.run("filesync", "start", "mybox", t.TempDir()+":/home/dev/project")
+	if err == nil || !strings.Contains(err.Error(), "rebuilt") {
+		t.Fatalf("filesync start: error = %v, want the rebuilt box refused", err)
+	}
+
+	if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); strings.Contains(string(config), "Host ") {
+		t.Errorf("ssh_config = %q, written for a box rebuilt meanwhile", config)
+	}
+
+	if strings.Contains(env.out.String(), "mutagen sync create") {
+		t.Errorf("output = %q, want no session created", env.out)
 	}
 }

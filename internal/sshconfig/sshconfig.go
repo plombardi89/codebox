@@ -407,8 +407,11 @@ func readIfExists(path string) ([]byte, error) {
 // box may then ban the address.
 //
 // The host key is checked against the box's own known_hosts file, under
-// hostKeyAlias rather than the address, which changes. ssh pins the key there
-// if none is pinned yet, and refuses a different one.
+// hostKeyAlias rather than the address, which changes. The check is strict:
+// ssh refuses a box whose key is not pinned, as well as a different key, and
+// records nothing in the file -- not the key, nor the box's address, nor other
+// keys the box offers. codebox pins the key, under the box's lock, when it
+// first reaches the box; until then 'ssh codebox-<name>' fails.
 //
 // Nor may anything else vouch for the key or skip the check. ssh takes each
 // option from the first place that sets it, and the rest of the user's and
@@ -421,7 +424,8 @@ func readIfExists(path string) ([]byte, error) {
 func formatEntry(patterns, ip string, port int, keyPath, knownHosts, hostKeyAlias string, knownHostsCommand bool) string {
 	entry := fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
 		"    IdentitiesOnly yes\n    UserKnownHostsFile %s\n    HostKeyAlias %s\n"+
-		"    StrictHostKeyChecking accept-new\n    GlobalKnownHostsFile /dev/null\n",
+		"    StrictHostKeyChecking yes\n    CheckHostIP no\n    UpdateHostKeys no\n"+
+		"    GlobalKnownHostsFile /dev/null\n",
 		patterns, ip, port, state.DefaultUser, keyPath, knownHosts, hostKeyAlias)
 
 	if knownHostsCommand {

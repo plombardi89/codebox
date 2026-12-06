@@ -6,11 +6,13 @@
 // tailnet box may be renamed codebox-<name>-1 when it is rebuilt, an IP can
 // change, and the break-glass path connects to the public IP. codebox's own
 // connections check the key here; OpenSSH is pointed at the same file and
-// alias with UserKnownHostsFile and HostKeyAlias.
+// alias with UserKnownHostsFile and HostKeyAlias, and checks it strictly, so
+// codebox is the only writer of the file.
 package hostkey
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -94,7 +96,7 @@ func NewVerifier(sshDir, name string) *Verifier {
 // Check is an ssh.HostKeyCallback. It accepts key if it is the one pinned for
 // the box, or if none is pinned yet, whatever address the box was reached at,
 // and otherwise returns a MismatchError. The pinned key is read afresh on
-// every call: ssh, run meanwhile, may have pinned one.
+// every call: another codebox command, run meanwhile, may have pinned one.
 func (v *Verifier) Check(_ string, _ net.Addr, key ssh.PublicKey) error {
 	pinned, err := check(Path(v.sshDir), v.name, key)
 	if err != nil {
@@ -140,7 +142,8 @@ var preferredAlgorithms = []string{
 // then refuses the key.
 func (v *Verifier) HostKeyAlgorithms() []string {
 	// The file is the box's own: every key in it is the box's, recorded
-	// under its alias or, by an ssh with CheckHostIP, under its address.
+	// under its alias or, by an ssh an earlier codebox let write the file,
+	// under its address.
 	data, err := os.ReadFile(Path(v.sshDir)) //nolint:gosec // G304: path is built from the data dir and a validated box name.
 	if err != nil {
 		return slices.Clone(preferredAlgorithms)
@@ -192,8 +195,8 @@ func Pin(sshDir, name string, key ssh.PublicKey) error {
 		return err
 	}
 
-	// Anything else in the file is kept: ssh may have recorded the box's
-	// address there too.
+	// Anything else in the file is kept: an ssh that an earlier codebox let
+	// write it may have recorded the box's address there too.
 	existing, err := os.ReadFile(path) //nolint:gosec // G304: path is built from the data dir and a validated box name.
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("reading %s: %w", path, err)
@@ -206,11 +209,34 @@ func Pin(sshDir, name string, key ssh.PublicKey) error {
 	line := knownhosts.Line([]string{Alias(name)}, key) + "\n"
 
 	if err := atomicfile.Write(path, append(existing, line...), filePerm); err != nil {
-		return fmt.Errorf("pinning the box's host key: %w", err)
+		return fmt.Errorf("pinning the box's host key in %s: %w", path, err)
 	}
 
 	return nil
 }
+
+// Pinned reports whether a host key is pinned for the box name, whose ssh
+// directory is sshDir. A file that cannot be read is an error: it is not the
+// same as having nothing pinned.
+func Pinned(sshDir, name string) (bool, error) {
+	pinned, err := check(Path(sshDir), name, noKey)
+	if errors.Is(err, ErrMismatch) {
+		return true, nil
+	}
+
+	return pinned, err
+}
+
+// noKey stands in for the key a box presents, to learn whether any key is
+// pinned for it: no box presents it, so it matches none.
+var noKey = func() ssh.PublicKey {
+	key, err := ssh.NewPublicKey(ed25519.PublicKey(make([]byte, ed25519.PublicKeySize)))
+	if err != nil {
+		panic(err) // A zero key of the right size is always accepted.
+	}
+
+	return key
+}()
 
 // Reset forgets the host key pinned for a box, whose ssh directory is sshDir,
 // so that the key of its next VM is accepted. The caller holds the box's

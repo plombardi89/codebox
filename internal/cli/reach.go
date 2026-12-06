@@ -96,12 +96,16 @@ func explainUnreachable(st *state.Box, err error) error {
 	return fmt.Errorf("%w; %s, and %s", err, hint, breakGlass)
 }
 
-// connectAddress returns the address to connect to a box at. With wait > 0 it
-// first waits for SSH to accept a connection, checking the box's host key,
-// and pins the key if none was pinned; it takes the box's lock to do so, so a
-// command holding the lock must not wait. With public, the box's public IP is
-// used whatever its network mode: the break-glass path for a tailnet box
-// whose firewall has been opened with 'codebox firewall allow'.
+// connectAddress returns the address to connect to a box at, for ssh to
+// connect to, and makes sure the box's host key is pinned first: ssh checks
+// it strictly, and pins none itself.
+//
+// With wait > 0 it first waits for SSH to accept a connection, checking the
+// box's host key, and pins the key if none was pinned. Without, a box with no
+// key pinned is reached once to pin it. The box's lock is taken to pin the
+// key, so a command holding the lock must not call this. With public, the
+// box's public IP is used whatever its network mode: the break-glass path for
+// a tailnet box whose firewall has been opened with 'codebox firewall allow'.
 func connectAddress(
 	cmd *cobra.Command, dataDir string, st *state.Box, wait time.Duration, public bool, log *slog.Logger,
 ) (string, error) {
@@ -115,6 +119,15 @@ func connectAddress(
 		address = func(context.Context) (string, error) { return st.PublicHost(), nil }
 	}
 
+	unreachable := func(err error) error {
+		if public && !errors.Is(err, hostkey.ErrMismatch) {
+			return fmt.Errorf("%w; check that the firewall allows this machine with 'codebox firewall ls %s'",
+				err, st.Name)
+		}
+
+		return explainUnreachable(st, err)
+	}
+
 	if wait > 0 {
 		sshDir := datadir.SSHDir(dataDir, st.Name)
 		hostKeys := hostkey.NewVerifier(sshDir, st.Name)
@@ -122,15 +135,10 @@ func connectAddress(
 		host, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
 			st.SSHPort, wait, log, address)
 		if err != nil {
-			if public && !errors.Is(err, hostkey.ErrMismatch) {
-				return "", fmt.Errorf("%w; check that the firewall allows this machine with 'codebox firewall ls %s'",
-					err, st.Name)
-			}
-
-			return "", explainUnreachable(st, err)
+			return "", unreachable(err)
 		}
 
-		if err := checkProbedVM(dataDir, st, hostKeys.Unpinned(), log); err != nil {
+		if err := checkProbedVM(cmd.Context(), dataDir, st, hostKeys.Unpinned(), log); err != nil {
 			return "", err
 		}
 
@@ -142,7 +150,54 @@ func connectAddress(
 		return "", explainUnreachable(st, err)
 	}
 
+	if err := pinFirst(cmd.Context(), dataDir, st, host, log); err != nil {
+		if errors.Is(err, errNotReachedToPin) {
+			return "", unreachable(err)
+		}
+
+		return "", err
+	}
+
 	return host, nil
+}
+
+// errNotReachedToPin reports that a box with no host key pinned could not be
+// reached to pin one. ssh, which checks the key strictly and pins none
+// itself, refuses the box until one is.
+var errNotReachedToPin = errors.New("its host key is not pinned yet, and it could not be reached to pin it")
+
+// pinFirst pins the host key of a box with none pinned, before ssh connects
+// to it at host. The box is reached once, without its lock, and the key it
+// presents is pinned under the lock, if the box still has the VM st
+// describes. A box that cannot be reached is an errNotReachedToPin.
+func pinFirst(ctx context.Context, dataDir string, st *state.Box, host string, log *slog.Logger) error {
+	sshDir := datadir.SSHDir(dataDir, st.Name)
+
+	pinned, err := hostkey.Pinned(sshDir, st.Name)
+	if err != nil || pinned {
+		return err
+	}
+
+	signer, err := loadSigner(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		return err
+	}
+
+	hostKeys := hostkey.NewVerifier(sshDir, st.Name)
+	addr := net.JoinHostPort(host, strconv.Itoa(st.SSHPort))
+
+	log.Debug("reaching the box to pin its host key", "name", st.Name, "addr", addr)
+
+	if err := probeSSH(ctx, addr, sshClientConfig(signer, hostKeys)); err != nil {
+		// Another command may have pinned another key meanwhile.
+		if mismatch, ok := errors.AsType[*hostkey.MismatchError](err); ok {
+			return mismatch
+		}
+
+		return fmt.Errorf("%s: %w: %w", st.Name, errNotReachedToPin, err)
+	}
+
+	return checkProbedVM(ctx, dataDir, st, hostKeys.Unpinned(), log)
 }
 
 // checkProbedVM checks, once a box has been reached, that it still has the
@@ -152,20 +207,26 @@ func connectAddress(
 // The check is made under the box's lock, which is waited for a while. A box
 // deleted, stopped or rebuilt during the wait is an error: what answered is
 // a VM the box no longer has, whose key may be its predecessor's, and whose
-// address is not to be connected to. The lock not being had in time is not:
-// the box is taken as it was, and a key left unpinned is pinned by the next
-// connection, by codebox or ssh. A different key pinned meanwhile is an
-// error.
-func checkProbedVM(dataDir string, probed *state.Box, key ssh.PublicKey, log *slog.Logger) error {
+// address is not to be connected to. With no key to pin, the lock not being
+// had in time is not: the box is taken as it was. A key that cannot be
+// pinned, for want of the lock or otherwise, is an error, as is a different
+// key pinned meanwhile.
+func checkProbedVM(ctx context.Context, dataDir string, probed *state.Box, key ssh.PublicKey, log *slog.Logger) error {
 	name := probed.Name
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// The box was reached, so its key is worth pinning even if the command
+	// is interrupted now: the wait for the lock has a deadline of its own.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 
 	release, err := lockBoxWait(ctx, dataDir, name, log)
-	if err != nil {
-		log.Warn("could not check the box is unchanged, nor pin its host key; the next connection pins it",
-			"name", name, "error", err)
+
+	switch {
+	case err != nil && key != nil:
+		return notPinnedError(dataDir, name, err)
+
+	case err != nil:
+		log.Warn("could not check the box is unchanged", "name", name, "error", err)
 
 		return nil
 	}
@@ -191,9 +252,22 @@ func checkProbedVM(dataDir string, probed *state.Box, key ssh.PublicKey, log *sl
 // for nothing.
 var errVMChanged = errors.New("the box was deleted, stopped or rebuilt while waiting for SSH")
 
+// errNotPinned reports that the host key a box presented, the first time it
+// was reached, could not be pinned. ssh checks the key strictly and pins none
+// itself, so it would refuse the box: this fails the command, rather than
+// leave the key to be pinned later.
+var errNotPinned = errors.New("ssh connects to a box only once its host key is pinned")
+
+// notPinnedError explains err, which kept the host key of the box name from
+// being pinned, as an errNotPinned.
+func notPinnedError(dataDir, name string, err error) error {
+	return fmt.Errorf("pinning the host key of %s in %s: %w; %w",
+		name, hostkey.Path(datadir.SSHDir(dataDir, name)), err, errNotPinned)
+}
+
 // pinHostKey pins key as a box's host key, if none is pinned. The caller
-// holds the box's lock. A key that cannot be written is only reported, as the
-// next connection pins it; a different key already pinned is returned.
+// holds the box's lock. A different key already pinned is a MismatchError,
+// and a key that cannot be written an errNotPinned.
 func pinHostKey(dataDir, name string, key ssh.PublicKey, log *slog.Logger) error {
 	err := hostkey.Pin(datadir.SSHDir(dataDir, name), name, key)
 
@@ -207,9 +281,7 @@ func pinHostKey(dataDir, name string, key ssh.PublicKey, log *slog.Logger) error
 		return err
 
 	default:
-		log.Warn("could not pin the box's host key; the next connection pins it", "name", name, "error", err)
-
-		return nil
+		return fmt.Errorf("%w; %w", err, errNotPinned)
 	}
 }
 

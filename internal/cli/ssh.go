@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -85,6 +86,10 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
 	if manual {
+		if err := pinForManual(cmd, dataDir, st, host, log); err != nil {
+			return err
+		}
+
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), shellJoin(sshArgs))
 
 		return err
@@ -97,7 +102,31 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 
 	// G204: sshPath comes from exec.LookPath and sshArgs are built from a
 	// validated box name; exec replaces this process without a shell.
-	return syscall.Exec(sshPath, sshArgs, os.Environ()) //nolint:gosec // See note above.
+	return execSSH(sshPath, sshArgs, os.Environ())
+}
+
+// execSSH replaces this process with ssh. A variable for tests.
+var execSSH = syscall.Exec
+
+// pinForManual pins the host key of a box with none pinned before --manual
+// prints the ssh command for it, which checks the key strictly, as 'codebox
+// ssh' does before running it. A box that cannot be reached still has its
+// command printed: it will work once the key is pinned, and the box may be
+// out of reach only for now. That is said, with how to pin the key.
+func pinForManual(cmd *cobra.Command, dataDir string, st *state.Box, host string, log *slog.Logger) error {
+	if host == "" {
+		return nil
+	}
+
+	err := pinFirst(cmd.Context(), dataDir, st, host, log)
+	if !errors.Is(err, errNotReachedToPin) {
+		return err
+	}
+
+	_, err = fmt.Fprintf(cmd.ErrOrStderr(), "%v.\nssh refuses the box until its host key is pinned: once the box "+
+		"can be reached, 'codebox ssh %s' or 'codebox up %s' pins it.\n", err, st.Name, st.Name)
+
+	return err
 }
 
 // sshBaseArgs are the ssh options for connecting to the box name, in
@@ -109,8 +138,10 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 // The box's host key is checked against the one pinned in its own
 // known_hosts file, under its alias rather than the address it is reached
 // at, which changes -- the same file and alias codebox's own connections
-// use. ssh pins the key there if none is pinned yet, and refuses a different
-// one.
+// use. The check is strict: ssh refuses a box whose key is not pinned, as
+// well as a different key, and records nothing in the file, neither the key
+// nor the box's address nor other keys the box offers. codebox pins the key,
+// under the box's lock, before running ssh.
 func sshBaseArgs(dataDir, name string, port int) ([]string, error) {
 	sshDir := datadir.SSHDir(dataDir, name)
 
@@ -127,7 +158,9 @@ func sshBaseArgs(dataDir, name string, port int) ([]string, error) {
 		"-o", "IdentitiesOnly=yes",
 		"-o", "UserKnownHostsFile=" + knownHosts,
 		"-o", "HostKeyAlias=" + hostkey.Alias(name),
-		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "CheckHostIP=no",
+		"-o", "UpdateHostKeys=no",
 	}, nil
 }
 

@@ -467,6 +467,9 @@ func TestSSH_Manual(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnvWithBox(t)
 
+			// The key is pinned already: there is no box to pin it from.
+			pin(t, env, newHostKey(t).PublicKey())
+
 			stubTailnet(t, func(context.Context, string) (string, error) {
 				if tt.public {
 					t.Error("--public looked the box up on the tailnet")
@@ -492,7 +495,7 @@ func TestSSH_Manual(t *testing.T) {
 				// address: quoted for ssh, which parses -o as a config
 				// line, and again for the shell the command is pasted into.
 				`-o 'UserKnownHostsFile="` + knownHosts + `"'`,
-				"-o HostKeyAlias=codebox-mybox", "-o StrictHostKeyChecking=accept-new",
+				"-o HostKeyAlias=codebox-mybox", "-o StrictHostKeyChecking=yes",
 			} {
 				if !strings.Contains(env.out.String(), want) {
 					t.Errorf("output = %q, want %q", env.out, want)

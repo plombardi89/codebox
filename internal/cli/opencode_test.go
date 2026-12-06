@@ -114,6 +114,7 @@ func TestOpenCode_ReportsWhyTheTunnelFailed(t *testing.T) {
 	box := tailnetBox(state.StatusUp)
 	box.Network = state.NetworkPublic
 	writeExistingBox(t, env, box)
+	pin(t, env, newHostKey(t).PublicKey())
 
 	bin := t.TempDir()
 	fakeSSH := "#!/bin/sh\necho 'bind [127.0.0.1]:4096: Address already in use' >&2\nexit 255\n"

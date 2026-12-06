@@ -2,7 +2,7 @@ package cli
 
 import (
 	"context"
-	"net"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +19,8 @@ import (
 
 // TestSSHBaseArgs_CheckThePinnedHostKey: ssh is pointed at the box's own
 // known_hosts file and alias, so it checks the key codebox pinned wherever
-// the box is reached, pins one itself if none is, and refuses a change.
+// the box is reached, and strictly: it connects to no box whose key is not
+// pinned, and pins none itself, codebox being the only writer of the file.
 func TestSSHBaseArgs_CheckThePinnedHostKey(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "my data")
 
@@ -36,7 +37,10 @@ func TestSSHBaseArgs_CheckThePinnedHostKey(t *testing.T) {
 		// has a space, is quoted.
 		`UserKnownHostsFile="` + knownHosts + `"`,
 		"HostKeyAlias=codebox-mybox",
-		"StrictHostKeyChecking=accept-new",
+		"StrictHostKeyChecking=yes",
+		// Nor does ssh record the box's address, or other keys it offers.
+		"CheckHostIP=no",
+		"UpdateHostKeys=no",
 	} {
 		if i := slices.Index(args, want); i < 1 || args[i-1] != "-o" {
 			t.Errorf("ssh arguments %q do not include -o %s", args, want)
@@ -44,8 +48,9 @@ func TestSSHBaseArgs_CheckThePinnedHostKey(t *testing.T) {
 	}
 
 	for _, arg := range args {
-		if strings.Contains(arg, "/dev/null") || arg == "StrictHostKeyChecking=no" {
-			t.Errorf("ssh arguments %q still ignore the host key", args)
+		if strings.Contains(arg, "UserKnownHostsFile=/dev/null") || strings.HasPrefix(arg, "StrictHostKeyChecking=") &&
+			arg != "StrictHostKeyChecking=yes" {
+			t.Errorf("ssh arguments %q do not check the host key strictly", args)
 		}
 	}
 }
@@ -84,17 +89,18 @@ func TestShellJoin(t *testing.T) {
 	}
 }
 
-// TestOpenSSH_PinsOnFirstUseAndRefusesAChange runs the system's ssh, as
-// 'codebox ssh', the OpenCode tunnel and file sync run it, against test
-// servers. It pins the box's key on first contact, under the alias codebox
-// checks, and refuses another key once one is pinned, whether codebox or ssh
-// pinned it -- including with HashKnownHosts, as Debian and Ubuntu set it.
-// The data directory's path has a space, which the options must carry.
+// TestOpenSSH_ConnectsOnlyToThePinnedKey runs the system's ssh, as 'codebox
+// ssh', the OpenCode tunnel and file sync run it, against test servers. With
+// no key pinned for the box it refuses the box, and records nothing: codebox
+// pins the key before running ssh, and is the only writer of the box's
+// known_hosts file. Once codebox has pinned the key, ssh connects to the box
+// and refuses another key -- with HashKnownHosts too, as Debian and Ubuntu
+// set it. The data directory's path has a space, which the options must
+// carry.
 //
 // ssh is run with -F /dev/null and no agent, so nothing of the developer's
-// configuration applies, and it reads and writes only the test's
-// known_hosts file.
-func TestOpenSSH_PinsOnFirstUseAndRefusesAChange(t *testing.T) {
+// configuration applies, and it reads only the test's known_hosts file.
+func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
 		t.Skip("ssh is not installed")
@@ -166,67 +172,39 @@ func TestOpenSSH_PinsOnFirstUseAndRefusesAChange(t *testing.T) {
 				return string(out), err
 			}
 
-			// First contact: ssh pins the box's key, and codebox reads it.
-			if out, err := run(box); err != nil {
-				t.Fatalf("ssh did not connect to the box with nothing pinned: %v: %s", err, out)
+			// Nothing pinned: ssh refuses the box, and pins nothing.
+			if out, err := run(box); err == nil || !strings.Contains(out, "Host key verification failed") {
+				t.Errorf("with nothing pinned, ssh to the box = %v: %s; want it refused", err, out)
 			}
 
-			written, err := os.ReadFile(knownHosts)
+			if _, err := os.Stat(knownHosts); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("ssh wrote %s (stat error %v), which only codebox writes", knownHosts, err)
+			}
+
+			// codebox pins the box's key, as it does before running ssh.
+			if err := hostkey.Pin(sshDir, "mybox", boxKey.PublicKey()); err != nil {
+				t.Fatalf("Pin: %v", err)
+			}
+
+			pinned, err := os.ReadFile(knownHosts)
 			if err != nil {
-				t.Fatalf("ssh pinned nothing: %v", err)
+				t.Fatalf("reading known_hosts: %v", err)
 			}
 
-			// ssh records the alias as codebox does, unless it hashes it.
-			switch hashed := strings.HasSuffix(name, "hashed"); {
-			case hashed && !strings.HasPrefix(string(written), "|1|"):
-				t.Errorf("known_hosts = %q, want the alias hashed", written)
-			case !hashed && string(written) != pinnedLine(boxKey.PublicKey()):
-				t.Errorf("known_hosts = %q, want %q", written, pinnedLine(boxKey.PublicKey()))
+			if out, err := run(box); err != nil {
+				t.Errorf("with the key pinned, ssh did not connect to the box: %v: %s", err, out)
 			}
 
-			verifier := hostkey.NewVerifier(sshDir, "mybox")
-			remote := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: box.port}
-
-			if err := verifier.Check("", remote, boxKey.PublicKey()); err != nil || verifier.Unpinned() != nil {
-				t.Errorf("codebox does not find the key ssh pinned: %v (unpinned %v)", err, verifier.Unpinned())
+			if out, err := run(impostor); err == nil || !strings.Contains(out, "Host key verification failed") {
+				t.Errorf("with the key pinned, ssh to a server with another host key = %v: %s", err, out)
 			}
 
-			// ssh's pin first, then codebox's in its place.
-			for _, step := range []struct {
-				pinnedBy string
-				setup    func()
-			}{
-				{"ssh", func() {}},
-				{"codebox", func() {
-					if err := hostkey.Reset(sshDir); err != nil {
-						t.Fatalf("Reset: %v", err)
-					}
+			if got, _ := os.ReadFile(knownHosts); string(got) != string(pinned) {
+				t.Errorf("known_hosts = %q, want it unchanged: %q", got, pinned)
+			}
 
-					if err := hostkey.Pin(sshDir, "mybox", boxKey.PublicKey()); err != nil {
-						t.Fatalf("Pin: %v", err)
-					}
-				}},
-			} {
-				step.setup()
-
-				pinned, err := os.ReadFile(knownHosts)
-				if err != nil {
-					t.Fatalf("reading known_hosts: %v", err)
-				}
-
-				if out, err := run(box); err != nil {
-					t.Errorf("with the key pinned by %s, ssh did not connect to the box: %v: %s", step.pinnedBy, err, out)
-				}
-
-				if out, err := run(impostor); err == nil || !strings.Contains(out, "Host key verification failed") {
-					t.Errorf("with the key pinned by %s, ssh to a server with another host key = %v: %s",
-						step.pinnedBy, err, out)
-				}
-
-				if got, _ := os.ReadFile(knownHosts); string(got) != string(pinned) {
-					t.Errorf("with the key pinned by %s, known_hosts = %q, want it unchanged: %q",
-						step.pinnedBy, got, pinned)
-				}
+			if got := box.Commands(); len(got) != 1 {
+				t.Errorf("ssh ran %v on the box, want 'true' once", got)
 			}
 
 			if got := impostor.Commands(); len(got) != 0 {

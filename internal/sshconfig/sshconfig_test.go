@@ -47,10 +47,13 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 		`IdentityFile "` + filepath.Join(dataDir, "mybox", "ssh", "id_ed25519") + `"`,
 		"IdentitiesOnly yes",
 		// The box's pinned key, under its alias rather than the address,
-		// which changes; ssh pins one if none is, and refuses a change.
+		// which changes; ssh connects to no box whose key is not pinned,
+		// and records nothing itself.
 		`UserKnownHostsFile "` + filepath.Join(dataDir, "mybox", "ssh", "known_hosts") + `"`,
 		"HostKeyAlias codebox-mybox\n",
-		"StrictHostKeyChecking accept-new",
+		"StrictHostKeyChecking yes\n",
+		"CheckHostIP no\n",
+		"UpdateHostKeys no\n",
 		// Nothing else vouches for a key, and no shared connection skips
 		// the check.
 		"GlobalKnownHostsFile /dev/null\n",
@@ -725,8 +728,9 @@ func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
 // entry followed by settings of the user's or the system's own that would
 // otherwise apply to every host: a global known_hosts file, which could hold
 // another key under the box's alias, a KnownHostsCommand, which could supply
-// one, and connection sharing, where a session over an existing connection
-// makes no host key check of its own. None of them may apply to the box.
+// one, connection sharing, where a session over an existing connection makes
+// no host key check of its own, and host key checking that accepts or
+// records keys of ssh's own accord. None of them may apply to the box.
 func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 	dataDir := t.TempDir()
 
@@ -740,7 +744,8 @@ func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 	}
 
 	ambient := "\nHost *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
-		"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n"
+		"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n" +
+		"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n"
 	if strings.Contains(string(entry), "\n    KnownHostsCommand ") {
 		ambient += "    KnownHostsCommand /bin/cat /etc/ssh/ssh_known_hosts\n"
 	}
@@ -754,12 +759,15 @@ func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 		config := sshG(t, path, alias)
 
 		for keyword, want := range map[string]string{
-			"hostname":             "192.0.2.1",
-			"hostkeyalias":         "codebox-mybox",
-			"globalknownhostsfile": "/dev/null",
-			"controlmaster":        "false",
-			"controlpath":          "",
-			"knownhostscommand":    "",
+			"hostname":              "192.0.2.1",
+			"hostkeyalias":          "codebox-mybox",
+			"globalknownhostsfile":  "/dev/null",
+			"controlmaster":         "false",
+			"controlpath":           "",
+			"knownhostscommand":     "",
+			"stricthostkeychecking": "true",
+			"checkhostip":           "no",
+			"updatehostkeys":        "false",
 		} {
 			if got := config[keyword]; got != want {
 				t.Errorf("ssh -G %s: %s = %q, want %q", alias, keyword, got, want)

@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -224,49 +227,58 @@ func TestRm_KeepLocalResetsThePinnedHostKey(t *testing.T) {
 	}
 }
 
-// TestConnectAddress_PinsTheHostKey: 'ssh --wait' and 'opencode --wait'
-// check the key the box presents as 'up' does, and pin it if none is.
+// TestConnectAddress_PinsTheHostKey: 'codebox ssh', the OpenCode tunnel and
+// file sync check the key the box presents as 'up' does, and pin it if none
+// is -- with --wait or without, before ssh runs, as ssh checks it strictly
+// and pins nothing itself.
 func TestConnectAddress_PinsTheHostKey(t *testing.T) {
 	for _, public := range []bool{false, true} {
-		name := "tailnet"
-		if public {
-			name = "--public"
+		for _, wait := range []time.Duration{0, 5 * time.Second} {
+			name := fmt.Sprintf("tailnet, wait %s", wait)
+			if public {
+				name = fmt.Sprintf("--public, wait %s", wait)
+			}
+
+			t.Run(name, func(t *testing.T) {
+				fastPolling(t)
+				reachAt127(t)
+
+				env := newTestEnv(t)
+				hostKey := newHostKey(t)
+				box := newProbeBoxWithHostKey(t, env, hostKey)
+				box.IP = "127.0.0.1"
+				env.writeBox(t, box)
+
+				cmd := env.root
+				cmd.SetContext(context.Background())
+
+				if _, err := connectAddress(cmd, env.dataDir, box, wait, public, discardLog()); err != nil {
+					t.Fatalf("connectAddress: %v", err)
+				}
+
+				if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
+					t.Errorf("known_hosts = %q, want %q", got, want)
+				}
+
+				// Once pinned, another key is refused, on the break-glass
+				// path too, with the explanation rather than advice about
+				// the network -- when it is probed for, with --wait.
+				if wait == 0 {
+					return
+				}
+
+				box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox")).port
+
+				_, err := connectAddress(cmd, env.dataDir, box, wait, public, discardLog())
+				if !errors.Is(err, hostkey.ErrMismatch) {
+					t.Fatalf("connectAddress = %v, want ErrMismatch", err)
+				}
+
+				if strings.Contains(err.Error(), "firewall") {
+					t.Errorf("error = %q, blames the firewall", err)
+				}
+			})
 		}
-
-		t.Run(name, func(t *testing.T) {
-			fastPolling(t)
-			reachAt127(t)
-
-			env := newTestEnv(t)
-			hostKey := newHostKey(t)
-			box := newProbeBoxWithHostKey(t, env, hostKey)
-			box.IP = "127.0.0.1"
-			env.writeBox(t, box)
-
-			cmd := env.root
-			cmd.SetContext(context.Background())
-
-			if _, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, public, discardLog()); err != nil {
-				t.Fatalf("connectAddress: %v", err)
-			}
-
-			if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
-				t.Errorf("known_hosts = %q, want %q", got, want)
-			}
-
-			// Once pinned, another key is refused, on the break-glass path
-			// too, with the explanation rather than advice about the network.
-			box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox")).port
-
-			_, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, public, discardLog())
-			if !errors.Is(err, hostkey.ErrMismatch) {
-				t.Fatalf("connectAddress = %v, want ErrMismatch", err)
-			}
-
-			if strings.Contains(err.Error(), "firewall") {
-				t.Errorf("error = %q, blames the firewall", err)
-			}
-		})
 	}
 }
 
@@ -328,7 +340,7 @@ func TestPinProbedHostKey_WaitsForTheLock(t *testing.T) {
 
 	done := make(chan error, 1)
 
-	go func() { done <- checkProbedVM(env.dataDir, box, key, discardLog()) }()
+	go func() { done <- checkProbedVM(context.Background(), env.dataDir, box, key, discardLog()) }()
 
 	select {
 	case err := <-done:
@@ -350,5 +362,202 @@ func TestPinProbedHostKey_WaitsForTheLock(t *testing.T) {
 
 	if got, want := readKnownHosts(t, env), pinnedLine(key); got != want {
 		t.Errorf("known_hosts = %q, want %q", got, want)
+	}
+}
+
+// stubExecSSH stands in for running ssh, which 'codebox ssh' replaces itself
+// with: an ssh is put on PATH for it to find, and run is called with the
+// arguments ssh would be run with.
+func stubExecSSH(t *testing.T, run func(args []string)) {
+	t.Helper()
+
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\nexit 255\n"), 0o700); err != nil {
+		t.Fatalf("writing fake ssh: %v", err)
+	}
+
+	t.Setenv("PATH", bin)
+
+	orig := execSSH
+	execSSH = func(_ string, args, _ []string) error {
+		run(args)
+
+		return nil
+	}
+
+	t.Cleanup(func() { execSSH = orig })
+}
+
+// TestSSH_PinsTheHostKeyBeforeRunningSSH: ssh checks the box's host key
+// strictly and pins none itself, so 'codebox ssh' reaches a box that has no
+// key pinned and pins the key it presents before running ssh, which then
+// connects to that key only.
+func TestSSH_PinsTheHostKeyBeforeRunningSSH(t *testing.T) {
+	reachAt127(t)
+
+	env := newTestEnv(t)
+	hostKey := newHostKey(t)
+	newProbeBoxWithHostKey(t, env, hostKey)
+
+	var (
+		args         []string
+		pinnedAtExec string
+	)
+
+	stubExecSSH(t, func(a []string) { args, pinnedAtExec = a, readKnownHosts(t, env) })
+
+	if err := env.run("ssh", "mybox"); err != nil {
+		t.Fatalf("ssh: %v", err)
+	}
+
+	if args == nil {
+		t.Fatal("ssh was not run")
+	}
+
+	if want := pinnedLine(hostKey.PublicKey()); pinnedAtExec != want {
+		t.Errorf("known_hosts when ssh ran = %q, want %q", pinnedAtExec, want)
+	}
+
+	if !slices.Contains(args, "StrictHostKeyChecking=yes") {
+		t.Errorf("ssh arguments %q do not check the host key strictly", args)
+	}
+}
+
+// TestSSH_ManualPinsTheHostKeyFirst: the command --manual prints checks the
+// key strictly, as 'codebox ssh' does, so a box with no key pinned is reached
+// and its key pinned first. One that cannot be reached still gets its
+// command printed, with a warning that it will not connect until the key is
+// pinned.
+func TestSSH_ManualPinsTheHostKeyFirst(t *testing.T) {
+	t.Run("reachable", func(t *testing.T) {
+		reachAt127(t)
+
+		env := newTestEnv(t)
+		hostKey := newHostKey(t)
+		newProbeBoxWithHostKey(t, env, hostKey)
+
+		if err := env.run("ssh", "mybox", "--manual"); err != nil {
+			t.Fatalf("ssh --manual: %v", err)
+		}
+
+		if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
+			t.Errorf("known_hosts = %q, want %q", got, want)
+		}
+
+		if !strings.Contains(env.out.String(), "dev@127.0.0.1") {
+			t.Errorf("output = %q, want the ssh command", env.out)
+		}
+	})
+
+	t.Run("unreachable", func(t *testing.T) {
+		reachAt127(t)
+
+		env := newTestEnv(t)
+		box := tailnetBox(state.StatusUp)
+		box.SSHPort = closedPort(t)
+		writeExistingBox(t, env, box)
+
+		if err := env.run("ssh", "mybox", "--manual"); err != nil {
+			t.Fatalf("ssh --manual: %v", err)
+		}
+
+		if !strings.Contains(env.out.String(), "dev@127.0.0.1") {
+			t.Errorf("output = %q, want the ssh command", env.out)
+		}
+
+		for _, want := range []string{"not pinned", "codebox ssh mybox"} {
+			if !strings.Contains(env.errOut.String(), want) {
+				t.Errorf("stderr = %q, want it to mention %q", env.errOut, want)
+			}
+		}
+
+		if got := readKnownHosts(t, env); got != "" {
+			t.Errorf("known_hosts = %q, want nothing pinned", got)
+		}
+	})
+}
+
+// closedPort returns a loopback port that nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+
+	port, err := freeLocalPort(context.Background())
+	if err != nil {
+		t.Fatalf("freeLocalPort: %v", err)
+	}
+
+	return port
+}
+
+// TestFileSyncStart_PinsTheHostKeyFirst: mutagen's ssh checks the box's host
+// key strictly and pins none itself, so a box with no key pinned is reached,
+// and its key pinned, before any session is created.
+func TestFileSyncStart_PinsTheHostKeyFirst(t *testing.T) {
+	reachAt127(t)
+
+	env := newTestEnv(t)
+	hostKey := newHostKey(t)
+	newProbeBoxWithHostKey(t, env, hostKey)
+
+	bin := t.TempDir()
+	script := "#!/bin/sh\n[ -s '" + knownHostsPath(env) + "' ] || { echo 'no host key pinned' >&2; exit 1; }\n" +
+		"echo \"mutagen $*\"\n"
+
+	if err := os.WriteFile(filepath.Join(bin, "mutagen"), []byte(script), 0o700); err != nil {
+		t.Fatalf("writing fake mutagen: %v", err)
+	}
+
+	t.Setenv("PATH", bin)
+
+	if err := env.run("filesync", "start", "mybox", t.TempDir()+":/home/dev/project"); err != nil {
+		t.Fatalf("filesync start: %v", err)
+	}
+
+	if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
+		t.Errorf("known_hosts = %q, want %q", got, want)
+	}
+}
+
+// TestHostKeyThatCannotBePinned_FailsTheCommand: a host key that cannot be
+// written is not left for a later connection to pin, as ssh pins none and
+// connects to no box without one. The command fails, naming the file, and
+// ssh is not run.
+func TestHostKeyThatCannotBePinned_FailsTheCommand(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+
+	for name, args := range map[string][]string{
+		"up":         {"up", "mybox", "--wait", "5s"},
+		"ssh":        {"ssh", "mybox"},
+		"ssh --wait": {"ssh", "mybox", "--wait", "5s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fastPolling(t)
+			reachAt127(t)
+
+			env := newTestEnv(t)
+			newProbeBox(t, env)
+
+			ran := false
+
+			stubExecSSH(t, func([]string) { ran = true })
+
+			sshDir := datadir.SSHDir(env.dataDir, "mybox")
+			if err := os.Chmod(sshDir, 0o500); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
+
+			t.Cleanup(func() { _ = os.Chmod(sshDir, 0o700) })
+
+			err := env.run(args...)
+			if err == nil || !strings.Contains(err.Error(), knownHostsPath(env)) {
+				t.Fatalf("%v: error = %v, want the failure to pin the key in %s", args, err, knownHostsPath(env))
+			}
+
+			if ran {
+				t.Error("ssh was run with no host key pinned for the box")
+			}
+		})
 	}
 }

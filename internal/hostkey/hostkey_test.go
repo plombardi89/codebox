@@ -381,6 +381,67 @@ func TestReset_ReportsAFailure(t *testing.T) {
 	}
 }
 
+// TestPin_ReportsTheFileItCannotWrite: ssh connects to no box whose key is
+// not pinned, so a failure to pin is an error the user must be able to act on.
+func TestPin_ReportsTheFileItCannotWrite(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+
+	sshDir := t.TempDir()
+	if err := os.Chmod(sshDir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(sshDir, 0o700) })
+
+	if err := hostkey.Pin(sshDir, "mybox", newKey(t)); err == nil || !strings.Contains(err.Error(), hostkey.Path(sshDir)) {
+		t.Errorf("Pin = %v, want an error naming %s", err, hostkey.Path(sshDir))
+	}
+}
+
+// TestPinned reports whether any key is pinned for the box: under its alias,
+// hashed or not, and not for another host. A file that cannot be read is an
+// error, not "nothing pinned".
+func TestPinned(t *testing.T) {
+	key := newKey(t)
+
+	for name, tt := range map[string]struct {
+		content string
+		want    bool
+	}{
+		"no file":            {},
+		"the box's key":      {content: knownhosts.Line([]string{"codebox-mybox"}, key), want: true},
+		"hashed":             {content: knownhosts.Line([]string{knownhosts.HashHostname("codebox-mybox")}, key), want: true},
+		"another host's key": {content: knownhosts.Line([]string{"192.0.2.1", "codebox-other"}, key)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sshDir := t.TempDir()
+
+			if tt.content != "" {
+				if err := os.WriteFile(hostkey.Path(sshDir), []byte(tt.content+"\n"), 0o600); err != nil {
+					t.Fatalf("writing known_hosts: %v", err)
+				}
+			}
+
+			if got, err := hostkey.Pinned(sshDir, "mybox"); err != nil || got != tt.want {
+				t.Errorf("Pinned = (%v, %v), want %v", got, err, tt.want)
+			}
+		})
+	}
+
+	t.Run("unreadable", func(t *testing.T) {
+		sshDir := t.TempDir()
+		if err := os.WriteFile(hostkey.Path(sshDir), []byte("not a known_hosts line\n"), 0o600); err != nil {
+			t.Fatalf("writing known_hosts: %v", err)
+		}
+
+		if got, err := hostkey.Pinned(sshDir, "mybox"); err == nil {
+			t.Errorf("Pinned = %v, want an error", got)
+		}
+	})
+}
+
 // TestVerifier_HostKeyAlgorithms asks for a key of a type already pinned
 // first: the box has several, and the one it offers otherwise depends on
 // the client's preference. With none pinned, ed25519 comes first, as it does

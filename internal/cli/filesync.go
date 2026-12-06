@@ -158,18 +158,14 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 // identity and the alias to connect through.
 //
 // The address is resolved afresh, as 'codebox ssh' does: a tailnet box may
-// have been renamed on the tailnet since its address was recorded. The alias
-// is the one carrying the box's key, which no box of the same name in another
-// data directory shares. It is written under the box lock, so it cannot race
-// a command that is deleting or rebuilding the box.
+// have been renamed on the tailnet since its address was recorded. The box's
+// host key is pinned first if it is not, since mutagen's ssh checks it
+// strictly and pins none itself; that takes the box's lock, so the lock is
+// taken only afterwards. The alias is the one carrying the box's key, which
+// no box of the same name in another data directory shares. It is written
+// under the box lock, and only if the box still has the VM that was reached,
+// so it cannot race a command that is deleting or rebuilding the box.
 func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger) (mutagen.Box, string, error) {
-	release, err := lockBox(dataDir, name, log)
-	if err != nil {
-		return mutagen.Box{}, "", err
-	}
-
-	defer release()
-
 	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
 		return mutagen.Box{}, "", err
@@ -183,6 +179,17 @@ func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger)
 	host, err := connectAddress(cmd, dataDir, st, 0, false, log)
 	if err != nil {
 		return mutagen.Box{}, "", err
+	}
+
+	release, err := lockBox(dataDir, name, log)
+	if err != nil {
+		return mutagen.Box{}, "", err
+	}
+
+	defer release()
+
+	if now, err := loadRunningBox(dataDir, name); err != nil || !sameVM(now, st) {
+		return mutagen.Box{}, "", fmt.Errorf("%s was deleted, stopped or rebuilt meanwhile; run the command again", name)
 	}
 
 	if err := sshconfig.EnsureInclude(dataDir); err != nil {

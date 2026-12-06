@@ -729,7 +729,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 	}
 
 	switch err := recordReachable(dataDir, &broughtUp, addr, hostKey, log); {
-	case errors.Is(err, hostkey.ErrMismatch):
+	case errors.Is(err, hostkey.ErrMismatch), errors.Is(err, errNotPinned):
 		return err
 
 	// What was reached is a VM the box no longer has: where it was reached
@@ -765,9 +765,19 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 // released while waiting for SSH, and another command may have deleted the
 // box, stopped it or rebuilt its VM meanwhile; what this 'up' learnt is then
 // about a VM that is gone. So it is recorded only if the box still has the
-// VM broughtUp describes, and otherwise errVMChanged is returned.
+// VM broughtUp describes, and otherwise errVMChanged is returned. A key that
+// cannot be pinned is an errNotPinned, which fails 'up'.
 func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey ssh.PublicKey, log *slog.Logger) error {
 	name := broughtUp.Name
+
+	// notPinned explains err, if it kept hostKey from being pinned.
+	notPinned := func(err error) error {
+		if hostKey == nil {
+			return err
+		}
+
+		return notPinnedError(dataDir, name, err)
+	}
 
 	// The box was reached, so where is worth recording even if the command
 	// is interrupted now: the wait for the lock has a deadline of its own.
@@ -776,7 +786,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 
 	release, err := lockBoxWait(ctx, dataDir, name, log)
 	if err != nil {
-		return err
+		return notPinned(err)
 	}
 
 	defer release()
@@ -788,7 +798,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 		return errVMChanged
 
 	case err != nil:
-		return err
+		return notPinned(err)
 
 	case !sameVM(st, broughtUp):
 		return errVMChanged
