@@ -134,16 +134,12 @@ func runSync(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *sl
 func adoptBox(dataDir string, f provider.DiscoveredBox, log *slog.Logger) (bool, error) {
 	name := f.Box.Name
 
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return false, err
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 

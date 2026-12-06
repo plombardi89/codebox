@@ -90,25 +90,12 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// two `up` runs both observe "no state", both create a VM, and the second
 	// Save overwrites the first box's resource IDs, orphaning a billed
 	// instance that codebox can no longer see or delete.
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	// The lock is released early, before waiting for SSH, so the deferred
-	// release must cope with having nothing left to do.
-	release := func() {
-		if unlock == nil {
-			return
-		}
-
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-
-		unlock = nil
-	}
-
+	// The lock is released early, before waiting for SSH.
 	defer release()
 
 	recreate := boolFlag(cmd, "recreate")
@@ -673,16 +660,12 @@ func recordTailnetHost(ctx context.Context, dataDir, name, addr string, log *slo
 	ctx, cancel := contextWithTimeoutDetached(ctx, 30*time.Second)
 	defer cancel()
 
-	unlock, err := state.LockBoxWait(ctx, dataDir, name)
+	release, err := lockBoxWait(ctx, dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 

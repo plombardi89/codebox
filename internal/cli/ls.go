@@ -169,16 +169,12 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 // "down", and 'ls' then saved "up" again from a status fetched before the
 // power-off. A box another command is working on is skipped and shown busy.
 func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string, log *slog.Logger) (*state.Box, error) {
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 

@@ -34,16 +34,12 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	st, err := loadBoxByName(dataDir, name)
 	if err != nil {

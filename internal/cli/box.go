@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
+	"sync"
 
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/state"
@@ -60,4 +63,35 @@ func loadRunningBox(dataDir, name string) (*state.Box, error) {
 	}
 
 	return st, nil
+}
+
+// lockBox takes a box's lock, failing at once if another codebox process
+// holds it. The returned release logs a failure to unlock; it may be called
+// early, and again by a deferred call.
+func lockBox(dataDir, name string, log *slog.Logger) (release func(), err error) {
+	unlock, err := state.LockBox(dataDir, name)
+	if err != nil {
+		return nil, err
+	}
+
+	return releaser(unlock, log), nil
+}
+
+// lockBoxWait is lockBox, but waits while another codebox process holds the
+// lock, until ctx is done.
+func lockBoxWait(ctx context.Context, dataDir, name string, log *slog.Logger) (release func(), err error) {
+	unlock, err := state.LockBoxWait(ctx, dataDir, name)
+	if err != nil {
+		return nil, err
+	}
+
+	return releaser(unlock, log), nil
+}
+
+func releaser(unlock state.Unlock, log *slog.Logger) func() {
+	return sync.OnceFunc(func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	})
 }

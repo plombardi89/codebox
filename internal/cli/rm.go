@@ -58,16 +58,12 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	name := args[0]
 	keepLocal := boolFlag(cmd, "keep-local")
 
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	if boolFlag(cmd, "forget") {
 		return forgetBox(cmd, dataDir, name, log)

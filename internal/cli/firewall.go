@@ -192,25 +192,12 @@ func runFirewallAllow(
 	name := args[0]
 	ttl := mustFlag(cmd.Flags().GetDuration("ttl"))
 
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	// The lock is released early on the --ttl path, so the deferred release
-	// must cope with having nothing left to do.
-	release := func() {
-		if unlock == nil {
-			return
-		}
-
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-
-		unlock = nil
-	}
-
+	// The lock is released early on the --ttl path.
 	defer release()
 
 	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
@@ -375,16 +362,12 @@ func waitAndRevoke(
 	ctx, cancel := contextWithTimeoutDetached(cmd.Context(), 2*time.Minute)
 	defer cancel()
 
-	unlock, err := state.LockBoxWait(ctx, dataDir, name)
+	release, err := lockBoxWait(ctx, dataDir, name, log)
 	if err != nil {
 		return stillExposed(name, cidr, err)
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	// Reload: another command may have changed or removed the box meanwhile.
 	st, err := loadBoxByName(dataDir, name)
@@ -543,16 +526,12 @@ func runFirewallRevoke(
 ) error {
 	name := args[0]
 
-	unlock, err := state.LockBox(dataDir, name)
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	defer func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	}()
+	defer release()
 
 	fw, req, err := firewallerFor(cmd, reg, dataDir, name)
 	if err != nil {
