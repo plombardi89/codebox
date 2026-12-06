@@ -311,7 +311,7 @@ Box names are restricted to lowercase letters, digits and hyphens, starting and 
 
 A box's `state.json` must record the name of the directory it is in. One that names another box — a box directory copied under a new name, say — is refused, since commands on one box would otherwise act on the other's keys and state; `codebox rm <name> --forget` removes it.
 
-Concurrent operations on a box are rejected with an advisory lock: a second command fails at once rather than queueing. `codebox up` records each cloud resource's ID as soon as the resource exists, so an interrupted or failed creation still leaves what is needed to clean up with `codebox rm`. Edits to the shared `ssh_config` take a lock of their own.
+Concurrent operations on a box are rejected with an advisory lock: a second command fails at once rather than queueing. `codebox up` records each cloud resource's ID as soon as the resource exists, so an interrupted or failed creation still leaves what is needed to clean up with `codebox rm`. It waits for SSH without the lock, so other commands keep working meanwhile, and then records where it reached the box, and updates its SSH alias, only if the box is still the VM it brought up: not if it was deleted, stopped or rebuilt during the wait. Edits to the shared `ssh_config` take a lock of their own.
 
 The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. All config writes are atomic, follow symlinks (including dangling ones), and keep the file's owner. Paths into the data directory are written absolute and quoted, so a data directory with spaces works; one whose path contains a control character or something OpenSSH would expand in a config file (`%`, `${`, `*`, `?`, `[`, `"`, `\`) is refused.
 

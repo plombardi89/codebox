@@ -296,6 +296,62 @@ func TestUp_RecordsWhereTheBoxWasReached(t *testing.T) {
 	if err != nil || !strings.Contains(string(userConfig), sshconfig.ConfigPath(env.dataDir)) {
 		t.Errorf("~/.ssh/config = (%q, %v), want it to include the data directory's ssh_config", userConfig, err)
 	}
+
+	if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); !strings.Contains(string(config), "HostName 127.0.0.1") {
+		t.Errorf("ssh_config = %q, want the alias pointed at where the box was reached", config)
+	}
+}
+
+// TestUp_ReadinessDoesNotUndoAConcurrentChange covers another command
+// changing the box while 'up' waits for SSH without its lock: 'rm' deleting
+// it, or 'up --recreate' replacing its VM. Once the wait ends, what this 'up'
+// learnt is about a VM that is gone; recording it would put back an alias
+// for a deleted box, or the old VM's tailnet name on the new one.
+func TestUp_ReadinessDoesNotUndoAConcurrentChange(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, env *testEnv){
+		"rm": func(t *testing.T, env *testEnv) {
+			t.Helper()
+
+			if err := os.RemoveAll(filepath.Join(env.dataDir, "mybox")); err != nil {
+				t.Fatalf("removing the box: %v", err)
+			}
+		},
+		"up --recreate": func(t *testing.T, env *testEnv) {
+			t.Helper()
+
+			st := loadState(t, env, "mybox")
+			st.ProviderData = map[string]string{"server_id": "2"}
+			st.TailscaleHost = ""
+			env.writeBox(t, st)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fastPolling(t)
+
+			env := newTestEnv(t)
+			newProbeBox(t, env)
+
+			var once sync.Once
+
+			stubTailnet(t, func(context.Context, string) (string, error) {
+				once.Do(func() { change(t, env) })
+
+				return "127.0.0.1", nil
+			})
+
+			if err := env.run("up", "mybox", "--wait", "5s"); err != nil {
+				t.Fatalf("up: %v", err)
+			}
+
+			if st, err := state.LoadBox(env.dataDir, "mybox"); err == nil && st.TailscaleHost != "" {
+				t.Errorf("TailscaleHost = %q, recorded on a box that changed during the wait", st.TailscaleHost)
+			}
+
+			if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); strings.Contains(string(config), "Host ") {
+				t.Errorf("ssh_config = %q, written for a box that changed during the wait", config)
+			}
+		})
+	}
 }
 
 // TestUp_InterruptedWaitKeepsTheTailnetName: Ctrl-C during the wait leaves

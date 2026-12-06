@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"strings"
 	"time"
@@ -665,6 +666,13 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 // allow', the way in when the tailnet is the problem. The lock is taken again
 // only to record the result.
 func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout time.Duration, log *slog.Logger) error {
+	// The box as this 'up' left it, to tell whether it is still the same VM
+	// once the wait is over.
+	broughtUp := *st
+	broughtUp.ProviderData = maps.Clone(st.ProviderData)
+
+	var addr string
+
 	if timeout > 0 {
 		if !st.HasHost() {
 			return fmt.Errorf("box %s is up but has no reachable address: the provider reported no "+
@@ -673,7 +681,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 
 		keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
 
-		addr, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, timeout, log,
+		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, timeout, log,
 			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
 		if err != nil {
 			// The recorded tailnet name is kept: without it, later commands
@@ -681,42 +689,38 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 			return explainUnreachable(st, err)
 		}
 
-		if st.Network == state.NetworkTailscale && addr != st.TailscaleHost {
-			if err := recordTailnetHost(cmd.Context(), dataDir, name, addr, log); err != nil {
-				log.Warn("could not record the box's tailnet name", "error", err)
-			}
-
-			st.TailscaleHost = addr
-		}
+		addr = reached
 	}
 
-	// Keep the host alias current, and make sure ~/.ssh/config includes it so
-	// `ssh codebox-<name>` works without running filesync first.
-	if st.HasHost() {
-		if err := sshconfig.WriteBoxEntry(dataDir, name, st.Host(), st.SSHPort); err != nil {
-			log.Warn("could not update SSH config entry", "error", err)
-		}
-
-		if err := sshconfig.EnsureInclude(dataDir); err != nil {
-			log.Warn("could not add Include to ~/.ssh/config", "error", err)
-		}
+	if err := recordReachable(dataDir, &broughtUp, addr, log); err != nil {
+		log.Warn("could not record where the box was reached", "name", name, "error", err)
 	}
 
-	out := cmd.OutOrStdout()
+	if addr != "" && st.Network == state.NetworkTailscale {
+		st.TailscaleHost = addr
+	}
 
-	_, err := fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
 		st.Name, st.Provider, st.Status, dash(st.Host()), st.SSHPort)
 
 	return err
 }
 
-// recordTailnetHost saves the address a tailnet box was reached at, under the
-// box lock, onto freshly loaded state: another command may have changed the
-// box while the lock was released.
-func recordTailnetHost(ctx context.Context, dataDir, name, addr string, log *slog.Logger) error {
+// recordReachable records addr, where a tailnet box was reached ("" if it
+// was not probed), and points the box's host alias at it, making sure
+// ~/.ssh/config includes the alias so 'ssh codebox-<name>' works.
+//
+// It works under the box lock, on freshly loaded state. The lock was
+// released while waiting for SSH, and another command may have deleted the
+// box or rebuilt its VM meanwhile; what this 'up' learnt is then about a VM
+// that is gone. So it is recorded only if the box is still the one broughtUp
+// describes: the same status, and the same recorded cloud resources.
+func recordReachable(dataDir string, broughtUp *state.Box, addr string, log *slog.Logger) error {
+	name := broughtUp.Name
+
 	// The box was reached, so where is worth recording even if the command
-	// is interrupted now.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	// is interrupted now: the wait for the lock has a deadline of its own.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	release, err := lockBoxWait(ctx, dataDir, name, log)
@@ -726,16 +730,44 @@ func recordTailnetHost(ctx context.Context, dataDir, name, addr string, log *slo
 
 	defer release()
 
-	stateFile := state.Path(datadir.BoxDir(dataDir, name))
-
 	st, err := state.LoadBox(dataDir, name)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		log.Info("the box was deleted while waiting for SSH; not recording where it was reached", "name", name)
+
+		return nil
+
+	case err != nil:
 		return err
+
+	case st.Status != broughtUp.Status || !maps.Equal(st.ProviderData, broughtUp.ProviderData):
+		log.Info("the box changed while waiting for SSH; not recording where it was reached", "name", name)
+
+		return nil
 	}
 
-	st.TailscaleHost = addr
+	if addr != "" && st.Network == state.NetworkTailscale && addr != st.TailscaleHost {
+		st.TailscaleHost = addr
 
-	return state.Save(stateFile, st, log)
+		if err := state.Save(state.Path(datadir.BoxDir(dataDir, name)), st, log); err != nil {
+			return fmt.Errorf("recording the box's tailnet name: %w", err)
+		}
+	}
+
+	if !st.HasHost() {
+		return nil
+	}
+
+	if err := sshconfig.WriteBoxEntry(dataDir, name, st.Host(), st.SSHPort); err != nil {
+		return fmt.Errorf("updating the SSH config entry: %w", err)
+	}
+
+	if err := sshconfig.EnsureInclude(dataDir); err != nil {
+		return fmt.Errorf("adding an Include to ~/.ssh/config: %w", err)
+	}
+
+	return nil
 }
 
 // resolveBootstrapCIDR determines which source range may reach a box created
