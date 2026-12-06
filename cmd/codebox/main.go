@@ -1,11 +1,7 @@
 //go:build unix
 
-// codebox targets Unix-like systems (Linux and macOS).
-//
-// The constraint is on the binary rather than on individual files so that an
-// unsupported platform fails with a single clear "build constraints exclude
-// all Go files" error, instead of a cascade of undefined symbols from the
-// packages that use syscall.Exec, SysProcAttr.Setpgid and flock.
+// codebox targets Unix-like systems (Linux and macOS). Constraining the
+// binary, not each file, gives an unsupported platform one clear error.
 
 package main
 
@@ -35,10 +31,8 @@ func run() int {
 
 	log := logging.New(os.Stderr, &levelVar)
 
-	// A cancellable root context is what makes Ctrl-C safe. Without it every
-	// ctx.Err() check and exec.CommandContext in the tree is inert, and an
-	// interrupt during `up` kills the process between creating a VM and
-	// recording it, leaving a billed instance that codebox can no longer see.
+	// A signal cancels this context, so in-flight work can unwind and save
+	// the state of anything it created.
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 
@@ -60,10 +54,6 @@ func run() int {
 
 	err := cli.Execute(ctx, reg, log, &levelVar)
 
-	// Print everything except a bare cancellation. The interrupt itself has
-	// already been announced, but work that deliberately runs after it --
-	// revoking a temporary firewall grant, saving state -- must be able to
-	// report a failure; it used to be swallowed along with the cancellation.
 	if interrupt.ShouldReport(ctx, err) {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 	}
