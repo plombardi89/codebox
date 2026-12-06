@@ -318,7 +318,9 @@ Do not run an older codebox against a data directory used by this one: older ver
 **Known gap.** Host key verification is not implemented: the readiness probe,
 `codebox ssh`, `codebox opencode` and the generated `ssh_config` all accept any
 host key. Inside the tailnet the exposure is small; on the break-glass public
-path it is not.
+path it is not. Relatedly, codebox connects to whichever online machine on the
+tailnet reports a box's hostname, so a member of your tailnet could stand in
+for a box that is offline.
 
 **Known gap.** `TAILSCALE_AUTHKEY` travels in cloud-init user-data, which Hetzner's metadata service serves unauthenticated to any process on the box, and which both providers return via their read APIs. Use single-use keys, so a key read from user-data after the box has joined cannot add another machine to your tailnet.
 
