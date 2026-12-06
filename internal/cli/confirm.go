@@ -44,9 +44,9 @@ func confirm(cmd *cobra.Command, prompt string) (bool, error) {
 
 // askYesNo prompts on errOut and reads one answer from in.
 //
-// The read runs in its own goroutine so that an interrupt ends the prompt.
-// Read directly, a Ctrl-C at "[y/N]" only printed "interrupted, cleaning up"
-// while the read -- restarted by the kernel after the signal -- kept waiting.
+// The read runs in its own goroutine so that an interrupt ends the prompt:
+// the kernel restarts a read interrupted by a signal, so a direct read would
+// keep waiting.
 func askYesNo(ctx context.Context, in io.Reader, errOut io.Writer, prompt string) (bool, error) {
 	if _, err := fmt.Fprintf(errOut, "%s [y/N]: ", prompt); err != nil {
 		return false, err

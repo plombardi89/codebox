@@ -21,9 +21,8 @@ const (
 	// lookupTimeout bounds the whole discovery attempt, including fallbacks.
 	lookupTimeout = 10 * time.Second
 
-	// attemptTimeout bounds each resolver. With a single shared deadline, a
-	// resolver that accepted the connection and then hung consumed the whole
-	// budget, so the fallbacks never ran -- defeating their purpose.
+	// attemptTimeout bounds each resolver, so one that accepts the
+	// connection and then hangs leaves time for the fallbacks.
 	attemptTimeout = 3 * time.Second
 )
 

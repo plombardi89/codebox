@@ -32,13 +32,8 @@ func boolFlag(cmd *cobra.Command, name string) bool {
 	return mustFlag(cmd.Flags().GetBool(name))
 }
 
-// waitTimeout resolves the --wait flag to a duration, where zero means "do not
-// wait".
-//
-// Any zero-valued duration disables waiting. An earlier implementation
-// compared the raw string against "0" and "0s" only, so `--wait 0m` fell
-// through as a zero timeout and then failed immediately with the confusing
-// "SSH not ready after 0s".
+// waitTimeout resolves the --wait flag to a duration, where any zero
+// duration, such as 0m, means "do not wait".
 func waitTimeout(cmd *cobra.Command) (time.Duration, error) {
 	raw := strings.TrimSpace(stringFlag(cmd, "wait"))
 	if raw == "" {
@@ -59,11 +54,9 @@ func waitTimeout(cmd *cobra.Command) (time.Duration, error) {
 
 // addWaitFlag registers the --wait flag with the given default.
 //
-// The flag deliberately has no NoOptDefVal. With one set, pflag consumes the
-// default as soon as it sees a bare --wait, so `--wait 10m` bound "5m" and
-// left "10m" to be parsed as a positional argument, failing with
-// "accepts 1 arg(s), received 2". That form is the one documented in the
-// README, so the space-separated syntax is what must work.
+// The flag has no NoOptDefVal: with one, pflag would take a bare --wait as
+// the default, and parse the value in `--wait 10m`, the form the README
+// documents, as a positional argument.
 func addWaitFlag(cmd *cobra.Command, defaultValue string) {
 	cmd.Flags().String("wait", defaultValue,
 		`wait for SSH to become ready, e.g. "30s" or "5m"; "0" disables waiting`)

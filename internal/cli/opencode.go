@@ -59,9 +59,8 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	localPort := mustFlag(cmd.Flags().GetInt("port"))
 
-	// A fixed default port was shared by every 'codebox opencode': a second
-	// one, or a local 'opencode serve', already held it, and the TUI then
-	// attached to whatever was listening there -- possibly another box.
+	// A fixed default port could be held by another 'codebox opencode' or a
+	// local 'opencode serve', and the TUI would attach to that instead.
 	if localPort == 0 {
 		if localPort, err = freeLocalPort(cmd.Context()); err != nil {
 			return err
@@ -167,8 +166,8 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	attachCmd.Stderr = os.Stderr
 
 	// On cancellation -- SIGTERM, a closed terminal, --timeout -- ask the TUI
-	// to exit so it can restore the terminal. The default SIGKILL left the
-	// terminal in raw mode on the alternate screen.
+	// to exit so it can restore the terminal, which SIGKILL would leave in
+	// raw mode on the alternate screen.
 	attachCmd.Cancel = func() error { return attachCmd.Process.Signal(syscall.SIGTERM) }
 	attachCmd.WaitDelay = 5 * time.Second
 

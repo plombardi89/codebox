@@ -36,9 +36,6 @@ func withBoxName(next cobra.PositionalArgs) cobra.PositionalArgs {
 
 // completeBoxNames returns a cobra completion function that suggests existing
 // box names.
-//
-// Nearly every command takes a box name and none offered completion, even
-// though the full list is trivially available from the data directory.
 func completeBoxNames(dataDir *string, log *slog.Logger) func(
 	*cobra.Command, []string, string,
 ) ([]string, cobra.ShellCompDirective) {

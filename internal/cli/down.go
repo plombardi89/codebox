@@ -55,8 +55,8 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	}
 
 	// The cached status can be stale: a box started from the cloud console
-	// or another machine was reported "already stopped" and left running
-	// and billing. Ask the provider before taking the cache's word for it.
+	// or another machine must not be called "already stopped" and left
+	// running and billing.
 	if st.Status == state.StatusDown {
 		status, err := liveStatus(cmd.Context(), p, provider.Request{Box: st, Config: cfg})
 		if err != nil {

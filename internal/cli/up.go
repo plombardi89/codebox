@@ -70,10 +70,10 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 // errAborted reports that the user declined a confirmation prompt.
 var errAborted = errors.New("aborted")
 
-// createOnlyFlags configure a box when it is created. Passing them when
-// starting an existing box used to silently change how codebox tried to reach
-// it -- a box created without Tailscale was suddenly probed over a tailnet it
-// had never joined -- so they are refused there instead.
+// createOnlyFlags configure a box when it is created. Starting an existing
+// box refuses them unless they ask for what it already has: they cannot
+// change it, and ignoring them would let codebox look for a box where it is
+// not -- probing a box created without Tailscale over a tailnet, say.
 var createOnlyFlags = []string{"no-tailscale", "ssh-allow-cidr", "profile"}
 
 func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) (err error) {
@@ -144,7 +144,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// between creating the server and returning leaves a running, billed VM
 	// with no local record of it.
 	//
-	// Registered after the unlock defer so that, running last-in-first-out,
+	// Registered after the release defer so that, running last-in-first-out,
 	// the save completes while the box lock is still held. A failed save is
 	// returned: the command must not report success when its record of the
 	// box's resources was not written.
@@ -446,9 +446,8 @@ func prepareNewBox(
 // prepareRecreate validates and builds the request for a new VM, asks for
 // confirmation, and only then destroys the box's existing VM and disk.
 //
-// The VM used to be destroyed first, so a typo in --profile or a shell
-// without TAILSCALE_AUTHKEY left the box with no VM -- and everything on its
-// disk gone -- and the command failing.
+// A typo in --profile or a missing TAILSCALE_AUTHKEY thus fails before
+// anything on the disk is lost.
 func prepareRecreate(
 	cmd *cobra.Command, reg *provider.Registry, dataDir, stateFile string, st *state.Box, log *slog.Logger,
 ) (provider.Provider, provider.Request, error) {
@@ -556,9 +555,8 @@ func prepareResume(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (p
 // matchesCreateSetting reports whether a create-only flag asks for what the
 // box was created with.
 //
-// Such a flag changes nothing on an existing box, and refusing it broke the
-// obvious retry: re-running the same 'up --no-tailscale' after a first create
-// that failed partway was refused, with a pointer to a destructive --recreate.
+// Such a flag changes nothing on an existing box, so it is accepted: the same
+// 'up --no-tailscale' can be re-run after a create that failed partway.
 func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool, error) {
 	switch flag {
 	case "no-tailscale":
@@ -581,9 +579,9 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 // host alias, and prints a summary.
 //
 // It runs without the box lock: the wait can take minutes, and holding the
-// lock blocked every other command on the box -- including 'firewall allow',
-// the way in when the tailnet is the problem. The lock is taken again only to
-// record the result.
+// lock would block every other command on the box -- including 'firewall
+// allow', the way in when the tailnet is the problem. The lock is taken again
+// only to record the result.
 func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog.Logger) error {
 	timeout, err := waitTimeout(cmd)
 	if err != nil {
@@ -601,10 +599,8 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, log *slog
 		addr, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), keyPath, st.SSHPort, timeout, log,
 			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
 		if err != nil {
-			// The recorded tailnet name is left alone. It used to be cleared
-			// here -- on Ctrl-C, on a slow boot, whenever the probe failed --
-			// and the box then fell back to its public IP, which its firewall
-			// denies, leaving every later command unable to connect.
+			// The recorded tailnet name is kept: without it, later commands
+			// fall back to the public IP, which the box's firewall denies.
 			return explainUnreachable(st, err)
 		}
 
@@ -670,9 +666,8 @@ func recordTailnetHost(ctx context.Context, dataDir, name, addr string, log *slo
 //
 // A range chosen with --ssh-allow-cidr, now or when the box was created, is
 // used as is, and reported as chosen so it is recorded; otherwise this
-// machine's address is detected. Rebuilding a box's VM used to detect it
-// afresh even when the box had been created for a wider range, silently
-// narrowing who could reach it.
+// machine's address is detected. A rebuilt VM thus keeps the range its box
+// was created for.
 func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, chosen bool, err error) {
 	if explicit := stringFlag(cmd, "ssh-allow-cidr"); explicit != "" {
 		cidr, err = provider.NormaliseCIDR(explicit)

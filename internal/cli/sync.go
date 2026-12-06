@@ -105,8 +105,7 @@ func runSync(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *sl
 		return err
 	}
 
-	// Failures were previously printed and forgotten, so the command exited 0
-	// even when every box failed and no script could detect it.
+	// Any failure fails the command, so a script can detect it.
 	if len(failures) > 0 {
 		return fmt.Errorf("sync had %d failure(s): %w", len(failures), errors.Join(failures...))
 	}
@@ -117,11 +116,9 @@ func runSync(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *sl
 // adoptBox writes a discovered box's state and SSH keys, unless the box
 // already exists locally. It reports whether the box was adopted.
 //
-// The check happens before anything is written, under the box's lock. It
-// used to happen after the provider had already written the discovered key
-// into the box directory, so a local box of the same name -- a Hetzner box,
-// say, whose key exists nowhere else -- lost its private key for good while
-// the summary reported it as "already local, skipped".
+// The check happens under the box's lock, before anything is written: a
+// local box of the same name -- a Hetzner box, say, whose key exists nowhere
+// else -- must never lose its private key.
 func adoptBox(dataDir string, f provider.DiscoveredBox, log *slog.Logger) (bool, error) {
 	name := f.Box.Name
 

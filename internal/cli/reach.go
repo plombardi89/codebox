@@ -165,9 +165,8 @@ func leaveTailnet(cmd *cobra.Command, p provider.Provider, req provider.Request,
 		return
 	}
 
-	// A budget of its own: sharing one with the status check let a slow
-	// credential lookup run the clock out during the logout's confirmation,
-	// reporting a logout that had worked as failed.
+	// A budget of its own, so a slow status check cannot run the clock out
+	// on the logout's confirmation.
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
@@ -229,10 +228,9 @@ var (
 //
 // Waiting for the command's exit status alone does not work: logging out
 // tears down the tailnet interface the SSH session runs over, so the reply
-// has no route back and the wait ran into its timeout -- on every 'rm' and
-// '--recreate' of a tailnet box -- and then reported a failure for a logout
-// that had succeeded. An exit status is used when it does arrive; otherwise
-// the local Tailscale client is asked whether the box is still online.
+// usually has no route back. An exit status is used when it does arrive;
+// otherwise the local Tailscale client is asked whether the box is still
+// online.
 func logoutTailnetOverSSH(ctx context.Context, st *state.Box, keyPath string, log *slog.Logger) error {
 	host, err := boxAddress(ctx, st, log)
 	if err != nil {

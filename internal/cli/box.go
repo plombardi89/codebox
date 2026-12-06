@@ -45,10 +45,8 @@ func loadBoxByName(dataDir, name string) (*state.Box, error) {
 	return st, nil
 }
 
-// loadRunningBox resolves a box and requires it to be running.
-//
-// The error names the actual status and the command that fixes it; previously
-// it said only "codebox X is not running", which left the user guessing.
+// loadRunningBox resolves a box and requires it to be running. The error
+// names the box's status and the command that starts it.
 func loadRunningBox(dataDir, name string) (*state.Box, error) {
 	st, err := loadBoxByName(dataDir, name)
 	if err != nil {

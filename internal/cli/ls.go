@@ -103,8 +103,7 @@ func writeBoxTable(out io.Writer, boxes []*state.Box) error {
 	return w.Flush()
 }
 
-// dash renders an empty field as "-" so columns stay unambiguous. Previously
-// only Profile did this, leaving blank gaps for stopped boxes with no IP.
+// dash renders an empty field as "-" so columns stay unambiguous.
 func dash(s string) string {
 	if s == "" {
 		return "-"
@@ -126,11 +125,8 @@ func port(p int) string {
 const statusBusy = "busy"
 
 // refreshBoxes queries each provider for live status and persists what it
-// learns.
-//
-// Provider.Status was implemented by both providers but called from nowhere,
-// so ls reported cached state indefinitely: a box deleted from the cloud
-// console still showed as "up", and a changed public IP was never noticed.
+// learns, such as a box deleted from the cloud console or a changed public
+// IP.
 //
 // A provider error is reported and the box marked unknown rather than failing
 // the whole listing, since one unreachable cloud should not hide the rest.
@@ -163,11 +159,9 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 // refreshBox queries a box's provider and saves the result, under the box's
 // lock.
 //
-// The box is loaded again once the lock is held. Saving the copy read when
-// the listing started -- with no lock at all -- could overwrite what a
-// concurrent 'down' or 'up' had just written: 'ls' read "up", 'down' saved
-// "down", and 'ls' then saved "up" again from a status fetched before the
-// power-off. A box another command is working on is skipped and shown busy.
+// The box is loaded again once the lock is held, so the save cannot overwrite
+// what a concurrent 'down' or 'up' wrote after the listing was read. A box
+// another command is working on is skipped and shown busy.
 func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string, log *slog.Logger) (*state.Box, error) {
 	release, err := lockBox(dataDir, name, log)
 	if err != nil {

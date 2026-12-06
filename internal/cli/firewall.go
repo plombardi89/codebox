@@ -79,9 +79,8 @@ func firewallerFor(cmd *cobra.Command, reg *provider.Registry, dataDir, name str
 
 // saveFirewallState persists what a firewall change recorded in the box --
 // such as the ID of a firewall the provider had to create -- whether or not
-// the change succeeded. Without it the next command, reading the old state,
-// could not see that firewall at all: it could not be listed or revoked, and
-// a --ttl grant on it was never closed.
+// the change succeeded, so later commands can list, revoke and close a --ttl
+// grant on that firewall.
 func saveFirewallState(dataDir string, st *state.Box, log *slog.Logger) {
 	if err := state.Save(state.Path(datadir.BoxDir(dataDir, st.Name)), st, log); err != nil {
 		log.Error("could not persist box state after a firewall change", "name", st.Name, "error", err)
@@ -248,8 +247,8 @@ func runFirewallAllow(
 
 	// With --ttl, codebox owns the revoke -- but only of an allowance this
 	// command created. One that already existed belongs to whoever made it,
-	// such as the rule a --no-tailscale box is created with; revoking it at
-	// expiry used to cut off the only way into that box.
+	// such as the rule a --no-tailscale box is created with, which may be the
+	// only way into that box.
 	if allowErr == nil && !added {
 		_, err := fmt.Fprintf(out,
 			"Public SSH to %s was already allowed from %s; leaving that allowance in place, "+
@@ -294,9 +293,9 @@ func runFirewallAllow(
 		return err
 	}
 
-	// Holding the lock for the whole TTL locked the user out of every other
-	// command on the box -- including 'firewall revoke', which this command
-	// itself suggests -- for as long as an hour.
+	// Holding the lock for the whole TTL would lock the user out of every
+	// other command on the box, including the 'firewall revoke' this command
+	// suggests.
 	release()
 
 	return waitAndRevoke(cmd, fw, req.Config, dataDir, name, cidr, ttl, log)
@@ -549,9 +548,7 @@ func runFirewallRevoke(
 	}
 
 	// A box without Tailscale is reached only through these allowances, so
-	// removing them can lock the user out. The help text used to promise the
-	// box would stay "reachable over Tailscale only", which for such a box
-	// was not true.
+	// removing them can lock the user out.
 	if req.Box.Network == state.NetworkPublic {
 		ok, err := confirm(cmd, fmt.Sprintf(
 			"%s was created without Tailscale, so public SSH is the only way to reach it. Revoke anyway?", name))
@@ -592,8 +589,8 @@ func runFirewallRevoke(
 		return fmt.Errorf("revoking SSH from %s: %w", cidr, err)
 	}
 
-	// Saying "revoked" for a range that was never allowed hid typos: the
-	// intended range stayed open while the output looked right.
+	// Saying "revoked" for a range that was never allowed would hide a typo
+	// while the intended range stays open.
 	if !removed {
 		_, err := fmt.Fprintf(cmd.ErrOrStderr(),
 			"%s was not allowed to reach %s; nothing to revoke. See 'codebox firewall ls %s'.\n",

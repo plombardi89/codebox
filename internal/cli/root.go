@@ -24,11 +24,9 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		timeout time.Duration
 	)
 
-	// Resolved eagerly so --help still works without $HOME, but the failure is
-	// reported from PersistentPreRunE below. Attaching it to rootCmd.RunE
-	// alone meant subcommands never saw it: they ran with an empty data
-	// directory and scattered SSH keys into the working directory, which is
-	// exactly what defaultDataDirectory refuses to do.
+	// Resolved eagerly so --help still works without $HOME. The failure is
+	// reported from PersistentPreRunE, so that no subcommand runs with an
+	// empty data directory.
 	defaultDataDir, dataDirErr := defaultDataDirectory()
 
 	rootCmd := &cobra.Command{
@@ -95,10 +93,9 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 
 // defaultDataDirectory resolves the default location for codebox state.
 //
-// It deliberately does not fall back to the working directory when $HOME is
-// unset. That fallback silently scattered SSH private keys into whatever
-// directory the user happened to be in, and made `codebox ls` report a
-// different set of boxes depending on where it was run.
+// It does not fall back to the working directory when $HOME is unset: that
+// would scatter SSH private keys into whatever directory the user is in, and
+// make `codebox ls` list different boxes depending on where it runs.
 func defaultDataDirectory() (string, error) {
 	if dir := os.Getenv("CODEBOX_DATA_DIR"); dir != "" {
 		return dir, nil
