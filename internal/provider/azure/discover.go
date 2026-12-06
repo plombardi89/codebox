@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,7 +80,7 @@ func (a *azureProvider) Discover(ctx context.Context, cfg provider.Config) ([]pr
 // codeboxNameFromRG reports whether a resource group is a codebox belonging to
 // the given user, and returns the box name derived from it.
 func codeboxNameFromRG(rg *armresources.ResourceGroup, userObjectID string, log *slog.Logger) (string, bool) {
-	if rg == nil || rg.Name == nil || rg.Tags == nil {
+	if rg == nil || rg.Name == nil {
 		return "", false
 	}
 
@@ -119,17 +120,13 @@ func (a *azureProvider) syncBox(
 	name string,
 	rg *armresources.ResourceGroup,
 ) (provider.DiscoveredBox, error) {
-	log := a.log
 	rgName, tags := *rg.Name, rg.Tags
 
-	rgID := resourceGroupID(c.subID, rgName)
-
-	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, c.cred, rgID)
+	kvName, privKeyPEM, err := a.fetchSSHPrivateKey(ctx, c.cred, resourceGroupID(c.subID, rgName))
 	if err != nil {
 		return provider.DiscoveredBox{}, err
 	}
 
-	// 3. Query VM to get status, IP, and image.
 	vm, err := c.vms.Get(ctx, rgName, boxVMName, &armcompute.VirtualMachinesClientGetOptions{
 		Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView),
 	})
@@ -137,56 +134,32 @@ func (a *azureProvider) syncBox(
 		return provider.DiscoveredBox{}, fmt.Errorf("getting VM: %w", err)
 	}
 
-	// Determine power state.
 	status := state.StatusUnknown
-
 	if vm.Properties != nil && vm.Properties.InstanceView != nil {
-		powerState := extractPowerState(vm.Properties.InstanceView.Statuses)
-		switch powerState {
-		case "running":
-			status = state.StatusUp
-		case "deallocated", "stopped":
-			status = state.StatusDown
+		status = statusOf(extractPowerState(vm.Properties.InstanceView.Statuses))
+	}
+
+	// The image name is the community gallery image ID's segment after
+	// "Images".
+	var image string
+
+	if p := vm.Properties; p != nil && p.StorageProfile != nil && p.StorageProfile.ImageReference != nil &&
+		p.StorageProfile.ImageReference.CommunityGalleryImageID != nil {
+		parts := strings.Split(*p.StorageProfile.ImageReference.CommunityGalleryImageID, "/")
+		if i := slices.Index(parts, "Images"); i >= 0 && i+1 < len(parts) {
+			image = parts[i+1]
 		}
 	}
 
-	// Determine image name.
-	image := ""
-
-	if vm.Properties != nil && vm.Properties.StorageProfile != nil && vm.Properties.StorageProfile.ImageReference != nil {
-		ref := vm.Properties.StorageProfile.ImageReference
-		if ref.CommunityGalleryImageID != nil {
-			// Extract image name from community gallery path.
-			parts := strings.Split(*ref.CommunityGalleryImageID, "/")
-			for i, p := range parts {
-				if p == "Images" && i+1 < len(parts) {
-					image = parts[i+1]
-					break
-				}
-			}
-		}
-
-		if image == "" && ref.Offer != nil {
-			image = *ref.Offer
-		}
-	}
-
-	// Fetch public IP if the VM is up.
 	var ip string
 
 	if status == state.StatusUp {
-		pipResp, err := c.pips.Get(ctx, rgName, "codebox", nil)
-		if err != nil {
-			// A running box with no IP cannot be reached, and the resulting
-			// state would send the readiness probe to ":2222". Say so.
-			log.Warn("could not fetch public IP; the box will have no reachable address",
-				"resource_group", rgName, "error", err)
-		} else if pipResp.Properties != nil && pipResp.Properties.IPAddress != nil {
-			ip = *pipResp.Properties.IPAddress
-		}
-
-		if ip == "" {
-			log.Warn("box reports as running but has no public IP address", "name", name)
+		// A running box with no IP cannot be reached, and the resulting
+		// state would send the readiness probe to ":2222". Say so.
+		ip, err = a.fetchPublicIP(ctx, c, rgName)
+		if err != nil || ip == "" {
+			a.log.Warn("box reports as running but has no reachable public IP address",
+				"name", name, "resource_group", rgName, "error", err)
 
 			status = state.StatusUnknown
 		}

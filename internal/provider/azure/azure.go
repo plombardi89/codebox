@@ -388,6 +388,18 @@ func extractPowerState(statuses []*armcompute.InstanceViewStatus) string {
 	return "unknown"
 }
 
+// statusOf returns the box status a VM power state means.
+func statusOf(powerState string) string {
+	switch powerState {
+	case "running":
+		return state.StatusUp
+	case "deallocated", "stopped":
+		return state.StatusDown
+	default:
+		return state.StatusUnknown
+	}
+}
+
 // provisioningFailure returns an error if a VM's instance view reports that
 // it was never provisioned.
 //
@@ -1024,19 +1036,12 @@ func (a *azureProvider) Status(ctx context.Context, req provider.Request) error 
 	}
 
 	powerState := extractPowerState(resp.Statuses)
-	switch powerState {
-	case "running":
-		st.Status = state.StatusUp
-	case "deallocated":
-		st.Status = state.StatusDown
-	case "stopped":
-		st.Status = state.StatusDown
-
+	if powerState == "stopped" {
 		a.log.Warn("VM is stopped but still allocated, so it is still billed; "+
 			"'codebox down' deallocates it", "name", st.Name)
-	default:
-		st.Status = state.StatusUnknown
 	}
+
+	st.Status = statusOf(powerState)
 
 	if st.Status == state.StatusUp {
 		ip, err := a.fetchPublicIP(ctx, c, rg)
