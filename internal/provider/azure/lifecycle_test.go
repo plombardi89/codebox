@@ -897,6 +897,10 @@ func TestDiscover_RecordsRegionAndSize(t *testing.T) {
 	if pd[KeyLocation] != "westeurope" || pd[KeyVMSize] != DefaultVMSize {
 		t.Errorf("location = %q, size = %q, want westeurope and %s", pd[KeyLocation], pd[KeyVMSize], DefaultVMSize)
 	}
+
+	if got := found[0].Box.SSHPort; got != state.DefaultSSHPort {
+		t.Errorf("SSHPort = %d, want %d", got, state.DefaultSSHPort)
+	}
 }
 
 // TestUp_RetriesAStartThatFailedBefore covers a failed start of a deallocated

@@ -62,7 +62,6 @@ const boxVMName = "codebox"
 const (
 	tagManaged = "codebox-managed"
 	tagUserID  = "codebox-user-id"
-	tagSSHPort = "codebox-ssh-port"
 	tagNetwork = "codebox-network"
 	tagProfile = "codebox-profile"
 
@@ -555,7 +554,6 @@ func (a *azureProvider) createNetworkPrereqs(
 	tags := map[string]*string{
 		tagManaged: to.Ptr("true"),
 		tagUserID:  to.Ptr(identity.ObjectID),
-		tagSSHPort: to.Ptr(fmt.Sprintf("%d", state.DefaultSSHPort)),
 		tagNetwork: to.Ptr(st.Network),
 		tagKey:     to.Ptr(keyID),
 	}

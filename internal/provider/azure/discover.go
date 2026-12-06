@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
@@ -211,9 +210,6 @@ func (a *azureProvider) syncBox(
 		}
 	}
 
-	// 4. Read SSH port from resource group tag.
-	sshPort := parseSSHPortTag(azureutil.TagValue(tags, tagSSHPort), log)
-
 	// Boxes are created on the tailnet unless asked otherwise, so that is
 	// the mode assumed for a group without the tag.
 	network := azureutil.TagValue(tags, tagNetwork)
@@ -228,7 +224,7 @@ func (a *azureProvider) syncBox(
 		Provider: Name,
 		Status:   status,
 		IP:       ip,
-		SSHPort:  sshPort,
+		SSHPort:  state.DefaultSSHPort,
 		Image:    image,
 		Profile:  azureutil.TagValue(tags, tagProfile),
 		Network:  network,
@@ -282,33 +278,4 @@ func (a *azureProvider) fetchSSHPrivateKey(
 	}
 
 	return kvName, []byte(*resp.Value), nil
-}
-
-// parseSSHPortTag reads the SSH port from a resource group tag.
-//
-// fmt.Sscanf was previously used and silently accepted trailing garbage, so
-// "2222abc" parsed as 2222 with no warning and "-1" produced "ssh -p -1".
-func parseSSHPortTag(raw string, log *slog.Logger) int {
-	if raw == "" {
-		return state.DefaultSSHPort
-	}
-
-	port, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		log.Warn("could not parse SSH port tag, using default",
-			"port_str", raw, "default", state.DefaultSSHPort, "error", err)
-
-		return state.DefaultSSHPort
-	}
-
-	const maxPort = 65535
-
-	if port < 1 || port > maxPort {
-		log.Warn("SSH port tag out of range, using default",
-			"port", port, "default", state.DefaultSSHPort)
-
-		return state.DefaultSSHPort
-	}
-
-	return port
 }
