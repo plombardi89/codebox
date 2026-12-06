@@ -211,3 +211,50 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 		t.Error("RevokeSSH rewrote another box's firewall")
 	}
 }
+
+// TestDelete_FindsAnUnrecordedServer covers a create whose response was lost,
+// leaving the server's ID unrecorded: Delete left the VM running, then
+// refused to delete the box's firewall as attached to someone else's server.
+func TestDelete_FindsAnUnrecordedServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	labels := ownLabels(t, req)
+
+	serverID := api.addServer("mybox", "running", labels)
+	fwID := api.addFirewall("codebox-mybox", labels, nil)
+	api.attach(fwID, serverID)
+
+	req.Box.ProviderData = map[string]string{KeyFirewallID: strconv.FormatInt(fwID, 10)}
+
+	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if _, ok := api.firewall(fwID); ok {
+		t.Error("the box's firewall survived Delete")
+	}
+
+	if api.server(serverID).ID != 0 {
+		t.Error("the box's server survived Delete")
+	}
+}
+
+// TestDelete_LeavesAnotherBoxsServer ensures the lookup by name never takes a
+// same-named server created for another key pair.
+func TestDelete_LeavesAnotherBoxsServer(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	other := api.addServer("mybox", "running", boxLabels("mybox", "another-key"))
+
+	if err := p.Delete(context.Background(), provider.Request{Box: req.Box, SSHPublicKey: req.SSHPublicKey}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if api.server(other).ID == 0 {
+		t.Error("another box's server was deleted")
+	}
+}

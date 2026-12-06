@@ -520,6 +520,10 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
+	if err := h.findUnrecordedServer(ctx, client, req); err != nil {
+		return err
+	}
+
 	serverID := recordedServerID(st)
 	server, err := getServer(ctx, client, st)
 
@@ -572,6 +576,41 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	if len(errs) > 0 {
 		return fmt.Errorf("cleaning up the box's remaining resources: %w", errors.Join(errs...))
 	}
+
+	return nil
+}
+
+// findUnrecordedServer records the box's server when its ID was never saved,
+// as after a create whose response was lost.
+//
+// Delete then found no server: it left the box's VM running, and refused to
+// delete its firewall as "attached to a server that does not belong to the
+// box". The server is looked up by name and taken only if its labels carry
+// the box's key, as Up does; a same-named server that is not the box's is
+// left alone.
+func (h *hetznerProvider) findUnrecordedServer(ctx context.Context, client *hcloud.Client, req provider.Request) error {
+	st := req.Box
+	if st.ProviderData[KeyServerID] != "" || req.SSHPublicKey == "" {
+		return nil
+	}
+
+	key, err := keyLabel(req.SSHPublicKey)
+	if err != nil {
+		return err
+	}
+
+	server, _, err := client.Server.GetByName(ctx, st.Name)
+	if err != nil {
+		return fmt.Errorf("checking for an unrecorded server named %q: %w", st.Name, err)
+	}
+
+	if server == nil || !ownedByName(server.Labels, st.Name, key) {
+		return nil
+	}
+
+	h.log.Warn("found the box's unrecorded server", "name", st.Name, "server_id", server.ID)
+	st.EnsureProviderData()
+	st.ProviderData[KeyServerID] = strconv.FormatInt(server.ID, 10)
 
 	return nil
 }
