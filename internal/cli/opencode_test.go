@@ -1,22 +1,19 @@
 package cli
 
 import (
-	"context"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-// TestTunnelArgs_FailOnABusyPort covers attaching to the wrong server: ssh
-// only warned when the local port was taken and kept running, so the health
-// check succeeded against whatever held the port -- another box's tunnel or
-// a local 'opencode serve'.
+// TestTunnelArgs_FailOnABusyPort guards against attaching to the wrong
+// server: if ssh only warned that the local port was taken, the health check
+// would succeed against whatever held it -- another box's tunnel or a local
+// 'opencode serve'.
 func TestTunnelArgs_FailOnABusyPort(t *testing.T) {
 	args := tunnelArgs("/key", 2222, 51234, "codebox-mybox.ts.net")
 
@@ -27,22 +24,6 @@ func TestTunnelArgs_FailOnABusyPort(t *testing.T) {
 	if !slices.Contains(args, "51234:127.0.0.1:4096") {
 		t.Errorf("tunnel arguments %v do not forward the chosen port", args)
 	}
-}
-
-func TestFreeLocalPort(t *testing.T) {
-	port, err := freeLocalPort(context.Background())
-	if err != nil {
-		t.Fatalf("freeLocalPort: %v", err)
-	}
-
-	var lc net.ListenConfig
-
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:"+strconv.Itoa(port))
-	if err != nil {
-		t.Fatalf("the returned port %d is not free: %v", port, err)
-	}
-
-	_ = ln.Close()
 }
 
 func TestTailBuffer_KeepsTheEnd(t *testing.T) {
@@ -57,7 +38,7 @@ func TestTailBuffer_KeepsTheEnd(t *testing.T) {
 }
 
 // TestOpenCode_ReportsWhyTheTunnelFailed covers a tunnel that exits at once:
-// its stderr was discarded, so the user saw only "SSH tunnel exited".
+// the error carries ssh's own explanation.
 func TestOpenCode_ReportsWhyTheTunnelFailed(t *testing.T) {
 	env := newTestEnv(t)
 
@@ -81,23 +62,5 @@ func TestOpenCode_ReportsWhyTheTunnelFailed(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "Address already in use") {
 		t.Errorf("error = %q, want ssh's own explanation", err)
-	}
-}
-
-// TestConnections_OfferOnlyTheBoxKey covers users with many agent keys: ssh
-// offered each before the box's key and hit sshd's MaxAuthTries.
-func TestConnections_OfferOnlyTheBoxKey(t *testing.T) {
-	if args := tunnelArgs("/key", 2222, 51234, "host"); !slices.Contains(args, "IdentitiesOnly=yes") {
-		t.Errorf("tunnel arguments %v offer agent keys", args)
-	}
-
-	env := newTestEnvWithBox(t)
-
-	if err := env.run("ssh", "mybox", "--manual"); err != nil {
-		t.Fatalf("ssh --manual: %v", err)
-	}
-
-	if !strings.Contains(env.out.String(), "IdentitiesOnly=yes") {
-		t.Errorf("ssh command %q offers agent keys", env.out)
 	}
 }

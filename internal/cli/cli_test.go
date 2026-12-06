@@ -356,13 +356,24 @@ func TestParsePathPairs(t *testing.T) {
 	}
 }
 
-// TestRm_DeletesRemoteAndLocal covers the whole irreversible path.
+// TestRm_DeletesRemoteAndLocal covers the whole irreversible path. A tailnet
+// box leaves the tailnet first: left on it, the deleted box would hold its
+// name, and a new box of the same name would join as codebox-<name>-1.
 func TestRm_DeletesRemoteAndLocal(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+	env := newTestEnvWithBox(t)
+
+	logouts := stubLogout(t, nil, func() {
+		if env.provider.deleteCalls != 0 {
+			t.Error("the box was deleted before it left the tailnet")
+		}
+	})
 
 	if err := env.run("rm", "mybox", "--yes"); err != nil {
 		t.Fatalf("rm: %v", err)
+	}
+
+	if logouts.Load() != 1 {
+		t.Errorf("logout called %d times, want once", logouts.Load())
 	}
 
 	if env.provider.deleteCalls != 1 {
