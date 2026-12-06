@@ -10,7 +10,8 @@ Supported on Linux and macOS.
 
 - Go 1.25+ (the build pins toolchain go1.26.7, which Go fetches automatically)
 - A Hetzner API token (`HCLOUD_TOKEN`) or Azure credentials (`AZURE_SUBSCRIPTION_ID` + `az login`)
-- A Tailscale auth key (`TAILSCALE_AUTHKEY`) — use an ephemeral, pre-authorized key
+- A Tailscale auth key (`TAILSCALE_AUTHKEY`) for creating boxes — see [Tailscale keys](#tailscale-keys)
+- This machine connected to the same tailnet, with MagicDNS enabled and the `tailscale` command available (it is how codebox finds its boxes)
 - [mutagen](https://mutagen.io/) 0.12+ installed locally (only for `filesync`)
 - [opencode](https://opencode.ai/) installed locally (only for `codebox opencode`)
 
@@ -49,66 +50,96 @@ codebox opencode mybox
 # Stop the VM, keeping it for later
 codebox down mybox
 
+# Start it again; no auth key is needed for this
+codebox up mybox
+
 # Delete it permanently
 codebox rm mybox
 ```
 
 ## Networking model
 
-Every box joins your tailnet as `codebox-<name>` and is reached by that MagicDNS name. Its cloud firewall permits no inbound SSH at all, so the box has no publicly reachable SSH port.
+Every box joins your tailnet asking for the hostname `codebox-<name>`, and its cloud firewall permits no inbound SSH at all, so the box has no publicly reachable SSH port. There is no bootstrap window either: readiness is probed over the tailnet, so no public path is ever opened, not even temporarily.
 
-This removes a class of exposure rather than narrowing it. There is no bootstrap window either: readiness is probed over the tailnet, so no public path is ever opened, not even temporarily.
+codebox finds a box by asking the local Tailscale client which online machine reports that hostname, and connects to its MagicDNS name. This matters because the name a box asks for is not always the name it gets: a machine that has gone away keeps its name for a while (indefinitely, unless removed), so a box recreated under the same name typically joins as `codebox-<name>-1`. codebox follows it either way, and records the name it was reached at.
 
-**Without Tailscale.** `--no-tailscale` provisions a box reachable over its public IP. The firewall is then scoped to your machine's detected public address, or to `--ssh-allow-cidr` if you pass one. It is never opened to the internet implicitly.
+**Without Tailscale.** `codebox up --no-tailscale` creates a box reachable over its public IP. The firewall is then scoped to your machine's detected public IPv4 address, or to `--ssh-allow-cidr` if you pass one. It is never opened to the internet implicitly. A box keeps the network mode it was created with; `--recreate --no-tailscale` changes it.
 
-**Break-glass.** When the tailnet is unavailable, `codebox firewall` temporarily opens public SSH:
+**Break-glass.** When the tailnet is unavailable, open public SSH, connect to the public IP, and close it again:
 
 ```sh
-codebox firewall ls mybox                      # what is currently allowed
 codebox firewall allow mybox                   # allow this machine's address
+codebox ssh mybox --public                     # connect to the public IP
+codebox firewall revoke mybox --all            # close it again
+
+codebox firewall ls mybox                      # what is currently allowed
 codebox firewall allow mybox 203.0.113.0/24    # allow a specific range
 codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
-codebox firewall revoke mybox --all            # close it again
 ```
 
-Opening a box to the entire internet requires an explicit `--allow-any`. With `--ttl`, codebox stays running and revokes the rule when the time expires or when you press Ctrl-C.
+Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. With `--ttl`, codebox stays running and revokes the rule when the time expires or when you press Ctrl-C. It only ever revokes a rule it added, and does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
+
+### Tailscale keys
+
+Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: the key is only used when a box first joins.
+
+- **Not ephemeral.** Tailscale deletes an ephemeral machine 30–60 minutes after it goes offline. A box stopped with `codebox down` for longer than that comes back logged out of the tailnet, and since its firewall denies public SSH it cannot be reached except through the break-glass path.
+- **Tagged.** A tag (for example `tag:codebox`) disables node-key expiry, which would otherwise drop a long-lived box off the tailnet after 180 days, and lets your ACLs grant access to boxes as a group:
+
+  ```json
+  "tagOwners": { "tag:codebox": ["autogroup:admin"] },
+  "grants": [{ "src": ["autogroup:member"], "dst": ["tag:codebox"], "ip": ["tcp:2222"] }]
+  ```
+
+- **Pre-authorized**, so a new box does not wait for approval in the admin console.
+
+OAuth client secrets (`tskey-client-...`) are not supported.
+
+When a box is deleted or recreated, codebox logs it out of the tailnet first. A logged-out machine created with a non-ephemeral key stays listed in the [admin console](https://login.tailscale.com/admin/machines) and keeps its name until you remove it there; codebox finds the replacement regardless.
 
 ## Commands
 
 ### `codebox up <name>`
 
-Create or start a codebox. If the box already exists, it resumes the existing VM.
+Create a codebox, or start an existing one.
 
 ```sh
 codebox up mybox
 codebox up mybox --provider azure --azure-vm-size standard_d4ads_v6
 codebox up mybox --profile python
-codebox up mybox --recreate              # destroy the VM and recreate with fresh cloud-init
 codebox up mybox --no-tailscale          # public IP instead of a tailnet
+codebox up mybox --recreate              # destroy the VM and recreate with fresh cloud-init
 codebox up mybox --wait 10m              # wait up to 10m for SSH
 codebox up mybox --wait 0                # skip waiting for SSH
 ```
 
+Starting an existing box needs only the provider's credentials: its network mode, profile, region and size were recorded when it was created. `--no-tailscale`, `--ssh-allow-cidr` and `--profile` apply only when a box is created, and are refused for an existing one; use `--recreate` to change them.
+
+`--recreate` destroys the VM **and its boot disk** — anything on it that is not saved elsewhere is lost — and builds a new one. Every input is validated first, then it asks for confirmation; pass `--yes` in scripts.
+
+If a box's VM has been deleted outside codebox, `up` creates a new one, and only then needs `TAILSCALE_AUTHKEY`.
+
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--provider` | `hetzner` | Cloud provider (`hetzner` or `azure`) |
-| `--profile` | | Box profile name (see [Profiles](#profiles)) |
-| `--recreate` | `false` | Delete and recreate the VM with fresh cloud-init |
-| `--no-tailscale` | `false` | Provision without Tailscale; reachable over public IP |
-| `--ssh-allow-cidr` | | Source range for SSH when `--no-tailscale` is used |
+| `--profile` | | Box profile name (see [Profiles](#profiles)); creation only |
+| `--recreate` | `false` | Destroy and recreate the VM with fresh cloud-init |
+| `--yes`, `-y` | `false` | Skip the `--recreate` confirmation |
+| `--no-tailscale` | `false` | Reach the box over its public IP; creation only |
+| `--ssh-allow-cidr` | | Source range for SSH with `--no-tailscale`; creation only |
 | `--wait` | `5m` | Wait for SSH after the VM is ready (`0` to disable) |
 | `--hetzner-server-type` | `cx33` | Hetzner server type |
 | `--hetzner-location` | `hel1` | Hetzner datacenter location |
 | `--hetzner-image` | `fedora-43` | Hetzner OS image |
-| `--azure-vm-size` | `standard_d2ads_v6` | Azure VM size |
-| `--azure-location` | `canadacentral` | Azure region |
-| `--azure-subscription-id` | | Overrides `AZURE_SUBSCRIPTION_ID` |
+| `--azure-vm-size` | `standard_d2ads_v6` | Azure VM size; on `--recreate`, an explicit value resizes the box |
+| `--azure-location` | `canadacentral` | Azure region; fixed once a box exists |
+| `--azure-subscription-id` | | Overrides `AZURE_SUBSCRIPTION_ID` for new boxes; must match an existing box's subscription |
 
 Provider flags are contributed by the providers themselves and are available on every command that needs them.
 
 ### `codebox down <name>`
 
-Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it.
+Stop a codebox. Cloud resources and local state are preserved, so `codebox up` can restart it. A box recorded as stopped is checked with the provider first, so one started from the cloud console is still stopped.
 
 ### `codebox rm <name>`
 
@@ -118,9 +149,14 @@ Delete a codebox: stop the VM, destroy its cloud resources, and remove local sta
 codebox rm mybox
 codebox rm mybox --yes           # skip the prompt
 codebox rm mybox --keep-local    # delete cloud resources, keep local state
+codebox rm mybox --forget        # remove local state only, for a box codebox can no longer manage
 ```
 
-Remote and local deletion happen together by default. Removing only the local state would leave a running, billed VM with no record of it — unrecoverable on providers that cannot enumerate boxes.
+Remote and local deletion happen together by default. Removing only the local state would leave a running, billed VM with no record of it — unrecoverable on providers that cannot enumerate boxes. If the cloud deletion fails partway, the local state is kept and records what is left, so `rm` can be retried.
+
+`--keep-local` marks the box `deleted`; `codebox up` creates it again with the same key pair.
+
+`--forget` is the escape hatch for a box whose state is unreadable, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state.
 
 ### `codebox ssh <name>`
 
@@ -130,6 +166,7 @@ SSH into a codebox.
 codebox ssh mybox
 codebox ssh mybox --wait 10m               # wait up to 10m for SSH to be ready
 codebox ssh mybox --manual                 # print the ssh command instead of running it
+codebox ssh mybox --public                 # connect to the public IP (break-glass)
 ```
 
 ### `codebox opencode <name>`
@@ -141,9 +178,10 @@ The VM runs `opencode serve` as a systemd user service that starts on boot and s
 ```sh
 codebox opencode mybox
 codebox opencode mybox --wait 5m                # wait for SSH first
-codebox opencode mybox --port 8080              # different local port
+codebox opencode mybox --port 8080              # a specific local port (default: a free one)
 codebox opencode mybox --dir /home/dev/project  # set the working directory
 codebox opencode mybox -s <session-id>          # reconnect to a session
+codebox opencode mybox --public                 # tunnel over the public IP (break-glass)
 ```
 
 ### `codebox ls`
@@ -156,11 +194,11 @@ codebox ls --refresh    # query each provider for live status
 codebox ls --json       # machine-readable output
 ```
 
-State is read from the local data directory, so it can be stale if a box was changed from the cloud console. `--refresh` queries each provider and persists what it finds.
+State is read from the local data directory, so it can be stale if a box was changed from the cloud console. `--refresh` queries each provider and persists what it finds; a box another codebox command is working on is shown as `busy` and left alone.
 
 ### `codebox firewall`
 
-Inspect and adjust public SSH access. See [Networking model](#networking-model).
+Inspect and adjust public SSH access. See [Networking model](#networking-model). `codebox firewall ls` warns if no cloud firewall protects a box at all.
 
 ### `codebox filesync`
 
@@ -186,7 +224,7 @@ codebox sync
 codebox sync --provider azure
 ```
 
-Only providers that can enumerate a user's boxes support this. Azure does so via resource group tags and Key Vault; Hetzner has no equivalent. Existing local state is never overwritten.
+Only providers that can enumerate a user's boxes support this. Azure does so via resource group tags and Key Vault; Hetzner has no equivalent. A box that already exists locally is skipped before anything is written, and an existing SSH key is never replaced. The command exits non-zero if any box could not be adopted.
 
 ### Global flags
 
@@ -197,7 +235,7 @@ Only providers that can enumerate a user's boxes support this. Azure does so via
 | `-v, --verbose` | `false` | Enable debug logging |
 | `--version` | | Print build metadata |
 
-Ctrl-C cancels cleanly, unwinding in-flight work and persisting state. A second Ctrl-C exits immediately. Exit codes: `0` success, `1` failure, `130` interrupted.
+Ctrl-C, closing the terminal, and SIGTERM cancel cleanly, unwinding in-flight work and persisting state. A second signal exits immediately. Exit codes: `0` success, `1` failure, and `128` plus the signal number when interrupted (`130` for Ctrl-C, `129` for a closed terminal, `143` for SIGTERM). An error that happens after an interrupt — such as failing to revoke a temporary firewall rule — is still printed.
 
 ### Shell completion
 
@@ -218,20 +256,23 @@ packages:
   - python3
   - python3-pip
   - python3-devel
+  - "@development-tools"
 ```
 
 ```sh
 codebox up mybox --profile python
 ```
 
-Parsing is strict: an unknown key is an error rather than being silently ignored, so a typo such as `packagess:` is reported instead of yielding a box missing every tool you asked for.
+Parsing is strict: an unknown key is an error rather than being silently ignored, so a typo such as `packagess:` is reported instead of yielding a box missing every tool you asked for. Package names are validated too — letters, digits and `@._+:-`, not starting with `-` — since they are installed by a command run as root.
 
-The profile is persisted in the box state and reused on `--recreate` unless a different `--profile` is passed.
+The profile is recorded with the box and reused on `--recreate` unless a different `--profile` is passed.
 
 ## VM setup
 
 VMs are provisioned with cloud-init on Fedora:
 
+- **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterwards
+- **Packages:** the baseline set and profile packages are installed after the tailnet join, so a large profile does not delay reaching the box
 - **User:** `dev` with passwordless sudo and SSH key auth
 - **Shell:** zsh with Oh My Zsh and the Aphrodite theme
 - **Prompt:** `[codebox:<name>]` prepended to the zsh prompt
@@ -241,9 +282,9 @@ VMs are provisioned with cloud-init on Fedora:
 - **Firewall:** the cloud firewall denies inbound SSH; in-guest firewalld additionally opens 2222/tcp and removes the default ssh service
 - **SELinux:** port 2222 allowed for sshd
 - **fail2ban:** enabled, monitoring sshd on port 2222
-- **Tailscale:** joins the tailnet as `codebox-<name>`
+- **Upgrades:** a full `dnf upgrade` runs in the background once setup is done. It may restart `sshd` or `tailscaled` early in your first session, and a new kernel takes effect only after you reboot the box yourself
 
-Profile packages are installed alongside the baseline set. The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
+The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
 
 ## Data directory
 
@@ -256,27 +297,30 @@ Profile packages are installed alongside the baseline set. The rendered document
 │       └── id_ed25519.pub  # 0644
 ├── profiles/<name>.yaml
 ├── ssh_config              # 0600, Include-d from ~/.ssh/config
-└── .locks/<box>.lock       # advisory locks
+└── .locks/                 # advisory locks: <box>.lock, ssh_config.lock
 ```
 
 Box names are restricted to lowercase letters, digits and hyphens, starting and ending with an alphanumeric, up to 55 characters. The name becomes a filesystem path, a cloud resource name, an SSH host alias, and a DNS label, so a single conservative charset is enforced everywhere.
 
-Concurrent operations on a box are serialised with an advisory lock. `codebox up` records a provisioning state before calling the provider, so an interrupted creation still leaves the resource IDs needed to clean up.
+Concurrent operations on a box are rejected with an advisory lock: a second command fails at once rather than queueing. `codebox up` records each cloud resource's ID as soon as the resource exists, so an interrupted or failed creation still leaves what is needed to clean up with `codebox rm`. Edits to the shared `ssh_config` take a lock of their own.
 
-The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. All config writes are atomic.
+The first time codebox modifies `~/.ssh/config` it saves a copy to `~/.ssh/config.codebox-backup`. All config writes are atomic, follow symlinks (including dangling ones), and keep the file's owner.
+
+Do not run an older codebox against a data directory used by this one: older versions cannot read the current state format and may lose recorded resource IDs.
 
 ## Security notes
 
 - Secrets are typed and cannot be rendered by any formatting verb or log call. The logger additionally redacts attributes whose keys look sensitive.
 - SSH private keys are per-box, ed25519, mode 0600, and never leave the machine except to Azure Key Vault, which exists so a box can be adopted from another machine.
 - Cloud firewalls deny inbound SSH by default on both providers, and `codebox firewall` merges rather than replaces, so rules codebox did not create are left alone.
+- codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent.
 
 **Known gap.** Host key verification is not implemented: the readiness probe,
 `codebox ssh`, `codebox opencode` and the generated `ssh_config` all accept any
 host key. Inside the tailnet the exposure is small; on the break-glass public
-path it is not. Trust-on-first-use pinning is tracked separately.
+path it is not.
 
-**Known gap.** `TAILSCALE_AUTHKEY` travels in cloud-init user-data, which Hetzner's metadata service serves unauthenticated to any process on the box, and which both providers return via their read APIs. Use ephemeral, pre-authorized, short-TTL keys.
+**Known gap.** `TAILSCALE_AUTHKEY` travels in cloud-init user-data, which Hetzner's metadata service serves unauthenticated to any process on the box, and which both providers return via their read APIs. Use single-use keys, so a key read from user-data after the box has joined cannot add another machine to your tailnet.
 
 ## License
 

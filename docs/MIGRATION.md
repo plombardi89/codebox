@@ -1,8 +1,6 @@
 # Migrating
 
-This release changes the command surface, the on-disk state format, and the
-default network posture. Existing boxes keep working, but some commands have
-moved and new boxes are provisioned differently.
+This release changes the command surface and the default network posture.
 
 ## Command changes
 
@@ -12,17 +10,21 @@ moved and new boxes are provisioned differently.
 | `codebox down <name> --delete --delete-local-storage` | `codebox rm <name>` |
 | `codebox down <name> --delete-local-storage` | no longer possible (see below) |
 | `codebox down <name>` | unchanged — stops the VM only |
+| `codebox up <name> --tailscale` | Tailscale is the default; `--tailscale` is gone |
+| `codebox up <name> --recreate` | now asks for confirmation; add `--yes` in scripts |
+| `codebox ssh <name> --wait` | `--wait` needs a value, e.g. `--wait 5m` |
 
 `down` now only stops a box. Deletion moved to `rm`, which removes the cloud
 resources and the local state together and prompts before doing so. Pass
 `--yes` to skip the prompt in scripts, or `--keep-local` to delete only the
 cloud resources.
 
-`--delete-local-storage` on its own has no replacement, and that is deliberate.
-It removed the only local record of a box while its cloud resources kept
-running and billing, which is unrecoverable on providers that cannot enumerate
-boxes. If you want that behaviour, use `codebox rm --keep-local` and then
-delete the directory yourself.
+`--delete-local-storage` on its own has no direct replacement, and that is
+deliberate: it removed the only local record of a box while its cloud
+resources kept running and billing, which is unrecoverable on providers that
+cannot enumerate boxes. For a box codebox can no longer manage at all — its
+state is unreadable or its cloud account is gone — use `codebox rm --forget`,
+which lists the resources codebox recorded before forgetting the box.
 
 ## `--wait`
 
@@ -40,10 +42,13 @@ relied on a bare `--wait`, pass `--wait 5m` explicitly.
 
 ## Networking
 
-New boxes join a Tailscale tailnet and their cloud firewall denies inbound SSH
-from the public internet. `codebox up` now requires `TAILSCALE_AUTHKEY`.
+Boxes join a Tailscale tailnet and their cloud firewall denies inbound SSH
+from the public internet. Creating a box now requires `TAILSCALE_AUTHKEY`;
+starting an existing one does not. See the README's
+[Tailscale keys](README.md#tailscale-keys) section for the kind of key to use —
+in short, tagged, pre-authorized and **not** ephemeral.
 
-To keep the previous behaviour of a publicly reachable box:
+To create a publicly reachable box instead:
 
 ```sh
 codebox up mybox --no-tailscale
@@ -52,63 +57,28 @@ codebox up mybox --no-tailscale
 The firewall is then scoped to your machine's detected public address rather
 than being open to the internet. Override with `--ssh-allow-cidr`.
 
-**Existing boxes keep the firewall rules they were created with.** An Azure box
-created before this change carries an NSG rule whose source is the wildcard
-`*`, which means every address on the internet. It stays that way until you act.
+A box keeps the network mode it was created with. `--no-tailscale`,
+`--ssh-allow-cidr` and `--profile` are refused when starting an existing box;
+rebuild it with `codebox up <name> --recreate` to change them.
 
-Check what is currently allowed:
+If you need temporary public access to a tailnet box, use
+`codebox firewall allow <name>` and connect with `codebox ssh <name> --public`.
 
-```sh
-codebox firewall ls <name>
-```
+## State and downgrades
 
-A legacy box reports `0.0.0.0/0`. Close it without recreating the box:
+`state.json` now carries a `schema_version` and snake_case keys. A file
+written by a newer codebox is rejected rather than silently downgraded.
 
-```sh
-codebox firewall revoke <name> --all
-```
-
-That leaves the box reachable over the tailnet only. Recreating it with
-`codebox up <name> --recreate` achieves the same and also adopts the current
-cloud-init configuration.
-
-If you need temporary public access to any box, use `codebox firewall allow`
-rather than reverting to `--no-tailscale`.
-
-## State format
-
-`state.json` gained a `schema_version` field and its keys are now snake_case.
-Files written by earlier versions are detected by the absence of that field and
-decoded through the old layout, so nothing is lost. No action is needed.
-
-This matters more than it sounds. `encoding/json` accepts a case-insensitive
-key match but not one across a separator, so `ProviderData` does not bind to
-`provider_data`. Decoding a pre-versioning file through the current struct
-would silently produce an empty `ProviderData` — discarding the cloud resource
-identifiers that are the only way to find and delete a running VM — and the
-next write would make that permanent.
-
-One behavioural change: a file written by a *newer* codebox is now rejected
-rather than silently downgraded, which previously dropped unknown fields on the
-next write.
-
-Lock files moved from `<dataDir>/<box>/.lock` to `<dataDir>/.locks/<box>.lock`.
-Stale files at the old path are harmless and can be deleted.
-
-## Azure Key Vault names
-
-Vault names are derived from a hash of the resource group ID, and that hash was
-widened from 32 to 64 bits because Key Vault names are globally unique across
-all of Azure.
-
-Existing vaults are found automatically: read paths try the current name and
-fall back to the legacy one, logging a warning when the legacy name is used.
-Recreating a box migrates it to the new name. No action is required, but a box
-that is never recreated keeps using its legacy vault.
+**Do not run an older codebox against a data directory used by this
+version.** Older versions read these files without understanding them and can
+lose the recorded cloud resource IDs on their next write.
 
 ## Provider interface
 
 If you have written code against `internal/provider`, the interface changed
 substantially: methods take a `provider.Request` instead of loose arguments,
-options are typed per provider rather than a `map[string]string`, and secrets
-are wrapped in `provider.Secret`. See `internal/provider/provider.go`.
+options are typed per provider rather than a `map[string]string`, secrets are
+wrapped in `provider.Secret`, `Up` returns `provider.ErrNeedsCreate` when a
+resume finds no VM, `Discoverer.Discover` returns keys instead of writing them,
+and the `Firewaller` methods report what they changed. See
+`internal/provider/provider.go` and `internal/provider/firewall.go`.
