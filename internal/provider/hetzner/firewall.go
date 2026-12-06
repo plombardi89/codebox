@@ -359,29 +359,28 @@ func (h *hetznerProvider) AllowSSH(ctx context.Context, req provider.Request, ci
 	}
 
 	allowed := currentSSHCIDRs(fw)
-	if slices.Contains(allowed, cidr) {
-		return false, nil
+
+	added := !slices.Contains(allowed, cidr)
+	if added {
+		// Label a firewall created here with the box's key when it is
+		// known, so that 'up --recreate' can recognise it as the box's own
+		// by name. An unreadable key file is no reason to refuse the allow:
+		// the firewall just goes unlabelled.
+		key, err := provider.KeyID(req.SSHPublicKey)
+		if err != nil {
+			key = ""
+		}
+
+		fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), key)
+		if err != nil {
+			return false, err
+		}
 	}
 
-	// Label a firewall created here with the box's key when it is known, so
-	// that 'up --recreate' can recognise it as the box's own by name. An
-	// unreadable key file is no reason to refuse the allow: the firewall
-	// just goes unlabelled.
-	key, err := provider.KeyID(req.SSHPublicKey)
-	if err != nil {
-		key = ""
-	}
-
-	fw, err = h.ensureFirewall(ctx, client, req.Box, fw, append(allowed, cidr), key)
-	if err != nil {
-		return false, err
-	}
-
-	if err := h.attachFirewall(ctx, client, req.Box, fw); err != nil {
-		return false, err
-	}
-
-	return true, nil
+	// A range already allowed is attached too: an allowance in a firewall
+	// that protects nothing restricts nothing, and 'firewall ls' tells the
+	// user this command attaches one.
+	return added, h.attachFirewall(ctx, client, req.Box, fw)
 }
 
 // RevokeSSH implements provider.Firewaller.

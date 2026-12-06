@@ -100,6 +100,39 @@ func TestListSSHRules_ReportsADetachedFirewall(t *testing.T) {
 	}
 }
 
+// TestAllowSSH_ReattachesADetachedFirewall covers allowing a range the box's
+// firewall already holds after the firewall was detached in the console. The
+// rule has no effect while the firewall protects nothing, which 'firewall ls'
+// reports, so the allow must attach the firewall even though it adds nothing.
+func TestAllowSSH_ReattachesADetachedFirewall(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	ctx := context.Background()
+
+	if err := p.Up(ctx, req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if _, err := p.AllowSSH(ctx, req, "203.0.113.7"); err != nil {
+		t.Fatalf("AllowSSH: %v", err)
+	}
+
+	fwID, _ := strconv.ParseInt(req.Box.ProviderData[KeyFirewallID], 10, 64)
+	serverID := recordedServerID(req.Box)
+	api.detach(fwID, serverID)
+
+	added, err := p.AllowSSH(ctx, req, "203.0.113.7")
+	if err != nil || added {
+		t.Fatalf("AllowSSH = (%v, %v), want not added: the range was already allowed", added, err)
+	}
+
+	if fw, _ := api.firewall(fwID); len(fw.AppliedTo) != 1 || fw.AppliedTo[0].Server.ID != serverID {
+		t.Errorf("firewall applied to %+v, want the box's server", fw.AppliedTo)
+	}
+}
+
 // TestAllowSSH_AttachesAFirewallWhenNoneExists documents that allowing access
 // to an unprotected box protects it: the new firewall permits only the range.
 // It is labelled with the box's key, so that 'up --recreate' can later adopt
