@@ -230,17 +230,28 @@ func (e *testEnv) otherCommand(t *testing.T, providers ...provider.Provider) *te
 	return other
 }
 
-// startTTLGrant starts 'firewall allow --ttl 1h' in the background and waits
-// until its grant is open and recorded.
-func startTTLGrant(t *testing.T, env *testEnv, fw *fakeProvider, cidr string) (context.CancelFunc, <-chan error) {
+// startTTLGrant starts 'firewall allow mybox 203.0.113.7 --ttl 1h' in the
+// background and waits until its grant is open and recorded, and the command
+// has released the box's lock to wait: other commands can then run as they
+// would from another terminal.
+func startTTLGrant(t *testing.T, env *testEnv, fw *fakeProvider) (context.CancelFunc, <-chan error) {
 	t.Helper()
 
-	cancel, done := env.runInBackground("firewall", "allow", "mybox", cidr, "--ttl", "1h")
+	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
 
 	waitFor(t, "the grant to be recorded", func() bool {
 		st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox")))
 
 		return len(fw.Rules()) > 0 && err == nil && len(st.TTLGrants) == 1
+	})
+
+	waitFor(t, "the box lock to be released", func() bool {
+		unlock, err := state.LockBox(env.dataDir, "mybox")
+		if err != nil {
+			return false
+		}
+
+		return unlock() == nil
 	})
 
 	return cancel, done
@@ -251,7 +262,7 @@ func startTTLGrant(t *testing.T, env *testEnv, fw *fakeProvider, cidr string) (c
 // new grant alone: it revokes only the grant it still holds.
 func TestFirewallAllow_TTLLeavesAGrantTakenOver(t *testing.T) {
 	env, fw := newFirewallEnv(t)
-	cancel, done := startTTLGrant(t, env, fw, "203.0.113.7")
+	cancel, done := startTTLGrant(t, env, fw)
 
 	other := env.otherCommand(t, fw)
 
@@ -283,7 +294,7 @@ func TestFirewallAllow_TTLLeavesAGrantTakenOver(t *testing.T) {
 // the timer then leaves it in place.
 func TestFirewallAllow_PermanentAllowTakesOverATTLGrant(t *testing.T) {
 	env, fw := newFirewallEnv(t)
-	cancel, done := startTTLGrant(t, env, fw, "203.0.113.7")
+	cancel, done := startTTLGrant(t, env, fw)
 
 	other := env.otherCommand(t, fw)
 
@@ -898,15 +909,18 @@ func TestFirewallAllow_TTLAfterTheStateWasRemoved(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, fw := newFirewallEnv(t)
+			cancel, done := startTTLGrant(t, env, fw)
 
-			cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
-
-			waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
-
-			if err := os.RemoveAll(filepath.Join(env.dataDir, "mybox")); err != nil {
-				t.Fatalf("removing the box's state: %v", err)
+			rm := []string{"rm", "mybox", "--yes"}
+			if !tt.cloudDeleted {
+				rm = append(rm, "--forget")
 			}
 
+			if err := env.otherCommand(t, fw).run(rm...); err != nil {
+				t.Fatalf("%v: %v", rm, err)
+			}
+
+			// What deleting the box's firewall leaves of its rules.
 			if tt.cloudDeleted {
 				fw.SetRules()
 			}
@@ -945,18 +959,22 @@ func TestFirewallAllow_TTLAfterTheStateWasRemoved(t *testing.T) {
 // the wait: the firewall is gone, and with it the grant.
 func TestFirewallAllow_TTLAfterTheBoxWasDeleted(t *testing.T) {
 	env, fw := newFirewallEnv(t)
+	cancel, done := startTTLGrant(t, env, fw)
 
-	cancel, done := env.runInBackground("firewall", "allow", "mybox", "203.0.113.7", "--ttl", "1h")
+	if err := env.otherCommand(t, fw).run("rm", "mybox", "--yes", "--keep-local"); err != nil {
+		t.Fatalf("rm --keep-local: %v", err)
+	}
 
-	waitFor(t, "the allowance", func() bool { return len(fw.Rules()) > 0 })
-
-	// 'rm --keep-local' deletes the firewall, and the grant with it.
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
+	// Deleting the firewall deletes the grant with it.
 	fw.SetRules()
 	cancel()
 
 	if err := <-done; !interruptedCleanly(err) {
 		t.Errorf("allow --ttl error = %v, want nothing to revoke for a deleted box", err)
+	}
+
+	if !strings.Contains(env.out.String(), "nothing to revoke") {
+		t.Errorf("output = %q, want it to say there is nothing to revoke", env.out)
 	}
 }
 
@@ -966,7 +984,7 @@ func TestFirewallAllow_TTLAfterTheBoxWasDeleted(t *testing.T) {
 // as possibly open.
 func TestFirewallAllow_TTLAfterTheVMWasDeleted(t *testing.T) {
 	env, fw := newFirewallEnv(t)
-	cancel, done := startTTLGrant(t, env, fw, "203.0.113.7")
+	cancel, done := startTTLGrant(t, env, fw)
 
 	fw.SetOpenErr(fmt.Errorf("box %q has no server: %w", "mybox", provider.ErrNeedsCreate))
 	cancel()
