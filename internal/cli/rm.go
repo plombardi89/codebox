@@ -181,7 +181,7 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 
 	if _, err := os.Stat(boxDir); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w %q (run 'codebox ls' to see available boxes)", errNoSuchBox, name)
+			return noSuchBox(name)
 		}
 
 		return err

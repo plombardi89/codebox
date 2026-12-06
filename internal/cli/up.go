@@ -100,7 +100,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	recreate := boolFlag(cmd, "recreate")
 
-	st, err := loadExistingBox(stateFile, name)
+	st, err := loadExistingBox(dataDir, name)
 	if err != nil {
 		return err
 	}
@@ -218,20 +218,16 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	return finishUp(cmd, st, dataDir, name, log)
 }
 
-// loadExistingBox returns a box's state, or nil if it has none.
-func loadExistingBox(stateFile, name string) (*state.Box, error) {
-	st, err := state.Load(stateFile)
-
-	switch {
-	case err == nil:
-		return st, nil
-	case errors.Is(err, fs.ErrNotExist):
+// loadExistingBox returns a box's state, or nil if it has none. A state file
+// that cannot be read is an error, not "no such box": treating it as a new
+// box would create a second, orphaned VM.
+func loadExistingBox(dataDir, name string) (*state.Box, error) {
+	st, err := loadBoxByName(dataDir, name)
+	if errors.Is(err, errNoSuchBox) {
 		return nil, nil
-	default:
-		// A permissions or I/O error must not be mistaken for "no such box":
-		// treating it as a new box would create a second, orphaned VM.
-		return nil, fmt.Errorf("loading state for %q: %w", name, err)
 	}
+
+	return st, err
 }
 
 // createInputs are the settings a box is created with.
