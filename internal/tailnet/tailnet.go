@@ -44,32 +44,6 @@ var (
 // which is not on PATH by default.
 const macOSAppCLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
-// Peer is a machine found on the tailnet.
-type Peer struct {
-	// Address is what to connect to: the machine's MagicDNS name, or its
-	// Tailscale IP when MagicDNS is disabled on the tailnet.
-	Address string
-
-	// DNSName is the fully qualified MagicDNS name, without a trailing dot.
-	DNSName string
-
-	// IP is the machine's first Tailscale address.
-	IP netip.Addr
-}
-
-// StatusFunc returns the output of 'tailscale status --json'.
-type StatusFunc func(ctx context.Context) ([]byte, error)
-
-// Resolver looks machines up through the local Tailscale client.
-type Resolver struct {
-	Status StatusFunc
-}
-
-// NewResolver returns a Resolver that runs the local tailscale command.
-func NewResolver() *Resolver {
-	return &Resolver{Status: cliStatus}
-}
-
 // status is the subset of 'tailscale status --json' codebox reads.
 type status struct {
 	BackendState   string
@@ -87,21 +61,27 @@ type peerStatus struct {
 	TailscaleIPs []netip.Addr
 }
 
-// Resolve returns the single online machine whose requested hostname is
-// hostname.
-func (r *Resolver) Resolve(ctx context.Context, hostname string) (Peer, error) {
-	raw, err := r.Status(ctx)
+// Resolve returns the address of the single online machine whose requested
+// hostname is hostname: its MagicDNS name, or its Tailscale IP when MagicDNS
+// is disabled on the tailnet.
+func Resolve(ctx context.Context, hostname string) (string, error) {
+	raw, err := cliStatus(ctx)
 	if err != nil {
-		return Peer{}, err
+		return "", err
 	}
 
+	return resolve(raw, hostname)
+}
+
+// resolve finds hostname in raw, the output of 'tailscale status --json'.
+func resolve(raw []byte, hostname string) (string, error) {
 	var st status
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return Peer{}, fmt.Errorf("parsing 'tailscale status --json': %w", err)
+		return "", fmt.Errorf("parsing 'tailscale status --json': %w", err)
 	}
 
 	if st.BackendState != "Running" {
-		return Peer{}, fmt.Errorf("%w (state %q)", ErrNotRunning, st.BackendState)
+		return "", fmt.Errorf("%w (state %q)", ErrNotRunning, st.BackendState)
 	}
 
 	var (
@@ -125,18 +105,18 @@ func (r *Resolver) Resolve(ctx context.Context, hostname string) (Peer, error) {
 	switch len(online) {
 	case 0:
 		if inactive > 0 {
-			return Peer{}, fmt.Errorf("%w: %s (%d offline or expired machine(s) have it)", ErrPeerNotOnline, hostname, inactive)
+			return "", fmt.Errorf("%w: %s (%d offline or expired machine(s) have it)", ErrPeerNotOnline, hostname, inactive)
 		}
 
-		return Peer{}, fmt.Errorf("%w: %s", ErrPeerNotOnline, hostname)
+		return "", fmt.Errorf("%w: %s", ErrPeerNotOnline, hostname)
 
 	case 1:
-		peer := peerFrom(online[0], st.CurrentTailnet == nil || st.CurrentTailnet.MagicDNSEnabled)
-		if peer.Address == "" {
-			return Peer{}, fmt.Errorf("%w: %s reports no address", ErrPeerNotOnline, hostname)
+		addr := address(online[0], st.CurrentTailnet == nil || st.CurrentTailnet.MagicDNSEnabled)
+		if addr == "" {
+			return "", fmt.Errorf("%w: %s reports no address", ErrPeerNotOnline, hostname)
 		}
 
-		return peer, nil
+		return addr, nil
 
 	default:
 		names := make([]string, 0, len(online))
@@ -144,25 +124,22 @@ func (r *Resolver) Resolve(ctx context.Context, hostname string) (Peer, error) {
 			names = append(names, strings.TrimSuffix(p.DNSName, "."))
 		}
 
-		return Peer{}, fmt.Errorf("%w: %s is reported by %s", ErrAmbiguousPeer, hostname, strings.Join(names, ", "))
+		return "", fmt.Errorf("%w: %s is reported by %s", ErrAmbiguousPeer, hostname, strings.Join(names, ", "))
 	}
 }
 
-func peerFrom(p *peerStatus, magicDNS bool) Peer {
-	peer := Peer{DNSName: strings.TrimSuffix(p.DNSName, ".")}
-
-	if len(p.TailscaleIPs) > 0 {
-		peer.IP = p.TailscaleIPs[0]
+// address returns what to connect to a machine at, or "" if it reports
+// neither a MagicDNS name nor a Tailscale IP.
+func address(p *peerStatus, magicDNS bool) string {
+	if name := strings.TrimSuffix(p.DNSName, "."); magicDNS && name != "" {
+		return name
 	}
 
-	switch {
-	case magicDNS && peer.DNSName != "":
-		peer.Address = peer.DNSName
-	case peer.IP.IsValid():
-		peer.Address = peer.IP.String()
+	if len(p.TailscaleIPs) > 0 && p.TailscaleIPs[0].IsValid() {
+		return p.TailscaleIPs[0].String()
 	}
 
-	return peer
+	return ""
 }
 
 // cliStatus runs 'tailscale status --json'.

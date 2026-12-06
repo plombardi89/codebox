@@ -163,7 +163,7 @@ func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 }
 
 // stubTailnet replaces the Tailscale lookup for the duration of a test.
-func stubTailnet(t *testing.T, fn func(ctx context.Context, hostname string) (tailnet.Peer, error)) {
+func stubTailnet(t *testing.T, fn func(ctx context.Context, hostname string) (string, error)) {
 	t.Helper()
 
 	orig := resolveTailnet
@@ -279,14 +279,14 @@ func TestUp_RecordsWhereTheBoxWasReached(t *testing.T) {
 
 	var lockFree atomic.Bool
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+	stubTailnet(t, func(context.Context, string) (string, error) {
 		if unlock, err := state.LockBox(env.dataDir, "mybox"); err == nil {
 			lockFree.Store(true)
 
 			_ = unlock()
 		}
 
-		return tailnet.Peer{Address: "127.0.0.1"}, nil
+		return "127.0.0.1", nil
 	})
 
 	if err := env.run("up", "mybox", "--wait", "5s"); err != nil {
@@ -317,13 +317,13 @@ func TestUp_InterruptedWaitKeepsTheTailnetName(t *testing.T) {
 
 	looked := make(chan struct{}, 1)
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+	stubTailnet(t, func(context.Context, string) (string, error) {
 		select {
 		case looked <- struct{}{}:
 		default:
 		}
 
-		return tailnet.Peer{}, tailnet.ErrPeerNotOnline
+		return "", tailnet.ErrPeerNotOnline
 	})
 
 	cancel, done := env.runInBackground("up", "mybox", "--wait", "1h")
@@ -345,8 +345,8 @@ func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
 
 	env := newTestEnvWithBox(t)
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
-		return tailnet.Peer{}, tailnet.ErrNotRunning
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		return "", tailnet.ErrNotRunning
 	})
 
 	err := env.run("up", "mybox", "--wait", "50ms")
@@ -364,8 +364,8 @@ func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
 func TestSSH_ManualUsesTheResolvedAddress(t *testing.T) {
 	env := newTestEnvWithBox(t)
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
-		return tailnet.Peer{Address: "codebox-mybox-1.tail.ts.net"}, nil
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		return "codebox-mybox-1.tail.ts.net", nil
 	})
 
 	if err := env.run("ssh", "mybox", "--manual"); err != nil {
@@ -380,8 +380,8 @@ func TestSSH_ManualUsesTheResolvedAddress(t *testing.T) {
 func TestSSH_ManualFallsBackToTheRecordedAddress(t *testing.T) {
 	env := newTestEnvWithBox(t)
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
-		return tailnet.Peer{}, tailnet.ErrNotRunning
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		return "", tailnet.ErrNotRunning
 	})
 
 	if err := env.run("ssh", "mybox", "--manual"); err != nil {
@@ -399,10 +399,10 @@ func TestSSH_ManualFallsBackToTheRecordedAddress(t *testing.T) {
 func TestSSH_PublicConnectsToTheIP(t *testing.T) {
 	env := newTestEnvWithBox(t)
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+	stubTailnet(t, func(context.Context, string) (string, error) {
 		t.Error("--public looked the box up on the tailnet")
 
-		return tailnet.Peer{}, tailnet.ErrNotRunning
+		return "", tailnet.ErrNotRunning
 	})
 
 	if err := env.run("ssh", "mybox", "--manual", "--public"); err != nil {
@@ -459,8 +459,8 @@ func TestLogoutTailnetOverSSH_UsesTheExitStatusWhenItArrives(t *testing.T) {
 	srv := startSSHServer(t, sshDir)
 	st.SSHPort = srv.port
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
-		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		return "127.0.0.1", nil
 	})
 
 	if err := logoutTailnetOverSSH(context.Background(), st, sshkey.PrivateKeyPath(sshDir), discardLog()); err != nil {
@@ -632,12 +632,12 @@ func TestLogoutTailnetOverSSH_ConfirmsALogoutThatCutsTheConnection(t *testing.T)
 
 	var lookups atomic.Int32
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
+	stubTailnet(t, func(context.Context, string) (string, error) {
 		if lookups.Add(1) == 1 {
-			return tailnet.Peer{Address: "127.0.0.1"}, nil
+			return "127.0.0.1", nil
 		}
 
-		return tailnet.Peer{}, tailnet.ErrPeerNotOnline
+		return "", tailnet.ErrPeerNotOnline
 	})
 
 	start := time.Now()
@@ -657,8 +657,8 @@ func TestLogoutTailnetOverSSH_ReportsAFailedCommand(t *testing.T) {
 	st, keyPath, srv := logoutBox(t)
 	srv.exitStatus = 1
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
-		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		return "127.0.0.1", nil
 	})
 
 	if err := logoutTailnetOverSSH(context.Background(), st, keyPath, discardLog()); err == nil {
@@ -672,8 +672,8 @@ func TestLogoutTailnetOverSSH_ReportsABoxStillOnline(t *testing.T) {
 	st, keyPath, srv := logoutBox(t)
 	srv.hang = true
 
-	stubTailnet(t, func(context.Context, string) (tailnet.Peer, error) {
-		return tailnet.Peer{Address: "127.0.0.1"}, nil
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		return "127.0.0.1", nil
 	})
 
 	err := logoutTailnetOverSSH(context.Background(), st, keyPath, discardLog())

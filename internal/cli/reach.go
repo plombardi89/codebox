@@ -23,9 +23,7 @@ import (
 // stand in for the local Tailscale client.
 //
 //nolint:gochecknoglobals // Test seam.
-var resolveTailnet = func(ctx context.Context, hostname string) (tailnet.Peer, error) {
-	return tailnet.NewResolver().Resolve(ctx, hostname)
-}
+var resolveTailnet = tailnet.Resolve
 
 // boxAddress returns the address to reach a box at right now.
 //
@@ -42,11 +40,11 @@ func boxAddress(ctx context.Context, st *state.Box, log *slog.Logger) (string, e
 		return st.IP, nil
 	}
 
-	peer, err := resolveTailnet(ctx, cloudinit.TailscaleHostname(st.Name))
+	addr, err := resolveTailnet(ctx, cloudinit.TailscaleHostname(st.Name))
 
 	switch {
 	case err == nil:
-		return peer.Address, nil
+		return addr, nil
 
 	case errors.Is(err, tailnet.ErrCLINotFound):
 		log.Debug("tailscale command not found; using the recorded tailnet name", "host", st.Host())
