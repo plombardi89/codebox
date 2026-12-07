@@ -131,6 +131,19 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 		return err
 	}
 
+	// Until its sessions are created, the daemon may have none, and another
+	// command ending the last of its own must not stop it meanwhile.
+	release, err := d.Hold(cmd.Context())
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		if err := release(); err != nil {
+			log.Warn("releasing the lock on file sync's mutagen daemon", "error", err)
+		}
+	}()
+
 	out := cmd.OutOrStdout()
 
 	for i, pair := range pairs {

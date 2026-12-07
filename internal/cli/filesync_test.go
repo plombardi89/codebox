@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -23,14 +25,19 @@ type mutagenCall struct {
 }
 
 // fakeMutagen puts a mutagen stand-in on PATH that accepts every command and
-// prints its arguments, and records each run, which the returned function
-// reads. The ssh and scp that file sync's wrappers run are there too.
+// prints its arguments -- but for the list of every session -- and records
+// each run, which the returned function reads. The ssh and scp that file sync's wrappers run are there too.
 func fakeMutagen(t *testing.T) func() []mutagenCall {
 	t.Helper()
 
 	bin := t.TempDir()
 	log := filepath.Join(t.TempDir(), "log")
 	script := "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$MUTAGEN_DATA_DIRECTORY\" \"$MUTAGEN_SSH_PATH\" \"$*\" >> '" + log + "'\n" +
+		// Every session, as codebox asks for when it has ended a box's:
+		// none, unless FAKE_MUTAGEN_SESSIONS is set.
+		"if [ \"$*\" = 'sync list' ]; then\n" +
+		"  if [ -n \"$FAKE_MUTAGEN_SESSIONS\" ]; then printf -- '-----\\nName: s\\n-----\\n'\n" +
+		"  else printf -- '-----\\nNo synchronization sessions found\\n-----\\n'; fi\n  exit 0\nfi\n" +
 		"echo \"mutagen $*\"\n"
 
 	if err := os.WriteFile(filepath.Join(bin, "mutagen"), []byte(script), 0o700); err != nil {
@@ -376,5 +383,50 @@ func TestFileSync_RefusesADataDirectoryTooLongForTheDaemon(t *testing.T) {
 				t.Errorf("the box's ssh_config entry was written (stat error %v)", err)
 			}
 		})
+	}
+}
+
+// TestFileSync_StopsTheDaemonAfterTheLastSession: once 'filesync stop',
+// 'down' or 'rm' has ended a box's sessions, the data directory's daemon is
+// stopped if it has none left, and left running if it has.
+func TestFileSync_StopsTheDaemonAfterTheLastSession(t *testing.T) {
+	for _, args := range [][]string{{"filesync", "stop", "mybox"}, {"down", "mybox"}, {"rm", "mybox", "--yes"}} {
+		for _, sessionsLeft := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, sessions left %v", strings.Join(args, " "), sessionsLeft), func(t *testing.T) {
+				env := newTestEnv(t)
+				writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+				calls := fakeMutagen(t)
+
+				if sessionsLeft {
+					t.Setenv("FAKE_MUTAGEN_SESSIONS", "1")
+				}
+
+				// File sync has been used here.
+				if err := env.run("filesync", "ls"); err != nil {
+					t.Fatalf("filesync ls: %v", err)
+				}
+
+				before := len(calls())
+
+				if err := env.run(args...); err != nil {
+					t.Fatalf("%v: %v", args, err)
+				}
+
+				var ran []string
+				for _, c := range calls()[before:] {
+					ran = append(ran, c.args)
+				}
+
+				want := []string{"sync terminate --label-selector codebox-box=mybox", "sync list", "daemon stop"}
+				if sessionsLeft {
+					want = want[:2]
+				}
+
+				if !slices.Equal(ran, want) {
+					t.Errorf("%v ran mutagen with %q, want %q", args, ran, want)
+				}
+			})
+		}
 	}
 }

@@ -128,6 +128,12 @@ func TestSelector(t *testing.T) {
 	}
 }
 
+// fakeList has the fake mutagen list every session, as 'mutagen sync list'
+// does: none, unless FAKE_MUTAGEN_SESSIONS is set.
+const fakeList = "if [ \"$*\" = 'sync list' ]; then\n" +
+	"  if [ -n \"$FAKE_MUTAGEN_SESSIONS\" ]; then printf -- '-----\\nName: s\\n-----\\n'\n" +
+	"  else printf -- '-----\\nNo synchronization sessions found\\n-----\\n'; fi\nfi\n"
+
 // call is one run of the fake mutagen: the daemon it was pointed at, the ssh
 // it would run, and its arguments.
 type call struct {
@@ -135,7 +141,8 @@ type call struct {
 }
 
 // fakeTools puts on PATH, alone, a mutagen that records every run in a log,
-// and an ssh and an scp that print their arguments, one to a line. The
+// and lists sessions as fakeList says, and an ssh and an scp that print their
+// arguments, one to a line. The
 // directory has a space and a quote in its path, which the wrappers must
 // carry. It returns a function that reads the log.
 func fakeTools(t *testing.T) (calls func() []call, bin string) {
@@ -149,9 +156,10 @@ func fakeTools(t *testing.T) (calls func() []call, bin string) {
 	log := filepath.Join(t.TempDir(), "log")
 
 	for name, script := range map[string]string{
-		"mutagen": "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$MUTAGEN_DATA_DIRECTORY\" \"$MUTAGEN_SSH_PATH\" \"$*\" >> '" + log + "'\n",
-		"ssh":     "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
-		"scp":     "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+		"mutagen": "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$MUTAGEN_DATA_DIRECTORY\" \"$MUTAGEN_SSH_PATH\" \"$*\" >> '" + log + "'\n" +
+			fakeList,
+		"ssh": "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+		"scp": "#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
 			t.Fatalf("writing fake %s: %v", name, err)
@@ -252,6 +260,9 @@ func TestDaemon_EveryCommandGoesToTheDataDirectorysOwnDaemon(t *testing.T) {
 		"sync create --name " + mutagen.SessionName("mybox", "/l", "/r") +
 			" --sync-mode two-way-safe --label codebox=true --label codebox-box=mybox /l codebox-mybox.0123456789abcdef:/r",
 		"sync terminate --label-selector codebox-box=mybox",
+		// Whether the daemon has a session left, and it has none.
+		"sync list",
+		"daemon stop",
 		"sync pause --label-selector codebox-box=mybox",
 		"sync resume --label-selector codebox-box=mybox",
 		"sync list --label-selector codebox-box=mybox",
@@ -265,6 +276,77 @@ func TestDaemon_EveryCommandGoesToTheDataDirectorysOwnDaemon(t *testing.T) {
 	for i, c := range got {
 		if c != (call{dataDir: dir, sshPath: filepath.Join(dir, "bin"), args: wantArgs[i]}) {
 			t.Errorf("run %d = %+v, want %q against %s", i, c, wantArgs[i], dir)
+		}
+	}
+}
+
+// TestStopSessions_StopsAnIdleDaemon: once a box's sessions are terminated, a
+// daemon with no session left is stopped -- unless another codebox process
+// holds it, as 'filesync start' does until it has created its sessions.
+func TestStopSessions_StopsAnIdleDaemon(t *testing.T) {
+	for name, tt := range map[string]struct {
+		sessions bool
+		held     bool
+		want     []string
+	}{
+		"no session left": {want: []string{"sync terminate --label-selector codebox-box=mybox", "sync list", "daemon stop"}},
+		"sessions left": {
+			sessions: true, want: []string{"sync terminate --label-selector codebox-box=mybox", "sync list"},
+		},
+		"held by another process": {held: true, want: []string{"sync terminate --label-selector codebox-box=mybox"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls, _ := fakeTools(t)
+
+			if tt.sessions {
+				t.Setenv("FAKE_MUTAGEN_SESSIONS", "1")
+			}
+
+			dataDir := shortTempDir(t)
+
+			if tt.held {
+				release, err := newDaemon(t, dataDir).Hold(context.Background())
+				if err != nil {
+					t.Fatalf("Hold: %v", err)
+				}
+
+				t.Cleanup(func() { _ = release() })
+			}
+
+			if err := newDaemon(t, dataDir).StopSessions(context.Background(), "mybox"); err != nil {
+				t.Fatalf("StopSessions: %v", err)
+			}
+
+			var got []string
+			for _, c := range calls() {
+				got = append(got, c.args)
+			}
+
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("mutagen ran %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNoSessions reads 'mutagen sync list': only its word that there is no
+// session means there is none. A session whose path happens to say so, or
+// output it does not know, is taken as a session left.
+func TestNoSessions(t *testing.T) {
+	t.Parallel()
+
+	const line = "--------------------------------------------------------------------------------\n"
+
+	for out, want := range map[string]bool{
+		line + "No synchronization sessions found\n" + line:                          true,
+		"\n" + line + "  No synchronization sessions found  \n" + line + "\n":        true,
+		line + "Name: codebox-mybox-0123abcd\nIdentifier: sync_x\n" + line:           false,
+		line + "Name: s\nAlpha:\n\tURL: /No synchronization sessions found\n" + line: false,
+		"":                                     false,
+		"Error: unable to connect to daemon\n": false,
+	} {
+		if got := mutagen.NoSessionsForTest(out); got != want {
+			t.Errorf("noSessions(%q) = %v, want %v", out, got, want)
 		}
 	}
 }

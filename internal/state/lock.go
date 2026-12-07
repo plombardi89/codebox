@@ -114,6 +114,26 @@ func LockSSHConfig(ctx context.Context, dataDir string) (Unlock, error) {
 	return waitForLock(ctx, "ssh_config", func() (Unlock, error) { return tryLock(dataDir, file, "ssh_config") })
 }
 
+// mutagenLockFile is the lock on a data directory's mutagen daemon. Box
+// names cannot contain "_", so it cannot be a box's lock.
+const mutagenLockFile = "mutagen_daemon.lock"
+
+// LockMutagen takes the lock on a data directory's mutagen daemon, failing at
+// once with ErrLocked if another codebox process holds it.
+//
+// The daemon is stopped once it has no file sync session left, and only
+// under this lock; a command that creates sessions holds it until it has, so
+// that the daemon is not stopped, for having none yet, under it.
+func LockMutagen(dataDir string) (Unlock, error) {
+	return tryLock(dataDir, mutagenLockFile, "file sync's mutagen daemon")
+}
+
+// LockMutagenWait is LockMutagen, but waits while another codebox process
+// holds the lock, until ctx is done.
+func LockMutagenWait(ctx context.Context, dataDir string) (Unlock, error) {
+	return waitForLock(ctx, "file sync's mutagen daemon", func() (Unlock, error) { return LockMutagen(dataDir) })
+}
+
 // waitForLock retries try while the lock is held elsewhere, until ctx is done.
 func waitForLock(ctx context.Context, label string, try func() (Unlock, error)) (Unlock, error) {
 	const (

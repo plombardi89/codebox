@@ -8,17 +8,21 @@
 package mutagen
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/plombardi89/codebox/internal/boxname"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 // Streams are the destinations for a mutagen child process's output.
@@ -196,9 +200,72 @@ func createArgs(opts CreateOpts) []string {
 	}
 }
 
-// StopSessions terminates all mutagen sync sessions for a box.
+// StopSessions terminates all mutagen sync sessions for a box. A daemon left
+// with no session then is stopped too, best effort: it would otherwise run,
+// for nothing, until the machine stops.
 func (d *Daemon) StopSessions(ctx context.Context, box string) error {
-	return d.runForBox(ctx, "terminate", box)
+	if err := d.runForBox(ctx, "terminate", box); err != nil {
+		return err
+	}
+
+	if err := d.stopIfIdle(ctx); err != nil {
+		d.log.Warn("could not stop file sync's mutagen daemon, which may have no session left", "error", err)
+	}
+
+	return nil
+}
+
+// Hold keeps the daemon from being stopped for want of sessions, by this
+// codebox process or another, until release is called. 'filesync start'
+// holds it while it creates sessions, which the daemon has none of until
+// then. It waits while another process holds it, until ctx is done.
+func (d *Daemon) Hold(ctx context.Context) (release func() error, err error) {
+	return state.LockMutagenWait(ctx, d.dataDir)
+}
+
+// stopIfIdle stops the daemon if it has no session at all, unless another
+// codebox process holds it: one creating sessions has none until it has
+// created them.
+func (d *Daemon) stopIfIdle(ctx context.Context) (err error) {
+	unlock, err := state.LockMutagen(d.dataDir)
+	if errors.Is(err, state.ErrLocked) {
+		d.log.Debug("another codebox process is using file sync's mutagen daemon; leaving it running")
+
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	defer func() { err = errors.Join(err, unlock()) }()
+
+	var out bytes.Buffer
+
+	if err := d.run(ctx, Streams{Out: &out, ErrOut: d.streams.ErrOut}, "sync", "list"); err != nil {
+		return err
+	}
+
+	if !noSessions(out.String()) {
+		return nil
+	}
+
+	d.log.Debug("stopping file sync's mutagen daemon, which has no session left", "data_directory", d.dir())
+
+	return d.run(ctx, d.streams, "daemon", "stop")
+}
+
+// noSessions reports whether out, what 'mutagen sync list' printed, says the
+// daemon has no session: "No synchronization sessions found", between lines
+// of dashes, as every release since 0.12 prints it, and nothing else.
+func noSessions(out string) bool {
+	var said []string
+
+	for line := range strings.Lines(out) {
+		if line = strings.TrimSpace(line); strings.Trim(line, "-") != "" {
+			said = append(said, line)
+		}
+	}
+
+	return slices.Equal(said, []string{"No synchronization sessions found"})
 }
 
 // PauseSessions pauses all mutagen sync sessions for a box.

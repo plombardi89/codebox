@@ -180,3 +180,52 @@ func TestLockSSHConfig_Excludes(t *testing.T) {
 
 	_ = again()
 }
+
+// TestLockMutagen: one holder at a time, as the try and the waiting forms
+// both see, separate from the other locks, and free again once released.
+func TestLockMutagen(t *testing.T) {
+	dataDir := t.TempDir()
+
+	unlock, err := state.LockMutagenWait(context.Background(), dataDir)
+	if err != nil {
+		t.Fatalf("LockMutagenWait: %v", err)
+	}
+
+	if _, err := state.LockMutagen(dataDir); !errors.Is(err, state.ErrLocked) {
+		t.Errorf("LockMutagen while held: error = %v, want ErrLocked", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	if _, err := state.LockMutagenWait(ctx, dataDir); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("LockMutagenWait while held: error = %v, want it to give up when its wait ends", err)
+	}
+
+	for _, other := range []func() (state.Unlock, error){
+		func() (state.Unlock, error) { return state.LockBox(dataDir, "mybox") },
+		func() (state.Unlock, error) { return state.LockSSHConfig(context.Background(), dataDir) },
+	} {
+		otherUnlock, err := other()
+		if err != nil {
+			t.Fatalf("another lock while the mutagen daemon's is held: %v", err)
+		}
+
+		if err := otherUnlock(); err != nil {
+			t.Fatalf("unlock: %v", err)
+		}
+	}
+
+	if err := unlock(); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+
+	again, err := state.LockMutagen(dataDir)
+	if err != nil {
+		t.Fatalf("LockMutagen after release: %v", err)
+	}
+
+	if err := again(); err != nil {
+		t.Errorf("unlock: %v", err)
+	}
+}
