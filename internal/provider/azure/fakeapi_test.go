@@ -69,6 +69,10 @@ type fakeAzure struct {
 
 	// vmsCreated counts the VMs created, to give each a unique ID.
 	vmsCreated int
+
+	// skus are the resource SKUs Azure offers the subscription, as the
+	// ResourceSKUsClient lists them.
+	skus []*armcompute.ResourceSKU
 }
 
 type fakeVM struct {
@@ -102,7 +106,77 @@ func newFakeAzure() *fakeAzure {
 		secrets:       map[string]map[string]string{},
 		failures:      map[string]int{},
 		blocks:        map[string]bool{},
+		skus:          fakeSKUs(),
 	}
+}
+
+// The regions the fake offers VM sizes in, and the sizes it offers in each
+// of them. Azure names sizes in mixed case; codebox's flags take any.
+var (
+	fakeRegions = []string{DefaultLocation, "eastus", "westus2", "westeurope"}
+	fakeVMSizes = []string{"Standard_D2ads_v6", "Standard_D4ads_v6", "Standard_D8ads_v6"}
+)
+
+// VM sizes the fake offers, each with a catch.
+const (
+	// restrictedVMSize is not available to the subscription in
+	// DefaultLocation, though it is in eastus.
+	restrictedVMSize = "Standard_NC24ads_A100_v4"
+
+	// zoneRestrictedVMSize is not available to the subscription in some of
+	// DefaultLocation's availability zones, which a VM in no zone does not
+	// need.
+	zoneRestrictedVMSize = "Standard_E4ads_v6"
+
+	// eastOnlyVMSize is offered in eastus alone.
+	eastOnlyVMSize = "Standard_HB176rs_v4"
+
+	// diskSKU is a SKU of another resource type, not a VM size.
+	diskSKU = "Premium_LRS"
+)
+
+// fakeSKUs returns the resource SKUs the fake offers the subscription.
+func fakeSKUs() []*armcompute.ResourceSKU {
+	sku := func(resourceType, name, region string, restrictions ...*armcompute.ResourceSKURestrictions) *armcompute.ResourceSKU {
+		return &armcompute.ResourceSKU{
+			ResourceType: to.Ptr(resourceType),
+			Name:         to.Ptr(name),
+			Locations:    []*string{to.Ptr(region)},
+			LocationInfo: []*armcompute.ResourceSKULocationInfo{{Location: to.Ptr(region)}},
+			Restrictions: restrictions,
+		}
+	}
+
+	restriction := func(kind armcompute.ResourceSKURestrictionsType, zones ...string) *armcompute.ResourceSKURestrictions {
+		return &armcompute.ResourceSKURestrictions{
+			Type:   to.Ptr(kind),
+			Values: []*string{to.Ptr(DefaultLocation)},
+			RestrictionInfo: &armcompute.ResourceSKURestrictionInfo{
+				Locations: []*string{to.Ptr(DefaultLocation)},
+				Zones:     to.SliceOfPtrs(zones...),
+			},
+			ReasonCode: to.Ptr(armcompute.ResourceSKURestrictionsReasonCodeNotAvailableForSubscription),
+		}
+	}
+
+	var skus []*armcompute.ResourceSKU
+
+	for _, region := range fakeRegions {
+		for _, size := range fakeVMSizes {
+			skus = append(skus, sku("virtualMachines", size, region))
+		}
+
+		skus = append(skus, sku("disks", diskSKU, region))
+	}
+
+	return append(skus,
+		sku("virtualMachines", restrictedVMSize, DefaultLocation,
+			restriction(armcompute.ResourceSKURestrictionsTypeLocation)),
+		sku("virtualMachines", restrictedVMSize, "eastus"),
+		sku("virtualMachines", zoneRestrictedVMSize, DefaultLocation,
+			restriction(armcompute.ResourceSKURestrictionsTypeZone, "1", "3")),
+		sku("virtualMachines", eastOnlyVMSize, "eastus"),
+	)
 }
 
 // newTestProvider returns an Azure provider wired to a fresh fake.
@@ -195,6 +269,14 @@ func (f *fakeAzure) callCount() int {
 	return len(f.calls)
 }
 
+// writeCount returns how many requests that change something were received.
+func (f *fakeAzure) writeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.writes
+}
+
 // callsSince returns the SDK operations invoked after the first n.
 func (f *fakeAzure) callsSince(n int) []string {
 	f.mu.Lock()
@@ -213,6 +295,7 @@ func (f *fakeAzure) transport() *routingTransport {
 	compute := computefake.NewServerFactoryTransport(&computefake.ServerFactory{
 		VirtualMachinesServer: f.vmServer(),
 		DisksServer:           f.diskServer(),
+		ResourceSKUsServer:    f.skuServer(),
 	})
 	network := networkfake.NewServerFactoryTransport(&networkfake.ServerFactory{
 		SecurityGroupsServer:    f.nsgServer(),
@@ -231,6 +314,7 @@ func (f *fakeAzure) transport() *routingTransport {
 	return &routingTransport{f: f, byClient: map[string]policy.Transporter{
 		"VirtualMachinesClient":   compute,
 		"DisksClient":             compute,
+		"ResourceSKUsClient":      compute,
 		"SecurityGroupsClient":    network,
 		"VirtualNetworksClient":   network,
 		"PublicIPAddressesClient": network,
@@ -938,6 +1022,53 @@ func (f *fakeAzure) diskServer() computefake.DisksServer {
 			resp.SetTerminalResponse(http.StatusOK, armcompute.DisksClientDeleteResponse{}, nil)
 
 			return resp, errResp
+		},
+	}
+}
+
+// skuServer lists the SKUs in f.skus offered in a location, as Azure does
+// for a filter "location eq '<location>'", which is the only filter it
+// supports: anything else is refused, rather than answered with every
+// region's. The SKUs come in two pages, as a long list does.
+func (f *fakeAzure) skuServer() computefake.ResourceSKUsServer {
+	return computefake.ResourceSKUsServer{
+		NewListPager: func(
+			opts *armcompute.ResourceSKUsClientListOptions,
+		) (resp azfake.PagerResponder[armcompute.ResourceSKUsClientListResponse]) {
+			var location string
+
+			if opts != nil && opts.Filter != nil {
+				if rest, ok := strings.CutPrefix(*opts.Filter, "location eq '"); ok {
+					location, _ = strings.CutSuffix(rest, "'")
+				}
+			}
+
+			if location == "" || strings.ContainsAny(location, "' ") {
+				resp.AddResponseError(http.StatusBadRequest, "InvalidFilter")
+				return resp
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			var offered []*armcompute.ResourceSKU
+
+			for _, sku := range f.skus {
+				if slices.ContainsFunc(sku.Locations, func(l *string) bool { return strings.EqualFold(*l, location) }) {
+					offered = append(offered, sku)
+				}
+			}
+
+			half := len(offered) / 2
+
+			resp.AddPage(http.StatusOK, armcompute.ResourceSKUsClientListResponse{
+				ResourceSKUsResult: armcompute.ResourceSKUsResult{Value: offered[:half]},
+			}, nil)
+			resp.AddPage(http.StatusOK, armcompute.ResourceSKUsClientListResponse{
+				ResourceSKUsResult: armcompute.ResourceSKUsResult{Value: offered[half:]},
+			}, nil)
+
+			return resp
 		},
 	}
 }

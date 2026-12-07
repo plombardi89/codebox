@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -202,26 +203,11 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 			"resource_group", b.name, "vm_name", b.vmName)
 	}
 
-	// The group's name comes from the box's name alone, so another
-	// machine's box of the same name may have it. Creating into it would
-	// overwrite that box's tags, firewall rule and escrowed key, and record
-	// its group as this box's, so that 'codebox rm' here would delete it.
-	if b.foreign {
-		return fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
-			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
-			"or choose another name", b.name, st.Name)
+	if location, err = a.checkCreate(ctx, cfg, st.Name, b, vmSize, location); err != nil {
+		return err
 	}
 
 	c, rgName, keyID := b.c, b.name, req.KeyID
-
-	// An existing group's region is the one its resources must use.
-	if b.group != nil && b.group.Location != nil && !strings.EqualFold(*b.group.Location, location) {
-		if cfg.LocationSet {
-			return errCannotMove(st.Name, *b.group.Location, cfg.Location)
-		}
-
-		location = *b.group.Location
-	}
 
 	st.EnsureProviderData()
 
@@ -351,12 +337,69 @@ func createSettings(req provider.Request) (cfg *Config, vmSize, location string,
 
 // CheckRebuild implements provider.Provider. It returns the error Up would
 // return for rebuilding the box's VM with req's settings -- a config of the
-// wrong type, another subscription, another region, an empty size -- without
-// calling Azure.
-func (a *azureProvider) CheckRebuild(_ context.Context, req provider.Request) error {
-	_, _, _, err := createSettings(req)
+// wrong type, another subscription, another region, an empty size, a size
+// the subscription cannot have in the box's region -- reading what it needs
+// from Azure, and changing nothing there or in req.Box.
+func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
+	cfg, vmSize, location, err := createSettings(req)
+	if err != nil {
+		return err
+	}
+
+	box := *req.Box
+	box.ProviderData = maps.Clone(req.Box.ProviderData)
+	req.Box = &box
+
+	b, err := a.resolve(ctx, req)
+	if errors.Is(err, provider.ErrNothingFound) {
+		// The box is created afresh, as Up creates it.
+		forgetResources(box.ProviderData)
+
+		b, err = a.resolve(ctx, req)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	_, err = a.checkCreate(ctx, cfg, box.Name, b, vmSize, location)
 
 	return err
+}
+
+// checkCreate checks what creating the box's VM in b, the box's resource
+// group as resolve found it, needs before anything is created, and returns
+// the region to create it in: that the group is the box's, that the box is
+// not moved to another region, and that the subscription can have a VM of
+// size vmSize there. Up calls it before it creates anything, and
+// CheckRebuild before 'up --recreate' destroys the VM.
+func (a *azureProvider) checkCreate(
+	ctx context.Context, cfg *Config, name string, b *boxGroup, vmSize, location string,
+) (string, error) {
+	// The group's name comes from the box's name alone, so another
+	// machine's box of the same name may have it. Creating into it would
+	// overwrite that box's tags, firewall rule and escrowed key, and record
+	// its group as this box's, so that 'codebox rm' here would delete it.
+	if b.foreign {
+		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
+			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
+			"or choose another name", b.name, name)
+	}
+
+	// An existing group's region is the one its resources must use.
+	if b.group != nil && b.group.Location != nil && !strings.EqualFold(*b.group.Location, location) {
+		if cfg.LocationSet {
+			return "", errCannotMove(name, *b.group.Location, cfg.Location)
+		}
+
+		location = *b.group.Location
+	}
+
+	if err := checkVMSize(ctx, b.c, vmSize, location); err != nil {
+		return "", err
+	}
+
+	return location, nil
 }
 
 // errCannotMove refuses to create a box's resources in a region other than

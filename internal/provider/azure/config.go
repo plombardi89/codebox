@@ -134,6 +134,7 @@ type clients struct {
 	groups *armresources.ResourceGroupsClient
 	vms    *armcompute.VirtualMachinesClient
 	disks  *armcompute.DisksClient
+	skus   *armcompute.ResourceSKUsClient
 	nsgs   *armnetwork.SecurityGroupsClient
 	vnets  *armnetwork.VirtualNetworksClient
 	pips   *armnetwork.PublicIPAddressesClient
@@ -174,6 +175,7 @@ func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
 		groups: resources.NewResourceGroupsClient(),
 		vms:    compute.NewVirtualMachinesClient(),
 		disks:  compute.NewDisksClient(),
+		skus:   compute.NewResourceSKUsClient(),
 		nsgs:   network.NewSecurityGroupsClient(),
 		vnets:  network.NewVirtualNetworksClient(),
 		pips:   network.NewPublicIPAddressesClient(),

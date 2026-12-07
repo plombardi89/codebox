@@ -12,6 +12,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
@@ -304,6 +305,11 @@ func TestUp_RecreateValidatesBeforeDestroying(t *testing.T) {
 		}},
 		"the provider would refuse the rebuild": {wantErr: "region", setup: func(_ *testing.T, env *testEnv) []string {
 			env.provider.rebuildErr = errors.New("the box cannot move to another region")
+
+			return nil
+		}},
+		"the box's resources are not its own": {wantErr: "rm mybox --forget", setup: func(_ *testing.T, env *testEnv) []string {
+			env.provider.rebuildErr = fmt.Errorf("the group is another box's: %w", provider.ErrNotOwned)
 
 			return nil
 		}},

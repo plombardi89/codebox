@@ -715,9 +715,75 @@ func TestUp_RefusesToMoveABox(t *testing.T) {
 	}
 }
 
+// TestUp_ChecksTheVMSizeFirst covers a new box with a VM size Azure would
+// refuse only once the VM is created, after every other resource of the
+// box: the size is checked against the SKUs Azure offers the subscription in
+// the region before anything is created. Sizes and regions are compared as
+// Azure does, whatever their case, and a region's display name is its name.
+func TestUp_ChecksTheVMSizeFirst(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		size, location string
+		failListing    bool
+		wantErr        string
+	}{
+		"a size in another case":          {size: "STANDARD_D4ADS_V6", location: DefaultLocation},
+		"a region's display name":         {size: DefaultVMSize, location: "Canada Central"},
+		"a size short of some zones":      {size: zoneRestrictedVMSize, location: DefaultLocation},
+		"a size the region has":           {size: strings.ToLower(eastOnlyVMSize), location: "eastus"},
+		"a size the region lacks":         {size: eastOnlyVMSize, location: DefaultLocation, wantErr: "is not offered"},
+		"a size the subscription may not": {size: restrictedVMSize, location: DefaultLocation, wantErr: "subscription"},
+		"a size Azure does not have":      {size: "standard_d2ads_v9", location: "eastus", wantErr: "is not offered"},
+		"a SKU that is not a VM size":     {size: diskSKU, location: DefaultLocation, wantErr: "is not offered"},
+		"a region Azure does not have":    {size: DefaultVMSize, location: "atlantis", wantErr: "no VM sizes"},
+		"a region that is not a name":     {size: DefaultVMSize, location: "east'us", wantErr: "not an Azure region"},
+		"the sizes cannot be listed": {
+			size: DefaultVMSize, location: DefaultLocation, failListing: true, wantErr: "InjectedFailure",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p, f := newTestProvider(t)
+
+			if tc.failListing {
+				f.failOn("ResourceSKUsClient.NewListPager", http.StatusForbidden)
+			}
+
+			req := createRequest("mybox")
+			req.Config = &Config{
+				VMSize: tc.size, VMSizeSet: true, Location: tc.location, LocationSet: true, SubscriptionID: testSubscription,
+			}
+
+			err := p.Up(context.Background(), req)
+
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Up: %v", err)
+				}
+
+				if _, size := f.vmSettings(rgPrefix + "mybox"); size != tc.size {
+					t.Errorf("VM size = %q, want %q as given", size, tc.size)
+				}
+
+				return
+			}
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Up error = %v, want one mentioning %q", err, tc.wantErr)
+			}
+
+			if f.writeCount() != 0 {
+				t.Errorf("Up changed something in Azure before refusing the VM size: %v", f.callsSince(0))
+			}
+		})
+	}
+}
+
 // TestCheckRebuild_RefusesWhatUpWould covers 'up --recreate' with settings
 // the rebuild will refuse: the check runs before the VM is destroyed, so it
-// must report exactly what Up would, and without calling Azure.
+// must report exactly what Up would, and change nothing in Azure.
 func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 	t.Parallel()
 
@@ -729,10 +795,22 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 		"a region not asked for":    {cfg: &Config{VMSize: DefaultVMSize, Location: "eastus"}},
 		"the box's own region":      {cfg: &Config{Location: strings.ToUpper(DefaultLocation), LocationSet: true}},
 		"a new size":                {cfg: &Config{VMSize: "standard_d8ads_v6", VMSizeSet: true}},
+		"a size in another case":    {cfg: &Config{VMSize: "STANDARD_D8ADS_V6", VMSizeSet: true}},
+		"a size short of a zone":    {cfg: &Config{VMSize: zoneRestrictedVMSize, VMSizeSet: true}},
 		"another region":            {cfg: &Config{Location: "eastus", LocationSet: true}, wantErr: "cannot be moved"},
 		"another subscription":      {cfg: &Config{SubscriptionID: "other"}, wantErr: "lives in subscription"},
 		"an empty size":             {cfg: &Config{VMSizeSet: true}, wantErr: "--azure-vm-size must not be empty"},
 		"another provider's config": {cfg: struct{}{}, wantErr: "unexpected config type"},
+		"a size Azure does not have": {
+			cfg: &Config{VMSize: "standard_d2adz_v6", VMSizeSet: true}, wantErr: `"standard_d2adz_v6" is not offered`,
+		},
+		"a size only another region has": {
+			cfg: &Config{VMSize: strings.ToLower(eastOnlyVMSize), VMSizeSet: true}, wantErr: "is not offered in " +
+				DefaultLocation,
+		},
+		"a size the subscription cannot use there": {
+			cfg: &Config{VMSize: restrictedVMSize, VMSizeSet: true}, wantErr: "NotAvailableForSubscription",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -742,17 +820,23 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 			rg := req.Box.ProviderData[KeyResourceGroup]
 			req.Config = tc.cfg
 
-			calls := f.callCount()
+			writes := f.writeCount()
 
 			checkErr := p.CheckRebuild(context.Background(), req)
 
-			if f.callCount() != calls {
-				t.Error("CheckRebuild called Azure")
+			if f.writeCount() != writes {
+				t.Error("CheckRebuild changed something in Azure")
 			}
 
 			if tc.wantErr == "" {
 				if checkErr != nil {
 					t.Fatalf("CheckRebuild: %v", checkErr)
+				}
+
+				f.deleteVM(rg)
+
+				if err := p.Up(context.Background(), req); err != nil {
+					t.Errorf("Up of what CheckRebuild accepted: %v", err)
 				}
 
 				return
@@ -768,6 +852,34 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 				t.Errorf("Up error = %v, want CheckRebuild's %v", upErr, checkErr)
 			}
 		})
+	}
+}
+
+// TestCheckRebuild_OfABoxWhoseGroupIsGone covers 'up --recreate' of a box
+// none of whose resources exist, which creates the box afresh: what it is
+// created with is checked all the same, as a new box's would be, and the
+// box's record is left as it is.
+func TestCheckRebuild_OfABoxWhoseGroupIsGone(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	f.deleteResourceGroup(req.Box.ProviderData[KeyResourceGroup])
+
+	recorded := maps.Clone(req.Box.ProviderData)
+
+	if err := p.CheckRebuild(context.Background(), req); err != nil {
+		t.Errorf("CheckRebuild: %v", err)
+	}
+
+	req.Config = &Config{VMSize: "standard_d2ads_v9", VMSizeSet: true}
+
+	if err := p.CheckRebuild(context.Background(), req); err == nil || !strings.Contains(err.Error(), "is not offered") {
+		t.Errorf("CheckRebuild of a size Azure does not have = %v, want it refused", err)
+	}
+
+	if !maps.Equal(req.Box.ProviderData, recorded) {
+		t.Errorf("CheckRebuild changed the box's record to %v, from %v", req.Box.ProviderData, recorded)
 	}
 }
 

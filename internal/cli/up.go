@@ -533,7 +533,7 @@ func prepareRecreate(
 	}
 
 	if err := p.CheckRebuild(cmd.Context(), req); err != nil {
-		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
+		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", explainRefusal(st.Name, err))
 	}
 
 	ok, err := confirm(cmd, fmt.Sprintf(

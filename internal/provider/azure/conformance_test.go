@@ -48,6 +48,18 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 		"no VM size": &Config{
 			VMSize: "", VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
 		},
+		"a VM size Azure does not have": &Config{
+			VMSize: "standard_d2ads_v9", VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
+		},
+		"a VM size not offered in the box's region": &Config{
+			VMSize: eastOnlyVMSize, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
+		},
+		"a VM size the subscription cannot use in the box's region": &Config{
+			VMSize: restrictedVMSize, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
+		},
+		"a SKU that is not a VM size": &Config{
+			VMSize: diskSKU, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
+		},
 		"another provider's configuration": struct{}{},
 	}
 }
