@@ -430,3 +430,66 @@ func TestFileSync_StopsTheDaemonAfterTheLastSession(t *testing.T) {
 		}
 	}
 }
+
+// TestCommands_LeaveTheUsersSSHConfigAlone: 'up', 'filesync start' and 'ssh'
+// reach a box through codebox's own ssh_config, and leave ~/.ssh/config as
+// it was -- absent, or the user's -- with no backup or lock beside it. Only
+// 'ssh --user-ssh-config' writes it.
+func TestCommands_LeaveTheUsersSSHConfigAlone(t *testing.T) {
+	for _, args := range [][]string{
+		{"up", "mybox", "--wait", "5s"},
+		{"filesync", "start", "mybox", "/tmp:/home/dev/project"},
+		{"ssh", "mybox"},
+		{"ssh", "mybox", "--manual"},
+		{"opencode", "mybox"},
+	} {
+		for _, existing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, existing %v", strings.Join(args, " "), existing), func(t *testing.T) {
+				fastPolling(t)
+				reachAt127(t)
+
+				env := newTestEnv(t)
+				newProbeBox(t, env)
+
+				// The mutagen's PATH has an ssh for 'codebox ssh' to find.
+				stubExecSSH(t, func([]string) {})
+				fakeMutagen(t)
+
+				sshDir := filepath.Join(env.home, ".ssh")
+
+				const original = "Host prod\n    HostName prod.example.com\n"
+
+				if existing {
+					if err := os.MkdirAll(sshDir, 0o700); err != nil {
+						t.Fatalf("mkdir: %v", err)
+					}
+
+					if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(original), 0o600); err != nil {
+						t.Fatalf("writing ~/.ssh/config: %v", err)
+					}
+				}
+
+				// The tunnel's ssh is the fake, which fails; nothing else
+				// about 'opencode' matters here.
+				if err := env.run(args...); err != nil && args[0] != "opencode" {
+					t.Fatalf("%v: %v", args, err)
+				}
+
+				entries, err := os.ReadDir(sshDir)
+
+				switch {
+				case !existing && !errors.Is(err, os.ErrNotExist):
+					t.Errorf("~/.ssh holds %v (error %v), want it not created", entries, err)
+
+				case existing && (len(entries) != 1 || entries[0].Name() != "config"):
+					t.Errorf("~/.ssh holds %v (error %v), want only the user's config", entries, err)
+
+				case existing:
+					if got, _ := os.ReadFile(filepath.Join(sshDir, "config")); string(got) != original {
+						t.Errorf("~/.ssh/config = %q, want it as it was: %q", got, original)
+					}
+				}
+			})
+		}
+	}
+}

@@ -29,7 +29,8 @@ import (
 )
 
 // testSSHServer is an SSH server on 127.0.0.1 that accepts one key pair and
-// records the commands it is asked to run.
+// records the commands it is asked to run, and the subsystems, as
+// "subsystem <name>".
 type testSSHServer struct {
 	port int
 
@@ -126,8 +127,8 @@ func startSSHServerWithHostKey(t *testing.T, sshDir string, hostKey ssh.Signer) 
 	return srv
 }
 
-// serve handles one connection: sessions may run one command, which always
-// succeeds.
+// serve handles one connection: sessions may run one command, or start one
+// subsystem, which always succeeds at once.
 func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 	_, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
@@ -150,17 +151,28 @@ func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 
 		go func() {
 			for req := range requests {
-				if req.Type != "exec" {
+				var command string
+
+				switch req.Type {
+				case "exec":
+					var payload struct{ Command string }
+
+					_ = ssh.Unmarshal(req.Payload, &payload)
+					command = payload.Command
+
+				case "subsystem":
+					var payload struct{ Name string }
+
+					_ = ssh.Unmarshal(req.Payload, &payload)
+					command = "subsystem " + payload.Name
+
+				default:
 					_ = req.Reply(false, nil)
 					continue
 				}
 
-				var payload struct{ Command string }
-
-				_ = ssh.Unmarshal(req.Payload, &payload)
-
 				s.mu.Lock()
-				s.commands = append(s.commands, payload.Command)
+				s.commands = append(s.commands, command)
 				s.mu.Unlock()
 
 				_ = req.Reply(true, nil)
@@ -309,10 +321,9 @@ func TestUp_RecordsWhereTheBoxWasReached(t *testing.T) {
 		t.Error("the box lock was held while waiting for SSH")
 	}
 
-	// The alias is made reachable from ~/.ssh/config -- the test's own.
-	userConfig, err := os.ReadFile(filepath.Join(env.home, ".ssh", "config"))
-	if err != nil || !strings.Contains(string(userConfig), sshconfig.ConfigPath(env.dataDir)) {
-		t.Errorf("~/.ssh/config = (%q, %v), want it to include the data directory's ssh_config", userConfig, err)
+	// Nothing is written in ~/.ssh -- the test's own.
+	if _, err := os.Stat(filepath.Join(env.home, ".ssh")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("~/.ssh was created (stat error %v)", err)
 	}
 
 	if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); !strings.Contains(string(config), "HostName 127.0.0.1") {

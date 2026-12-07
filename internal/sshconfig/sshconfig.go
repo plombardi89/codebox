@@ -247,9 +247,10 @@ func RemoveBoxEntry(dataDir, name string) (err error) {
 }
 
 // EnsureInclude ensures that ~/.ssh/config contains an Include directive for
-// the codebox SSH config file. The Include is prepended at the top of the file
-// because OpenSSH requires Include directives before any Host blocks.
-// Creates ~/.ssh/ and ~/.ssh/config if they do not exist.
+// the codebox SSH config file, as 'codebox ssh --user-ssh-config' asks: it
+// is the one thing that writes ~/.ssh/config. The Include is prepended at
+// the top of the file because OpenSSH requires Include directives before any
+// Host blocks. Creates ~/.ssh/ and ~/.ssh/config if they do not exist.
 //
 // This modifies a file the user owns and that codebox did not create, so the
 // previous contents are backed up once before the first modification and the

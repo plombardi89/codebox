@@ -758,8 +758,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 
 // recordReachable records addr, where a tailnet box was reached ("" if it
 // was not probed), pins hostKey, the key it presented there, if it is not nil,
-// and points the box's host alias at it, making sure ~/.ssh/config includes
-// the alias so 'ssh codebox-<name>' works.
+// and points the box's entry in codebox's ssh_config at it.
 //
 // It works under the box lock, on freshly loaded state. The lock was
 // released while waiting for SSH, and another command may have deleted the
@@ -833,10 +832,6 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 
 	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), st.SSHPort); err != nil {
 		return fmt.Errorf("updating the SSH config entry: %w", err)
-	}
-
-	if err := sshconfig.EnsureInclude(dataDir); err != nil {
-		return fmt.Errorf("adding an Include to ~/.ssh/config: %w", err)
 	}
 
 	return nil

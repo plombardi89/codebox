@@ -5,7 +5,8 @@
 //
 //   - a filesystem path under the data directory, which os.RemoveAll acts on
 //   - a shell command inside the cloud-init runcmd block, which runs as root
-//   - an OpenSSH "Host" alias in a config file included by ~/.ssh/config
+//   - an OpenSSH "Host" alias in codebox's ssh_config, which ssh reads, and
+//     ~/.ssh/config may include
 //   - cloud resource names (Hetzner server, Azure resource group)
 //   - a DNS label, via the Tailscale MagicDNS hostname "codebox-<name>"
 //

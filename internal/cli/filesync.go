@@ -176,9 +176,9 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 	return err
 }
 
-// prepareSyncHost points the box's SSH aliases, which mutagen's ssh connects
-// through, at where the box can be reached now, and returns the alias to
-// connect through.
+// prepareSyncHost points the box's SSH aliases in codebox's ssh_config,
+// which the ssh file sync runs reads alone, at where the box can be reached
+// now, and returns the alias to connect through.
 //
 // The address is resolved afresh, as 'codebox ssh' does: a tailnet box may
 // have been renamed on the tailnet since its address was recorded. The box's
@@ -200,10 +200,6 @@ func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger)
 	keyID, err := pointBoxEntry(cmd.Context(), dataDir, st, host, log)
 	if err != nil {
 		return "", err
-	}
-
-	if err := sshconfig.EnsureInclude(dataDir); err != nil {
-		return "", fmt.Errorf("setting up SSH config include: %w", err)
 	}
 
 	return sshconfig.InternalAlias(name, keyID), nil

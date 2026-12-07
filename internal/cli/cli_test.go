@@ -57,8 +57,8 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	// suite never starts a mutagen daemon on the developer's machine.
 	t.Setenv("PATH", "")
 
-	// 'up' adds an Include to ~/.ssh/config: it must be the test's own, not
-	// the developer's.
+	// 'ssh --user-ssh-config' adds an Include to ~/.ssh/config: it must be
+	// the test's own, not the developer's.
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 

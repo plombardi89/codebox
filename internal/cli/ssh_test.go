@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
+	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -329,12 +331,14 @@ func TestShellJoin(t *testing.T) {
 }
 
 // TestOpenSSH_ConnectsOnlyToThePinnedKey runs the system's ssh, as 'codebox
-// ssh', the OpenCode tunnel and file sync run it, against test servers. With
-// no key pinned for the box it refuses the box, and records nothing: codebox
-// pins the key before running ssh, and is the only writer of the box's
-// known_hosts file. Once codebox has pinned the key, ssh connects to the box
-// and refuses another key. The data directory's path has a space and a
-// quote, which the options must carry.
+// ssh', the OpenCode tunnel and file sync run it, against test servers --
+// and its scp, as file sync's mutagen daemon runs it through the wrappers
+// codebox writes, with mutagen's own options. With no key pinned for the box
+// it refuses the box, and records nothing: codebox pins the key before
+// running ssh, and is the only writer of the box's known_hosts file. Once
+// codebox has pinned the key, ssh connects to the box and refuses another
+// key. The data directory's path has a space and a quote, which the options,
+// and the wrappers, must carry.
 //
 // ssh reads only codebox's ssh_config, given with -F, or as
 // --user-ssh-config has it read the user's configuration, a file that
@@ -347,71 +351,117 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 		t.Skip("ssh is not installed")
 	}
 
+	if _, err := exec.LookPath("scp"); err != nil {
+		t.Skip("scp is not installed")
+	}
+
 	t.Setenv("HOME", t.TempDir())
 
 	isolated := []string{"-o", "BatchMode=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=10"}
 
-	// Each returns the command that runs ssh, but for the remote command, to
-	// reach the box at port.
-	for name, connect := range map[string]func(t *testing.T, dataDir string, port int) []string{
-		"codebox ssh": func(t *testing.T, dataDir string, port int) []string {
-			t.Helper()
+	// The options mutagen runs ssh and scp with.
+	mutagenOpts := []string{"-oConnectTimeout=5", "-oServerAliveInterval=10", "-oServerAliveCountMax=1"}
 
-			target, err := boxSSHTarget(t.Context(), dataDir, saveTestBox(t, dataDir, port), "127.0.0.1", sshRoute{},
-				discardLog())
-			if err != nil {
-				t.Fatalf("boxSSHTarget: %v", err)
-			}
+	ranTrue := func(request string) bool { return request == "true" }
 
-			return slices.Concat([]string{sshPath}, target.args(isolated...))
-		},
-		"codebox ssh --user-ssh-config": func(t *testing.T, dataDir string, port int) []string {
-			t.Helper()
+	for name, tt := range map[string]struct {
+		// command returns the command that reaches the box at port.
+		command func(t *testing.T, dataDir string, port int) []string
+		// request reports whether a request the box got is the one the
+		// command makes.
+		request func(string) bool
+		// failsOnceConnected is set for a command that fails even once it
+		// has connected to the box.
+		failsOnceConnected bool
+	}{
+		"codebox ssh": {
+			command: func(t *testing.T, dataDir string, port int) []string {
+				t.Helper()
 
-			target, err := boxSSHTarget(t.Context(), dataDir, saveTestBox(t, dataDir, port), "127.0.0.1",
-				sshRoute{userConfig: true}, discardLog())
-			if err != nil {
-				t.Fatalf("boxSSHTarget: %v", err)
-			}
-
-			// ssh reads ~/.ssh/config from the password database, not
-			// $HOME, so the user's configuration is given with -F here:
-			// the file codebox added its Include to, with settings for
-			// every host ahead of it that would have ssh take any key and
-			// record it, hashed, as Debian and Ubuntu set it.
-			userConfig := filepath.Join(os.Getenv("HOME"), ".ssh", "config")
-
-			const ambient = "Host *\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n" +
-				"    HashKnownHosts yes\n    UpdateHostKeys yes\n"
-
-			if content, err := os.ReadFile(userConfig); err != nil {
-				t.Fatalf("reading ~/.ssh/config: %v", err)
-			} else if !strings.HasPrefix(string(content), ambient) {
-				if err := os.WriteFile(userConfig, append([]byte(ambient), content...), 0o600); err != nil {
-					t.Fatalf("writing ~/.ssh/config: %v", err)
+				target, err := boxSSHTarget(t.Context(), dataDir, saveTestBox(t, dataDir, port), "127.0.0.1", sshRoute{},
+					discardLog())
+				if err != nil {
+					t.Fatalf("boxSSHTarget: %v", err)
 				}
-			}
 
-			return slices.Concat([]string{sshPath, "-F", userConfig}, target.args(isolated...))
+				return slices.Concat([]string{sshPath}, target.args(isolated...), []string{"true"})
+			},
+			request: ranTrue,
 		},
-		"ssh_config entry, by the internal alias": func(t *testing.T, dataDir string, port int) []string {
-			t.Helper()
+		"codebox ssh --user-ssh-config": {
+			command: func(t *testing.T, dataDir string, port int) []string {
+				t.Helper()
 
-			_, keyID, err := boxKey(dataDir, "mybox")
-			if err != nil {
-				t.Fatalf("reading key ID: %v", err)
-			}
+				target, err := boxSSHTarget(t.Context(), dataDir, saveTestBox(t, dataDir, port), "127.0.0.1",
+					sshRoute{userConfig: true}, discardLog())
+				if err != nil {
+					t.Fatalf("boxSSHTarget: %v", err)
+				}
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", keyID, "127.0.0.1", port); err != nil {
-				t.Fatalf("WriteBoxEntry: %v", err)
-			}
+				// ssh reads ~/.ssh/config from the password database, not
+				// $HOME, so the user's configuration is given with -F here:
+				// the file codebox added its Include to, with settings for
+				// every host ahead of it that would have ssh take any key and
+				// record it, hashed, as Debian and Ubuntu set it.
+				userConfig := filepath.Join(os.Getenv("HOME"), ".ssh", "config")
 
-			return slices.Concat([]string{sshPath, "-F", sshconfig.ConfigPath(dataDir)}, isolated,
-				[]string{sshconfig.InternalAlias("mybox", keyID)})
+				const ambient = "Host *\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n" +
+					"    HashKnownHosts yes\n    UpdateHostKeys yes\n"
+
+				if content, err := os.ReadFile(userConfig); err != nil {
+					t.Fatalf("reading ~/.ssh/config: %v", err)
+				} else if !strings.HasPrefix(string(content), ambient) {
+					if err := os.WriteFile(userConfig, append([]byte(ambient), content...), 0o600); err != nil {
+						t.Fatalf("writing ~/.ssh/config: %v", err)
+					}
+				}
+
+				return slices.Concat([]string{sshPath, "-F", userConfig}, target.args(isolated...), []string{"true"})
+			},
+			request: ranTrue,
+		},
+		"ssh_config entry, by the internal alias": {
+			command: func(t *testing.T, dataDir string, port int) []string {
+				t.Helper()
+
+				return slices.Concat([]string{sshPath, "-F", sshconfig.ConfigPath(dataDir)}, isolated,
+					[]string{pointTestEntry(t, dataDir, port), "true"})
+			},
+			request: ranTrue,
+		},
+		"mutagen's ssh": {
+			command: func(t *testing.T, dataDir string, port int) []string {
+				t.Helper()
+
+				alias := pointTestEntry(t, dataDir, port)
+
+				return slices.Concat([]string{filepath.Join(writeTestWrappers(t, dataDir), "ssh")}, mutagenOpts, isolated,
+					[]string{alias, "true"})
+			},
+			request: ranTrue,
+		},
+		"mutagen's scp": {
+			command: func(t *testing.T, dataDir string, port int) []string {
+				t.Helper()
+
+				alias := pointTestEntry(t, dataDir, port)
+
+				file := filepath.Join(dataDir, "file")
+				if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+					t.Fatalf("writing: %v", err)
+				}
+
+				return slices.Concat([]string{filepath.Join(writeTestWrappers(t, dataDir), "scp"), "-C"}, mutagenOpts,
+					isolated, []string{file, alias + ":file"})
+			},
+			// SFTP since OpenSSH 9.0, the scp protocol before.
+			request: func(r string) bool { return r == "subsystem sftp" || strings.HasPrefix(r, "scp -t ") },
+			// The box ends the session without copying anything.
+			failsOnceConnected: true,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dataDir := filepath.Join(t.TempDir(), "it's my data")
+			dataDir := filepath.Join(shortTempDir(t), "it's my data")
 			sshDir := datadir.SSHDir(dataDir, "mybox")
 			knownHosts := hostkey.Path(sshDir)
 
@@ -423,12 +473,12 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 			box := startSSHServerWithHostKey(t, sshDir, boxKey)
 			impostor := startSSHServer(t, sshDir)
 
-			// run runs 'true' on srv over ssh, and returns what ssh said
+			// run runs the command against srv, and returns what it said
 			// with its error.
 			run := func(srv *testSSHServer) (string, error) {
 				t.Helper()
 
-				args := append(connect(t, dataDir, srv.port), "true")
+				args := tt.command(t, dataDir, srv.port)
 
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
@@ -460,7 +510,7 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 				t.Fatalf("reading known_hosts: %v", err)
 			}
 
-			if out, err := run(box); err != nil {
+			if out, err := run(box); err != nil && !tt.failsOnceConnected {
 				t.Errorf("with the key pinned, ssh did not connect to the box: %v: %s", err, out)
 			}
 
@@ -472,8 +522,8 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 				t.Errorf("known_hosts = %q, want it unchanged: %q", got, pinned)
 			}
 
-			if got := box.Commands(); len(got) != 1 {
-				t.Errorf("ssh ran %v on the box, want 'true' once", got)
+			if got := box.Commands(); len(got) != 1 || !tt.request(got[0]) {
+				t.Errorf("the box was asked %q, want the command's request once", got)
 			}
 
 			if got := impostor.Commands(); len(got) != 0 {
@@ -481,6 +531,40 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+// pointTestEntry points mybox's entry in dataDir's ssh_config at its SSH
+// server on port, and returns its internal alias.
+func pointTestEntry(t *testing.T, dataDir string, port int) string {
+	t.Helper()
+
+	_, keyID, err := boxKey(dataDir, "mybox")
+	if err != nil {
+		t.Fatalf("reading key ID: %v", err)
+	}
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", keyID, "127.0.0.1", port); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	return sshconfig.InternalAlias("mybox", keyID)
+}
+
+// writeTestWrappers writes the ssh and scp file sync's mutagen daemon runs
+// for dataDir, and returns the directory they are in.
+func writeTestWrappers(t *testing.T, dataDir string) string {
+	t.Helper()
+
+	d, err := mutagen.NewDaemon(dataDir, mutagen.Streams{Out: io.Discard, ErrOut: io.Discard}, discardLog())
+	if err != nil {
+		t.Fatalf("NewDaemon: %v", err)
+	}
+
+	if err := d.Prepare(); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	return filepath.Join(mutagen.Dir(dataDir), "bin")
 }
 
 // saveTestBox saves the state of a running box, mybox, in dataDir, with its
