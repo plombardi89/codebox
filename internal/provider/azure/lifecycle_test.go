@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 
@@ -171,18 +173,94 @@ func upBox(t *testing.T, p *azureProvider) provider.Request {
 	return req
 }
 
-func TestUp_HonoursCancellation(t *testing.T) {
+// TestUp_HonorsCancellation covers an 'up' canceled while it waits on an Azure
+// call that never answers: it must return the cancellation, not hang. The
+// cancellation comes once that call is reached, not after a fixed delay that
+// a slow runner could use up before getting there.
+func TestUp_HonorsCancellation(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	f.blockOn("VirtualNetworksClient.BeginCreateOrUpdate")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := p.Up(ctx, createRequest("mybox")); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Up error = %v, want context.DeadlineExceeded", err)
+	f.blockOn("VirtualNetworksClient.BeginCreateOrUpdate")
+	f.before("VirtualNetworksClient.BeginCreateOrUpdate", func() { go cancel() })
+
+	if err := p.Up(ctx, createRequest("mybox")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Up error = %v, want context.Canceled", err)
 	}
+}
+
+// TestUp_SurvivesACancellationAtAnSDKFake covers a request canceled just as
+// it reaches the SDK's fakes. Those hand the request to a goroutine and close
+// its result channel when they return early on a canceled context, so the
+// goroutine could then send on the closed channel and panic, taking the whole
+// test binary down. The fakes' work for the request is identical every time,
+// so repeating it makes that race all but certain to show.
+func TestUp_SurvivesACancellationAtAnSDKFake(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+
+	for range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+		f.before("ResourceSKUsClient.NewListPager", cancel)
+
+		err := p.Up(ctx, createRequest("mybox"))
+
+		cancel()
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Up error = %v, want context.Canceled", err)
+		}
+	}
+}
+
+// TestRoutingTransport_HidesCancellationFromTheFakes covers a cancellation
+// that arrives while an SDK fake is handling a request. The fake must not see
+// it, for the reason TestUp_SurvivesACancellationAtAnSDKFake gives, and its
+// answer must still be returned.
+func TestRoutingTransport_HidesCancellationFromTheFakes(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(
+		context.WithValue(context.Background(), runtime.CtxAPINameKey{}, "VirtualMachinesClient.Get"))
+	defer cancel()
+
+	var sawCancellation bool
+
+	rt := &routingTransport{f: newFakeAzure(), byClient: map[string]policy.Transporter{
+		"VirtualMachinesClient": transporterFunc(func(req *http.Request) (*http.Response, error) {
+			cancel()
+
+			sawCancellation = req.Context().Err() != nil
+
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+		}),
+	}}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://management.azure.com/vm", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := rt.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if sawCancellation {
+		t.Error("the fake saw the request's cancellation")
+	}
+}
+
+type transporterFunc func(*http.Request) (*http.Response, error)
+
+func (f transporterFunc) Do(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestStatus_MapsPowerState(t *testing.T) {
