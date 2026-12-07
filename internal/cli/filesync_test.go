@@ -2,31 +2,75 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
+// mutagenCall is one run of the fake mutagen: the daemon it was pointed at,
+// where the ssh and scp it was to run are, and its arguments.
+type mutagenCall struct {
+	dataDir, sshPath, args string
+}
+
 // fakeMutagen puts a mutagen stand-in on PATH that accepts every command and
-// prints its arguments.
-func fakeMutagen(t *testing.T) {
+// prints its arguments, and records each run, which the returned function
+// reads. The ssh and scp that file sync's wrappers run are there too.
+func fakeMutagen(t *testing.T) func() []mutagenCall {
 	t.Helper()
 
 	bin := t.TempDir()
-	script := "#!/bin/sh\necho \"mutagen $*\"\n"
+	log := filepath.Join(t.TempDir(), "log")
+	script := "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$MUTAGEN_DATA_DIRECTORY\" \"$MUTAGEN_SSH_PATH\" \"$*\" >> '" + log + "'\n" +
+		"echo \"mutagen $*\"\n"
 
 	if err := os.WriteFile(filepath.Join(bin, "mutagen"), []byte(script), 0o700); err != nil {
 		t.Fatalf("writing fake mutagen: %v", err)
 	}
 
+	fakeSSHTools(t, bin)
 	t.Setenv("PATH", bin)
+
+	return func() []mutagenCall {
+		t.Helper()
+
+		data, err := os.ReadFile(log)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			t.Fatalf("reading the fake mutagen's log: %v", err)
+		}
+
+		var calls []mutagenCall
+
+		for line := range strings.Lines(string(data)) {
+			fields := strings.SplitN(strings.TrimSuffix(line, "\n"), "|", 3)
+			calls = append(calls, mutagenCall{dataDir: fields[0], sshPath: fields[1], args: fields[2]})
+		}
+
+		return calls
+	}
+}
+
+// fakeSSHTools puts an ssh and an scp in bin, for the wrappers file sync
+// writes to find: they are never run.
+func fakeSSHTools(t *testing.T, bin string) {
+	t.Helper()
+
+	for _, tool := range []string{"ssh", "scp"} {
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\nexit 255\n"), 0o700); err != nil {
+			t.Fatalf("writing fake %s: %v", tool, err)
+		}
+	}
 }
 
 // keyIDOf returns the ID of a box's key pair.
@@ -82,62 +126,68 @@ func TestFileSyncStatus_IsAnAliasOfLs(t *testing.T) {
 			t.Fatalf("filesync %s: %v", sub, err)
 		}
 
-		want := "mutagen sync list --label-selector codebox-box=mybox,codebox-key=" + keyIDOf(t, env, "mybox") + "\n"
+		want := "mutagen sync list --label-selector codebox-box=mybox\n"
 		if got := env.out.String(); got != want {
 			t.Errorf("filesync %s output = %q, want %q", sub, got, want)
 		}
 	}
 }
 
+// mutagenDir is where the mutagen daemon of env's data directory keeps its
+// data.
+func mutagenDir(env *testEnv) string {
+	return mutagen.Dir(env.dataDir)
+}
+
 // TestFileSync_SessionsAreTheBoxsOwn covers two data directories, each with
-// a box called mybox: each one's commands select only its own sessions, by
-// the key that tells the boxes apart, so 'stop' in one does not end the
+// a box called mybox: each one's commands go to its own mutagen daemon,
+// which has only its own boxes' sessions, so 'stop' in one does not end the
 // other's sync.
 func TestFileSync_SessionsAreTheBoxsOwn(t *testing.T) {
 	envs := []*testEnv{newTestEnv(t), newTestEnv(t)}
-	ids := make([]string, len(envs))
 
-	for i, env := range envs {
+	for _, env := range envs {
 		writeExistingBox(t, env, tailnetBox(state.StatusUp))
-		ids[i] = keyIDOf(t, env, "mybox")
 	}
 
-	fakeMutagen(t)
+	calls := fakeMutagen(t)
 
 	for i, env := range envs {
 		for _, sub := range []string{"stop", "pause", "resume", "ls"} {
+			before := len(calls())
+
 			if err := env.run("filesync", sub, "mybox"); err != nil {
 				t.Fatalf("filesync %s: %v", sub, err)
 			}
 
-			out := env.out.String()
-
-			if !strings.Contains(out, "codebox-key="+ids[i]) || strings.Contains(out, ids[1-i]) {
-				t.Errorf("filesync %s in data directory %d ran %q, want only its own box's key %s", sub, i, out, ids[i])
+			for _, c := range calls()[before:] {
+				if c.dataDir != mutagenDir(env) {
+					t.Errorf("filesync %s in data directory %d ran %+v, want it pointed at %s", sub, i, c, mutagenDir(env))
+				}
 			}
 		}
 	}
 }
 
 // TestFileSyncLs_WithoutANameListsThisDataDirectorysBoxes: the sessions of
-// every box here, and no other data directory's.
+// every box here, which are all the data directory's daemon has, and no other
+// data directory's.
 func TestFileSyncLs_WithoutANameListsThisDataDirectorysBoxes(t *testing.T) {
 	env := newTestEnv(t)
 	writeExistingBox(t, env, tailnetBox(state.StatusUp))
 
-	other := tailnetBox(state.StatusUp)
-	other.Name = "other"
-	writeExistingBox(t, env, other)
-
-	fakeMutagen(t)
+	calls := fakeMutagen(t)
 
 	if err := env.run("filesync", "ls"); err != nil {
 		t.Fatalf("filesync ls: %v", err)
 	}
 
-	want := "codebox=true,codebox-key in (" + keyIDOf(t, env, "mybox") + "," + keyIDOf(t, env, "other") + ")"
-	if !strings.Contains(env.out.String(), want) {
-		t.Errorf("output = %q, want the selector %q", env.out, want)
+	if want := "mutagen sync list --label-selector codebox=true\n"; env.out.String() != want {
+		t.Errorf("output = %q, want %q", env.out, want)
+	}
+
+	if got := calls(); len(got) != 1 || got[0].dataDir != mutagenDir(env) {
+		t.Errorf("mutagen ran %+v, want once, pointed at %s", got, mutagenDir(env))
 	}
 }
 
@@ -157,9 +207,9 @@ func TestFileSyncLs_WithNoBoxes(t *testing.T) {
 }
 
 // TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias: sessions reach the box
-// through an alias carrying its key, which no box of the same name in
-// another data directory shares, pointed at where the box can be reached now
-// -- a tailnet box may have been renamed since its address was recorded.
+// through an alias carrying its key, which no other box shares, pointed at
+// where the box can be reached now -- a tailnet box may have been renamed
+// since its address was recorded.
 func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 	env := newTestEnv(t)
 	writeExistingBox(t, env, tailnetBox(state.StatusUp))
@@ -175,7 +225,7 @@ func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 		t.Fatalf("filesync start: %v", err)
 	}
 
-	for _, want := range []string{"--label codebox-key=" + id, "codebox-mybox." + id + ":/home/dev/project"} {
+	for _, want := range []string{"--label codebox-box=mybox", "codebox-mybox." + id + ":/home/dev/project"} {
 		if !strings.Contains(env.out.String(), want) {
 			t.Errorf("output = %q, want %q", env.out, want)
 		}
@@ -221,5 +271,110 @@ func TestFileSyncStart_LeavesABoxRebuiltMeanwhile(t *testing.T) {
 
 	if strings.Contains(env.out.String(), "mutagen sync create") {
 		t.Errorf("output = %q, want no session created", env.out)
+	}
+}
+
+// TestFileSync_EveryMutagenCommandGoesToTheDataDirectorysDaemon: every
+// mutagen command codebox runs -- the file sync commands', and those 'down'
+// and 'rm' end a box's sessions with -- is pointed at the data directory's
+// own daemon, and has it run the ssh and scp codebox wrote there.
+func TestFileSync_EveryMutagenCommandGoesToTheDataDirectorysDaemon(t *testing.T) {
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	pin(t, env, newHostKey(t).PublicKey())
+	stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+
+	calls := fakeMutagen(t)
+
+	for _, args := range [][]string{
+		{"filesync", "start", "mybox", t.TempDir() + ":/home/dev/project"},
+		{"filesync", "ls"},
+		{"filesync", "ls", "mybox"},
+		{"filesync", "pause", "mybox"},
+		{"filesync", "resume", "mybox"},
+		{"filesync", "stop", "mybox"},
+		{"down", "mybox"},
+		{"rm", "mybox", "--yes"},
+	} {
+		before := len(calls())
+
+		if err := env.run(args...); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+
+		if len(calls()) == before {
+			t.Errorf("%v ran no mutagen command", args)
+		}
+	}
+
+	for _, c := range calls() {
+		if c.dataDir != mutagenDir(env) || c.sshPath != filepath.Join(mutagenDir(env), "bin") {
+			t.Errorf("mutagen ran %+v, want it pointed at %s and its bin", c, mutagenDir(env))
+		}
+	}
+
+	for _, tool := range []string{"ssh", "scp"} {
+		if info, err := os.Stat(filepath.Join(mutagenDir(env), "bin", tool)); err != nil || info.Mode().Perm() != 0o700 {
+			t.Errorf("the %s wrapper: (%v, %v), want it written, 0700", tool, info, err)
+		}
+	}
+}
+
+// TestDownAndRm_RunMutagenOnlyOnceFileSyncWasUsed: until file sync has been
+// used from the data directory there is no session to end, and 'down' and
+// 'rm' start no mutagen daemon for nothing.
+func TestDownAndRm_RunMutagenOnlyOnceFileSyncWasUsed(t *testing.T) {
+	for _, args := range [][]string{{"down", "mybox"}, {"rm", "mybox", "--yes"}, {"rm", "mybox", "--forget", "--yes"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			env := newTestEnv(t)
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+			calls := fakeMutagen(t)
+
+			if err := env.run(args...); err != nil {
+				t.Fatalf("%v: %v", args, err)
+			}
+
+			if got := calls(); len(got) != 0 {
+				t.Errorf("%v ran mutagen: %+v", args, got)
+			}
+
+			if _, err := os.Stat(mutagenDir(env)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%v created %s (stat error %v)", args, mutagenDir(env), err)
+			}
+		})
+	}
+}
+
+// TestFileSync_RefusesADataDirectoryTooLongForTheDaemon: the daemon could not
+// listen on its socket, in the data directory, and mutagen would say only
+// that it could not connect to it. Nothing is done, and the error says why.
+func TestFileSync_RefusesADataDirectoryTooLongForTheDaemon(t *testing.T) {
+	for _, args := range [][]string{
+		{"filesync", "start", "mybox", "/tmp:/home/dev/project"},
+		{"filesync", "ls", "mybox"},
+		{"filesync", "stop", "mybox"},
+	} {
+		t.Run(strings.Join(args[:2], " "), func(t *testing.T) {
+			env := newTestEnv(t)
+			env.dataDir = filepath.Join(env.dataDir, strings.Repeat("x", 120))
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			pin(t, env, newHostKey(t).PublicKey())
+			stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+
+			calls := fakeMutagen(t)
+
+			if err := env.run(args...); err == nil || !strings.Contains(err.Error(), "--data-dir") {
+				t.Errorf("%v: error = %v, want the data directory refused", args, err)
+			}
+
+			if got := calls(); len(got) != 0 {
+				t.Errorf("mutagen ran %+v", got)
+			}
+
+			if _, err := os.Stat(sshconfig.ConfigPath(env.dataDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the box's ssh_config entry was written (stat error %v)", err)
+			}
+		})
 	}
 }

@@ -512,6 +512,7 @@ func TestFileSyncStart_PinsTheHostKeyFirst(t *testing.T) {
 		t.Fatalf("writing fake mutagen: %v", err)
 	}
 
+	fakeSSHTools(t, bin)
 	t.Setenv("PATH", bin)
 
 	if err := env.run("filesync", "start", "mybox", t.TempDir()+":/home/dev/project"); err != nil {

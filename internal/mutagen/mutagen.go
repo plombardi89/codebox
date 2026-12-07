@@ -1,5 +1,10 @@
 // Package mutagen wraps the mutagen CLI to manage file-sync sessions between
 // a local machine and a remote codebox.
+//
+// Every data directory has a mutagen daemon of its own, which only codebox
+// talks to: its data, and the ssh and scp it runs, are in the data
+// directory's mutagen directory (see Dir). Sessions are not in the user's
+// own mutagen daemon, nor in another data directory's.
 package mutagen
 
 import (
@@ -8,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/plombardi89/codebox/internal/boxname"
@@ -30,20 +37,6 @@ const LabelManaged = "codebox=true"
 // LabelBoxKey is the label key used to tag sessions with their box name.
 const LabelBoxKey = "codebox-box"
 
-// LabelKeyKey is the label key used to tag sessions with the ID of their box's
-// key pair.
-const LabelKeyKey = "codebox-key"
-
-// Box identifies the box a session syncs with.
-//
-// A name alone does not: box names are unique only within a data directory,
-// and the mutagen daemon is shared by every data directory on the machine.
-// The ID of the box's key pair tells two boxes of the same name apart.
-type Box struct {
-	Name  string
-	KeyID string
-}
-
 // DefaultSyncMode is the mode 'filesync start' creates sessions with unless
 // --mode chooses another.
 const DefaultSyncMode = "two-way-safe"
@@ -62,28 +55,85 @@ func EnsureInstalled() error {
 	return nil
 }
 
-// SessionName returns a deterministic session name for a box + path pair.
-// Format: codebox-<name>-<hash8> where hash8 is derived from the box's key and
-// the paths.
-func SessionName(box Box, localPath, remotePath string) string {
-	h := sha256.Sum256([]byte(box.KeyID + "\x00" + localPath + "\x00" + remotePath))
-
-	return fmt.Sprintf("%s%s-%x", boxname.HostPrefix, box.Name, h[:4])
+// Dir returns the mutagen directory of the data directory dataDir: the data
+// directory of its mutagen daemon, which holds the daemon's socket and
+// sessions, and in bin, the ssh and scp the daemon runs.
+func Dir(dataDir string) string {
+	return filepath.Join(dataDir, "mutagen")
 }
 
-// Selector returns the label selector that matches the sessions of the given
-// boxes: by name and key for one box, by key for several.
-func Selector(boxes ...Box) string {
-	if len(boxes) == 1 {
-		return fmt.Sprintf("%s=%s,%s=%s", LabelBoxKey, boxes[0].Name, LabelKeyKey, boxes[0].KeyID)
+// Daemon runs mutagen commands against a data directory's own mutagen
+// daemon, which the first of them starts, sending their output to streams.
+type Daemon struct {
+	dataDir string
+	streams Streams
+	log     *slog.Logger
+
+	prepared bool
+}
+
+// NewDaemon returns the mutagen daemon of the data directory dataDir.
+func NewDaemon(dataDir string, streams Streams, log *slog.Logger) (*Daemon, error) {
+	// mutagen requires MUTAGEN_DATA_DIRECTORY to be absolute.
+	abs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s: %w", dataDir, err)
 	}
 
-	keys := make([]string, 0, len(boxes))
-	for _, b := range boxes {
-		keys = append(keys, b.KeyID)
+	return &Daemon{dataDir: abs, streams: streams, log: log}, nil
+}
+
+// dir is the daemon's data directory.
+func (d *Daemon) dir() string {
+	return Dir(d.dataDir)
+}
+
+// Used reports whether codebox has run mutagen for the data directory. Until
+// it has, there is no daemon, and no session to act on.
+func (d *Daemon) Used() bool {
+	_, err := os.Stat(d.dir())
+
+	return err == nil
+}
+
+// Prepare readies the daemon's directory for the daemon to start in: the
+// path of its socket must fit in one, and the ssh and scp it will run are
+// written, or written again if they are not what they should be. Every sync
+// command, which starts the daemon if it is not running, is run after it.
+func (d *Daemon) Prepare() error {
+	if d.prepared {
+		return nil
 	}
 
-	return fmt.Sprintf("%s,%s in (%s)", LabelManaged, LabelKeyKey, strings.Join(keys, ","))
+	if err := checkSocketPath(d.dir()); err != nil {
+		return err
+	}
+
+	if err := writeWrappers(d.binDir(), d.sshConfig()); err != nil {
+		return err
+	}
+
+	d.prepared = true
+
+	return nil
+}
+
+// SessionName returns a deterministic session name for a box + path pair.
+// Format: codebox-<name>-<hash8> where hash8 is derived from the paths.
+func SessionName(box, localPath, remotePath string) string {
+	h := sha256.Sum256([]byte(localPath + "\x00" + remotePath))
+
+	return fmt.Sprintf("%s%s-%x", boxname.HostPrefix, box, h[:4])
+}
+
+// Selector returns the label selector that matches the sessions of the box
+// named box, or with box "", of every box.
+func Selector(box string) string {
+	if box == "" {
+		return LabelManaged
+	}
+
+	return LabelBoxKey + "=" + box
 }
 
 // ParsePathPair splits a "<local>:<remote>" argument into its two components.
@@ -114,7 +164,7 @@ func ParsePathPair(arg string) (local, remote string, err error) {
 
 // CreateOpts holds the parameters for creating a sync session.
 type CreateOpts struct {
-	Box        Box
+	Box        string // the box's name
 	LocalPath  string
 	RemotePath string
 	HostAlias  string // SSH config host alias (e.g. "codebox-mybox.<keyid>")
@@ -122,8 +172,8 @@ type CreateOpts struct {
 }
 
 // CreateSession creates a new mutagen sync session.
-func CreateSession(ctx context.Context, streams Streams, opts CreateOpts, log *slog.Logger) error {
-	return run(ctx, streams, createArgs(opts), log)
+func (d *Daemon) CreateSession(ctx context.Context, opts CreateOpts) error {
+	return d.run(ctx, d.streams, createArgs(opts)...)
 }
 
 // createArgs builds the argument list for "mutagen sync create".
@@ -132,56 +182,67 @@ func CreateSession(ctx context.Context, streams Streams, opts CreateOpts, log *s
 // encodes the labels codebox relies on to find its own sessions later, can be
 // asserted without a mutagen binary.
 //
-// The remote endpoint is the box's SSH host alias, which the SSH config maps
-// to the box's address, port, user and identity file.
+// The remote endpoint is the box's SSH host alias, which codebox's ssh_config
+// maps to the box's address, port, user and identity file.
 func createArgs(opts CreateOpts) []string {
 	return []string{
 		"sync", "create",
 		"--name", SessionName(opts.Box, opts.LocalPath, opts.RemotePath),
 		"--sync-mode", opts.SyncMode,
 		"--label", LabelManaged,
-		"--label", LabelBoxKey + "=" + opts.Box.Name,
-		"--label", LabelKeyKey + "=" + opts.Box.KeyID,
+		"--label", LabelBoxKey + "=" + opts.Box,
 		opts.LocalPath,
 		opts.HostAlias + ":" + opts.RemotePath,
 	}
 }
 
 // StopSessions terminates all mutagen sync sessions for a box.
-func StopSessions(ctx context.Context, streams Streams, box Box, log *slog.Logger) error {
-	return runForBoxes(ctx, streams, "terminate", log, box)
+func (d *Daemon) StopSessions(ctx context.Context, box string) error {
+	return d.runForBox(ctx, "terminate", box)
 }
 
 // PauseSessions pauses all mutagen sync sessions for a box.
-func PauseSessions(ctx context.Context, streams Streams, box Box, log *slog.Logger) error {
-	return runForBoxes(ctx, streams, "pause", log, box)
+func (d *Daemon) PauseSessions(ctx context.Context, box string) error {
+	return d.runForBox(ctx, "pause", box)
 }
 
 // ResumeSessions resumes all mutagen sync sessions for a box.
-func ResumeSessions(ctx context.Context, streams Streams, box Box, log *slog.Logger) error {
-	return runForBoxes(ctx, streams, "resume", log, box)
+func (d *Daemon) ResumeSessions(ctx context.Context, box string) error {
+	return d.runForBox(ctx, "resume", box)
 }
 
-// ListSessions lists the mutagen sync sessions of the given boxes, of which
-// there must be at least one.
-func ListSessions(ctx context.Context, streams Streams, log *slog.Logger, boxes ...Box) error {
-	return runForBoxes(ctx, streams, "list", log, boxes...)
+// ListSessions lists the mutagen sync sessions of a box, or with box "", of
+// every box.
+func (d *Daemon) ListSessions(ctx context.Context, box string) error {
+	return d.runForBox(ctx, "list", box)
 }
 
-// runForBoxes runs a "mutagen sync" subcommand on every session of boxes.
-func runForBoxes(ctx context.Context, streams Streams, subcommand string, log *slog.Logger, boxes ...Box) error {
-	return run(ctx, streams, []string{"sync", subcommand, "--label-selector", Selector(boxes...)}, log)
+// runForBox runs a "mutagen sync" subcommand on every session of a box.
+func (d *Daemon) runForBox(ctx context.Context, subcommand, box string) error {
+	return d.run(ctx, d.streams, "sync", subcommand, "--label-selector", Selector(box))
 }
 
-// run executes a mutagen command, sending its output to the given streams.
-// args always start with "sync" and a subcommand, which name the command in
-// an error.
-func run(ctx context.Context, streams Streams, args []string, log *slog.Logger) error {
-	log.Debug("running mutagen", "args", args)
+// run executes a mutagen command against the daemon, sending its output to
+// streams. args always start with a command and a subcommand, which name the
+// command in an error.
+//
+// MUTAGEN_DATA_DIRECTORY selects the daemon, and has a sync command start it
+// there if it is not running. MUTAGEN_SSH_PATH is read by the daemon when it
+// starts: it runs the ssh and scp there, which Prepare writes first.
+func (d *Daemon) run(ctx context.Context, streams Streams, args ...string) error {
+	if args[0] == "sync" {
+		if err := d.Prepare(); err != nil {
+			return err
+		}
+	}
+
+	d.log.Debug("running mutagen", "args", args, "data_directory", d.dir())
 
 	// G204: mutagen is resolved from PATH and args are built internally from
 	// validated box names and user-supplied sync paths, never a shell string.
 	cmd := exec.CommandContext(ctx, "mutagen", args...) //nolint:gosec // See note above.
+
+	cmd.Env = append(os.Environ(), "MUTAGEN_DATA_DIRECTORY="+d.dir(), "MUTAGEN_SSH_PATH="+d.binDir())
 	cmd.Stdout = streams.Out
 	cmd.Stderr = streams.ErrOut
 

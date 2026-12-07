@@ -14,7 +14,7 @@ import (
 )
 
 // sessionAction acts on every mutagen sync session of a box.
-type sessionAction func(ctx context.Context, streams mutagen.Streams, box mutagen.Box, log *slog.Logger) error
+type sessionAction func(d *mutagen.Daemon, ctx context.Context, box string) error
 
 func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
@@ -31,9 +31,9 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		use, short, verb string
 		act              sessionAction
 	}{
-		{"stop", "Stop all file sync sessions for a codebox", "Stopped", mutagen.StopSessions},
-		{"pause", "Pause all file sync sessions for a codebox", "Paused", mutagen.PauseSessions},
-		{"resume", "Resume all file sync sessions for a codebox", "Resumed", mutagen.ResumeSessions},
+		{"stop", "Stop all file sync sessions for a codebox", "Stopped", (*mutagen.Daemon).StopSessions},
+		{"pause", "Pause all file sync sessions for a codebox", "Paused", (*mutagen.Daemon).PauseSessions},
+		{"resume", "Resume all file sync sessions for a codebox", "Resumed", (*mutagen.Daemon).ResumeSessions},
 	} {
 		cmd.AddCommand(&cobra.Command{
 			Use:               c.use + " <name>",
@@ -49,6 +49,12 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return cmd
 }
 
+// syncDaemon returns the data directory's own mutagen daemon, which every
+// file sync command talks to, with its output going to the command's.
+func syncDaemon(cmd *cobra.Command, dataDir string, log *slog.Logger) (*mutagen.Daemon, error) {
+	return mutagen.NewDaemon(dataDir, cmdStreams(cmd), log)
+}
+
 // stopSyncSessions terminates a box's file sync sessions, best effort: left
 // running, they retry against a host that is stopped or gone.
 func stopSyncSessions(cmd *cobra.Command, dataDir, name string, log *slog.Logger) {
@@ -56,28 +62,22 @@ func stopSyncSessions(cmd *cobra.Command, dataDir, name string, log *slog.Logger
 		return
 	}
 
-	box, err := syncBox(dataDir, name)
+	d, err := syncDaemon(cmd, dataDir, log)
 	if err != nil {
-		log.Warn("could not identify the box's file sync sessions; they may keep retrying", "error", err)
+		log.Warn("could not find the file sync sessions; they may keep retrying", "error", err)
 
 		return
 	}
 
-	if err := mutagen.StopSessions(cmd.Context(), cmdStreams(cmd), box, log); err != nil {
+	// Without file sync ever having been used here, there is no session,
+	// and no daemon to start for nothing.
+	if !d.Used() {
+		return
+	}
+
+	if err := d.StopSessions(cmd.Context(), name); err != nil {
 		log.Warn("could not terminate file sync sessions; they may keep retrying", "error", err)
 	}
-}
-
-// syncBox identifies a box's file sync sessions: by its name, and by the ID
-// of its key pair, which tells it apart from a box of the same name in
-// another data directory -- the mutagen daemon is shared by all of them.
-func syncBox(dataDir, name string) (mutagen.Box, error) {
-	_, keyID, err := boxKey(dataDir, name)
-	if err != nil {
-		return mutagen.Box{}, err
-	}
-
-	return mutagen.Box{Name: name, KeyID: keyID}, nil
 }
 
 func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
@@ -116,7 +116,17 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 		return err
 	}
 
-	box, hostAlias, err := prepareSyncHost(cmd, dataDir, name, log)
+	d, err := syncDaemon(cmd, dataDir, log)
+	if err != nil {
+		return err
+	}
+
+	// A daemon that could not start fails before the box is looked up.
+	if err := d.Prepare(); err != nil {
+		return err
+	}
+
+	hostAlias, err := prepareSyncHost(cmd, dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -125,7 +135,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 
 	for i, pair := range pairs {
 		opts := mutagen.CreateOpts{
-			Box:        box,
+			Box:        name,
 			LocalPath:  pair.local,
 			RemotePath: pair.remote,
 			HostAlias:  hostAlias,
@@ -136,7 +146,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 			return err
 		}
 
-		if err := mutagen.CreateSession(cmd.Context(), cmdStreams(cmd), opts, log); err != nil {
+		if err := d.CreateSession(cmd.Context(), opts); err != nil {
 			// Report what is already running so the user knows the state
 			// they have been left in.
 			if i > 0 {
@@ -154,35 +164,36 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 }
 
 // prepareSyncHost points the box's SSH aliases, which mutagen's ssh connects
-// through, at where the box can be reached now, and returns the box's sync
-// identity and the alias to connect through.
+// through, at where the box can be reached now, and returns the alias to
+// connect through.
 //
 // The address is resolved afresh, as 'codebox ssh' does: a tailnet box may
 // have been renamed on the tailnet since its address was recorded. The box's
 // host key is pinned first if it is not, since mutagen's ssh checks it
 // strictly and pins none itself. The alias is the one carrying the box's
-// key, which no box of the same name in another data directory shares.
-func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger) (mutagen.Box, string, error) {
+// key, which no other box shares: a session that outlives its box reaches no
+// box, rather than one created since under the same name.
+func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger) (string, error) {
 	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
-		return mutagen.Box{}, "", err
+		return "", err
 	}
 
 	host, err := connectAddress(cmd, dataDir, st, 0, false, log)
 	if err != nil {
-		return mutagen.Box{}, "", err
+		return "", err
 	}
 
 	keyID, err := pointBoxEntry(cmd.Context(), dataDir, st, host, log)
 	if err != nil {
-		return mutagen.Box{}, "", err
+		return "", err
 	}
 
 	if err := sshconfig.EnsureInclude(dataDir); err != nil {
-		return mutagen.Box{}, "", fmt.Errorf("setting up SSH config include: %w", err)
+		return "", fmt.Errorf("setting up SSH config include: %w", err)
 	}
 
-	return mutagen.Box{Name: name, KeyID: keyID}, sshconfig.InternalAlias(name, keyID), nil
+	return sshconfig.InternalAlias(name, keyID), nil
 }
 
 // pathPair is a validated local:remote sync pair.
@@ -231,12 +242,12 @@ func runFileSyncAction(
 		return err
 	}
 
-	box, err := syncBox(dataDir, name)
+	d, err := syncDaemon(cmd, dataDir, log)
 	if err != nil {
-		return fmt.Errorf("identifying the box by its key: %w", err)
+		return err
 	}
 
-	if err := act(cmd.Context(), cmdStreams(cmd), box, log); err != nil {
+	if err := act(d, cmd.Context(), name); err != nil {
 		return err
 	}
 
@@ -258,59 +269,38 @@ func newFileSyncLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	}
 }
 
+// runFileSyncLs lists the sessions of the box named, or with no name, of
+// every box: the data directory's daemon has no others.
 func runFileSyncLs(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
 	}
 
-	boxes, err := listedSyncBoxes(dataDir, args, log)
-	if err != nil {
-		return err
-	}
+	var box string
 
-	if len(boxes) == 0 {
-		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found, so no file sync sessions.")
-
-		return err
-	}
-
-	return mutagen.ListSessions(cmd.Context(), cmdStreams(cmd), log, boxes...)
-}
-
-// listedSyncBoxes returns the boxes whose sessions 'filesync ls' lists: the
-// one named, or every box in this data directory. Sessions of another data
-// directory's boxes are not this one's to show.
-func listedSyncBoxes(dataDir string, args []string, log *slog.Logger) ([]mutagen.Box, error) {
 	if len(args) > 0 {
-		if _, err := loadBoxByName(dataDir, args[0]); err != nil {
-			return nil, err
-		}
+		box = args[0]
 
-		box, err := syncBox(dataDir, args[0])
+		if _, err := loadBoxByName(dataDir, box); err != nil {
+			return err
+		}
+	} else {
+		all, err := state.ListAll(dataDir, log)
 		if err != nil {
-			return nil, fmt.Errorf("identifying the box by its key: %w", err)
+			return fmt.Errorf("listing boxes: %w", err)
 		}
 
-		return []mutagen.Box{box}, nil
+		if len(all) == 0 {
+			_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found, so no file sync sessions.")
+
+			return err
+		}
 	}
 
-	all, err := state.ListAll(dataDir, log)
+	d, err := syncDaemon(cmd, dataDir, log)
 	if err != nil {
-		return nil, fmt.Errorf("listing boxes: %w", err)
+		return err
 	}
 
-	boxes := make([]mutagen.Box, 0, len(all))
-
-	for _, st := range all {
-		box, err := syncBox(dataDir, st.Name)
-		if err != nil {
-			log.Warn("skipping a box whose key cannot be read", "name", st.Name, "error", err)
-
-			continue
-		}
-
-		boxes = append(boxes, box)
-	}
-
-	return boxes, nil
+	return d.ListSessions(cmd.Context(), box)
 }

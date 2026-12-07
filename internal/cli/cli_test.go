@@ -70,7 +70,7 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
 
 	env := &testEnv{
-		dataDir: t.TempDir(),
+		dataDir: shortTempDir(t),
 		home:    home,
 		root:    root,
 		out:     &bytes.Buffer{},
@@ -84,6 +84,26 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	root.SetIn(strings.NewReader(""))
 
 	return env
+}
+
+// shortTempDir returns a temporary directory with a short path. One from
+// t.TempDir, named after the test, can be too long a data directory for file
+// sync's mutagen daemon, whose socket is in it.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+
+	dir, err := os.MkdirTemp("", "cb")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("removing %s: %v", dir, err)
+		}
+	})
+
+	return dir
 }
 
 // run executes the command tree with --data-dir pointed at the test directory.

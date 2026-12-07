@@ -49,6 +49,9 @@ var pattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 var Reserved = map[string]bool{
 	// profile.Load reads box profiles from <dataDir>/profiles.
 	"profiles": true,
+	// The data directory's own mutagen daemon keeps its data, and the ssh
+	// and scp it runs, in <dataDir>/mutagen.
+	"mutagen": true,
 	// Reserved so the data directory can grow a shared ssh/ directory later
 	// without colliding with a user's box.
 	"ssh": true,

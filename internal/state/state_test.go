@@ -118,7 +118,7 @@ func TestLoadCorrupt(t *testing.T) {
 func TestListAll(t *testing.T) {
 	root := t.TempDir()
 
-	for _, dir := range []string{"good", "corrupt", "profiles", "ssh", ".hidden"} {
+	for _, dir := range []string{"good", "corrupt", "profiles", "ssh", "mutagen", ".hidden"} {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
@@ -154,7 +154,7 @@ func TestListAll(t *testing.T) {
 		t.Errorf("want one warning, about the corrupt box; got %d:\n%s", n, out)
 	}
 
-	for _, noisy := range []string{"profiles", "ssh", ".hidden"} {
+	for _, noisy := range []string{"profiles", "ssh", "mutagen", ".hidden"} {
 		if strings.Contains(out, "name="+noisy) {
 			t.Errorf("ListAll warned about the non-box entry %q:\n%s", noisy, out)
 		}

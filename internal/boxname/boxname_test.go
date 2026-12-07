@@ -57,6 +57,9 @@ func TestValidate_Rejects(t *testing.T) {
 		{"too long", strings.Repeat("a", boxname.MaxLen+1)},
 		// <dataDir>/profiles holds box profiles, not a box.
 		{"reserved", "profiles"},
+		// <dataDir>/mutagen holds file sync's mutagen daemon, which removing
+		// the box's directory would remove too.
+		{"reserved for file sync", "mutagen"},
 	}
 
 	for _, tt := range tests {
