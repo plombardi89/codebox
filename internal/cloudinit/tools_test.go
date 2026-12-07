@@ -1,7 +1,9 @@
 package cloudinit_test
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -62,10 +64,15 @@ func TestGenerate_InstallsGHApartFromTheBasePackages(t *testing.T) {
 
 	assertOrder(t, out,
 		"dnf install -y '",
-		`dnf install -y gh || codebox_failed="$codebox_failed gh-install"`,
+		"dnf install -y gh",
 		"semanage port -a -t ssh_port_t -p tcp 2222",
 		"systemctl restart sshd",
 	)
+
+	if want := `dnf install -y gh || codebox_failed="$codebox_failed gh-install"`; !slices.Contains(
+		parseDocument(t, out).RunCmd, want) {
+		t.Errorf("runcmd has no entry %q", want)
+	}
 }
 
 // TestGenerate_PaseoRunsAsAServiceOnLocalhost covers Paseo's unit. It starts
@@ -84,8 +91,10 @@ func TestGenerate_PaseoRunsAsAServiceOnLocalhost(t *testing.T) {
 			continue
 		}
 
-		_, printed, _ := strings.Cut(cmd, `printf "`)
-		printed, _, _ = strings.Cut(printed, `" >`)
+		// The unit is printed as dev, by a printf whose format is quoted
+		// within su's quoted script.
+		_, printed, _ := strings.Cut(cmd, `printf '\''`)
+		printed, _, _ = strings.Cut(printed, `'\'' >`)
 		unit = strings.ReplaceAll(printed, `\n`, "\n")
 	}
 
@@ -135,17 +144,35 @@ func TestGenerate_PutsLocalBinOnThePath(t *testing.T) {
 		t.Skip("needs a POSIX sh")
 	}
 
-	var script string
+	// The runcmd entry that writes the profile script, run with the script
+	// put under the test's directory.
+	const profile = "/etc/profile.d/local-bin.sh"
 
-	for _, f := range parseDocument(t, fullDocument(t)).WriteFiles {
-		if f.Path == "/etc/profile.d/local-bin.sh" {
-			script = f.Content
+	var write string
+
+	for _, cmd := range parseDocument(t, fullDocument(t)).RunCmd {
+		if strings.HasSuffix(cmd, "> "+profile) {
+			write = cmd
 		}
 	}
 
-	if script == "" {
-		t.Fatal("no /etc/profile.d/local-bin.sh is written")
+	if write == "" {
+		t.Fatalf("no runcmd entry writes %s", profile)
 	}
+
+	written := filepath.Join(t.TempDir(), "local-bin.sh")
+
+	if out, err := exec.CommandContext(t.Context(), shell, "-c",
+		strings.Replace(write, profile, written, 1)).CombinedOutput(); err != nil {
+		t.Fatalf("writing the profile script: %v: %s", err, out)
+	}
+
+	data, err := os.ReadFile(written)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := string(data)
 
 	for path, want := range map[string]string{
 		"/usr/bin":                      "/home/dev/.local/bin:/usr/bin",

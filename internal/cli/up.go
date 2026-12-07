@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
@@ -371,7 +372,7 @@ func resolveCreateInputs(
 		}
 
 		for _, pkg := range prof.Packages {
-			if err := cloudinit.ValidatePackage(pkg); err != nil {
+			if err := boxsetup.ValidatePackage(pkg); err != nil {
 				return in, fmt.Errorf("profile %q: %w", in.profile, err)
 			}
 		}

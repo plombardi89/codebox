@@ -7,13 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/plombardi89/codebox/internal/boxname"
+	"github.com/plombardi89/codebox/internal/boxsetup"
 )
 
 // Config holds the parameters for generating cloud-init user-data.
@@ -40,10 +41,11 @@ func TailscaleHostname(boxName string) string {
 // whole user-data, key included, under /var/lib/cloud, readable only by root.
 const authKeyPath = "/run/codebox/ts-authkey"
 
-// basePackages are installed on every box.
+// vmPackages are installed on every VM, with boxsetup.Packages, which every
+// box has: what guards a VM's public address.
 //
 //nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
-var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld", "policycoreutils-python-utils"}
+var vmPackages = []string{"fail2ban", "firewalld", "policycoreutils-python-utils"}
 
 // cloudInitTemplate is the user-data document. It holds no YAML comments:
 // they would ship in every box's user-data and count against
@@ -59,43 +61,30 @@ var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"
 //   - The Tailscale auth key is handed over in a root-only file on tmpfs and
 //     deleted once used, keeping it off a command line that every process on
 //     the box could read.
-//   - Profile packages are installed apart from the base set, once SSH and
-//     OpenCode are set up, skipping any that are unavailable. Installed
-//     together, a large profile held up the SSH setup, and one unavailable
-//     name failed the whole transaction -- semanage included, leaving sshd
-//     unable to move to port 2222.
-//   - gh is installed right after the base set, in a transaction of its own
-//     for the same reason: a failure to fetch it must not cost semanage. It
-//     comes before the SSH setup, so that it is on the box, ready to be
-//     logged in to GitHub, as soon as the box answers on SSH.
+//   - What every box has, VM or container, is set up by boxsetup's steps,
+//     after the SSH setup, but for those wanted as soon as the box answers
+//     -- gh, ready to be logged in to GitHub -- which come right after the
+//     base set. Each is in a transaction of its own, so that a failure to
+//     fetch one cannot cost the base set semanage, without which sshd cannot
+//     move to port 2222.
+//   - A container's image only enables the services boxsetup installs; a VM
+//     starts each right after the step that installs it. The dev user
+//     lingers first, so that its manager runs from boot. Starting a service
+//     succeeds whether or not its daemon then comes up, so each is asked for
+//     its health until it answers, for a minute at most.
+//   - The box's own steps come last: profile packages, installed apart from
+//     the base set, skipping any that are unavailable. Installed together, a
+//     large profile held up the SSH setup, and one unavailable name failed
+//     the whole transaction -- semanage included.
 //   - cloud-init joins the runcmd entries, one per line, into a single
 //     /bin/sh script that it runs without -e. Every step runs whatever failed
 //     before it -- the SSH setup in particular, which is the way in when the
 //     tailnet join fails -- but the script's exit status is its last
 //     command's alone. So each required step adds its name to codebox_failed
 //     when it fails, and the last entry names them on stderr and exits
-//     non-zero, which 'cloud-init status' reports as an error. Go, the zsh
-//     setup and profile packages are best-effort and are not tracked.
-//   - The OpenCode, Herdr and Paseo installs check for the binary they put
-//     in place. Piping curl to a shell exits 0 when the download fails, and
-//     so does starting a service whose binary is missing.
-//   - Herdr and Paseo come after OpenCode: Herdr's OpenCode integration
-//     needs OpenCode's config directory, and Paseo's daemon runs OpenCode.
-//     Node.js for Paseo is installed then too, apart from the base set, so
-//     that it does not hold up the SSH setup.
-//   - Both install into ~/.local/bin, which /etc/profile.d puts on the PATH
-//     of login shells; zsh, unlike Fedora's bash, does not add it. npm's
-//     global prefix is ~/.local as well, so that dev updates Paseo, and
-//     installs other agents' CLIs, without sudo.
-//   - Paseo's daemon runs as a user service, kept up by the same linger as
-//     OpenCode's. A service's PATH is not a login shell's, so the unit sets
-//     one that reaches OpenCode and whatever dev installs in ~/.local/bin.
-//     The unit also sets the address the daemon listens on, 127.0.0.1:6767,
-//     which a setting in ~/.paseo/config.json, or a later release's default,
-//     cannot then change. Its relay is off until dev pairs a device.
-//   - Starting a service succeeds whether or not its daemon then comes up,
-//     so OpenCode's and Paseo's are each asked for their health endpoint
-//     until they answer, for a minute at most.
+//     non-zero, which 'cloud-init status' reports as an error. A step
+//     boxsetup does not mark required -- Go, the zsh setup, profile packages
+//     -- is best-effort and is not tracked.
 //   - A full upgrade starts last, before the failures are reported, detached
 //     with systemd-run so that it outlives cloud-init: it takes minutes, and
 //     the box is usable without it.
@@ -104,10 +93,10 @@ disable_root: true
 ssh_pwauth: false
 
 users:
-  - name: dev
+  - name: {{.User}}
     shell: /bin/bash
     groups: wheel
-    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    sudo: {{yamlString .UserSudo}}
     lock_passwd: true
     ssh_authorized_keys:
       - {{yamlString .SSHPubKey}}
@@ -123,12 +112,6 @@ write_files:
       [sshd]
       enabled = true
       port = 2222
-  - path: /etc/profile.d/golang.sh
-    content: |
-      export PATH="/usr/local/go/bin:$PATH"
-  - path: /etc/profile.d/local-bin.sh
-    content: |
-      case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac
 
 runcmd:
   - codebox_failed=""
@@ -142,7 +125,9 @@ runcmd:
   - rm -f ` + authKeyPath + `
 {{- end}}
   - dnf install -y{{range .BasePackages}} {{shellQuote .}}{{end}} || codebox_failed="$codebox_failed base-packages"
-  - dnf install -y gh || codebox_failed="$codebox_failed gh-install"
+{{- range .Early}}
+  - {{yamlString .}}
+{{- end}}
   - systemctl mask systemd-binfmt.service
   - systemctl enable --now firewalld || codebox_failed="$codebox_failed firewalld"
   - firewall-cmd --permanent --add-port=2222/tcp || codebox_failed="$codebox_failed firewalld-port-2222"
@@ -152,39 +137,8 @@ runcmd:
   - printf 'Port 2222\nPermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/99-codebox.conf || codebox_failed="$codebox_failed sshd-config"
   - systemctl restart sshd || codebox_failed="$codebox_failed sshd-restart"
   - systemctl enable --now fail2ban || codebox_failed="$codebox_failed fail2ban"
-  - curl -fsSL https://go.dev/dl/go1.24.4.linux-amd64.tar.gz -o /tmp/go.tar.gz && tar -C /usr/local -xzf /tmp/go.tar.gz && rm /tmp/go.tar.gz
-  - su - dev -c 'sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" "" --unattended'
-  - su - dev -c 'curl -fsSL https://raw.githubusercontent.com/win0err/aphrodite-terminal-theme/master/aphrodite.zsh-theme -o ~/.oh-my-zsh/custom/themes/aphrodite.zsh-theme'
-  - su - dev -c "sed -i 's/ZSH_THEME=\"robbyrussell\"/ZSH_THEME=\"aphrodite\"/' ~/.zshrc"
-{{- if .BoxName}}
-  - su - dev -c 'printf "PROMPT=\"[codebox:{{.BoxName}}] \${PROMPT}\"\n" > ~/.codebox-prompt.zsh'
-  - su - dev -c 'echo "source ~/.codebox-prompt.zsh" >> ~/.zshrc'
-{{- end}}
-  - chsh -s /usr/bin/zsh dev
-  - su - dev -c 'curl -fsSL https://opencode.ai/install | bash && test -x ~/.opencode/bin/opencode' || codebox_failed="$codebox_failed opencode-install"
-  - loginctl enable-linger dev || codebox_failed="$codebox_failed opencode-linger"
-  - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service' || codebox_failed="$codebox_failed opencode-unit"
-  - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service' || codebox_failed="$codebox_failed opencode-service"
-  - |
-    attempt=1
-    until curl -fsS -o /dev/null http://127.0.0.1:4096/global/health; do
-      if [ "$attempt" -ge 30 ]; then codebox_failed="$codebox_failed opencode-health"; break; fi
-      attempt=$((attempt + 1)); sleep 2
-    done
-  - su - dev -c 'curl -fsSL https://herdr.dev/install.sh | sh && test -x ~/.local/bin/herdr' || codebox_failed="$codebox_failed herdr-install"
-  - su - dev -c 'mkdir -p ~/.config/opencode && ~/.local/bin/herdr integration install opencode' || codebox_failed="$codebox_failed herdr-opencode"
-  - dnf install -y nodejs npm || codebox_failed="$codebox_failed paseo-node"
-  - su - dev -c 'npm config set prefix ~/.local && npm install -g @getpaseo/cli && test -x ~/.local/bin/paseo' || codebox_failed="$codebox_failed paseo-install"
-  - su - dev -c 'printf "[Unit]\nDescription=Paseo daemon\nAfter=network-online.target\n\n[Service]\nEnvironment=PATH=/home/dev/.local/bin:/home/dev/.opencode/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin\nEnvironment=PASEO_LISTEN=127.0.0.1:6767\nExecStart=/home/dev/.local/bin/paseo daemon run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/paseo.service' || codebox_failed="$codebox_failed paseo-unit"
-  - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now paseo.service' || codebox_failed="$codebox_failed paseo-service"
-  - |
-    attempt=1
-    until curl -fsS -o /dev/null http://127.0.0.1:6767/api/health; do
-      if [ "$attempt" -ge 30 ]; then codebox_failed="$codebox_failed paseo-health"; break; fi
-      attempt=$((attempt + 1)); sleep 2
-    done
-{{- if .ExtraPackages}}
-  - dnf install -y --skip-unavailable{{range .ExtraPackages}} {{shellQuote .}}{{end}}
+{{- range .Setup}}
+  - {{yamlString .}}
 {{- end}}
   - systemctl reset-failed
   - systemd-run --unit=codebox-upgrade --description="codebox deferred package upgrade" dnf -y upgrade
@@ -199,6 +153,57 @@ var tmpl = template.Must(template.New("cloud-init").Funcs(template.FuncMap{
 	"shellQuote": func(s string) string { return "'" + s + "'" },
 	"yamlString": yamlString,
 }).Parse(cloudInitTemplate))
+
+// failed returns script, which records the step called name as failed if
+// it fails, when required is set.
+func failed(name, script string, required bool) string {
+	if !required {
+		return script
+	}
+
+	return script + ` || codebox_failed="$codebox_failed ` + name + `"`
+}
+
+// healthAttempts and healthInterval are how often, and how far apart in
+// seconds, a service's health is asked for before it is reported.
+const (
+	healthAttempts = "30"
+	healthInterval = "2"
+)
+
+// setupEntries returns the runcmd entries of steps, in order. A service a
+// step installs is started right after it, once the dev user lingers, and
+// asked for its health until it answers.
+func setupEntries(steps []boxsetup.Step) []string {
+	var (
+		entries  []string
+		lingered bool
+	)
+
+	for _, step := range steps {
+		entries = append(entries, failed(step.Name, step.Script, step.Required))
+
+		svc := step.Service
+		if svc == nil {
+			continue
+		}
+
+		if !lingered {
+			entries = append(entries, failed("linger", "loginctl enable-linger "+boxsetup.User, true))
+			lingered = true
+		}
+
+		entries = append(entries,
+			failed(svc.Name+"-service", boxsetup.AsUser(
+				"systemctl --user daemon-reload && systemctl --user start "+svc.Unit), true),
+			`attempt=1; until curl -fsS -o /dev/null `+svc.Health+`; do `+
+				`if [ "$attempt" -ge `+healthAttempts+` ]; then codebox_failed="$codebox_failed `+svc.Name+`-health"; break; fi; `+
+				`attempt=$((attempt + 1)); sleep `+healthInterval+`; done`,
+		)
+	}
+
+	return entries
+}
 
 // yamlString renders s as a YAML double-quoted scalar that decodes back to
 // exactly s, whatever it contains.
@@ -219,20 +224,6 @@ func yamlString(s string) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
-// packagePattern matches an installable package or group name. It admits
-// what dnf accepts in practice -- including "@group" and "gcc-c++" -- and
-// nothing a shell would interpret. A leading dash would be read as an option.
-var packagePattern = regexp.MustCompile(`^[A-Za-z0-9@_][A-Za-z0-9@._+:-]*$`)
-
-// ValidatePackage reports whether name can be installed from cloud-init.
-func ValidatePackage(name string) error {
-	if !packagePattern.MatchString(name) {
-		return fmt.Errorf("%q is not a valid package name", name)
-	}
-
-	return nil
-}
-
 // MaxUserDataBytes is the largest cloud-init document codebox will emit.
 //
 // Hetzner caps user_data at 32 KiB. Azure allows 64 KiB before base64
@@ -241,16 +232,25 @@ func ValidatePackage(name string) error {
 const MaxUserDataBytes = 32 * 1024
 
 // Generate renders cloud-init user-data YAML from the given config.
-// It returns an error if SSHPubKey is empty or the rendered output is not
-// valid YAML.
+// It returns an error if SSHPubKey is empty, a profile package is not a
+// package name, or the rendered output is not valid YAML.
 func Generate(cfg Config, log *slog.Logger) (string, error) {
 	if cfg.SSHPubKey == "" {
 		return "", errors.New("SSHPubKey must not be empty")
 	}
 
-	for _, pkg := range cfg.ExtraPackages {
-		if err := ValidatePackage(pkg); err != nil {
-			return "", fmt.Errorf("profile package: %w", err)
+	boxSteps, err := boxsetup.BoxSteps(boxsetup.Config{BoxName: cfg.BoxName, ExtraPackages: cfg.ExtraPackages})
+	if err != nil {
+		return "", err
+	}
+
+	var early, later []boxsetup.Step
+
+	for _, step := range boxsetup.Steps() {
+		if step.Early {
+			early = append(early, step)
+		} else {
+			later = append(later, step)
 		}
 	}
 
@@ -258,10 +258,18 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 		Config
 		TailscaleHostname string
 		BasePackages      []string
+		User              string
+		UserSudo          string
+		Early             []string
+		Setup             []string
 	}{
 		Config:            cfg,
 		TailscaleHostname: TailscaleHostname(cfg.BoxName),
-		BasePackages:      basePackages,
+		BasePackages:      slices.Concat(boxsetup.Packages, vmPackages),
+		User:              boxsetup.User,
+		UserSudo:          boxsetup.UserSudo,
+		Early:             setupEntries(early),
+		Setup:             setupEntries(slices.Concat(later, boxSteps)),
 	}
 
 	var buf bytes.Buffer
