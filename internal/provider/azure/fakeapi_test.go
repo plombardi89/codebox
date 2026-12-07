@@ -393,9 +393,19 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("fake azure: no fake registered for %s", method)
 	}
 
+	// The SDK's generated fakes must never see a request's cancellation: they
+	// close their result channel when they return early on it, and the
+	// goroutine still handling the request can then send on the closed
+	// channel and panic. So a request canceled already fails here, as it
+	// would in a real transport, and one underway runs to the end, which the
+	// in-memory fakes reach at once.
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+
 	// Key Vault data-plane fakes do not see the vault's host name, so carry
 	// it in the context to keep secrets from different vaults apart.
-	ctx := context.WithValue(req.Context(), vaultHostKey{}, req.URL.Host)
+	ctx := context.WithValue(context.WithoutCancel(req.Context()), vaultHostKey{}, req.URL.Host)
 
 	return tr.Do(req.WithContext(ctx))
 }
