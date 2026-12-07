@@ -32,10 +32,10 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 			"adds an Include of codebox's ssh_config at the top of ~/.ssh/config, if there is\n" +
 			"none, backing the file up the first time, so that afterwards a plain\n" +
 			"'ssh codebox-<name>' works from anywhere. Your settings for every host then apply\n" +
-			"to the box, but not to how it is reached or which host key it must present: the\n" +
-			"box's own options are passed on the command line, where they win. If several\n" +
-			"data directories that each have a box of that name are included, a plain\n" +
-			"'ssh codebox-<name>' reaches the first one's.",
+			"to the box, but cannot change where ssh connects, as whom, or which host key the\n" +
+			"box must present: the box's own options are passed on the command line, where\n" +
+			"they win. If several data directories that each have a box of that name are\n" +
+			"included, a plain 'ssh codebox-<name>' reaches the first one's.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {

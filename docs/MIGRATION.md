@@ -105,16 +105,41 @@ downgraded.
 version.** Older versions read these files without understanding them and can
 lose the recorded cloud resource IDs on their next write.
 
+## `~/.ssh/config`
+
+Earlier versions added an `Include` of codebox's `ssh_config` to the top of
+your `~/.ssh/config` themselves, on every `codebox up` and
+`codebox filesync start`. This version leaves `~/.ssh/config` alone:
+`codebox ssh`, `codebox opencode` and file sync run ssh with codebox's own
+`ssh_config` and no other file. You can remove the `Include` line; codebox
+adds it again only when you run `codebox ssh <name> --user-ssh-config`,
+which you need only for a plain `ssh codebox-<name>` to work.
+
+For the same reason, `codebox ssh` and the OpenCode tunnel no longer read
+your `~/.ssh/config` or the system's `ssh_config`: settings you made there
+for every host, such as `ForwardAgent`, no longer apply to them. With
+`codebox ssh <name> --user-ssh-config` they do, except where they would
+change where ssh connects, as whom, or which host key the box must
+present.
+
 ## File sync
 
-File sync sessions are now labelled with the ID of their box's key pair as
-well as its name, and every `codebox filesync` command selects them by both,
-so boxes of the same name in different data directories no longer share
-sessions. Sessions created by an earlier version carry no such label and are
-not matched: list them with
-`mutagen sync list --label-selector codebox=true`, terminate them with
-`mutagen sync terminate --label-selector codebox=true`, and start them again
-with `codebox filesync start`.
+File sync sessions now run in a mutagen daemon of each data directory's
+own, not in your default mutagen daemon; see the README's
+[`codebox filesync`](../README.md#codebox-filesync). Sessions created by an
+earlier version are still in your default daemon, where codebox no longer
+looks: no `codebox filesync` command, `down` or `rm` sees or ends them. End
+them with mutagen itself, without `MUTAGEN_DATA_DIRECTORY` set, so that it
+reaches your default daemon, and start them again with codebox:
+
+```sh
+mutagen sync list --label-selector codebox=true
+mutagen sync terminate --label-selector codebox=true
+codebox filesync start <name> <local>:<remote> ...
+```
+
+`mutagen` is now a reserved box name: the data directory's `mutagen`
+directory holds the daemon.
 
 ## Host keys
 
@@ -123,13 +148,14 @@ and refuses a different key from then on; see the README's
 [Security notes](../README.md#security-notes). Previously no host key was ever
 checked.
 
-ssh, as codebox runs it and through the box's `ssh codebox-<name>` alias,
-checks the key against the same pin, strictly: it connects to no box whose
-key is not pinned, and pins none itself. codebox pins the key before it runs
-ssh, so `codebox ssh`, `codebox opencode` and `codebox filesync start` work as
-before, but a plain `ssh codebox-<name>` fails with
-`Host key verification failed` until the key is pinned. `codebox up <name>`
-or `codebox ssh <name>` pins it.
+ssh, as codebox runs it and through the box's `ssh codebox-<name>` alias
+(which needs `codebox ssh <name> --user-ssh-config` now; see
+[`~/.ssh/config`](#sshconfig)), checks the key against the same pin,
+strictly: it connects to no box whose key is not pinned, and pins none
+itself. codebox pins the key before it runs ssh, so `codebox ssh`,
+`codebox opencode` and `codebox filesync start` work as before, but a plain
+`ssh codebox-<name>` fails with `Host key verification failed` until the
+key is pinned. `codebox up <name>` or `codebox ssh <name>` pins it.
 
 ## Provider interface
 
