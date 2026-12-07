@@ -49,21 +49,33 @@ func parseDocument(t *testing.T, out string) document {
 	return doc
 }
 
-// TestGenerate_InstallsGHWithTheBasePackages: gh comes with the base set,
-// which is installed before SSH is set up, so that it is on the box as soon as
-// the box answers on SSH, not only once the rest of the setup has finished.
-func TestGenerate_InstallsGHWithTheBasePackages(t *testing.T) {
-	if base := findLine(t, fullDocument(t), "dnf install -y '"); !strings.Contains(base, "'gh'") {
-		t.Errorf("base package install %q does not install gh", base)
+// TestGenerate_InstallsGHApartFromTheBasePackages: gh is installed in a
+// transaction of its own, so that a failure to fetch it cannot cost the base
+// set semanage, without which sshd cannot move to port 2222. It comes before
+// the SSH setup, so that it is on the box as soon as the box answers on SSH.
+func TestGenerate_InstallsGHApartFromTheBasePackages(t *testing.T) {
+	out := fullDocument(t)
+
+	if base := findLine(t, out, "dnf install -y '"); strings.Contains(base, "'gh'") {
+		t.Errorf("base package install %q installs gh in the same transaction", base)
 	}
+
+	assertOrder(t, out,
+		"dnf install -y '",
+		`dnf install -y gh || codebox_failed="$codebox_failed gh-install"`,
+		"semanage port -a -t ssh_port_t -p tcp 2222",
+		"systemctl restart sshd",
+	)
 }
 
 // TestGenerate_PaseoRunsAsAServiceOnLocalhost covers Paseo's unit. It starts
 // on every boot and runs the daemon in the foreground, as systemd needs. A
 // service gets no login shell's PATH, so the unit's own must reach OpenCode,
 // which the daemon runs, and dev's ~/.local/bin, where Paseo and other agents'
-// CLIs are installed. Nothing in it sets a listen address or turns the relay
-// on, so the daemon keeps Paseo's defaults: 127.0.0.1:6767, no relay.
+// CLIs are installed. The unit sets the address the daemon listens on, the
+// box's loopback alone, where neither ~/.paseo/config.json nor a later
+// release's default can move it; it sets no other Paseo setting, so the relay
+// stays dev's to turn on.
 func TestGenerate_PaseoRunsAsAServiceOnLocalhost(t *testing.T) {
 	var unit string
 
@@ -85,6 +97,7 @@ func TestGenerate_PaseoRunsAsAServiceOnLocalhost(t *testing.T) {
 
 	for _, want := range []string{
 		"ExecStart=/home/dev/.local/bin/paseo daemon run",
+		"Environment=PASEO_LISTEN=127.0.0.1:6767",
 		"Restart=on-failure",
 		"WantedBy=default.target",
 	} {
@@ -107,8 +120,8 @@ func TestGenerate_PaseoRunsAsAServiceOnLocalhost(t *testing.T) {
 		}
 	}
 
-	if strings.Contains(unit, "PASEO_") {
-		t.Errorf("paseo.service overrides a Paseo setting; the daemon must keep its defaults:\n%s", unit)
+	if strings.Count(unit, "PASEO_") != 1 {
+		t.Errorf("paseo.service sets a Paseo setting besides its listen address:\n%s", unit)
 	}
 }
 

@@ -317,7 +317,7 @@ The profile is recorded with the box and reused on `--recreate` unless a differe
 VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`) and are provisioned with cloud-init:
 
 - **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterward
-- **Packages:** the baseline set, the GitHub CLI among it, is installed after the tailnet join. Profile packages are installed last, once SSH, OpenCode, Herdr and Paseo are set up, so a large profile delays none of them; a profile package that is not available is skipped rather than failing the rest
+- **Packages:** the baseline set is installed after the tailnet join, then the GitHub CLI in a transaction of its own, so that a failure to fetch it cannot hold up the SSH setup. Profile packages are installed last, once SSH, OpenCode, Herdr and Paseo are set up, so a large profile delays none of them; a profile package that is not available is skipped rather than failing the rest
 - **User:** `dev` with passwordless sudo and SSH key auth
 - **Shell:** zsh with Oh My Zsh and the Aphrodite theme, with `~/.local/bin` on the PATH of login shells
 - **Prompt:** `[codebox:<name>]` prepended to the zsh prompt
@@ -334,7 +334,7 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 
 The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
 
-A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages, the firewalld, SELinux, sshd and fail2ban setup, the OpenCode install and service, the Herdr install and its OpenCode integration, and Node.js, the Paseo install and its service. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
+A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages and the GitHub CLI, the firewalld, SELinux, sshd and fail2ban setup, the OpenCode install and service, the Herdr install and its OpenCode integration, and Node.js, the Paseo install and its service. Starting a service succeeds whether or not its daemon then comes up, so OpenCode and Paseo must also answer on their health endpoints within a minute. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
 
 ```sh
 cloud-init status --long     # "done", or "error" naming the scripts_user module
@@ -350,6 +350,8 @@ Every box comes with two tools for running several coding agents at once: [Herdr
 codebox ssh mybox --user-ssh-config
 ```
 
+The examples below use the box's short alias, `codebox-mybox`. If more than one data directory included in `~/.ssh/config` has a box named `mybox`, that alias reaches the first one's: use the box's own alias instead, `codebox-mybox.<keyid>`, which `codebox ssh mybox --user-ssh-config --manual` prints.
+
 **Herdr.** Add the box as a machine in your local Herdr. It finds the Herdr installed on the box and starts its server there, which keeps your agents running when you disconnect:
 
 ```sh
@@ -358,7 +360,7 @@ herdr machine add codebox-mybox
 
 Herdr's OpenCode integration is installed as well, so that Herdr can resume OpenCode sessions after its server restarts. Its plugin does nothing outside a Herdr pane, the box's `opencode serve` included.
 
-**Paseo.** The daemon runs as a systemd user service, `paseo`, that starts on every boot and listens on `127.0.0.1:6767` only. Connect to it over SSH, from the desktop app with **Settings → Add host → Remote SSH**, or from the command line:
+**Paseo.** The daemon runs as a systemd user service, `paseo`, that starts on every boot and listens on `127.0.0.1:6767` only: the service sets that address, so a `listen` setting in `~/.paseo/config.json` does not apply. Connect to it over SSH, from the desktop app with **Settings → Add host → Remote SSH**, or from the command line:
 
 ```sh
 paseo --host ssh://dev@codebox-mybox:2222 ls
@@ -383,6 +385,7 @@ After=network-online.target
 
 [Service]
 Environment=PATH=/home/dev/.local/bin:/home/dev/.opencode/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin
+Environment=PASEO_LISTEN=127.0.0.1:6767
 ExecStart=/home/dev/.local/bin/paseo daemon run
 Restart=on-failure
 RestartSec=5
