@@ -187,6 +187,8 @@ func (r Request) SaveCheckpoint() error {
 // all of them are gone (ErrNothingFound). It also finds what a forced exit
 // during a create left unrecorded, by the marks that show it is the box's,
 // and records it.
+//
+// A provider whose boxes have a cloud firewall also implements FirewallStore.
 type Provider interface {
 	// Name returns the identifier this provider is registered under.
 	Name() string
@@ -233,10 +235,6 @@ type Provider interface {
 	// at all. CheckRebuild changes nothing, and returns the error Up would,
 	// explaining what to do differently.
 	CheckRebuild(ctx context.Context, req Request) error
-
-	// FirewallStore gives AllowSSH, RevokeSSH, RevokeAllSSH and
-	// ListSSHRules access to the box's cloud firewall.
-	FirewallStore
 }
 
 // Discoverer is implemented by providers that can enumerate a user's existing

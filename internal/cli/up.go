@@ -188,7 +188,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	if errors.Is(err, provider.ErrNeedsCreate) {
 		log.Warn("the box has no VM to start; creating a new one", "name", name)
 
-		in, inErr := resolveCreateInputs(cmd, dataDir, st, log)
+		in, inErr := resolveCreateInputs(cmd, p, dataDir, st, log)
 		if inErr != nil {
 			return fmt.Errorf("the VM of %s no longer exists and must be recreated: %w", name, inErr)
 		}
@@ -281,12 +281,14 @@ type createInputs struct {
 }
 
 // resolveCreateInputs determines and validates everything needed to create a
-// box's VM, before anything is created or destroyed.
+// box's VM with p, before anything is created or destroyed.
 //
 // prev is the box's existing state, if any. Its network mode and profile
 // apply unless the flags choose otherwise, so a VM rebuilt without repeating
 // the original flags is the same kind of box.
-func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, log *slog.Logger) (createInputs, error) {
+func resolveCreateInputs(
+	cmd *cobra.Command, p provider.Provider, dataDir string, prev *state.Box, log *slog.Logger,
+) (createInputs, error) {
 	var in createInputs
 
 	switch {
@@ -303,6 +305,13 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 
 	switch in.network {
 	case state.NetworkPublic:
+		// A box reached over its public address relies on its firewall
+		// admitting only the chosen source.
+		if _, ok := p.(provider.FirewallStore); !ok {
+			return in, fmt.Errorf("%s gives a box no public address, so it cannot be created with "+
+				"--no-tailscale: %w; its boxes are reached only over the tailnet", p.Name(), errNoFirewall)
+		}
+
 		// Without a tailnet the box is only reachable over its public
 		// address, so the firewall is scoped to a single source rather than
 		// left open.
@@ -454,7 +463,7 @@ func prepareNewBox(
 		return nil, nil, provider.Request{}, err
 	}
 
-	in, err := resolveCreateInputs(cmd, dataDir, prev, log)
+	in, err := resolveCreateInputs(cmd, p, dataDir, prev, log)
 	if err != nil {
 		return nil, nil, provider.Request{}, err
 	}
@@ -518,7 +527,7 @@ func prepareRecreate(
 		return nil, provider.Request{}, err
 	}
 
-	in, err := resolveCreateInputs(cmd, dataDir, st, log)
+	in, err := resolveCreateInputs(cmd, p, dataDir, st, log)
 	if err != nil {
 		return nil, provider.Request{}, err
 	}

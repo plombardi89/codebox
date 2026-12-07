@@ -19,7 +19,13 @@ import (
 // changed, and when it is attached.
 
 // FirewallStore gives the firewall operations access to a box's cloud
-// firewall. Every provider implements it.
+// firewall.
+//
+// It is optional. A provider whose boxes have a public address behind a cloud
+// firewall implements it; one whose boxes are reachable only over the tailnet,
+// with nothing public to protect, does not. codebox refuses the firewall
+// commands, and creating a box with --no-tailscale, for a provider without
+// one.
 type FirewallStore interface {
 	// OpenFirewall reads the box's firewall for one firewall operation. It
 	// checks the box's resources first, as every operation does (see

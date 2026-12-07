@@ -168,8 +168,12 @@ them. Every request carries the box's `KeyID`, which a provider requires;
 every operation first checks the box's resources, marked with
 `provider.OwnerLabels`, and refuses with `provider.ErrNotOwned` or
 `provider.ErrNothingFound`; and `CheckRebuild` is part of the interface. A
-provider implements `provider.FirewallStore` rather than `Firewaller`: the
-firewall operations are written once, as `provider.AllowSSH`, `RevokeSSH`,
-`RevokeAllSSH` and `ListSSHRules`. See `internal/provider/provider.go`,
+provider whose boxes have a cloud firewall implements `provider.FirewallStore`
+rather than `Firewaller`: the firewall operations are written once, as
+`provider.AllowSSH`, `RevokeSSH`, `RevokeAllSSH` and `ListSSHRules`.
+`FirewallStore` is optional, since a provider whose boxes are reachable only
+over the tailnet has no public address to protect: codebox refuses the
+firewall commands, and `--no-tailscale`, for its boxes, and the suite skips
+its firewall scenarios. See `internal/provider/provider.go`,
 `internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
 `internal/provider/providertest`, the suite every provider runs.
