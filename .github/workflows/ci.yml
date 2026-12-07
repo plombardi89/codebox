@@ -87,5 +87,5 @@ jobs:
       # unpinned tool makes the build non-reproducible.
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck ./...
