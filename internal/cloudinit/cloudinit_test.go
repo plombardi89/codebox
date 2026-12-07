@@ -17,10 +17,13 @@ func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 // TestGenerate_Order pins the steps that depend on the ones before them.
 // semanage must label port 2222 before sshd is moved there and restarted;
 // OpenCode must be installed, and its binary found, before its service is
-// enabled; profile packages come after SSH and OpenCode so that a bad one
-// cannot hold them up; the upgrade starts after the rest, and the failed
-// steps are reported once every step has run. The prompt is added to the
-// .zshrc that sets the theme, before zsh becomes the login shell.
+// enabled; Herdr's OpenCode integration needs OpenCode's config directory,
+// and Paseo's daemon runs OpenCode, so both come after it, each installed
+// and its binary found before it is used; profile packages come after SSH,
+// OpenCode, Herdr and Paseo so that a bad one cannot hold them up; the
+// upgrade starts after the rest, and the failed steps are reported once every
+// step has run. The prompt is added to the .zshrc that sets the theme, before
+// zsh becomes the login shell.
 func TestGenerate_Order(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     pubKey,
@@ -37,6 +40,7 @@ func TestGenerate_Order(t *testing.T) {
 	assertOrder(t, out,
 		"tailscale up",
 		"dnf install -y '",
+		"dnf install -y gh",
 		"semanage port -a -t ssh_port_t -p tcp 2222",
 		"printf 'Port 2222",
 		"systemctl restart sshd",
@@ -44,6 +48,16 @@ func TestGenerate_Order(t *testing.T) {
 		"test -x ~/.opencode/bin/opencode",
 		"loginctl enable-linger dev",
 		"systemctl --user enable --now opencode-serve.service",
+		"curl -fsS -o /dev/null http://127.0.0.1:4096/global/health",
+		"herdr.dev/install.sh",
+		"test -x ~/.local/bin/herdr",
+		"mkdir -p ~/.config/opencode && ~/.local/bin/herdr integration install opencode",
+		"dnf install -y nodejs npm",
+		"npm config set prefix ~/.local && npm install -g @getpaseo/cli",
+		"test -x ~/.local/bin/paseo",
+		"> ~/.config/systemd/user/paseo.service",
+		"systemctl --user enable --now paseo.service",
+		"curl -fsS -o /dev/null http://127.0.0.1:6767/api/health",
 		"dnf install -y --skip-unavailable",
 		"systemd-run --unit=codebox-upgrade",
 		"codebox setup failed",
@@ -335,6 +349,8 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 		"go.dev/dl/",
 		"ohmyzsh",
 		"opencode.ai/install",
+		"herdr.dev/install.sh",
+		"@getpaseo/cli",
 		"codebox-upgrade",
 	} {
 		at := strings.Index(out, slow)

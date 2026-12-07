@@ -64,6 +64,10 @@ var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"
 //     together, a large profile held up the SSH setup, and one unavailable
 //     name failed the whole transaction -- semanage included, leaving sshd
 //     unable to move to port 2222.
+//   - gh is installed right after the base set, in a transaction of its own
+//     for the same reason: a failure to fetch it must not cost semanage. It
+//     comes before the SSH setup, so that it is on the box, ready to be
+//     logged in to GitHub, as soon as the box answers on SSH.
 //   - cloud-init joins the runcmd entries, one per line, into a single
 //     /bin/sh script that it runs without -e. Every step runs whatever failed
 //     before it -- the SSH setup in particular, which is the way in when the
@@ -72,9 +76,26 @@ var basePackages = []string{"zsh", "git", "curl", "tar", "fail2ban", "firewalld"
 //     when it fails, and the last entry names them on stderr and exits
 //     non-zero, which 'cloud-init status' reports as an error. Go, the zsh
 //     setup and profile packages are best-effort and are not tracked.
-//   - The OpenCode install checks for the binary its service runs. Piping
-//     curl to bash exits 0 when the download fails, and so does starting a
-//     service whose binary is missing.
+//   - The OpenCode, Herdr and Paseo installs check for the binary they put
+//     in place. Piping curl to a shell exits 0 when the download fails, and
+//     so does starting a service whose binary is missing.
+//   - Herdr and Paseo come after OpenCode: Herdr's OpenCode integration
+//     needs OpenCode's config directory, and Paseo's daemon runs OpenCode.
+//     Node.js for Paseo is installed then too, apart from the base set, so
+//     that it does not hold up the SSH setup.
+//   - Both install into ~/.local/bin, which /etc/profile.d puts on the PATH
+//     of login shells; zsh, unlike Fedora's bash, does not add it. npm's
+//     global prefix is ~/.local as well, so that dev updates Paseo, and
+//     installs other agents' CLIs, without sudo.
+//   - Paseo's daemon runs as a user service, kept up by the same linger as
+//     OpenCode's. A service's PATH is not a login shell's, so the unit sets
+//     one that reaches OpenCode and whatever dev installs in ~/.local/bin.
+//     The unit also sets the address the daemon listens on, 127.0.0.1:6767,
+//     which a setting in ~/.paseo/config.json, or a later release's default,
+//     cannot then change. Its relay is off until dev pairs a device.
+//   - Starting a service succeeds whether or not its daemon then comes up,
+//     so OpenCode's and Paseo's are each asked for their health endpoint
+//     until they answer, for a minute at most.
 //   - A full upgrade starts last, before the failures are reported, detached
 //     with systemd-run so that it outlives cloud-init: it takes minutes, and
 //     the box is usable without it.
@@ -105,6 +126,9 @@ write_files:
   - path: /etc/profile.d/golang.sh
     content: |
       export PATH="/usr/local/go/bin:$PATH"
+  - path: /etc/profile.d/local-bin.sh
+    content: |
+      case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac
 
 runcmd:
   - codebox_failed=""
@@ -118,6 +142,7 @@ runcmd:
   - rm -f ` + authKeyPath + `
 {{- end}}
   - dnf install -y{{range .BasePackages}} {{shellQuote .}}{{end}} || codebox_failed="$codebox_failed base-packages"
+  - dnf install -y gh || codebox_failed="$codebox_failed gh-install"
   - systemctl mask systemd-binfmt.service
   - systemctl enable --now firewalld || codebox_failed="$codebox_failed firewalld"
   - firewall-cmd --permanent --add-port=2222/tcp || codebox_failed="$codebox_failed firewalld-port-2222"
@@ -140,6 +165,24 @@ runcmd:
   - loginctl enable-linger dev || codebox_failed="$codebox_failed opencode-linger"
   - su - dev -c 'mkdir -p ~/.config/systemd/user && printf "[Unit]\nDescription=OpenCode headless server\nAfter=network-online.target\n\n[Service]\nExecStart=/home/dev/.opencode/bin/opencode serve --port 4096 --hostname 127.0.0.1\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/opencode-serve.service' || codebox_failed="$codebox_failed opencode-unit"
   - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now opencode-serve.service' || codebox_failed="$codebox_failed opencode-service"
+  - |
+    attempt=1
+    until curl -fsS -o /dev/null http://127.0.0.1:4096/global/health; do
+      if [ "$attempt" -ge 30 ]; then codebox_failed="$codebox_failed opencode-health"; break; fi
+      attempt=$((attempt + 1)); sleep 2
+    done
+  - su - dev -c 'curl -fsSL https://herdr.dev/install.sh | sh && test -x ~/.local/bin/herdr' || codebox_failed="$codebox_failed herdr-install"
+  - su - dev -c 'mkdir -p ~/.config/opencode && ~/.local/bin/herdr integration install opencode' || codebox_failed="$codebox_failed herdr-opencode"
+  - dnf install -y nodejs npm || codebox_failed="$codebox_failed paseo-node"
+  - su - dev -c 'npm config set prefix ~/.local && npm install -g @getpaseo/cli && test -x ~/.local/bin/paseo' || codebox_failed="$codebox_failed paseo-install"
+  - su - dev -c 'printf "[Unit]\nDescription=Paseo daemon\nAfter=network-online.target\n\n[Service]\nEnvironment=PATH=/home/dev/.local/bin:/home/dev/.opencode/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin\nEnvironment=PASEO_LISTEN=127.0.0.1:6767\nExecStart=/home/dev/.local/bin/paseo daemon run\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n" > ~/.config/systemd/user/paseo.service' || codebox_failed="$codebox_failed paseo-unit"
+  - su - dev -c 'systemctl --user daemon-reload && systemctl --user enable --now paseo.service' || codebox_failed="$codebox_failed paseo-service"
+  - |
+    attempt=1
+    until curl -fsS -o /dev/null http://127.0.0.1:6767/api/health; do
+      if [ "$attempt" -ge 30 ]; then codebox_failed="$codebox_failed paseo-health"; break; fi
+      attempt=$((attempt + 1)); sleep 2
+    done
 {{- if .ExtraPackages}}
   - dnf install -y --skip-unavailable{{range .ExtraPackages}} {{shellQuote .}}{{end}}
 {{- end}}

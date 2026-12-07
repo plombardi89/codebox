@@ -60,3 +60,13 @@ A codebox is VM running in a cloud such as Azure or Hetzner.
   box the user can specify --profile <name> where the profile is loaded from ~/.codebox/profiles/<name>.yaml. This 
   allows users to have different types of boxes with different packages installed by default. These packages should be
   installed by `cloud-init` along with the necessary baseline packages.
+
+# v6 Features
+
+- Every box comes ready to run several coding agents at once:
+  - Install Herdr, with its OpenCode integration.
+  - Install Paseo, and run its daemon as a user service listening on localhost only.
+  - Install the GitHub CLI.
+- `codebox auth github <name>` logs a box's GitHub CLI in to GitHub: in the browser on the user's machine, with
+  GitHub's device flow run on the box, or with a token of the user's own. The first of an `auth` group for the
+  services a box's agents use.

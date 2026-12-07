@@ -62,10 +62,80 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 			joins:  5,
 		},
 		{
+			name:   "the GitHub CLI does not install",
+			cfg:    full,
+			fail:   []string{"dnf install -y gh"},
+			failed: "gh-install",
+			joins:  1,
+		},
+		{
 			name:   "the OpenCode service does not start",
 			cfg:    full,
 			fail:   []string{"su *enable --now opencode-serve.service"},
 			failed: "opencode-service",
+			joins:  1,
+		},
+		{
+			name:   "OpenCode never answers",
+			cfg:    full,
+			fail:   []string{"curl *127.0.0.1:4096/global/health"},
+			failed: "opencode-health",
+			joins:  1,
+		},
+		{
+			name:   "Herdr does not install",
+			cfg:    full,
+			fail:   []string{"su *herdr.dev/install.sh*"},
+			failed: "herdr-install",
+			joins:  1,
+		},
+		{
+			name:   "Herdr's OpenCode integration does not install",
+			cfg:    full,
+			fail:   []string{"su *herdr integration install opencode"},
+			failed: "herdr-opencode",
+			joins:  1,
+		},
+		{
+			name:   "Node.js does not install",
+			cfg:    full,
+			fail:   []string{"dnf install -y nodejs npm"},
+			failed: "paseo-node",
+			joins:  1,
+		},
+		{
+			name:   "Paseo does not install",
+			cfg:    full,
+			fail:   []string{"su *@getpaseo/cli*"},
+			failed: "paseo-install",
+			joins:  1,
+		},
+		{
+			name:   "the Paseo unit is not written",
+			cfg:    full,
+			fail:   []string{"su *ExecStart=/home/dev/.local/bin/paseo daemon run*"},
+			failed: "paseo-unit",
+			joins:  1,
+		},
+		{
+			name:   "the Paseo service does not start",
+			cfg:    full,
+			fail:   []string{"su *enable --now paseo.service"},
+			failed: "paseo-service",
+			joins:  1,
+		},
+		{
+			name:   "Paseo never answers",
+			cfg:    full,
+			fail:   []string{"curl *127.0.0.1:6767/api/health"},
+			failed: "paseo-health",
+			joins:  1,
+		},
+		{
+			name:   "Herdr and Paseo both fail",
+			cfg:    full,
+			fail:   []string{"su *herdr.dev/install.sh*", "su *enable --now paseo.service"},
+			failed: "herdr-install paseo-service",
 			joins:  1,
 		},
 		{
@@ -120,6 +190,55 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 				t.Errorf("'tailscale up' ran %d times, want %d", joins, tt.joins)
 			}
 		})
+	}
+}
+
+// TestGenerate_RuncmdWaitsForTheServices: starting a service succeeds whether
+// or not its daemon then comes up, so OpenCode and Paseo are each asked for
+// their health until they answer -- once, when they do at once -- and for a
+// minute at most, 30 tries 2 seconds apart, before the setup reports them.
+func TestGenerate_RuncmdWaitsForTheServices(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX sh and scripts that run by their #! line")
+	}
+
+	userData, err := cloudinit.Generate(cloudinit.Config{SSHPubKey: pubKey}, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	for _, health := range []string{
+		"curl -fsS -o /dev/null http://127.0.0.1:4096/global/health",
+		"curl -fsS -o /dev/null http://127.0.0.1:6767/api/health",
+	} {
+		for fails, want := range map[bool]int{false: 1, true: 30} {
+			var fail []string
+			if fails {
+				fail = []string{health}
+			}
+
+			run := runRuncmd(t, shell, userData, fail)
+
+			var asked, slept int
+
+			for _, call := range run.calls {
+				switch call {
+				case health:
+					asked++
+				case "sleep 2":
+					slept++
+				}
+			}
+
+			if asked != want {
+				t.Errorf("%q ran %d times when the service answers: %t, want %d", health, asked, !fails, want)
+			}
+
+			if fails && slept < want-1 {
+				t.Errorf("%d sleeps between %d tries of %q, want them 2 seconds apart", slept, want, health)
+			}
+		}
 	}
 }
 
