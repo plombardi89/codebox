@@ -15,6 +15,8 @@ linters:
     - unparam
     # Whitespace/cuddling rules.
     - wsl_v5
+    # Catches British spellings; the project uses American English.
+    - misspell
   disable:
     # Unlikely to ever Enable
     # =======================
@@ -38,6 +40,25 @@ linters:
         - fieldalignment
       # Ensure also optional linters are enabled in Vet to provide extra consistency.
       enable-all: true
+    misspell:
+      locale: US
+      # misspell's typo rule 'normalis' -> 'normals' shadows the longer British
+      # 'normalis...' words, so none of them would be reported.
+      ignore-rules:
+        - normalis
+      # British spellings the US locale does not know, longest first: misspell
+      # tries them in order and would stop at a prefix ('normalise' of
+      # 'normalises'). Must match hack/misspell.csv, which 'make spelling'
+      # uses for the Markdown files.
+      extra-words:
+        - typo: afterwards
+          correction: afterward
+        - typo: normalises
+          correction: normalizes
+        - typo: normalise
+          correction: normalize
+        - typo: learnt
+          correction: learned
     nolintlint:
       # Disabling linters should be justified to make sure the problem cannot actually be resolved.
       require-explanation: true
