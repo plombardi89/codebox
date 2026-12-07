@@ -197,6 +197,20 @@ func Steps() []Step {
 	}
 }
 
+// Services returns the services every box runs, in the order Steps installs
+// them.
+func Services() []Service {
+	var services []Service
+
+	for _, step := range Steps() {
+		if step.Service != nil {
+			services = append(services, *step.Service)
+		}
+	}
+
+	return services
+}
+
 // enableUnit returns a command, run as User, that writes the user unit file
 // with content, and enables it, without the user manager, which an image
 // build does not run: as 'systemctl --user enable' does, with a link from

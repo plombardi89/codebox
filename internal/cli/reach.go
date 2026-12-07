@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
@@ -342,6 +343,7 @@ var sshPollInterval = 5 * time.Second
 // address that worked. A box is ready once an SSH connection to it, made as
 // access says, succeeds; on a box reached with Tailscale SSH, which answers as
 // soon as the box joins the tailnet, once the box has finished booting, too.
+// Such a box's services are then waited for as well, while the wait lasts.
 //
 // The address is looked up again on every attempt: a box that has just been
 // created joins the tailnet some time into its boot, and only then can it be
@@ -435,9 +437,51 @@ func probeReady(
 
 			return err
 		}
+
+		// The box is up: its services are waited for, but not required,
+		// and the connection's end, whenever the wait closed it, is not.
+		awaitServices(bootCtx, client, log)
+		ignoreErr(client.Close())
+
+		return nil
 	}
 
 	return client.Close()
+}
+
+// serviceCheck returns the command that waits until url answers.
+func serviceCheck(url string) string {
+	return "until curl -fsS -o /dev/null " + url + "; do sleep 1; done"
+}
+
+// awaitServices waits, over client, until each service every box runs
+// answers on its health endpoint, or ctx is done, which closes client. A
+// service that has not answered by then is only warned of: the box is up,
+// and the service may still be starting, as Paseo is for some seconds after
+// a box boots.
+func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
+	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
+	defer stop()
+
+	for _, svc := range boxsetup.Services() {
+		err := runOnBox(client, serviceCheck(svc.Health))
+		if err != nil {
+			log.Warn("a service on the box is not answering yet; it may still be starting",
+				"service", svc.Unit, "health", svc.Health)
+		}
+	}
+}
+
+// runOnBox runs command over client, in a session of its own.
+func runOnBox(client *ssh.Client, command string) error {
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+
+	defer func() { ignoreErr(session.Close()) }()
+
+	return session.Run(command)
 }
 
 // bootGrace is how long a box reached with Tailscale SSH is given to report

@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -16,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/sshconfig"
@@ -44,6 +47,18 @@ func startTailscaleSSHServer(t *testing.T, hostKey ssh.Signer, boot func() (stri
 
 // booted is a boot check's answer on a box that has finished booting.
 func booted() (string, uint32) { return "running\n", 0 }
+
+// readyChecks are the commands a ready box is asked: the boot check, then
+// each of its services' health.
+func readyChecks() []string {
+	checks := []string{bootCheck}
+
+	for _, svc := range boxsetup.Services() {
+		checks = append(checks, serviceCheck(svc.Health))
+	}
+
+	return checks
+}
 
 // tailscaleSSHAccess is how a box reached with Tailscale SSH, from a test
 // server on port, is reached.
@@ -97,8 +112,8 @@ func TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot(t *testing.T) {
 				t.Errorf("ready at %q after %s, want 127.0.0.1 once the box has booted", host, time.Since(start))
 			}
 
-			if got := srv.Commands(); !slices.Equal(got, []string{bootCheck}) {
-				t.Errorf("the box was asked %q, want the boot check once", got)
+			if got := srv.Commands(); !slices.Equal(got, readyChecks()) {
+				t.Errorf("the box was asked %q, want the boot check, then each service's", got)
 			}
 
 			if hostKeys.Unpinned() == nil {
@@ -153,6 +168,51 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 				t.Errorf("error = %v, want the box reported not ready, and why", err)
 			}
 		})
+	}
+}
+
+// TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf: a box that has booted
+// is ready, whether or not its services answer by the end of the wait: one
+// that does not may still be starting. It is warned of.
+func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
+	grace := bootGrace
+	bootGrace = 50 * time.Millisecond
+
+	t.Cleanup(func() { bootGrace = grace })
+
+	stop := make(chan struct{})
+
+	t.Cleanup(func() { close(stop) })
+
+	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(newHostKey(t))
+
+	paseo := serviceCheck(boxsetup.Paseo.Health)
+
+	srv := serveTestSSH(t, cfg, func(command string) (string, uint32) {
+		switch command {
+		case bootCheck:
+			return "running\n", 0
+		case paseo:
+			<-stop
+		}
+
+		return "", 0
+	})
+
+	var logged bytes.Buffer
+
+	log := slog.New(slog.NewTextHandler(&logged, nil))
+
+	host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(srv.port), 300*time.Millisecond, log, at127)
+	if err != nil || host != "127.0.0.1" {
+		t.Fatalf("waitForSSH = %q, %v; want the box ready", host, err)
+	}
+
+	if !strings.Contains(logged.String(), "not answering yet") || !strings.Contains(logged.String(), "paseo.service") ||
+		strings.Contains(logged.String(), "opencode-serve.service") {
+		t.Errorf("logged %q, want a warning about Paseo alone", logged.String())
 	}
 }
 
@@ -338,13 +398,13 @@ func TestSSH_TailscaleSSHBox(t *testing.T) {
 				t.Errorf("known_hosts = %q, want the box's key pinned: %q", got, want)
 			}
 
-			wantChecks := 0
+			var wantChecks []string
 			if slices.Contains(args, "--wait") {
-				wantChecks = 1
+				wantChecks = readyChecks()
 			}
 
-			if got := srv.Commands(); len(got) != wantChecks {
-				t.Errorf("the box was asked %q, want the boot check %d times", got, wantChecks)
+			if got := srv.Commands(); !slices.Equal(got, wantChecks) {
+				t.Errorf("the box was asked %q, want %q", got, wantChecks)
 			}
 
 			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
