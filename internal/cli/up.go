@@ -2,10 +2,12 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
-	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -13,9 +15,11 @@ import (
 
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
-	azureprovider "github.com/plombardi89/codebox/internal/provider/azure"
+	"github.com/plombardi89/codebox/internal/provider/hetzner"
+	"github.com/plombardi89/codebox/internal/publicip"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -25,424 +29,846 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 	cmd := &cobra.Command{
 		Use:   "up <name>",
 		Short: "Create or start a codebox",
-		Args:  cobra.ExactArgs(1),
+		Long: "Create a codebox, or start an existing one.\n\n" +
+			"Starting an existing box needs nothing but the provider's credentials: its\n" +
+			"network mode, profile and settings were recorded when it was created.\n" +
+			"--no-tailscale, --ssh-allow-cidr and --profile apply only when a box is\n" +
+			"created; use --recreate to change them.\n\n" +
+			"--recreate destroys the box's VM and boot disk and builds a new one with\n" +
+			"fresh cloud-init configuration. It asks for confirmation; pass --yes in\n" +
+			"scripts.",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runUp(cmd, args, reg, *dataDir, log)
 		},
 	}
 
-	cmd.Flags().String("provider", "hetzner", "cloud provider to use")
-	cmd.Flags().String("hetzner-server-type", "cx33", "Hetzner server type")
-	cmd.Flags().String("hetzner-location", "hel1", "Hetzner datacenter location")
-	cmd.Flags().String("hetzner-image", "fedora-43", "Hetzner OS image")
-	cmd.Flags().String("azure-vm-size", "standard_d2ads_v6", "Azure VM size")
-	cmd.Flags().String("azure-location", "canadacentral", "Azure region")
-	cmd.Flags().String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
-	cmd.Flags().Bool("tailscale", false, "enable TailScale setup on the VM")
-	cmd.Flags().Bool("recreate", false, "delete and recreate the box with fresh cloud-init config")
+	cmd.Flags().String("provider", hetzner.Name,
+		fmt.Sprintf("cloud provider to use (one of: %s)", strings.Join(reg.Names(), ", ")))
+	cmd.Flags().Bool("no-tailscale", false,
+		"provision without Tailscale; the box is reached over its public IP and the "+
+			"firewall is scoped to this machine's address")
+	cmd.Flags().String("ssh-allow-cidr", "",
+		"source range permitted to reach SSH when --no-tailscale is used "+
+			"(defaults to this machine's public address)")
+	cmd.Flags().Bool("recreate", false, "destroy the box's VM and disk and recreate it with fresh cloud-init config")
 	cmd.Flags().String("profile", "", "box profile name to load from ~/.codebox/profiles/<name>.yaml")
 
-	wait := cmd.Flags().String("wait", "5m", `wait for SSH after VM is ready (0 to disable)`)
-	_ = wait
+	if err := cmd.RegisterFlagCompletionFunc("provider", completeProviderNames(reg)); err != nil {
+		panic(err) // Only fails if the flag is undefined, which is a programming error.
+	}
+
+	// Each provider contributes its own namespaced flags, so adding a
+	// provider requires no changes here.
+	registerProviderFlags(cmd, reg)
+
+	addWaitFlag(cmd, "5m")
+	addConfirmFlag(cmd)
 
 	return cmd
 }
 
-// getFlag returns the string value of a flag, or an error if the flag is not defined.
-func getFlag(cmd *cobra.Command, name string) (string, error) {
-	v, err := cmd.Flags().GetString(name)
-	if err != nil {
-		return "", fmt.Errorf("reading --%s flag: %w", name, err)
-	}
+// errAborted reports that the user declined a confirmation prompt.
+var errAborted = errors.New("aborted")
 
-	return v, nil
-}
+// createOnlyFlags configure a box when it is created. Starting an existing
+// box refuses them unless they ask for what it already has: applied to it,
+// they would change only how codebox reaches the box -- probing one created
+// without Tailscale over a tailnet, say -- and not the box itself.
+var createOnlyFlags = []string{"no-tailscale", "ssh-allow-cidr", "profile"}
 
-// getBoolFlag returns the bool value of a flag, or an error if the flag is not defined.
-func getBoolFlag(cmd *cobra.Command, name string) (bool, error) {
-	v, err := cmd.Flags().GetBool(name)
-	if err != nil {
-		return false, fmt.Errorf("reading --%s flag: %w", name, err)
-	}
+func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) (err error) {
+	name := args[0]
+	stateFile := state.Path(datadir.BoxDir(dataDir, name))
 
-	return v, nil
-}
-
-// buildProviderOpts generates the cloud-init user-data and collects all
-// provider-specific flags into an opts map suitable for Provider.Up().
-// It is used by both the new-box and resume paths so that a provider can
-// recreate a deleted VM with the same configuration.
-func buildProviderOpts(cmd *cobra.Command, providerName, dataDir, boxName, pubKey string, extraPackages []string, log *slog.Logger) (map[string]string, error) {
-	// Build cloud-init user-data.
-	ciCfg := cloudinit.Config{
-		SSHPubKey:     pubKey,
-		ExtraPackages: extraPackages,
-		BoxName:       boxName,
-	}
-
-	tailscale, err := getBoolFlag(cmd, "tailscale")
-	if err != nil {
-		return nil, err
-	}
-
-	if tailscale {
-		authKey := os.Getenv("TAILSCALE_AUTHKEY")
-		if authKey == "" {
-			return nil, fmt.Errorf("--tailscale requires TAILSCALE_AUTHKEY environment variable to be set")
-		}
-
-		ciCfg.TailScaleAuth = authKey
-	}
-
-	userData, err := cloudinit.Generate(ciCfg, log)
-	if err != nil {
-		return nil, fmt.Errorf("generating cloud-init: %w", err)
-	}
-
-	opts := map[string]string{"user-data": userData}
-
-	switch providerName {
-	case "hetzner":
-		for _, kv := range []struct{ flag, key string }{
-			{"hetzner-server-type", "server-type"},
-			{"hetzner-location", "location"},
-			{"hetzner-image", "image"},
-		} {
-			v, err := getFlag(cmd, kv.flag)
-			if err != nil {
-				return nil, err
-			}
-
-			opts[kv.key] = v
-		}
-	case "azure":
-		for _, kv := range []struct{ flag, key string }{
-			{"azure-vm-size", "vm-size"},
-			{"azure-location", "location"},
-			{"azure-subscription-id", "subscription-id"},
-		} {
-			v, err := getFlag(cmd, kv.flag)
-			if err != nil {
-				return nil, err
-			}
-
-			opts[kv.key] = v
-		}
-		// Pass SSH private key so the Azure provider can store it in Key Vault.
-		privKeyData, err := os.ReadFile(sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, boxName)))
-		if err != nil {
-			return nil, fmt.Errorf("reading private key for Key Vault: %w", err)
-		}
-
-		opts["ssh-private-key"] = string(privKeyData)
-	}
-
-	return opts, nil
-}
-
-// destroyExistingVM deletes only the VM (and its boot disk) for an existing
-// box so that runUp can recreate it from scratch with fresh cloud-init config.
-// Infrastructure (networks, keys, Key Vault, etc.) and local state are kept.
-// If no state file exists, this is a no-op.
-func destroyExistingVM(cmd *cobra.Command, reg *provider.Registry, stateFile string, log *slog.Logger) error {
-	st, err := state.Load(stateFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil // nothing to destroy
-		}
-
-		return fmt.Errorf("loading state for recreate: %w", err)
-	}
-
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return fmt.Errorf("getting provider for recreate: %w", err)
-	}
-
-	// Inject Azure subscription ID override if provided.
-	azSubID, err := getFlag(cmd, "azure-subscription-id")
+	// Parsed first: a mistyped --wait must fail before anything is created
+	// or, with --recreate, destroyed.
+	wait, err := waitTimeout(cmd)
 	if err != nil {
 		return err
 	}
 
-	if azSubID != "" {
-		st.EnsureProviderData()
-		st.ProviderData[azureprovider.KeySubscriptionID] = azSubID
+	// Serialise concurrent codebox operations on this box. Without the lock
+	// two `up` runs both observe "no state", both create a VM, and the second
+	// Save overwrites the first box's resource IDs, orphaning a billed
+	// instance that codebox can no longer see or delete.
+	release, err := lockBox(dataDir, name, log)
+	if err != nil {
+		return err
+	}
+
+	// The lock is released early, before waiting for SSH.
+	defer release()
+
+	recreate := boolFlag(cmd, "recreate")
+
+	st, err := loadExistingBox(dataDir, name)
+	if err != nil {
+		return err
+	}
+
+	var (
+		p        provider.Provider
+		req      provider.Request
+		creating = true
+	)
+
+	switch {
+	case st == nil || st.Status == state.StatusDeleted:
+		p, st, req, err = prepareNewBox(cmd, reg, dataDir, name, st, log)
+
+	case recreate:
+		p, req, err = prepareRecreate(cmd, reg, dataDir, stateFile, st, log)
+
+	default:
+		creating = false
+		p, req, err = prepareResume(cmd, reg, dataDir, st)
+	}
+
+	// The user declined, and confirm said so.
+	if errors.Is(err, errAborted) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	// Record the intent to create cloud resources *before* calling the
+	// provider, so a box that fails partway is still named in local state.
+	// A resume leaves the status alone: a failed start must not make a
+	// running box look mid-provision, which 'ssh' then refuses.
+	if creating {
+		if err := startCreate(dataDir, stateFile, st, log); err != nil {
+			return err
+		}
+	}
+
+	// The provider records each resource identifier into req.Box as soon as
+	// that resource exists, so persist on every exit path -- including a
+	// mid-creation failure or a cancelled context. Without this, an interrupt
+	// between creating the server and returning leaves a running, billed VM
+	// with no local record of it.
+	//
+	// Registered after the release defer so that, running last-in-first-out,
+	// the save completes while the box lock is still held. A failed save is
+	// returned: the command must not report success when its record of the
+	// box's resources was not written.
+	persisted := false
+
+	defer func() {
+		if persisted {
+			return
+		}
+
+		// st, not req.Box: providers record into the same box, and req is
+		// reassigned below, to an empty request if building it fails.
+		if saveErr := state.Save(stateFile, st, log); saveErr != nil {
+			log.Error("could not persist box state; cloud resources may be unrecorded",
+				"name", name, "error", saveErr)
+
+			if err == nil {
+				err = fmt.Errorf("saving box state: %w", saveErr)
+			}
+		}
+	}()
+
+	// The provider saves the box through this as soon as it records what it
+	// creates, before creating anything more: a forced exit (SIGKILL) runs
+	// no deferred save, and a later 'rm' must find what was made, in the
+	// account it was made in. The box's lock is held until Up returns.
+	checkpoint := func() error { return state.Save(stateFile, st, log) }
+	req.Checkpoint = checkpoint
+
+	log.Info("calling provider.Up", "provider", st.Provider, "name", name)
+
+	err = p.Up(cmd.Context(), req)
+
+	if errors.Is(err, provider.ErrNeedsCreate) {
+		log.Warn("the box has no VM to start; creating a new one", "name", name)
+
+		in, inErr := resolveCreateInputs(cmd, dataDir, st, log)
+		if inErr != nil {
+			return fmt.Errorf("the VM of %s no longer exists and must be recreated: %w", name, inErr)
+		}
+
+		createReq, buildErr := buildCreateRequest(cmd, p, st, dataDir, in, log)
+		if buildErr != nil {
+			return buildErr
+		}
+
+		req = createReq
+		req.Checkpoint = checkpoint
+
+		if err := startCreate(dataDir, stateFile, st, log); err != nil {
+			return err
+		}
+
+		err = p.Up(cmd.Context(), req)
+	}
+
+	if err != nil {
+		return fmt.Errorf("bringing up box: %w", explainRefusal(name, err))
+	}
+
+	// Persist and release the lock before waiting for SSH, which can take
+	// minutes; finishUp re-takes it only to record what it learns.
+	if err := state.Save(stateFile, st, log); err != nil {
+		return fmt.Errorf("saving box state: %w", err)
+	}
+
+	persisted = true
+
+	release()
+
+	return finishUp(cmd, st, dataDir, name, wait, log)
+}
+
+// startCreate records that a box's VM is about to be created, before the
+// provider is asked to: the box is marked provisioning, so one whose create
+// fails partway is visibly not ready, and the host key pinned for its last
+// VM is forgotten.
+//
+// The box's --ttl grants are cleared too. Creating the VM rewrites codebox's
+// SSH rule to admit only what the VM is created with, which takes over every
+// range a grant holds -- as soon as the create starts, whether or not it
+// then succeeds. A grant's record left behind would have its command revoke
+// what the create made permanent.
+func startCreate(dataDir, stateFile string, st *state.Box, log *slog.Logger) error {
+	st.SetProvisioning()
+	st.TTLGrants = nil
+
+	if err := state.Save(stateFile, st, log); err != nil {
+		return fmt.Errorf("recording provisioning state: %w", err)
+	}
+
+	return resetHostKey(dataDir, st.Name)
+}
+
+// loadExistingBox returns a box's state, or nil if it has none. A state file
+// that cannot be read is an error, not "no such box": treating it as a new
+// box would create a second, orphaned VM.
+func loadExistingBox(dataDir, name string) (*state.Box, error) {
+	st, err := loadBoxByName(dataDir, name)
+	if errors.Is(err, errNoSuchBox) {
+		return nil, nil
+	}
+
+	return st, err
+}
+
+// resetHostKey forgets the host key pinned for a box that is about to get a
+// new VM, whose key is its own: a new box, one deleted with 'rm
+// --keep-local', one rebuilt with --recreate once its old VM is destroyed,
+// or one whose VM was deleted outside codebox. The caller holds the box's
+// lock.
+func resetHostKey(dataDir, name string) error {
+	return hostkey.Reset(datadir.SSHDir(dataDir, name))
+}
+
+// createInputs are the settings a box is created with.
+type createInputs struct {
+	network    string
+	authKey    string
+	allowedSSH []string
+	profile    string
+	packages   []string
+
+	// sshAllowCIDR is the range chosen with --ssh-allow-cidr, now or when
+	// the box was created, to be recorded with the box; "" if detected.
+	sshAllowCIDR string
+}
+
+// resolveCreateInputs determines and validates everything needed to create a
+// box's VM, before anything is created or destroyed.
+//
+// prev is the box's existing state, if any. Its network mode and profile
+// apply unless the flags choose otherwise, so a VM rebuilt without repeating
+// the original flags is the same kind of box.
+func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, log *slog.Logger) (createInputs, error) {
+	var in createInputs
+
+	switch {
+	case cmd.Flags().Changed("no-tailscale"):
+		in.network = state.NetworkTailscale
+		if boolFlag(cmd, "no-tailscale") {
+			in.network = state.NetworkPublic
+		}
+	case prev != nil && prev.Network != "":
+		in.network = prev.Network
+	default:
+		in.network = state.NetworkTailscale
+	}
+
+	switch in.network {
+	case state.NetworkPublic:
+		// Without a tailnet the box is only reachable over its public
+		// address, so the firewall is scoped to a single source rather than
+		// left open.
+		cidr, chosen, err := resolveBootstrapCIDR(cmd, prev)
+		if err != nil {
+			return in, err
+		}
+
+		// The same rule as 'firewall allow': opening a box to an entire
+		// address family is as consequential as deleting one.
+		if provider.CoversEverything(cidr) {
+			ok, err := confirm(cmd, fmt.Sprintf(
+				"Create the VM with SSH open to the entire internet (%s)?", cidr))
+			if err != nil {
+				return in, err
+			}
+
+			if !ok {
+				return in, errAborted
+			}
+		}
+
+		in.allowedSSH = []string{cidr}
+
+		if chosen {
+			in.sshAllowCIDR = cidr
+		}
+
+		log.Warn("provisioning without Tailscale; SSH will be reachable from the public internet",
+			"allowed_from", cidr)
+
+	default:
+		if cmd.Flags().Changed("ssh-allow-cidr") {
+			return in, errors.New("--ssh-allow-cidr applies only to boxes created with --no-tailscale")
+		}
+
+		in.authKey = os.Getenv("TAILSCALE_AUTHKEY")
+		if in.authKey == "" {
+			return in, errors.New(
+				"TAILSCALE_AUTHKEY is not set. Codeboxes join a tailnet so their SSH port " +
+					"never has to be exposed to the internet: set TAILSCALE_AUTHKEY to a " +
+					"pre-authorized auth key, or pass --no-tailscale to create a box " +
+					"reachable over its public address instead",
+			)
+		}
+	}
+
+	in.profile = stringFlag(cmd, "profile")
+	if in.profile == "" && prev != nil {
+		in.profile = prev.Profile
+	}
+
+	if in.profile != "" {
+		prof, err := profile.Load(dataDir, in.profile)
+		if err != nil {
+			return in, fmt.Errorf("loading profile: %w", err)
+		}
+
+		for _, pkg := range prof.Packages {
+			if err := cloudinit.ValidatePackage(pkg); err != nil {
+				return in, fmt.Errorf("profile %q: %w", in.profile, err)
+			}
+		}
+
+		in.packages = prof.Packages
+
+		log.Info("using box profile", "profile", in.profile, "packages", prof.Packages)
+	}
+
+	return in, nil
+}
+
+// buildCreateRequest assembles the provider request for creating a box's VM:
+// the rendered cloud-init document, the provider's own typed configuration,
+// and the key material it needs. It records the box's network mode and
+// profile in st.
+func buildCreateRequest(
+	cmd *cobra.Command, p provider.Provider, st *state.Box, dataDir string, in createInputs, log *slog.Logger,
+) (provider.Request, error) {
+	sshDir := datadir.SSHDir(dataDir, st.Name)
+
+	pubKey, keyID, err := boxKey(dataDir, st.Name)
+	if err != nil {
+		return provider.Request{}, err
+	}
+
+	userData, err := cloudinit.Generate(cloudinit.Config{
+		SSHPubKey:     pubKey,
+		TailScaleAuth: in.authKey,
+		ExtraPackages: in.packages,
+		BoxName:       st.Name,
+	}, log)
+	if err != nil {
+		return provider.Request{}, fmt.Errorf("generating cloud-init: %w", err)
+	}
+
+	cfg, err := p.ParseConfig(cmd.Flags())
+	if err != nil {
+		return provider.Request{}, err
+	}
+
+	req := provider.Request{
+		Box:             st,
+		Config:          cfg,
+		SSHPublicKey:    pubKey,
+		KeyID:           keyID,
+		UserData:        provider.NewSecret(userData),
+		AllowedSSHCIDRs: in.allowedSSH,
+	}
+
+	// Only read the private key for providers that escrow it.
+	if e, ok := p.(provider.KeyEscrower); ok && e.EscrowsPrivateKey() {
+		privKeyData, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+		if err != nil {
+			return provider.Request{}, fmt.Errorf("reading private key for escrow: %w", err)
+		}
+
+		req.SSHPrivateKey = provider.NewSecret(string(privKeyData))
+	}
+
+	st.Network = in.network
+	st.Profile = in.profile
+	st.SSHAllowCIDR = in.sshAllowCIDR
+
+	// A new VM is a new machine on the tailnet, which may be given a
+	// different name than its predecessor; it is resolved afresh.
+	st.TailscaleHost = ""
+
+	return req, nil
+}
+
+// prepareNewBox validates everything needed to create a box, then creates
+// its directory and key pair. prev is the state of a box whose cloud
+// resources were deleted but whose local state was kept, or nil.
+//
+// Every input is checked before anything is written, and a directory this
+// call created is removed again if a later step fails, so a mistyped profile
+// or a missing auth key leaves no half-made box behind.
+func prepareNewBox(
+	cmd *cobra.Command, reg *provider.Registry, dataDir, name string, prev *state.Box, log *slog.Logger,
+) (_ provider.Provider, _ *state.Box, _ provider.Request, err error) {
+	providerName := stringFlag(cmd, "provider")
+	if prev != nil && !cmd.Flags().Changed("provider") {
+		providerName = prev.Provider
+	}
+
+	p, err := reg.Get(providerName)
+	if err != nil {
+		return nil, nil, provider.Request{}, err
+	}
+
+	in, err := resolveCreateInputs(cmd, dataDir, prev, log)
+	if err != nil {
+		return nil, nil, provider.Request{}, err
+	}
+
+	boxDir := datadir.BoxDir(dataDir, name)
+
+	_, statErr := os.Stat(boxDir)
+	createdDir := errors.Is(statErr, fs.ErrNotExist)
+
+	defer func() {
+		if err != nil && createdDir {
+			if rmErr := datadir.RemoveBoxDir(dataDir, name); rmErr != nil {
+				log.Warn("could not remove the directory of a box that was not created", "error", rmErr)
+			}
+		}
+	}()
+
+	log.Info("creating new box", "name", name, "provider", providerName)
+
+	if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
+		return nil, nil, provider.Request{}, fmt.Errorf("creating box directory: %w", err)
+	}
+
+	if err := sshkey.Generate(datadir.SSHDir(dataDir, name), log); err != nil {
+		return nil, nil, provider.Request{}, fmt.Errorf("generating SSH key: %w", err)
+	}
+
+	now := time.Now()
+
+	st := &state.Box{
+		Name:      name,
+		Provider:  providerName,
+		Status:    state.StatusUnknown,
+		SSHPort:   state.DefaultSSHPort,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+
+	req, err := buildCreateRequest(cmd, p, st, dataDir, in, log)
+	if err != nil {
+		return nil, nil, provider.Request{}, err
+	}
+
+	return p, st, req, nil
+}
+
+// prepareRecreate validates and builds the request for a new VM, asks for
+// confirmation, and only then destroys the box's existing VM and disk.
+//
+// A typo in --profile or a missing TAILSCALE_AUTHKEY thus fails before
+// anything on the disk is lost.
+func prepareRecreate(
+	cmd *cobra.Command, reg *provider.Registry, dataDir, stateFile string, st *state.Box, log *slog.Logger,
+) (provider.Provider, provider.Request, error) {
+	p, err := reg.Get(st.Provider)
+	if err != nil {
+		return nil, provider.Request{}, fmt.Errorf("getting provider: %w", err)
+	}
+
+	if err := requireSameProvider(cmd, st, "; --recreate cannot move it to another provider"); err != nil {
+		return nil, provider.Request{}, err
+	}
+
+	in, err := resolveCreateInputs(cmd, dataDir, st, log)
+	if err != nil {
+		return nil, provider.Request{}, err
+	}
+
+	// buildCreateRequest updates st for the new VM; a DestroyVM that fails
+	// puts the box's settings back as they are now.
+	prevState := *st
+
+	req, err := buildCreateRequest(cmd, p, st, dataDir, in, log)
+	if err != nil {
+		return nil, provider.Request{}, err
+	}
+
+	// The rest of what the new VM needs, checked while the old one still
+	// exists: the key pair that will reach it, and whatever the provider can
+	// tell up front about a request it would otherwise refuse only once the
+	// VM is gone.
+	if err := checkKeyPair(datadir.SSHDir(dataDir, st.Name)); err != nil {
+		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
+	}
+
+	if err := p.CheckRebuild(cmd.Context(), req); err != nil {
+		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", explainRefusal(st.Name, err))
+	}
+
+	ok, err := confirm(cmd, fmt.Sprintf(
+		"Recreate codebox %q? Its VM and boot disk will be destroyed, with anything on them "+
+			"that is not saved elsewhere.", st.Name))
+	if err != nil {
+		return nil, provider.Request{}, err
+	}
+
+	if !ok {
+		return nil, provider.Request{}, errAborted
 	}
 
 	log.Info("recreate: deleting VM", "name", st.Name)
 
-	if err := p.DestroyVM(cmd.Context(), st); err != nil {
-		return fmt.Errorf("recreate: deleting VM: %w", err)
+	destroyErr := p.DestroyVM(cmd.Context(), req)
+
+	// None of the box's recorded resources exist, so there is no VM to
+	// destroy. The user was told so by every other command, with --recreate
+	// as the deliberate way to create the box afresh.
+	if errors.Is(destroyErr, provider.ErrNothingFound) {
+		log.Warn("none of the box's recorded cloud resources exist; creating the box afresh",
+			"name", st.Name, "error", destroyErr)
+
+		destroyErr = nil
 	}
 
-	// Save updated state (provider may have cleared VM-specific keys).
+	// A failed DestroyVM leaves the old VM in place, reached as it was: of
+	// what this call changed, only the provider's record of what it deleted
+	// is kept, not the settings meant for the replacement.
+	if destroyErr != nil {
+		st.Network, st.Profile = prevState.Network, prevState.Profile
+		st.SSHAllowCIDR, st.TailscaleHost = prevState.SSHAllowCIDR, prevState.TailscaleHost
+	}
+
+	// DestroyVM clears the identifiers of what it deleted, even on failure.
 	if err := state.Save(stateFile, st, log); err != nil {
-		return fmt.Errorf("recreate: saving state: %w", err)
+		return nil, provider.Request{}, errors.Join(destroyErr, fmt.Errorf("recreate: saving state: %w", err))
+	}
+
+	if destroyErr != nil {
+		return nil, provider.Request{}, fmt.Errorf("recreate: deleting VM: %w", explainRefusal(st.Name, destroyErr))
+	}
+
+	return p, req, nil
+}
+
+// checkKeyPair verifies that a box's key pair can reach a VM created for it:
+// the private key is there and parses, and the public key the VM will trust
+// is the one it derives. A rebuilt VM that trusts any other key could not be
+// reached at all.
+func checkKeyPair(sshDir string) error {
+	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		return fmt.Errorf("reading the box's private key: %w", err)
+	}
+
+	derived, err := sshkey.DerivePublicKey(privPEM)
+	if err != nil {
+		return fmt.Errorf("the box's private key is not usable: %w", err)
+	}
+
+	pub, err := sshkey.ReadPublicKey(sshDir)
+	if err != nil {
+		return err
+	}
+
+	// The public key file may carry a comment after the key itself.
+	want := strings.TrimSpace(string(derived))
+	if pub != want && !strings.HasPrefix(pub, want+" ") {
+		return fmt.Errorf("the box's public key %s does not match its private key",
+			sshkey.PublicKeyPath(sshDir))
 	}
 
 	return nil
 }
 
-// resolveProfilePackages determines which profile to use and returns its
-// packages. If the --profile flag is explicitly set it takes precedence;
-// otherwise the persisted profile name from state is used. Returns nil when
-// no profile applies.
-func resolveProfilePackages(cmd *cobra.Command, stateProfile, dataDir string, log *slog.Logger) ([]string, error) {
-	profileName, err := getFlag(cmd, "profile")
-	if err != nil {
-		return nil, err
+// requireSameProvider rejects an explicit --provider that differs from the
+// existing box's provider.
+func requireSameProvider(cmd *cobra.Command, st *state.Box, hint string) error {
+	if !cmd.Flags().Changed("provider") {
+		return nil
 	}
 
-	// Prefer explicit flag; fall back to what was saved in state.
-	if profileName == "" {
-		profileName = stateProfile
+	if want := stringFlag(cmd, "provider"); want != st.Provider {
+		return fmt.Errorf("box %q is a %s box, not %s%s", st.Name, st.Provider, want, hint)
 	}
-
-	if profileName == "" {
-		return nil, nil
-	}
-
-	prof, err := profile.Load(dataDir, profileName)
-	if err != nil {
-		return nil, fmt.Errorf("loading profile: %w", err)
-	}
-
-	log.Info("using box profile", "profile", profileName, "packages", prof.Packages)
-
-	return prof.Packages, nil
-}
-
-func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) error {
-	name := args[0]
-	boxDir := datadir.BoxDir(dataDir, name)
-	stateFile := state.Path(boxDir)
-
-	// --recreate: tear down the existing box so a fresh one is created below.
-	recreate, err := getBoolFlag(cmd, "recreate")
-	if err != nil {
-		return err
-	}
-
-	if recreate {
-		if err := destroyExistingVM(cmd, reg, stateFile, log); err != nil {
-			return err
-		}
-	}
-
-	var st *state.Box
-
-	_, err = os.Stat(stateFile)
-	if err == nil {
-		// State file exists: resume existing box.
-		log.Info("loading existing box state", "name", name)
-
-		st, err = state.Load(stateFile)
-		if err != nil {
-			return fmt.Errorf("loading state: %w", err)
-		}
-
-		log.Debug("provider from state", "provider", st.Provider)
-
-		p, err := reg.Get(st.Provider)
-		if err != nil {
-			return fmt.Errorf("getting provider: %w", err)
-		}
-
-		pubKey, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, name))
-		if err != nil {
-			return fmt.Errorf("reading public key: %w", err)
-		}
-
-		// Resolve profile: prefer explicit --profile flag, fall back to
-		// the profile persisted in state (set at creation time).
-		extraPackages, err := resolveProfilePackages(cmd, st.Profile, dataDir, log)
-		if err != nil {
-			return err
-		}
-
-		// Build full opts so the provider can recreate a deleted VM.
-		// For a normal resume (VM still exists) these extra fields are
-		// ignored; for a recreate they are essential.
-		upOpts, err := buildProviderOpts(cmd, st.Provider, dataDir, name, pubKey, extraPackages, log)
-		if err != nil {
-			return err
-		}
-
-		log.Info("calling provider.Up", "provider", st.Provider, "name", name)
-
-		st, err = p.Up(cmd.Context(), st, pubKey, upOpts)
-		if err != nil {
-			return fmt.Errorf("bringing up box: %w", err)
-		}
-
-		if err := state.Save(stateFile, st, log); err != nil {
-			return fmt.Errorf("saving state: %w", err)
-		}
-	} else {
-		// New box.
-		log.Info("creating new box", "name", name)
-
-		if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
-			return fmt.Errorf("creating box directory: %w", err)
-		}
-
-		log.Info("generating SSH key", "name", name)
-
-		if err := sshkey.Generate(datadir.SSHDir(dataDir, name), log); err != nil {
-			return fmt.Errorf("generating SSH key: %w", err)
-		}
-
-		pubKey, err := sshkey.ReadPublicKey(datadir.SSHDir(dataDir, name))
-		if err != nil {
-			return fmt.Errorf("reading public key: %w", err)
-		}
-
-		providerName, err := getFlag(cmd, "provider")
-		if err != nil {
-			return err
-		}
-
-		log.Debug("provider selected", "provider", providerName)
-
-		now := time.Now()
-		st = &state.Box{
-			Name:      name,
-			Provider:  providerName,
-			Status:    state.StatusUnknown,
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
-
-		// Load profile packages if --profile was given.
-		profileName, err := getFlag(cmd, "profile")
-		if err != nil {
-			return err
-		}
-
-		var extraPackages []string
-
-		if profileName != "" {
-			prof, err := profile.Load(dataDir, profileName)
-			if err != nil {
-				return fmt.Errorf("loading profile: %w", err)
-			}
-
-			extraPackages = prof.Packages
-			st.Profile = profileName
-			log.Info("using box profile", "profile", profileName, "packages", extraPackages)
-		}
-
-		p, err := reg.Get(st.Provider)
-		if err != nil {
-			return fmt.Errorf("getting provider: %w", err)
-		}
-
-		opts, err := buildProviderOpts(cmd, providerName, dataDir, name, pubKey, extraPackages, log)
-		if err != nil {
-			return err
-		}
-
-		log.Debug("provider opts", "opts", fmt.Sprintf("%v", opts))
-
-		log.Info("calling provider.Up", "provider", st.Provider, "name", name)
-
-		st, err = p.Up(cmd.Context(), st, pubKey, opts)
-		if err != nil {
-			return fmt.Errorf("bringing up box: %w", err)
-		}
-
-		if err := state.Save(stateFile, st, log); err != nil {
-			return fmt.Errorf("saving state: %w", err)
-		}
-	}
-
-	// Wait for SSH to become ready unless --wait 0.
-	waitFlag, err := getFlag(cmd, "wait")
-	if err != nil {
-		return err
-	}
-
-	if waitFlag != "0" && waitFlag != "0s" {
-		timeout, err := time.ParseDuration(waitFlag)
-		if err != nil {
-			return fmt.Errorf("invalid --wait duration: %w", err)
-		}
-
-		keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(dataDir, name))
-		if err := waitForSSH(cmd.Context(), keyPath, st.IP, st.SSHPort, timeout, log); err != nil {
-			return err
-		}
-	}
-
-	// Update the SSH config entry so the host alias is always current.
-	if st.IP != "" {
-		if err := sshconfig.WriteBoxEntry(dataDir, name, st.IP, st.SSHPort); err != nil {
-			log.Debug("could not update SSH config entry", "error", err)
-		}
-	}
-
-	fmt.Printf("Name:     %s\nProvider: %s\nStatus:   %s\nIP:       %s\nSSH Port: %d\n",
-		st.Name, st.Provider, st.Status, st.IP, st.SSHPort)
 
 	return nil
 }
 
-// waitForSSH polls the VM until an SSH connection with key auth succeeds.
-// It retries for up to timeout, using a 5-second poll interval.
-func waitForSSH(ctx context.Context, keyPath, ip string, port int, timeout time.Duration, log *slog.Logger) error {
-	keyData, err := os.ReadFile(keyPath)
+// prepareResume builds the request for starting an existing box. It needs no
+// auth key, profile or cloud-init: those apply only to creating a VM, and a
+// provider that finds the VM gone asks for them with ErrNeedsCreate.
+func prepareResume(
+	cmd *cobra.Command, reg *provider.Registry, dataDir string, st *state.Box,
+) (provider.Provider, provider.Request, error) {
+	for _, flag := range createOnlyFlags {
+		if !cmd.Flags().Changed(flag) {
+			continue
+		}
+
+		same, err := matchesCreateSetting(cmd, st, flag)
+		if err != nil {
+			return nil, provider.Request{}, err
+		}
+
+		if !same {
+			return nil, provider.Request{}, fmt.Errorf(
+				"--%s applies only when a box is created, and %q already exists with a different setting; "+
+					"run 'codebox up %s --recreate --%s ...' to rebuild it with new settings",
+				flag, st.Name, st.Name, flag)
+		}
+	}
+
+	if err := requireSameProvider(cmd, st, ""); err != nil {
+		return nil, provider.Request{}, err
+	}
+
+	p, cfg, err := boxProvider(cmd, reg, st)
 	if err != nil {
-		return fmt.Errorf("reading private key: %w", err)
+		return nil, provider.Request{}, err
 	}
 
-	signer, err := ssh.ParsePrivateKey(keyData)
+	req, err := existingBoxRequest(dataDir, st, cfg)
 	if err != nil {
-		return fmt.Errorf("parsing private key: %w", err)
+		return nil, provider.Request{}, err
 	}
 
-	cfg := &ssh.ClientConfig{
-		User:            state.DefaultUser,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         5 * time.Second,
+	return p, req, nil
+}
+
+// matchesCreateSetting reports whether a create-only flag asks for what the
+// box was created with.
+//
+// Such a flag changes nothing on an existing box, so it is accepted: the same
+// 'up --no-tailscale' can be re-run after a create that failed partway.
+func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool, error) {
+	switch flag {
+	case "no-tailscale":
+		return boolFlag(cmd, flag) == (st.Network == state.NetworkPublic), nil
+
+	case "ssh-allow-cidr":
+		cidr, err := provider.NormaliseCIDR(stringFlag(cmd, flag))
+		if err != nil {
+			return false, err
+		}
+
+		return st.Network == state.NetworkPublic && cidr == st.SSHAllowCIDR, nil
+
+	default: // "profile"
+		return stringFlag(cmd, flag) == st.Profile, nil
+	}
+}
+
+// finishUp waits up to timeout for SSH, records where the box was reached and
+// the host key it presented if none was pinned, refreshes the host alias, and
+// prints a summary.
+//
+// It runs without the box lock: the wait can take minutes, and holding the
+// lock would block every other command on the box -- including 'firewall
+// allow', the way in when the tailnet is the problem. The lock is taken again
+// only to record the result.
+func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout time.Duration, log *slog.Logger) error {
+	// The box as this 'up' left it, to tell whether it is still the same VM
+	// once the wait is over.
+	broughtUp := *st
+
+	var (
+		addr    string
+		hostKey ssh.PublicKey
+	)
+
+	if timeout > 0 {
+		if !st.HasHost() {
+			return fmt.Errorf("box %s is up but has no reachable address: the provider reported no "+
+				"public IP; re-run with --verbose, or pass --wait 0 to skip the readiness check", name)
+		}
+
+		sshDir := datadir.SSHDir(dataDir, name)
+		hostKeys := hostkey.NewVerifier(sshDir, name)
+
+		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
+			st.SSHPort, timeout, log,
+			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
+		if err != nil {
+			// The recorded tailnet name is kept: without it, later commands
+			// fall back to the public IP, which the box's firewall denies.
+			return explainUnreachable(st, err)
+		}
+
+		addr, hostKey = reached, hostKeys.Unpinned()
 	}
 
-	addr := net.JoinHostPort(ip, fmt.Sprintf("%d", port))
+	switch err := recordReachable(dataDir, &broughtUp, addr, hostKey, log); {
+	case errors.Is(err, hostkey.ErrMismatch), errors.Is(err, errNotPinned):
+		return err
 
-	const pollInterval = 5 * time.Second
-
-	deadline := time.Now().Add(timeout)
-	attempt := 0
-
-	fmt.Printf("Waiting for SSH to become ready...")
-
-	for {
-		if time.Now().After(deadline) {
-			fmt.Println()
-			return fmt.Errorf("SSH not ready after %s", timeout)
+	// What was reached is a VM the box no longer has: where it was reached
+	// is reported nowhere, not even below.
+	case errors.Is(err, errVMChanged):
+		if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "%s was deleted, stopped or rebuilt while waiting for SSH; "+
+			"where it was reached is not recorded.\n", name); err != nil {
+			return err
 		}
 
-		if ctx.Err() != nil {
-			fmt.Println()
-			return ctx.Err()
-		}
+		addr = ""
 
-		attempt++
-		log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
-
-		conn, err := ssh.Dial("tcp", addr, cfg)
-		if err == nil {
-			if closeErr := conn.Close(); closeErr != nil {
-				log.Debug("closing SSH probe connection", "error", closeErr)
-			}
-
-			fmt.Println(" ready")
-
-			return nil
-		}
-
-		fmt.Print(".")
-		time.Sleep(pollInterval)
+	case err != nil:
+		log.Warn("could not record where the box was reached", "name", name, "error", err)
 	}
+
+	if addr != "" && st.Network == state.NetworkTailscale {
+		st.TailscaleHost = addr
+	}
+
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
+		st.Name, st.Provider, st.Status, dash(st.Host()), st.SSHPort)
+
+	return err
+}
+
+// recordReachable records addr, where a tailnet box was reached ("" if it
+// was not probed), pins hostKey, the key it presented there, if it is not nil,
+// and points the box's entry in codebox's ssh_config at it.
+//
+// It works under the box lock, on freshly loaded state. The lock was
+// released while waiting for SSH, and another command may have deleted the
+// box, stopped it or rebuilt its VM meanwhile; what this 'up' learnt is then
+// about a VM that is gone. So it is recorded only if the box still has the
+// VM broughtUp describes, and otherwise errVMChanged is returned. A key that
+// cannot be pinned is an errNotPinned, which fails 'up'.
+func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey ssh.PublicKey, log *slog.Logger) error {
+	name := broughtUp.Name
+
+	// notPinned explains err, if it kept hostKey from being pinned.
+	notPinned := func(err error) error {
+		if hostKey == nil {
+			return err
+		}
+
+		return notPinnedError(dataDir, name, err)
+	}
+
+	// The box was reached, so where is worth recording even if the command
+	// is interrupted now: the wait for the lock has a deadline of its own.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	release, err := lockBoxWait(ctx, dataDir, name, log)
+	if err != nil {
+		return notPinned(err)
+	}
+
+	defer release()
+
+	st, err := state.LoadBox(dataDir, name)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return errVMChanged
+
+	case err != nil:
+		return notPinned(err)
+
+	case !sameVM(st, broughtUp):
+		return errVMChanged
+	}
+
+	// First: if another key was pinned meanwhile, by ssh in another
+	// terminal, whatever answered is not to be pointed at.
+	if hostKey != nil {
+		if err := pinHostKey(dataDir, name, hostKey, log); err != nil {
+			return err
+		}
+	}
+
+	if addr != "" && st.Network == state.NetworkTailscale && addr != st.TailscaleHost {
+		st.TailscaleHost = addr
+
+		if err := state.Save(state.Path(datadir.BoxDir(dataDir, name)), st, log); err != nil {
+			return fmt.Errorf("recording the box's tailnet name: %w", err)
+		}
+	}
+
+	if !st.HasHost() {
+		return nil
+	}
+
+	// Without the key, the entry has only the friendly alias.
+	_, keyID, err := boxKey(dataDir, name)
+	if err != nil {
+		log.Warn("could not read the box's key; its SSH config entry has no alias for file sync",
+			"name", name, "error", err)
+	}
+
+	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), st.SSHPort); err != nil {
+		return fmt.Errorf("updating the SSH config entry: %w", err)
+	}
+
+	return nil
+}
+
+// resolveBootstrapCIDR determines which source range may reach a box created
+// with --no-tailscale.
+//
+// A range chosen with --ssh-allow-cidr, now or when the box was created, is
+// used as is, and reported as chosen so it is recorded; otherwise this
+// machine's address is detected. A rebuilt VM thus keeps the range its box
+// was created for.
+func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, chosen bool, err error) {
+	if explicit := stringFlag(cmd, "ssh-allow-cidr"); explicit != "" {
+		cidr, err = provider.NormaliseCIDR(explicit)
+
+		return cidr, err == nil, err
+	}
+
+	if prev != nil && prev.SSHAllowCIDR != "" {
+		return prev.SSHAllowCIDR, true, nil
+	}
+
+	addr, err := publicip.Detect(cmd.Context())
+	if err != nil {
+		return "", false, fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
+	}
+
+	cidr, err = provider.NormaliseCIDR(addr.String())
+
+	return cidr, false, err
 }

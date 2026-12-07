@@ -7,9 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
-	azureprovider "github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -17,93 +15,76 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 	cmd := &cobra.Command{
 		Use:   "down <name>",
 		Short: "Stop a codebox",
-		Args:  cobra.ExactArgs(1),
+		Long: "Stop a codebox's VM, leaving its cloud resources and local state in place\n" +
+			"so it can be restarted with 'codebox up'.\n\n" +
+			"To delete a box permanently, use 'codebox rm'.",
+		Args:              withBoxName(cobra.ExactArgs(1)),
+		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDown(cmd, args, reg, *dataDir, log)
 		},
 	}
 
-	cmd.Flags().Bool("delete", false, "delete the remote resources after stopping")
-	cmd.Flags().Bool("delete-local-storage", false, "remove local box directory after stopping")
-	cmd.Flags().String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
+	registerProviderFlags(cmd, reg)
 
 	return cmd
 }
 
 func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) error {
 	name := args[0]
-	boxDir := datadir.BoxDir(dataDir, name)
-	stateFile := state.Path(boxDir)
 
-	st, err := state.Load(stateFile)
-	if err != nil {
-		return fmt.Errorf("loading state: %w", err)
-	}
-
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return fmt.Errorf("getting provider: %w", err)
-	}
-
-	// If the caller supplied --azure-subscription-id, inject it into
-	// ProviderData so the Azure provider's resolveSubscriptionID picks it up
-	// (Down/Delete don't accept an opts map).
-	azSubID, err := getFlag(cmd, "azure-subscription-id")
+	release, err := lockBox(dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
-	if azSubID != "" {
-		st.EnsureProviderData()
-		st.ProviderData[azureprovider.KeySubscriptionID] = azSubID
+	defer release()
+
+	st, err := loadBoxByName(dataDir, name)
+	if err != nil {
+		return err
 	}
 
+	if st.Status == state.StatusDeleted {
+		return errDeletedBox(name)
+	}
+
+	p, cfg, err := boxProvider(cmd, reg, st)
+	if err != nil {
+		return err
+	}
+
+	req, err := existingBoxRequest(dataDir, st, cfg)
+	if err != nil {
+		return err
+	}
+
+	// The provider is asked even for a box recorded as stopped: the record
+	// can be stale -- a box started from the cloud console -- and a status of
+	// "stopped" does not say whether the VM is still billed, as an Azure VM
+	// stopped from inside the guest stays allocated. Down is idempotent.
 	log.Info("stopping box", "name", name)
 
-	// Best-effort: terminate any mutagen file sync sessions for this box.
-	if err := mutagen.EnsureInstalled(); err == nil {
-		if err := mutagen.StopSessions(cmd.Context(), name, log); err != nil {
-			log.Debug("could not terminate file sync sessions", "error", err)
-		}
-	}
+	stopSyncSessions(cmd, dataDir, name, log)
 
-	st, err = p.Down(cmd.Context(), st)
-	if err != nil {
-		return fmt.Errorf("stopping box: %w", err)
-	}
-
-	deleteRemote, err := getBoolFlag(cmd, "delete")
-	if err != nil {
+	if _, err := fmt.Fprintf(cmd.ErrOrStderr(),
+		"Stopping %s; this can take a minute...\n", name); err != nil {
 		return err
 	}
 
-	deleteLocal, err := getBoolFlag(cmd, "delete-local-storage")
-	if err != nil {
-		return err
+	// Persist on every path: Down may have changed provider data before
+	// failing.
+	defer func() {
+		if err := state.Save(state.Path(datadir.BoxDir(dataDir, name)), st, log); err != nil {
+			log.Error("could not persist box state", "name", name, "error", err)
+		}
+	}()
+
+	if err := p.Down(cmd.Context(), req); err != nil {
+		return fmt.Errorf("stopping box: %w", explainRefusal(name, err))
 	}
 
-	if deleteRemote {
-		log.Info("deleting remote resources", "name", name)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "codebox %s stopped\n", name)
 
-		if err := p.Delete(cmd.Context(), st); err != nil {
-			return fmt.Errorf("deleting remote resources: %w", err)
-		}
-	}
-
-	if deleteLocal {
-		log.Info("removing local storage", "name", name)
-
-		if err := datadir.RemoveBoxDir(dataDir, name); err != nil {
-			return fmt.Errorf("removing local storage: %w", err)
-		}
-	} else {
-		// Only save state if we're not deleting local storage.
-		if err := state.Save(stateFile, st, log); err != nil {
-			return fmt.Errorf("saving state: %w", err)
-		}
-	}
-
-	fmt.Printf("codebox %s stopped\n", name)
-
-	return nil
+	return err
 }

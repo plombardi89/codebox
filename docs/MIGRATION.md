@@ -1,0 +1,175 @@
+# Migrating
+
+This release changes the command surface and the default network posture.
+
+## Before you upgrade: retire existing boxes
+
+`state.json` now carries a `schema_version` and snake_case keys, and this
+version does not read the state files the previous release wrote: they have
+no `schema_version`, and every command refuses them. It cannot start, stop or
+delete a box created by the previous release.
+
+So, **before installing this version**, delete every box with the previous
+release, first copying off anything on it you want to keep:
+
+```sh
+codebox down <name> --delete --delete-local-storage   # with the previous release
+```
+
+Then install this version and create the boxes you still need with
+`codebox up`.
+
+Do not use `codebox rm --forget` as a migration. It removes only the local
+state, without touching the cloud: a box forgotten that way keeps running
+and billing, and codebox no longer knows it exists. It is meant for a box
+whose cloud resources are already gone or out of reach.
+
+The same goes for adopting a previous release's Azure box with
+`codebox sync`. Its resource group lacks the ownership tags this version
+requires before acting on a box's resources — `codebox-managed`,
+`codebox-box` and `codebox-key` — so `sync` reports it rather than adopting
+it, and every command refuses its resources: delete it with the previous
+release first.
+
+## Command changes
+
+| Before | Now |
+|--------|-----|
+| `codebox down <name> --delete` | `codebox rm <name>` |
+| `codebox down <name> --delete --delete-local-storage` | `codebox rm <name>` |
+| `codebox down <name> --delete-local-storage` | no longer possible (see below) |
+| `codebox down <name>` | unchanged — stops the VM only |
+| `codebox up <name> --tailscale` | Tailscale is the default; `--tailscale` is gone |
+| `codebox up <name> --recreate` | now asks for confirmation; add `--yes` in scripts |
+| `codebox ssh <name> --wait` | `--wait` needs a value, e.g. `--wait 5m` |
+
+`down` now only stops a box. Deletion moved to `rm`, which removes the cloud
+resources and the local state together and prompts before doing so. Pass
+`--yes` to skip the prompt in scripts, or `--keep-local` to delete only the
+cloud resources.
+
+`--delete-local-storage` on its own has no direct replacement, and that is
+deliberate: it removed the only local record of a box while its cloud
+resources kept running and billing, which is unrecoverable on providers that
+cannot enumerate boxes. For a box codebox can no longer manage at all — its
+cloud account is gone, or its resources were deleted by hand — use
+`codebox rm --forget`, which lists the resources codebox recorded before
+forgetting the box. It is not a way to migrate a box from the previous
+release: see [Before you upgrade](#before-you-upgrade-retire-existing-boxes).
+
+## `--wait`
+
+`--wait` now always takes a value:
+
+```sh
+codebox ssh mybox --wait 10m     # works (previously failed)
+codebox ssh mybox --wait=10m     # works
+codebox ssh mybox --wait         # error: flag needs an argument
+```
+
+Previously a bare `--wait` meant "5m" and `--wait 10m` failed with
+`accepts 1 arg(s), received 2`, even though that form was documented. If you
+relied on a bare `--wait`, pass `--wait 5m` explicitly.
+
+## Networking
+
+Boxes join a Tailscale tailnet and their cloud firewall denies inbound SSH
+from the public internet. Creating a box now requires `TAILSCALE_AUTHKEY`;
+starting an existing one does not. See the README's
+[Tailscale keys](../README.md#tailscale-keys) section for the kind of key to use —
+in short, tagged, pre-authorized and **not** ephemeral.
+
+To create a publicly reachable box instead:
+
+```sh
+codebox up mybox --no-tailscale
+```
+
+The firewall is then scoped to your machine's detected public address rather
+than being open to the internet. Override with `--ssh-allow-cidr`.
+
+A box keeps the network mode it was created with. `--no-tailscale`,
+`--ssh-allow-cidr` and `--profile` are refused when starting an existing box
+with different values; rebuild it with `codebox up <name> --recreate` to
+change them.
+
+If you need temporary public access to a tailnet box, use
+`codebox firewall allow <name>` and connect with `codebox ssh <name> --public`.
+
+## State and downgrades
+
+A state file written by a newer codebox is rejected rather than silently
+downgraded.
+
+**Do not run an older codebox against a data directory used by this
+version.** Older versions read these files without understanding them and can
+lose the recorded cloud resource IDs on their next write.
+
+## `~/.ssh/config`
+
+Earlier versions added an `Include` of codebox's `ssh_config` to the top of
+your `~/.ssh/config` themselves, on every `codebox up` and
+`codebox filesync start`. This version leaves `~/.ssh/config` alone:
+`codebox ssh`, `codebox opencode` and file sync run ssh with codebox's own
+`ssh_config` and no other file. You can remove the `Include` line; codebox
+adds it again only when you run `codebox ssh <name> --user-ssh-config`,
+which you need only for a plain `ssh codebox-<name>` to work.
+
+For the same reason, `codebox ssh` and the OpenCode tunnel no longer read
+your `~/.ssh/config` or the system's `ssh_config`: settings you made there
+for every host, such as `ForwardAgent`, no longer apply to them. With
+`codebox ssh <name> --user-ssh-config` they do, except where they would
+change where ssh connects, as whom, or which host key the box must
+present.
+
+## File sync
+
+File sync sessions now run in a mutagen daemon of each data directory's
+own, not in your default mutagen daemon; see the README's
+[`codebox filesync`](../README.md#codebox-filesync). Sessions created by an
+earlier version are still in your default daemon, where codebox no longer
+looks: no `codebox filesync` command, `down` or `rm` sees or ends them. End
+them with mutagen itself, without `MUTAGEN_DATA_DIRECTORY` set, so that it
+reaches your default daemon, and start them again with codebox:
+
+```sh
+mutagen sync list --label-selector codebox=true
+mutagen sync terminate --label-selector codebox=true
+codebox filesync start <name> <local>:<remote> ...
+```
+
+`mutagen` is now a reserved box name: the data directory's `mutagen`
+directory holds the daemon.
+
+## Host keys
+
+codebox now pins each box's SSH host key the first time it reaches the box,
+and refuses a different key from then on; see the README's
+[Security notes](../README.md#security-notes). Previously no host key was ever
+checked.
+
+ssh, as codebox runs it and through the box's `ssh codebox-<name>` alias
+(which needs `codebox ssh <name> --user-ssh-config` now; see
+[`~/.ssh/config`](#sshconfig)), checks the key against the same pin,
+strictly: it connects to no box whose key is not pinned, and pins none
+itself. codebox pins the key before it runs ssh, so `codebox ssh`,
+`codebox opencode` and `codebox filesync start` work as before, but a plain
+`ssh codebox-<name>` fails with `Host key verification failed` until the
+key is pinned. `codebox up <name>` or `codebox ssh <name>` pins it.
+
+## Provider interface
+
+If you have written code against `internal/provider`, the interface changed
+substantially: methods take a `provider.Request` instead of loose arguments,
+options are typed per provider rather than a `map[string]string`, secrets are
+wrapped in `provider.Secret`, `Up` returns `provider.ErrNeedsCreate` when a
+resume finds no VM, and `Discoverer.Discover` returns keys instead of writing
+them. Every request carries the box's `KeyID`, which a provider requires;
+every operation first checks the box's resources, marked with
+`provider.OwnerLabels`, and refuses with `provider.ErrNotOwned` or
+`provider.ErrNothingFound`; and `CheckRebuild` is part of the interface. A
+provider implements `provider.FirewallStore` rather than `Firewaller`: the
+firewall operations are written once, as `provider.AllowSSH`, `RevokeSSH`,
+`RevokeAllSSH` and `ListSSHRules`. See `internal/provider/provider.go`,
+`internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
+`internal/provider/providertest`, the suite every provider runs.

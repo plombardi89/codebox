@@ -1,12 +1,20 @@
 version: "2"
-run:
-  # Lint code behind all build tags used as well.
-  build-tags:
-    - int
-    - integrationtest
-  # With default 1m timeout CI sometimes fails.
-  timeout: 5m
 linters:
+  enable:
+    # Catches unclosed HTTP response bodies.
+    - bodyclose
+    # Catches functions that should accept and propagate a context.
+    - contextcheck
+    # Catches err == comparisons and %v formatting that break error wrapping.
+    - errorlint
+    # Catches HTTP requests built without a context.
+    - noctx
+    # Security scanner: file permissions, path traversal, subprocess handling.
+    - gosec
+    # Catches unused function parameters and always-same return values.
+    - unparam
+    # Whitespace/cuddling rules.
+    - wsl_v5
   disable:
     # Unlikely to ever Enable
     # =======================
@@ -23,20 +31,6 @@ linters:
       check-type-assertions: true
       # Don't allow assigning an error to '_' identifier to avoid error checking.
       check-blank: true
-    godot:
-      period: true
-
-      # too strict, makes documenting unexported stuff annoying as devs usually start them with a lowercase
-      # like "frobNob is ..."
-      capital: false
-    godox:
-      keywords:
-        - "BAD"
-        - "BUG"
-        - "FIX"
-        - "FIXME"
-        - "HACK"
-        - "TODO"
     govet:
       # In most cases we do not care about the slowdown caused by misaligned fields and having them e.g. grouped is
       # better for readability.
@@ -49,9 +43,6 @@ linters:
       require-explanation: true
       # Require explicitly specifying which linter is disabled to avoid hiding problems.
       require-specific: true
-    varnamelen:
-      ignore-decls:
-        - t test.Context
     wsl_v5:
       # By default, force error checking to happen right after the erroneous statement.
       allow-first-in-block: true
@@ -74,7 +65,6 @@ linters:
           - dupl
           - gosec
     paths:
-      - examples$
       - hack/scratch
 
 issues:
@@ -87,16 +77,9 @@ formatters:
     - gofumpt
     - goimports
   settings:
-    gci:
-      # Configure name of internal metrics which should be imported as a 3rd group, which is a common pattern.
-      sections:
-        - standard
-        - default
     gofumpt:
-      # Enables only grouping of the arguments with the same type, the more consistency we can get, the better.
-      extra-rules: true
+      extra:
+        # Group function arguments that share a type; the more consistency the better.
+        group-params: true
   exclusions:
     generated: lax
-    paths:
-      - examples$
-

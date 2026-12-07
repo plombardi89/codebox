@@ -1,285 +1,235 @@
 package cli
 
 import (
-	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
-	"strings"
-	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
-	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/azureutil"
 	"github.com/plombardi89/codebox/internal/datadir"
-	azureprovider "github.com/plombardi89/codebox/internal/provider/azure"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-func newSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newSyncCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync",
-		Short: "Sync Azure codeboxes to this machine",
-		Long:  "Discovers all Azure codeboxes belonging to the current user and syncs SSH keys and state locally.",
-		Args:  cobra.NoArgs,
+		Short: "Discover existing codeboxes and adopt them on this machine",
+		Long: "Find codeboxes that already exist in the cloud and reconstruct their local\n" +
+			"state, including SSH keys, so they can be used from this machine.\n\n" +
+			"Only providers that can enumerate a user's boxes support this. Azure does so\n" +
+			"using resource group tags and Key Vault; Hetzner has no equivalent.",
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runSync(cmd, *dataDir, log)
+			return runSync(cmd, reg, *dataDir, log)
 		},
 	}
 
-	cmd.Flags().String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
+	cmd.Flags().String("provider", "", "provider to discover from (defaults to every provider that supports it)")
+
+	registerProviderFlags(cmd, reg)
 
 	return cmd
 }
 
-func runSync(cmd *cobra.Command, dataDir string, log *slog.Logger) error {
-	// Resolve subscription ID: flag > env var.
-	subID, err := getFlag(cmd, "azure-subscription-id")
+func runSync(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog.Logger) error {
+	discoverers, err := selectDiscoverers(reg, stringFlag(cmd, "provider"))
 	if err != nil {
 		return err
 	}
 
-	if subID == "" {
-		subID = os.Getenv("AZURE_SUBSCRIPTION_ID")
-	}
+	out := cmd.OutOrStdout()
 
-	if subID == "" {
-		return fmt.Errorf("azure subscription ID is required: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID")
-	}
+	var (
+		synced, skipped int
+		failures        []error
+	)
 
-	cred, err := azidentity.NewDefaultAzureCredential(nil)
-	if err != nil {
-		return fmt.Errorf("creating Azure credential: %w", err)
-	}
-
-	identity, err := azureutil.IdentityFromCredential(cmd.Context(), cred)
-	if err != nil {
-		return fmt.Errorf("resolving Azure identity: %w", err)
-	}
-
-	log.Info("resolved user identity", "object_id", identity.ObjectID)
-
-	// List all resource groups and filter by codebox tags.
-	rgClient, err := armresources.NewResourceGroupsClient(subID, cred, nil)
-	if err != nil {
-		return fmt.Errorf("creating resource groups client: %w", err)
-	}
-
-	fmt.Println("Syncing Azure codeboxes...")
-
-	var syncedCount, skippedCount int
-
-	pager := rgClient.NewListPager(nil)
-	for pager.More() {
-		page, err := pager.NextPage(cmd.Context())
+	for _, d := range discoverers {
+		cfg, err := d.ParseConfig(cmd.Flags())
 		if err != nil {
-			return fmt.Errorf("listing resource groups: %w", err)
+			return err
 		}
 
-		for _, rg := range page.Value {
-			if rg.Name == nil || rg.Tags == nil {
-				continue
-			}
+		if _, err := fmt.Fprintf(out, "Discovering %s codeboxes...\n", d.Name()); err != nil {
+			return err
+		}
 
-			// Check tags to identify codebox-managed resource groups for this user.
-			managed := azureutil.TagValue(rg.Tags, "codebox-managed")
+		// Discovery may fail for some boxes and still return the others.
+		found, err := d.Discover(cmd.Context(), cfg)
+		if err != nil {
+			failures = append(failures, splitJoined(d.Name(), err)...)
+		}
 
-			userID := azureutil.TagValue(rg.Tags, "codebox-user-id")
-			if managed != "true" || userID != identity.ObjectID {
-				continue
-			}
-
-			name := strings.TrimPrefix(*rg.Name, "codebox-")
-			if name == *rg.Name {
-				// Resource group name doesn't follow our naming convention.
-				log.Debug("skipping non-codebox resource group", "name", *rg.Name)
-				continue
-			}
-
-			boxDir := datadir.BoxDir(dataDir, name)
-			stateFile := state.Path(boxDir)
-
-			// If local state already exists, skip.
-			if _, err := os.Stat(stateFile); err == nil {
-				fmt.Printf("  %s: already local, skipped\n", name)
-
-				skippedCount++
-
-				continue
-			}
-
-			log.Info("syncing codebox", "name", name, "resource_group", *rg.Name)
-
-			st, err := syncBox(cmd.Context(), subID, cred, dataDir, name, *rg.Name, rg.Tags, log)
+		for _, f := range found {
+			adopted, err := adoptBox(dataDir, f, log)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "  %s: error: %v\n", name, err)
+				failures = append(failures, fmt.Errorf("%s: %w", f.Box.Name, err))
+
+				if _, err := fmt.Fprintf(out, "  %s: failed\n", f.Box.Name); err != nil {
+					return err
+				}
+
 				continue
 			}
 
-			if err := state.Save(stateFile, st, log); err != nil {
-				fmt.Fprintf(os.Stderr, "  %s: error saving state: %v\n", name, err)
+			if !adopted {
+				if _, err := fmt.Fprintf(out, "  %s: already local, skipped\n", f.Box.Name); err != nil {
+					return err
+				}
+
+				skipped++
+
 				continue
 			}
 
-			statusLine := st.Status
-			if st.IP != "" {
-				statusLine += ", " + st.IP
+			detail := f.Box.Status
+			if f.Box.IP != "" {
+				detail += ", " + f.Box.IP
 			}
 
-			fmt.Printf("  %s: synced (%s)\n", name, statusLine)
+			if _, err := fmt.Fprintf(out, "  %s: synced (%s)\n", f.Box.Name, detail); err != nil {
+				return err
+			}
 
-			syncedCount++
+			synced++
 		}
 	}
 
-	fmt.Printf("Done. Synced %d new box(es), %d already local.\n", syncedCount, skippedCount)
+	if _, err := fmt.Fprintf(out, "Done. Synced %d new box(es), %d already local, %d failed.\n",
+		synced, skipped, len(failures)); err != nil {
+		return err
+	}
+
+	// Any failure fails the command, so a script can detect it.
+	if len(failures) > 0 {
+		return fmt.Errorf("sync had %d failure(s): %w", len(failures), errors.Join(failures...))
+	}
 
 	return nil
 }
 
-// syncBox performs the full sync for a single Azure codebox: downloads the SSH
-// key from Key Vault, queries VM state, and constructs a Box.
-func syncBox(
-	ctx context.Context,
-	subID string,
-	cred *azidentity.DefaultAzureCredential,
-	dataDir, name, rgName string,
-	tags map[string]*string,
-	log *slog.Logger,
-) (*state.Box, error) {
-	// 1. Ensure local directory structure exists.
+// adoptBox writes a discovered box's state and SSH keys, unless the box
+// already exists locally. It reports whether the box was adopted.
+//
+// The check happens under the box's lock, before anything is written: a
+// local box of the same name -- a Hetzner box, say, whose key exists nowhere
+// else -- must never lose its private key.
+func adoptBox(dataDir string, f provider.DiscoveredBox, log *slog.Logger) (bool, error) {
+	name := f.Box.Name
+
+	release, err := lockBox(dataDir, name, log)
+	if err != nil {
+		return false, err
+	}
+
+	defer release()
+
+	stateFile := state.Path(datadir.BoxDir(dataDir, name))
+
+	switch _, err := os.Stat(stateFile); {
+	case err == nil:
+		return false, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return false, fmt.Errorf("checking for local state: %w", err)
+	}
+
+	privateKey := []byte(f.PrivateKey.Reveal())
+
+	publicKey, err := sshkey.DerivePublicKey(privateKey)
+	if err != nil {
+		return false, fmt.Errorf("deriving public key: %w", err)
+	}
+
+	// The key pair is what identifies the box's cloud resources; adopted
+	// with any other, the box's every command would refuse them.
+	keyID, err := provider.KeyID(string(publicKey))
+	if err != nil {
+		return false, fmt.Errorf("deriving the key ID: %w", err)
+	}
+
+	if keyID != f.KeyID {
+		return false, fmt.Errorf("the box's escrowed SSH key has the key ID %s, but its cloud resources are marked "+
+			"with %q; not adopting it", keyID, f.KeyID)
+	}
+
 	if err := datadir.EnsureBoxDir(dataDir, name); err != nil {
-		return nil, fmt.Errorf("creating box directory: %w", err)
+		return false, fmt.Errorf("creating box directory: %w", err)
 	}
 
-	// 2. Retrieve SSH private key from Key Vault.
-	rgID := azureutil.ResourceGroupID(subID, rgName)
-	kvName := azureutil.KeyVaultName(rgID)
-	kvURL := azureutil.KeyVaultURL(kvName)
-
-	log.Info("retrieving SSH key from Key Vault", "vault", kvName)
-
-	secretClient, err := azsecrets.NewClient(kvURL, cred, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating Key Vault secrets client: %w", err)
-	}
-
-	resp, err := secretClient.GetSecret(ctx, azureutil.SSHPrivateKeySecretName, "", nil)
-	if err != nil {
-		return nil, fmt.Errorf("retrieving SSH private key from Key Vault: %w", err)
-	}
-
-	if resp.Value == nil {
-		return nil, fmt.Errorf("SSH private key secret has no value")
-	}
-
-	privKeyPEM := []byte(*resp.Value)
-
-	pubKey, err := sshkey.DerivePublicKey(privKeyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("deriving public key: %w", err)
-	}
-
-	sshDir := datadir.SSHDir(dataDir, name)
-	if err := sshkey.WriteKeyPair(sshDir, privKeyPEM, pubKey); err != nil {
-		return nil, fmt.Errorf("writing SSH keys: %w", err)
-	}
-
-	// 3. Query VM to get status, IP, and image.
-	vmClient, err := armcompute.NewVirtualMachinesClient(subID, cred, nil)
-	if err != nil {
-		return nil, fmt.Errorf("creating VM client: %w", err)
-	}
-
-	vm, err := vmClient.Get(ctx, rgName, "codebox", &armcompute.VirtualMachinesClientGetOptions{
-		Expand: to.Ptr(armcompute.InstanceViewTypesInstanceView),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("getting VM: %w", err)
-	}
-
-	// Determine power state.
-	status := state.StatusUnknown
-
-	if vm.Properties != nil && vm.Properties.InstanceView != nil {
-		powerState := azureutil.ExtractPowerState(vm.Properties.InstanceView.Statuses)
-		switch powerState {
-		case "running":
-			status = state.StatusUp
-		case "deallocated":
-			status = state.StatusDown
-		}
-	}
-
-	// Determine image name.
-	image := ""
-
-	if vm.Properties != nil && vm.Properties.StorageProfile != nil && vm.Properties.StorageProfile.ImageReference != nil {
-		ref := vm.Properties.StorageProfile.ImageReference
-		if ref.CommunityGalleryImageID != nil {
-			// Extract image name from community gallery path.
-			parts := strings.Split(*ref.CommunityGalleryImageID, "/")
-			for i, p := range parts {
-				if p == "Images" && i+1 < len(parts) {
-					image = parts[i+1]
-					break
-				}
-			}
+	if err := sshkey.WriteKeyPair(datadir.SSHDir(dataDir, name), privateKey, publicKey); err != nil {
+		if errors.Is(err, sshkey.ErrKeyExists) {
+			return false, fmt.Errorf("the box directory holds a different SSH key but no state; "+
+				"not replacing it (move %s aside to adopt the box): %w", datadir.BoxDir(dataDir, name), err)
 		}
 
-		if image == "" && ref.Offer != nil {
-			image = *ref.Offer
-		}
+		return false, fmt.Errorf("writing SSH keys: %w", err)
 	}
 
-	// Fetch public IP if the VM is up.
-	var ip string
+	if err := state.Save(stateFile, f.Box, log); err != nil {
+		return false, fmt.Errorf("saving state: %w", err)
+	}
 
-	if status == state.StatusUp {
-		pipClient, err := armnetwork.NewPublicIPAddressesClient(subID, cred, nil)
+	return true, nil
+}
+
+// splitJoined returns the individual errors in err, each prefixed with
+// prefix, so that a provider's per-box failures are counted one by one.
+func splitJoined(prefix string, err error) []error {
+	var errs []error
+
+	if joined, ok := err.(interface{ Unwrap() []error }); ok { //nolint:errorlint // Inspecting the join itself, not a wrapped error.
+		errs = joined.Unwrap()
+	} else {
+		errs = []error{err}
+	}
+
+	out := make([]error, 0, len(errs))
+	for _, e := range errs {
+		out = append(out, fmt.Errorf("%s: %w", prefix, e))
+	}
+
+	return out
+}
+
+// discoverer is a provider that can enumerate boxes.
+type discoverer struct {
+	provider.Provider
+	provider.Discoverer
+}
+
+// selectDiscoverers returns the providers to discover from, honouring an
+// explicit --provider selection.
+func selectDiscoverers(reg *provider.Registry, only string) ([]discoverer, error) {
+	if only != "" {
+		p, err := reg.Get(only)
 		if err != nil {
-			return nil, fmt.Errorf("creating public IP client: %w", err)
+			return nil, err
 		}
 
-		pipResp, err := pipClient.Get(ctx, rgName, "codebox", nil)
-		if err != nil {
-			log.Debug("could not fetch public IP", "error", err)
-		} else if pipResp.Properties != nil && pipResp.Properties.IPAddress != nil {
-			ip = *pipResp.Properties.IPAddress
+		d, ok := p.(provider.Discoverer)
+		if !ok {
+			return nil, fmt.Errorf("provider %q does not support discovery", only)
+		}
+
+		return []discoverer{{p, d}}, nil
+	}
+
+	var out []discoverer
+
+	for _, p := range reg.All() {
+		if d, ok := p.(provider.Discoverer); ok {
+			out = append(out, discoverer{p, d})
 		}
 	}
 
-	// 4. Read SSH port from resource group tag.
-	sshPort := state.DefaultSSHPort
-	if portStr := azureutil.TagValue(tags, "codebox-ssh-port"); portStr != "" {
-		if _, err := fmt.Sscanf(portStr, "%d", &sshPort); err != nil {
-			log.Warn("could not parse SSH port tag, using default", "port_str", portStr, "error", err)
-		}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no registered provider supports discovery")
 	}
 
-	now := time.Now()
-
-	return &state.Box{
-		Name:     name,
-		Provider: "azure",
-		Status:   status,
-		IP:       ip,
-		SSHPort:  sshPort,
-		Image:    image,
-		ProviderData: map[string]string{
-			azureprovider.KeyResourceGroup:  rgName,
-			azureprovider.KeyVMName:         "codebox",
-			azureprovider.KeyKeyVaultName:   kvName,
-			azureprovider.KeySubscriptionID: subID,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}, nil
+	return out, nil
 }

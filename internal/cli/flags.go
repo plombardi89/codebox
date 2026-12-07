@@ -1,0 +1,89 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/plombardi89/codebox/internal/mutagen"
+	"github.com/plombardi89/codebox/internal/provider"
+)
+
+// mustFlag returns a flag's value from one of pflag's typed getters, which
+// fail only for a flag the command never defined: a programming error.
+func mustFlag[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+
+	return v
+}
+
+// stringFlag returns the value of a string flag the command defines.
+func stringFlag(cmd *cobra.Command, name string) string {
+	return mustFlag(cmd.Flags().GetString(name))
+}
+
+// boolFlag returns the value of a bool flag the command defines.
+func boolFlag(cmd *cobra.Command, name string) bool {
+	return mustFlag(cmd.Flags().GetBool(name))
+}
+
+// waitTimeout resolves the --wait flag to a duration, where any zero
+// duration, such as 0m, means "do not wait".
+func waitTimeout(cmd *cobra.Command) (time.Duration, error) {
+	raw := strings.TrimSpace(stringFlag(cmd, "wait"))
+	if raw == "" {
+		return 0, nil
+	}
+
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --wait value %q: expected a duration such as 30s, 5m or 0 to disable: %w", raw, err)
+	}
+
+	if d < 0 {
+		return 0, fmt.Errorf("invalid --wait value %q: duration must not be negative", raw)
+	}
+
+	return d, nil
+}
+
+// addWaitFlag registers the --wait flag with the given default.
+//
+// The flag has no NoOptDefVal: with one, pflag would take a bare --wait as
+// the default, and parse the value in `--wait 10m`, the form the README
+// documents, as a positional argument.
+func addWaitFlag(cmd *cobra.Command, defaultValue string) {
+	cmd.Flags().String("wait", defaultValue,
+		`wait for SSH to become ready, e.g. "30s" or "5m"; "0" disables waiting`)
+}
+
+// registerProviderFlags registers every provider's flags on cmd, so a command
+// that calls a box's provider can parse its configuration.
+func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {
+	for _, p := range reg.All() {
+		p.RegisterFlags(cmd.Flags())
+	}
+}
+
+// cmdStreams routes a child process's output through the command's writers,
+// so it can be captured in tests and ordered predictably against codebox's own
+// output.
+func cmdStreams(cmd *cobra.Command) mutagen.Streams {
+	return mutagen.Streams{Out: cmd.OutOrStdout(), ErrOut: cmd.ErrOrStderr()}
+}
+
+// writeProgress emits interstitial progress output such as the dots printed
+// while polling for readiness.
+//
+// Write errors are deliberately discarded: failing to print a progress dot
+// must not fail the operation being reported on, and the caller has no useful
+// recovery. Result-carrying output uses cmd.OutOrStdout directly and does
+// check its error.
+func writeProgress(w io.Writer, format string, args ...any) {
+	_, _ = fmt.Fprintf(w, format, args...) //nolint:errcheck // See note above.
+}
