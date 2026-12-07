@@ -174,6 +174,13 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		}
 	}()
 
+	// The provider saves the box through this as soon as it records what it
+	// creates, before creating anything more: a forced exit (SIGKILL) runs
+	// no deferred save, and a later 'rm' must find what was made, in the
+	// account it was made in. The box's lock is held until Up returns.
+	checkpoint := func() error { return state.Save(stateFile, st, log) }
+	req.Checkpoint = checkpoint
+
 	log.Info("calling provider.Up", "provider", st.Provider, "name", name)
 
 	err = p.Up(cmd.Context(), req)
@@ -192,6 +199,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		}
 
 		req = createReq
+		req.Checkpoint = checkpoint
 
 		if err := startCreate(dataDir, stateFile, st, log); err != nil {
 			return err

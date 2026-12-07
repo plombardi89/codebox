@@ -59,6 +59,15 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 
 func (c *cloud) Writes() int { return c.api.writeCount() }
 
+func (c *cloud) OnWrite(t *testing.T, fn func()) {
+	t.Helper()
+
+	c.api.mu.Lock()
+	defer c.api.mu.Unlock()
+
+	c.api.onWrite = fn
+}
+
 // recorded returns the ID the box records under key, failing the test if
 // there is none.
 func recorded(t *testing.T, box *state.Box, key string) int64 {

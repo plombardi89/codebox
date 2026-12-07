@@ -294,12 +294,23 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 
 	st.EnsureProviderData()
 
+	// Each resource is saved as soon as it is recorded, before anything
+	// else is created, so that a create killed outright leaves its record
+	// on disk -- starting with what resolve found unrecorded.
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
+
 	sshKey, err := h.ensureSSHKey(ctx, client, st, req.SSHPublicKey, key)
 	if err != nil {
 		return err
 	}
 
 	st.ProviderData[KeySSHKeyID] = strconv.FormatInt(sshKey.ID, 10)
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
 
 	// Create server.
 	h.log.Info("creating server", "name", st.Name, "type", serverType, "location", location, "image", image)
@@ -309,7 +320,7 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 	// req.AllowedSSHCIDRs is empty by default, which produces a firewall with
 	// no inbound rules: Hetzner then denies all inbound traffic and the box is
 	// reached over Tailscale.
-	fw, err := h.ensureFirewall(ctx, client, st, res.firewall, req.AllowedSSHCIDRs, key)
+	fw, err := h.ensureFirewall(ctx, client, req, res.firewall, req.AllowedSSHCIDRs)
 	if err != nil {
 		return err
 	}
@@ -344,6 +355,10 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 	st.VMID = vmID(result.Server)
 	st.ProviderData[KeyServerType] = serverType
 	st.ProviderData[KeyLocation] = location
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
 
 	// The next actions, such as starting the server, are part of creating it.
 	actions := append([]*hcloud.Action{result.Action}, result.NextActions...)

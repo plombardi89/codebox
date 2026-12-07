@@ -45,6 +45,10 @@ type fakeProvider struct {
 	// the VM.
 	createErr error
 
+	// onCreate, when set, is called by Up for a request that creates the
+	// VM, as the provider starts creating it; an error it returns is Up's.
+	onCreate func(req provider.Request) error
+
 	// upRequests records every request passed to Up, and the others every
 	// request passed to the method they are named for.
 	upRequests      []provider.Request
@@ -110,6 +114,12 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 
 	if f.vmMissing && req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
+	}
+
+	if f.onCreate != nil && !req.UserData.IsZero() {
+		if err := f.onCreate(req); err != nil {
+			return err
+		}
 	}
 
 	// Record identifiers before failing, as the provider contract requires:

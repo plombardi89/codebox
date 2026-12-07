@@ -110,8 +110,22 @@ type Request struct {
 	// and record each identifier as soon as the resource exists. That is the
 	// caller's only handle on what was created, so it stays meaningful even
 	// when a method returns an error partway through: the caller persists it
-	// on every path, including cancellation.
+	// on every path, including cancellation -- and, through Checkpoint,
+	// while the method runs.
 	Box *state.Box
+
+	// Checkpoint, if set, persists Box as it is now. The caller holds the
+	// box's lock throughout the call, so it may save the box's state at any
+	// time.
+	//
+	// The caller's own save, once the method returns, does not happen if the
+	// process is killed (SIGKILL) first. So a create calls it, through
+	// SaveCheckpoint, as soon as it has recorded something a later command
+	// needs to find what it made -- the account it makes it in, a resource's
+	// ID -- and before it changes anything else in the cloud. A later 'rm'
+	// then looks where the box's resources are, not, say, in the account the
+	// environment names, finding nothing and forgetting a billed VM.
+	Checkpoint func() error
 
 	// Config is the provider's own parsed configuration.
 	Config Config
@@ -147,6 +161,22 @@ type Request struct {
 	// Empty means deny all, which is the default: boxes are reached over
 	// Tailscale, and public access is a deliberate break-glass action.
 	AllowedSSHCIDRs []string
+}
+
+// SaveCheckpoint persists the box as it is now through r.Checkpoint, if the
+// caller set one; a request without one has nothing to call. A provider
+// that gets an error from it stops: going on would change the cloud with
+// the record of what it changed so far unsaved.
+func (r Request) SaveCheckpoint() error {
+	if r.Checkpoint == nil {
+		return nil
+	}
+
+	if err := r.Checkpoint(); err != nil {
+		return fmt.Errorf("saving the state of box %q: %w", r.Box.Name, err)
+	}
+
+	return nil
 }
 
 // Provider manages the lifecycle of a box on one cloud backend.

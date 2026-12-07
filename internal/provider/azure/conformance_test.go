@@ -64,11 +64,15 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 	}
 }
 
-func (c *cloud) Writes() int {
+func (c *cloud) Writes() int { return c.f.writeCount() }
+
+func (c *cloud) OnWrite(t *testing.T, fn func()) {
+	t.Helper()
+
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
 
-	return c.f.writes
+	c.f.onWrite = fn
 }
 
 // group returns the resource group a box's resources are in.

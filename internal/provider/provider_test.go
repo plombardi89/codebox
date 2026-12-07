@@ -3,6 +3,7 @@ package provider_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 // fakeProvider is a minimal Provider for exercising the registry.
@@ -111,5 +113,34 @@ func TestRegistry(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %q", err, want)
 		}
+	}
+}
+
+// TestRequest_SaveCheckpoint: a request without a Checkpoint has nothing to
+// save, and a Checkpoint's failure is returned, naming the box.
+func TestRequest_SaveCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	req := provider.Request{Box: &state.Box{Name: "mybox"}}
+
+	if err := req.SaveCheckpoint(); err != nil {
+		t.Errorf("SaveCheckpoint without a Checkpoint = %v", err)
+	}
+
+	saves := 0
+	req.Checkpoint = func() error {
+		saves++
+		return nil
+	}
+
+	if err := req.SaveCheckpoint(); err != nil || saves != 1 {
+		t.Errorf("SaveCheckpoint = %v after %d saves, want one save", err, saves)
+	}
+
+	errSave := errors.New("disk full")
+	req.Checkpoint = func() error { return errSave }
+
+	if err := req.SaveCheckpoint(); !errors.Is(err, errSave) || !strings.Contains(err.Error(), `"mybox"`) {
+		t.Errorf("SaveCheckpoint = %v, want the failure, naming the box", err)
 	}
 }

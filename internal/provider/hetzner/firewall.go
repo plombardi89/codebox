@@ -49,10 +49,13 @@ func recordedServerID(st *state.Box) int64 {
 
 // ensureFirewall creates fw if it is nil, or updates its rules, so that
 // inbound SSH is permitted only from allowed. Rules codebox does not own are
-// preserved.
+// preserved. A firewall it creates is recorded in req's box, and saved
+// through req's checkpoint.
 func (h *hetznerProvider) ensureFirewall(
-	ctx context.Context, client *hcloud.Client, st *state.Box, fw *hcloud.Firewall, allowed []string, key string,
+	ctx context.Context, client *hcloud.Client, req provider.Request, fw *hcloud.Firewall, allowed []string,
 ) (*hcloud.Firewall, error) {
+	st, key := req.Box, req.KeyID
+
 	if err := provider.CheckUnshared(firewallState(fw, recordedServerID(st)), st.Name); err != nil {
 		return nil, err
 	}
@@ -78,6 +81,10 @@ func (h *hetznerProvider) ensureFirewall(
 		// never be deleted.
 		st.EnsureProviderData()
 		st.ProviderData[KeyFirewallID] = strconv.FormatInt(result.Firewall.ID, 10)
+
+		if err := req.SaveCheckpoint(); err != nil {
+			return nil, err
+		}
 
 		if err := client.Action.WaitFor(ctx, result.Actions...); err != nil {
 			return nil, fmt.Errorf("waiting for firewall %s to be created: %w", name, err)
@@ -305,7 +312,7 @@ func firewallState(fw *hcloud.Firewall, serverID int64) provider.FirewallState {
 
 // WriteSources implements provider.BoxFirewall.
 func (b *boxFirewall) WriteSources(ctx context.Context, sources []string) error {
-	fw, err := b.h.ensureFirewall(ctx, b.client, b.req.Box, b.fw, sources, b.req.KeyID)
+	fw, err := b.h.ensureFirewall(ctx, b.client, b.req, b.fw, sources)
 	if err != nil {
 		return err
 	}

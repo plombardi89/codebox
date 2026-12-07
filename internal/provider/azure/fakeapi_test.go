@@ -64,8 +64,10 @@ type fakeAzure struct {
 	// done out of band at that moment.
 	hooks map[string]func()
 
-	// writes counts the requests received that change something.
-	writes int
+	// writes counts the requests received that change something, and
+	// onWrite, if set, is called as each arrives.
+	writes  int
+	onWrite func()
 
 	// vmCreateFailsWhilePolling makes VM creation accepted but then fail
 	// while the client waits for it, like a provisioning failure.
@@ -349,14 +351,21 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 	rt.f.mu.Lock()
 	rt.f.calls = append(rt.f.calls, method)
 
+	var onWrite func()
+
 	if req.Method != http.MethodGet {
 		rt.f.writes++
+		onWrite = rt.f.onWrite
 	}
 
 	status, fail := rt.f.failures[method]
 	block := rt.f.blocks[method]
 	hook := rt.f.hooks[method]
 	rt.f.mu.Unlock()
+
+	if onWrite != nil {
+		onWrite()
+	}
 
 	if hook != nil {
 		hook()

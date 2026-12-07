@@ -883,6 +883,60 @@ func TestCheckRebuild_OfABoxWhoseGroupIsGone(t *testing.T) {
 	}
 }
 
+// TestUp_SavesTheSubscriptionBeforeCreatingTheGroup covers a create in the
+// subscription --azure-subscription-id names, not the one the environment
+// does, killed outright once Azure has created the group, so that nothing
+// is saved on the way out. A later 'rm' without the flag looks for the box's
+// group in the subscription its state records: had none been recorded on
+// disk by then, it would look in the environment's, find nothing, and forget
+// a box whose VM bills on in the other.
+func TestUp_SavesTheSubscriptionBeforeCreatingTheGroup(t *testing.T) {
+	const envSubscription = "00000000-0000-0000-0000-0000000000ee"
+
+	t.Setenv("AZURE_SUBSCRIPTION_ID", envSubscription)
+
+	p, f := newTestProvider(t)
+	req := createRequest("mybox")
+
+	var saved, onDisk map[string]string
+
+	req.Checkpoint = func() error {
+		saved = maps.Clone(req.Box.ProviderData)
+		return nil
+	}
+
+	f.before("ResourceGroupsClient.CreateOrUpdate", func() { onDisk = maps.Clone(saved) })
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if onDisk[KeySubscriptionID] != testSubscription || onDisk[KeyResourceGroup] != rgPrefix+"mybox" {
+		t.Fatalf("saved when the group was created: %v, want the flag's subscription %s and the group",
+			onDisk, testSubscription)
+	}
+
+	// 'rm' of the box as it was saved then, without the flag.
+	killed := provider.Request{
+		Box:    &state.Box{Name: "mybox", Provider: Name, ProviderData: onDisk},
+		Config: &Config{},
+		KeyID:  testKeyID,
+	}
+
+	if c, err := p.clientsFor(killed); err != nil || c.subID != testSubscription {
+		t.Errorf("a later command's subscription = (%v, %v), want the box's %s, not the environment's",
+			c, err, testSubscription)
+	}
+
+	if err := p.Delete(context.Background(), killed); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if f.hasResourceGroup(rgPrefix + "mybox") {
+		t.Error("the box's group survived its deletion")
+	}
+}
+
 // TestUp_RefusesAnotherBoxsResourceGroup covers a box created under a name a
 // box on another machine already uses: the create must not overwrite that
 // box's tags, firewall rule and escrowed key, nor record its group, which

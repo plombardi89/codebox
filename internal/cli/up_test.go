@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -271,6 +272,75 @@ func TestUp_FailedCreateClearsTTLGrants(t *testing.T) {
 
 			if grants := loadState(t, env, "mybox").TTLGrants; len(grants) != 0 {
 				t.Errorf("TTL grants = %+v after a failed create, want none", grants)
+			}
+		})
+	}
+}
+
+// TestUp_SavesWhatTheProviderRecordsAsItCreates covers a create killed
+// outright (SIGKILL) once the provider has recorded where it creates the
+// box -- say an Azure subscription chosen with --azure-subscription-id, not
+// the environment's -- and what it has made. No deferred save runs then, so
+// the provider saves the box through the request's Checkpoint as it goes,
+// and what it saved must be on disk at once: otherwise a later 'rm' looks
+// in the environment's subscription, finds nothing, and forgets a box whose
+// VM is billed in the other.
+func TestUp_SavesWhatTheProviderRecordsAsItCreates(t *testing.T) {
+	recorded := map[string]string{"subscription_id": "subscription-a", "resource_group": "codebox-mybox"}
+
+	for name, tt := range map[string]struct {
+		existing  bool
+		vmMissing bool
+		args      []string
+	}{
+		"a new box":                    {},
+		"up --recreate":                {existing: true, args: []string{"--recreate", "--yes"}},
+		"up of a box whose VM is gone": {existing: true, vmMissing: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+			if tt.existing {
+				writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			}
+
+			env.provider.vmMissing = tt.vmMissing
+
+			errKilled := errors.New("killed")
+
+			var onDisk *state.Box
+
+			env.provider.onCreate = func(req provider.Request) error {
+				req.Box.EnsureProviderData()
+				maps.Copy(req.Box.ProviderData, recorded)
+
+				if err := req.SaveCheckpoint(); err != nil {
+					return err
+				}
+
+				onDisk = loadState(t, env, "mybox")
+
+				return errKilled
+			}
+
+			err := env.run(append([]string{"up", "mybox", "--wait", "0"}, tt.args...)...)
+			if !errors.Is(err, errKilled) {
+				t.Fatalf("up: error = %v, want the provider's", err)
+			}
+
+			if onDisk == nil {
+				t.Fatal("the provider was not asked to create the VM")
+			}
+
+			for k, v := range recorded {
+				if onDisk.ProviderData[k] != v {
+					t.Errorf("on disk when the provider saved the box: %s = %q, want %q", k, onDisk.ProviderData[k], v)
+				}
+			}
+
+			if onDisk.Status != state.StatusProvisioning {
+				t.Errorf("on disk when the provider saved the box: status %q, want provisioning", onDisk.Status)
 			}
 		})
 	}

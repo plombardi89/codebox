@@ -14,10 +14,12 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +60,10 @@ type Cloud interface {
 	// Writes returns how many requests that change something the provider
 	// has sent so far.
 	Writes() int
+
+	// OnWrite makes the cloud call fn as each later request that changes
+	// something arrives, before it acts on it, until it is called with nil.
+	OnWrite(t *testing.T, fn func())
 
 	// VM reports the state of the box's VM.
 	VM(t *testing.T, box *state.Box) VMState
@@ -128,6 +134,8 @@ type scenario struct {
 
 var scenarios = []scenario{
 	{name: "create", run: testCreate},
+	{name: "a create saves what it records before it changes anything more", run: testCreateCheckpoints},
+	{name: "a create stops when it cannot save what it records", run: testCreateCheckpointFails},
 	{name: "create again resumes", run: testCreateAgain},
 	{name: "down and resume", run: testDownAndResume},
 	{name: "a VM stopped out of band", run: testStoppedOutOfBand},
@@ -308,6 +316,137 @@ func testCreate(e *env) {
 
 	if len(b.st.ProviderData) == 0 {
 		e.t.Error("nothing was recorded about the box's resources")
+	}
+}
+
+// testCreateCheckpoints covers a create killed outright (SIGKILL), which
+// saves nothing on its way out: whatever is on disk then is all a later
+// command has to find what the create made. So whenever the create changes
+// something in the cloud, everything it has recorded so far -- the account
+// it creates the box in, its resources' IDs -- has been saved through the
+// request's Checkpoint, and all of it once Up returns. That holds for a
+// rebuild too.
+func testCreateCheckpoints(e *env) {
+	for _, rebuild := range []bool{false, true} {
+		b := e.newBox("checkpoints-" + strconv.FormatBool(rebuild))
+
+		if rebuild {
+			e.mustUp(b.create(e))
+			e.mustDestroyVM(b.existing(e))
+		}
+
+		// The caller saved the box before calling Up.
+		var (
+			mu          sync.Mutex
+			saved       = maps.Clone(b.st.ProviderData)
+			checkpoints int
+			unsaved     []string
+		)
+
+		req := b.create(e)
+		req.Checkpoint = func() error {
+			mu.Lock()
+			defer mu.Unlock()
+
+			saved = maps.Clone(b.st.ProviderData)
+			checkpoints++
+
+			return nil
+		}
+
+		e.c.OnWrite(e.t, func() {
+			mu.Lock()
+			defer mu.Unlock()
+
+			if !maps.Equal(b.st.ProviderData, saved) {
+				unsaved = append(unsaved, fmt.Sprintf("recorded %v, saved %v", b.st.ProviderData, saved))
+			}
+		})
+
+		writes := e.c.Writes()
+		err := e.p.Up(e.ctx, req)
+
+		e.c.OnWrite(e.t, nil)
+
+		if err != nil {
+			e.t.Fatalf("Up (rebuild %v): %v", rebuild, err)
+		}
+
+		mu.Lock()
+
+		for _, u := range unsaved {
+			e.t.Errorf("rebuild %v: the create changed something in the cloud with what it recorded unsaved: %s",
+				rebuild, u)
+		}
+
+		if checkpoints == 0 || e.c.Writes() == writes {
+			e.t.Errorf("rebuild %v: the create saved the box %d times, over %d changes in the cloud; want both",
+				rebuild, checkpoints, e.c.Writes()-writes)
+		}
+
+		if !maps.Equal(b.st.ProviderData, saved) {
+			e.t.Errorf("rebuild %v: the create returned with %v recorded, but only %v saved",
+				rebuild, b.st.ProviderData, saved)
+		}
+
+		mu.Unlock()
+	}
+}
+
+// testCreateCheckpointFails covers a create whose Checkpoint fails, at each
+// point the create calls it in turn: it stops there, with the failure, and
+// changes nothing more in the cloud, whose changes would be unrecorded.
+func testCreateCheckpointFails(e *env) {
+	errCheckpoint := errors.New("injected checkpoint failure")
+
+	for n := 1; ; n++ {
+		if n > 20 {
+			e.t.Fatal("the create saved the box more than 20 times")
+		}
+
+		b := e.newBox("checkpoint-" + strconv.Itoa(n))
+
+		var calls, writesAtFailure int
+
+		req := b.create(e)
+		req.Checkpoint = func() error {
+			calls++
+
+			if calls < n {
+				return nil
+			}
+
+			writesAtFailure = e.c.Writes()
+
+			return errCheckpoint
+		}
+
+		err := e.p.Up(e.ctx, req)
+
+		// The create saved the box fewer than n times, and finished.
+		if calls < n {
+			if err != nil {
+				e.t.Fatalf("Up: %v", err)
+			}
+
+			if n == 1 {
+				e.t.Error("the create never saved the box")
+			}
+
+			return
+		}
+
+		if !errors.Is(err, errCheckpoint) {
+			e.t.Errorf("Up with checkpoint %d failing = %v, want the failure", n, err)
+		}
+
+		if calls != n {
+			e.t.Errorf("Up saved the box %d more times after checkpoint %d failed", calls-n, n)
+		}
+
+		if e.c.Writes() != writesAtFailure {
+			e.t.Errorf("Up changed something in the cloud after checkpoint %d failed", n)
+		}
 	}
 }
 

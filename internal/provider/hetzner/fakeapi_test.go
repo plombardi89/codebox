@@ -40,8 +40,10 @@ type fakeAPI struct {
 	firewalls map[int64]*schema.Firewall
 	requests  []fakeRequest
 
-	// writes counts the requests received that change something.
-	writes int
+	// writes counts the requests received that change something, and
+	// onWrite, if set, is called as each arrives.
+	writes  int
+	onWrite func()
 
 	// hooks intercept requests by mux pattern, e.g. "POST /servers". A hook
 	// returns true when it has written a response itself.
@@ -207,12 +209,19 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, fakeRequest{Pattern: pattern, Path: r.URL.Path, Body: body})
 
+	var onWrite func()
+
 	if r.Method != http.MethodGet {
 		f.writes++
+		onWrite = f.onWrite
 	}
 
 	hook := f.hooks[pattern]
 	f.mu.Unlock()
+
+	if onWrite != nil {
+		onWrite()
+	}
 
 	if hook != nil && hook(w, r) {
 		return

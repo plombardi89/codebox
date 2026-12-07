@@ -211,12 +211,18 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	st.EnsureProviderData()
 
-	// Record where the box's resources live before creating any of them.
-	// Every resource goes into this one group, so with it recorded an
-	// interrupted or failed create can always be cleaned up by 'rm'.
+	// Record where the box's resources live, and save it, before creating
+	// any of them. Every resource goes into this one group, so with it
+	// recorded an interrupted, failed or killed create can always be
+	// cleaned up by 'rm', which looks for the group in the subscription
+	// recorded, not the one the flags or the environment name.
 	st.ProviderData[KeySubscriptionID] = c.subID
 	st.ProviderData[KeyResourceGroup] = rgName
 	st.ProviderData[KeyVMSize] = vmSize
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
@@ -229,6 +235,10 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// Azure refused -- for a region the group is not in -- does not pin the
 	// box to that region and have every later attempt refused as a move.
 	st.ProviderData[KeyLocation] = location
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
 
 	subnetID, err := a.createVNet(ctx, c, rgName, location)
 	if err != nil {
@@ -270,8 +280,12 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	st.ProviderData[KeyKeyVaultName] = kvName
 
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
+
 	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
-	if err := a.createVM(ctx, c, st, rgName, location, vmSize, req.SSHPublicKey, userData, nicID); err != nil {
+	if err := a.createVM(ctx, c, req, rgName, location, vmSize, userData, nicID); err != nil {
 		return err
 	}
 
@@ -773,13 +787,15 @@ func (a *azureProvider) createNIC(
 
 // createVM creates the virtual machine with the given configuration.
 //
-// The VM's name is recorded in st as soon as Azure accepts the request, before
-// waiting for provisioning, which takes minutes. An interrupt during that wait
-// then resumes the VM on the next 'up' rather than trying to create it again.
+// The VM's name is recorded in req's box, and saved, as soon as Azure accepts
+// the request, before waiting for provisioning, which takes minutes. An
+// interrupt during that wait then resumes the VM on the next 'up' rather
+// than trying to create it again.
 func (a *azureProvider) createVM(
-	ctx context.Context, c *clients, st *state.Box,
-	rgName, location, vmSize, pubKey, userData, nicID string,
+	ctx context.Context, c *clients, req provider.Request, rgName, location, vmSize, userData, nicID string,
 ) error {
+	st, pubKey := req.Box, req.SSHPublicKey
+
 	a.log.Info("creating VM", "name", resourceName, "resource_group", rgName, "vm_size", vmSize)
 
 	vmPoller, err := c.vms.BeginCreateOrUpdate(ctx, rgName, resourceName, armcompute.VirtualMachine{
@@ -840,6 +856,10 @@ func (a *azureProvider) createVM(
 	}
 
 	st.ProviderData[KeyVMName] = resourceName
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
 
 	resp, err := vmPoller.PollUntilDone(ctx, a.pollOptions())
 	if err != nil {
