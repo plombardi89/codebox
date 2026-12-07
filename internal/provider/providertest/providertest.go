@@ -88,8 +88,11 @@ type Cloud interface {
 	FailFirewallWrites(t *testing.T)
 
 	// FailFirewallAttach makes every later attempt to attach a firewall
-	// fail.
+	// fail, until RestoreFirewallAttach.
 	FailFirewallAttach(t *testing.T)
+
+	// RestoreFirewallAttach undoes FailFirewallAttach.
+	RestoreFirewallAttach(t *testing.T)
 
 	// GiveToAnotherBox marks every resource the box's state records as the
 	// resources of the box of the same name with the key pair keyID, or,
@@ -135,6 +138,7 @@ var scenarios = []scenario{
 	{name: "firewall allow, revoke and list", run: testFirewallAllowRevokeList},
 	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach},
 	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach},
+	{name: "a revoke retried after its attach failed leaves the box protected", run: testFirewallRevokeRetried},
 	{name: "a request without the box's key identity is refused", run: testKeyIdentityRequired},
 	{name: "resources recorded for the box that another box owns are refused", run: testNotOwnedRefused},
 	{name: "none of the box's recorded resources found is refused", run: testNothingFoundRefused},
@@ -1021,5 +1025,57 @@ func testFirewallFailedAttach(e *env) {
 	if added, err := e.allow(b, rangeA); err == nil || added {
 		e.t.Errorf("AllowSSH of a range already allowed = (%v, %v), want nothing added and the attach's failure",
 			added, err)
+	}
+}
+
+// testFirewallRevokeRetried covers a revoke on a detached firewall whose
+// attach fails, retried. Where a VM with no firewall attached accepts all
+// traffic, the removal takes effect only once the firewall is attached, so
+// the revoke fails until it is -- the retry too, which finds nothing left to
+// remove -- and succeeds once it has attached it: a revoke never reports
+// success while the box is open to everyone. Where such a VM accepts none,
+// the firewall is left detached, and the revoke succeeds.
+func testFirewallRevokeRetried(e *env) {
+	b := e.createdBox()
+
+	e.mustAllow(b, rangeA, true)
+	e.c.DetachFirewall(e.t, b.st)
+
+	st, err := provider.ListSSHRules(e.ctx, e.p, b.existing(e))
+	if err != nil {
+		e.t.Fatalf("ListSSHRules: %v", err)
+	}
+
+	open := st.OpenWhenUnprotected
+
+	e.c.FailFirewallAttach(e.t)
+
+	if removed, err := e.revoke(b, rangeA); !removed || (err != nil) != open {
+		e.t.Errorf("RevokeSSH with a failed attach = (%v, %v), want it removed, and a failure if and only if "+
+			"the VM is open without the firewall (%v)", removed, err, open)
+	}
+
+	if removed, err := e.revoke(b, rangeA); removed || (err != nil) != open {
+		e.t.Errorf("RevokeSSH retried while the attach fails = (%v, %v), want nothing removed, and a failure if "+
+			"and only if the VM is open without the firewall (%v)", removed, err, open)
+	}
+
+	if removed, err := e.revokeAll(b); len(removed) != 0 || (err != nil) != open {
+		e.t.Errorf("RevokeAllSSH while the attach fails = (%v, %v), want nothing removed, and a failure if and "+
+			"only if the VM is open without the firewall (%v)", removed, err, open)
+	}
+
+	e.c.RestoreFirewallAttach(e.t)
+
+	e.mustRevoke(b, rangeA, false)
+
+	if open {
+		e.mustList(b)
+	} else {
+		e.expectFirewall(b, provider.FirewallDetached)
+	}
+
+	if removed, err := e.revokeAll(b); err != nil || len(removed) != 0 {
+		e.t.Errorf("RevokeAllSSH once the box is protected = (%v, %v), want nothing removed", removed, err)
 	}
 }

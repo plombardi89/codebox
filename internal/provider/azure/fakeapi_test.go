@@ -157,6 +157,14 @@ func (f *fakeAzure) failOn(apiName string, status int) {
 	f.failures[apiName] = status
 }
 
+// stopFailing undoes failOn.
+func (f *fakeAzure) stopFailing(apiName string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	delete(f.failures, apiName)
+}
+
 // blockOn makes the named SDK operation hang until its context is done.
 func (f *fakeAzure) blockOn(apiName string) {
 	f.mu.Lock()

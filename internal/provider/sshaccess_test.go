@@ -227,12 +227,71 @@ func TestRevoke_AttachesOnlyToClose(t *testing.T) {
 		}
 	}
 
-	// With nothing to remove there is nothing to make take effect.
-	m := attached()
-	m.state.Attachment = provider.FirewallDetached
-	m.state.OpenWhenUnprotected = true
+	// With nothing to remove, a firewall that protects nothing is attached
+	// all the same where the VM is open without it, and left alone where it
+	// is closed.
+	for _, open := range []bool{true, false} {
+		m := attached()
+		m.state.Attachment = provider.FirewallDetached
+		m.state.OpenWhenUnprotected = open
 
-	if removed, err := provider.RevokeAllSSH(bg, m, boxReq); err != nil || len(removed) != 0 || m.attaches != 0 {
-		t.Errorf("RevokeAllSSH = (%v, %v) after %d attaches, want nothing done", removed, err, m.attaches)
+		removed, err := provider.RevokeAllSSH(bg, m, boxReq)
+		if err != nil || len(removed) != 0 || m.writes != 0 {
+			t.Errorf("RevokeAllSSH = (%v, %v) after %d writes, want nothing removed or written", removed, err, m.writes)
+		}
+
+		if attachedNow := m.state.Attachment == provider.FirewallAttached; attachedNow != open {
+			t.Errorf("open when unprotected = %v: attached after a revoke with nothing to remove = %v, want %v",
+				open, attachedNow, open)
+		}
+	}
+}
+
+// TestRevoke_RetriedAfterAFailedAttach covers a revoke that removed the range
+// from a detached firewall but failed to attach it, where the VM accepts all
+// traffic while it is detached. A retry finds nothing to remove, but the box
+// is still open to everything: it attaches the firewall, and fails while it
+// cannot, rather than report success.
+func TestRevoke_RetriedAfterAFailedAttach(t *testing.T) {
+	t.Parallel()
+
+	revokes := map[string]func(*memoryStore) error{
+		"RevokeSSH": func(m *memoryStore) error {
+			_, err := provider.RevokeSSH(bg, m, boxReq, "203.0.113.7")
+			return err
+		},
+		"RevokeAllSSH": func(m *memoryStore) error {
+			_, err := provider.RevokeAllSSH(bg, m, boxReq)
+			return err
+		},
+	}
+
+	for name, revoke := range revokes {
+		m := attached("203.0.113.7/32")
+		m.state.Attachment = provider.FirewallDetached
+		m.state.OpenWhenUnprotected = true
+		m.attachErr = errFake
+
+		if err := revoke(m); !errors.Is(err, errFake) {
+			t.Fatalf("%s with a failed attach = %v, want the failure", name, err)
+		}
+
+		if len(m.state.Sources) != 0 {
+			t.Fatalf("%s: sources = %v, want the range removed", name, m.state.Sources)
+		}
+
+		if err := revoke(m); !errors.Is(err, errFake) {
+			t.Errorf("%s retried while the attach still fails = %v, want the failure", name, err)
+		}
+
+		m.attachErr = nil
+
+		if err := revoke(m); err != nil {
+			t.Errorf("%s retried = %v", name, err)
+		}
+
+		if m.state.Attachment != provider.FirewallAttached {
+			t.Errorf("%s retried: attachment = %v, want the firewall attached", name, m.state.Attachment)
+		}
 	}
 }

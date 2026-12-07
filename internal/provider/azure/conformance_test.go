@@ -127,6 +127,12 @@ func (c *cloud) FailFirewallAttach(t *testing.T) {
 	c.f.failOn("InterfacesClient.BeginCreateOrUpdate", http.StatusConflict)
 }
 
+func (c *cloud) RestoreFirewallAttach(t *testing.T) {
+	t.Helper()
+
+	c.f.stopFailing("InterfacesClient.BeginCreateOrUpdate")
+}
+
 func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
 	t.Helper()
 

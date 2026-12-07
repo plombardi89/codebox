@@ -186,9 +186,12 @@ func RevokeAllSSH(ctx context.Context, s FirewallStore, req Request) (removed []
 //
 // A firewall that is not attached has its rules changed all the same, ready
 // for when it is. Where a VM with no firewall attached accepts all inbound
-// traffic, the firewall is attached too: the removal would otherwise not
-// take effect. Where it accepts none, the firewall is left detached, since
-// attaching it would admit what its remaining rules allow.
+// traffic, the firewall is attached too, whether or not anything was
+// removed: the removal would otherwise not take effect, and a revoke retried
+// after an earlier one removed the source but failed to attach the firewall
+// finds nothing left to remove, while the VM is still open to everyone.
+// Where it accepts none, the firewall is left detached, since attaching it
+// would admit what its remaining rules allow.
 func revoke(ctx context.Context, s FirewallStore, req Request, drop func(string) bool) ([]string, error) {
 	fw, st, err := openUnshared(ctx, s, req)
 	if err != nil || st.Attachment == FirewallMissing {
@@ -205,12 +208,10 @@ func revoke(ctx context.Context, s FirewallStore, req Request, drop func(string)
 		}
 	}
 
-	if len(removed) == 0 {
-		return nil, nil
-	}
-
-	if err := fw.WriteSources(ctx, remaining); err != nil {
-		return removed, err
+	if len(removed) > 0 {
+		if err := fw.WriteSources(ctx, remaining); err != nil {
+			return removed, err
+		}
 	}
 
 	if st.Attachment == FirewallDetached && st.OpenWhenUnprotected {

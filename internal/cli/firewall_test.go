@@ -626,6 +626,31 @@ func TestFirewallRevoke_ReportsAnAbsentRange(t *testing.T) {
 	}
 }
 
+// TestFirewallRevoke_FailsWhileTheBoxIsOpen covers 'revoke --all' retried
+// after an earlier revoke removed every range from a detached firewall but
+// could not attach it, on a provider whose VMs accept everything without
+// one: there is nothing left to remove, but the command fails for as long as
+// the firewall cannot be attached, and attaches it once it can.
+func TestFirewallRevoke_FailsWhileTheBoxIsOpen(t *testing.T) {
+	env, fw := newFirewallEnv(t)
+	fw.detached, fw.openWhenUnprotected = true, true
+	fw.attachErr = errors.New("transient API error")
+
+	if err := env.run("firewall", "revoke", "mybox", "--all"); err == nil {
+		t.Fatal("firewall revoke --all succeeded while the box's firewall could not be attached")
+	}
+
+	fw.attachErr = nil
+
+	if err := env.run("firewall", "revoke", "mybox", "--all"); err != nil {
+		t.Fatalf("firewall revoke --all: %v", err)
+	}
+
+	if fw.detached {
+		t.Error("the box's firewall was left detached")
+	}
+}
+
 // TestFirewallLs_ReportsAMissingFirewall covers a box whose firewall is gone,
 // not attached to it, or shared with something else. Its rules then say
 // nothing about who can reach the box, and that is said instead, with what

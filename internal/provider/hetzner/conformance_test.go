@@ -177,6 +177,12 @@ func (c *cloud) FailFirewallAttach(t *testing.T) {
 	c.api.failOn("POST /firewalls/{id}/actions/apply_to_resources", http.StatusConflict, "conflict")
 }
 
+func (c *cloud) RestoreFirewallAttach(t *testing.T) {
+	t.Helper()
+
+	c.api.hook("POST /firewalls/{id}/actions/apply_to_resources", nil)
+}
+
 func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
 	t.Helper()
 
