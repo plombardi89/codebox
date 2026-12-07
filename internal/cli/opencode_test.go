@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -82,12 +83,19 @@ func TestOpenCode_TunnelUsesCodeboxsOwnConfig(t *testing.T) {
 
 			args := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
 
-			if want := []string{"-F", sshconfig.ConfigPath(env.dataDir), "-o", "HostName=" + tt.wantHost}; !slices.Equal(args[:len(want)], want) {
-				t.Errorf("ssh arguments %q, want them to start with %q", args, want)
+			// The box's options are the entry's alone: none of them is on the
+			// command line but the address. The local port is a free one.
+			want := []string{
+				"-F", sshconfig.ConfigPath(env.dataDir), "-o", "HostName=" + tt.wantHost,
+				"-o", "ExitOnForwardFailure=yes", "-N", "-L", "", "codebox-mybox",
 			}
 
-			if args[len(args)-1] != "codebox-mybox" {
-				t.Errorf("ssh arguments %q, want them to end with the box's alias", args)
+			if len(args) == len(want) {
+				want[8] = args[8]
+			}
+
+			if !slices.Equal(args, want) || !regexp.MustCompile(`^127\.0\.0\.1:\d+:127\.0\.0\.1:4096$`).MatchString(want[8]) {
+				t.Errorf("ssh arguments %q, want %q, forwarding a loopback port to 4096", args, want)
 			}
 
 			if entry, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); !strings.Contains(string(entry), "HostName "+tt.wantEntry+"\n") {
