@@ -54,6 +54,9 @@ jobs:
       # CI and local runs cannot disagree.
       - name: Verify formatting
         run: make fmt-check
+      # golangci-lint checks the Go code's spelling; this checks the Markdown.
+      - name: Check Markdown spelling
+        run: make spelling
 
   test:
     name: Test

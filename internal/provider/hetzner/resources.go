@@ -21,7 +21,7 @@ type boxResources struct {
 	firewall *hcloud.Firewall
 
 	// foreignServer and foreignFirewall are a server and firewall named as
-	// the box's would be but labelled for another box, such as one of the
+	// the box's would be but labeled for another box, such as one of the
 	// same name on another machine. Names are unique per project, so they
 	// block creating the box's own.
 	foreignServer, foreignFirewall bool
@@ -36,7 +36,7 @@ var resourceKeys = []string{KeyServerID, KeySSHKeyID, KeyFirewallID}
 //
 // The resources the box's state records are looked up by ID. Hetzner never
 // reuses an ID, so one found is the resource the box created -- but it must
-// still be labelled as the box's, or nothing is done to it
+// still be labeled as the box's, or nothing is done to it
 // (provider.ErrNotOwned): the box's state may have been copied from another
 // box's, or the labels changed. If none of them is found, the box is refused
 // too (provider.ErrNothingFound): a token for another project finds none of
@@ -115,7 +115,7 @@ func lookUpRecorded[T any](
 
 		return nil, nil
 	case !owned(r):
-		return nil, fmt.Errorf("%s, recorded for box %q, is not labelled as the box's: %w",
+		return nil, fmt.Errorf("%s, recorded for box %q, is not labeled as the box's: %w",
 			desc, st.Name, provider.ErrNotOwned)
 	}
 
@@ -130,7 +130,7 @@ func lookUpRecorded[T any](
 // server and firewall, found by name, and the SSH key, found by holding the
 // box's public key. A key uploaded by hand holds it too, but codebox did not
 // create it, and does not take it over. A server or firewall of the box's
-// name that is labelled for another box is noted in res, and left alone.
+// name that is labeled for another box is noted in res, and left alone.
 func (h *hetznerProvider) findUnrecorded(
 	ctx context.Context, client *hcloud.Client, req provider.Request, res *boxResources,
 ) error {

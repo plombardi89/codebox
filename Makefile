@@ -8,6 +8,9 @@ GOTEST=$(GOCMD) test
 # config-schema failure in CI rather than a lint finding.
 GOLANGCI_VERSION=2.15.0
 GOLINT=golangci-lint run -c .golangci.yaml
+# golangci-lint's misspell checks only Go files; this one checks the Markdown,
+# at a pinned version run with 'go run' so that nothing needs installing.
+MISSPELL=$(GOCMD) run github.com/golangci/misspell/cmd/misspell@v0.8.0
 
 # Minimum total statement coverage enforced by `make cover`. This is a ratchet:
 # it should only ever go up. Raise it as phases land.
@@ -27,7 +30,7 @@ LDFLAGS=-ldflags "-s -w \
 	-X $(VERSIONPKG).commit=$(COMMIT) \
 	-X $(VERSIONPKG).date=$(DATE)"
 
-.PHONY: lint-version default all codebox fmt fmt-check lint test cover cover-html check tidy clean
+.PHONY: lint-version default all codebox fmt fmt-check lint spelling test cover cover-html check tidy clean
 
 default: fmt lint codebox
 
@@ -59,8 +62,14 @@ lint-version:
 	fi
 
 # lint is read-only so it is safe for CI.
-lint: lint-version
+lint: lint-version spelling
 	$(GOLINT) ./...
+
+# spelling fails on British spellings in the Markdown files, as golangci-lint's
+# misspell does in the Go code, and with the same settings: hack/misspell.csv
+# and '-i' must match extra-words and ignore-rules in .golangci.yaml.
+spelling:
+	$(MISSPELL) -locale US -i normalis -dict hack/misspell.csv -error $$(git ls-files '*.md')
 
 test:
 	$(GOTEST) ./...

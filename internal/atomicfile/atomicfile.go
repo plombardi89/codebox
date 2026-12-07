@@ -8,7 +8,7 @@
 // Write instead creates a temporary file in the same directory, flushes it to
 // stable storage, and renames it over the destination. Rename is atomic within
 // a filesystem, so a reader sees either the old contents or the new ones and
-// never a partial write. The parent directory is flushed afterwards so the
+// never a partial write. The parent directory is flushed afterward so the
 // rename itself survives a crash.
 package atomicfile
 

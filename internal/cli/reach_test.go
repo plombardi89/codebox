@@ -334,7 +334,7 @@ func TestUp_RecordsWhereTheBoxWasReached(t *testing.T) {
 // TestUp_ReadinessDoesNotUndoAConcurrentChange covers another command
 // changing the box while 'up' waits for SSH without its lock: 'rm' deleting
 // it, or 'up --recreate' replacing its VM. Once the wait ends, what this 'up'
-// learnt is about a VM that is gone; recording it would put back an alias
+// learned is about a VM that is gone; recording it would put back an alias
 // for a deleted box, or the old VM's tailnet name on the new one.
 func TestUp_ReadinessDoesNotUndoAConcurrentChange(t *testing.T) {
 	for name, change := range map[string]func(t *testing.T, env *testEnv){

@@ -157,9 +157,9 @@ func TestResolve_RunsTheCLI(t *testing.T) {
 	}
 }
 
-// TestResolve_ACancelledLookupIsNotADisconnectedClient covers the CLI
+// TestResolve_ACanceledLookupIsNotADisconnectedClient covers the CLI
 // killed because ctx ended: that is the error, not ErrNotRunning.
-func TestResolve_ACancelledLookupIsNotADisconnectedClient(t *testing.T) {
+func TestResolve_ACanceledLookupIsNotADisconnectedClient(t *testing.T) {
 	dir := t.TempDir()
 
 	t.Setenv("PATH", dir)

@@ -237,7 +237,7 @@ func currentSSHCIDRs(fw *hcloud.Firewall) []string {
 // mergeSSHRules returns the firewall's rules with only the codebox SSH rule
 // replaced, preserving every rule codebox does not own.
 //
-// The result is never nil. hcloud-go serialises a nil slice as "rules": null,
+// The result is never nil. hcloud-go serializes a nil slice as "rules": null,
 // which the API rejects; an empty list is how all rules are removed, as when
 // a --ttl grant revokes the last allowance.
 func mergeSSHRules(fw *hcloud.Firewall, allowed []string) []hcloud.FirewallRule {

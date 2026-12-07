@@ -169,7 +169,7 @@ func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
 }
 
 // TestDelete_FindsAnUnrecordedKeyAndFirewall covers a create cut short before
-// the server was made. The firewall labelled as the box's is deleted. An SSH
+// the server was made. The firewall labeled as the box's is deleted. An SSH
 // key uploaded by hand is not, though it holds the box's public key: codebox
 // reuses such a key, but did not create it, and someone may rely on it.
 func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
@@ -194,18 +194,18 @@ func TestDelete_FindsAnUnrecordedKeyAndFirewall(t *testing.T) {
 // TestDelete_KeepsAReusedSSHKey covers a box created with a public key that a
 // key uploaded by hand already held: the box used that key, and records it,
 // but Delete leaves it, since codebox did not create it. One codebox did
-// create, labelled as the box's, it deletes.
+// create, labeled as the box's, it deletes.
 func TestDelete_KeepsAReusedSSHKey(t *testing.T) {
 	t.Parallel()
 
-	for name, labelled := range map[string]bool{"uploaded by hand": false, "created by codebox": true} {
+	for name, labeled := range map[string]bool{"uploaded by hand": false, "created by codebox": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			p, api := newTestProvider(t)
 			req := createRequest(t, "mybox")
 
-			if !labelled {
+			if !labeled {
 				api.addSSHKey("uploaded-by-hand", req.SSHPublicKey, nil)
 			}
 
@@ -221,7 +221,7 @@ func TestDelete_KeepsAReusedSSHKey(t *testing.T) {
 				t.Fatalf("Delete: %v", err)
 			}
 
-			if kept := api.sshKeyCount() == 1; kept == labelled {
+			if kept := api.sshKeyCount() == 1; kept == labeled {
 				t.Errorf("SSH keys after Delete = %d, want the key kept only if it was uploaded by hand",
 					api.sshKeyCount())
 			}

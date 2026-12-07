@@ -35,7 +35,7 @@ func TestWatch_FirstSignalCancelsWithItsCause(t *testing.T) {
 	select {
 	case <-ctx.Done():
 	case <-time.After(time.Second):
-		t.Fatal("context was not cancelled by the signal")
+		t.Fatal("context was not canceled by the signal")
 	}
 
 	var sig *interrupt.SignalError
@@ -97,7 +97,7 @@ func TestWatch_ReturnsWhenTheCommandFinishes(t *testing.T) {
 	}
 
 	if ctx.Err() != nil {
-		t.Error("finishing normally cancelled the context")
+		t.Error("finishing normally canceled the context")
 	}
 }
 
@@ -106,7 +106,7 @@ func TestExitCode(t *testing.T) {
 
 	failure := errors.New("cloud API rejected the request")
 
-	cancelledBy := func(sig os.Signal) context.Context {
+	canceledBy := func(sig os.Signal) context.Context {
 		ctx, cancel := context.WithCancelCause(context.Background())
 		cancel(&interrupt.SignalError{Signal: sig})
 
@@ -121,9 +121,9 @@ func TestExitCode(t *testing.T) {
 	}{
 		{"success", context.Background(), nil, 0},
 		{"failure", context.Background(), failure, 1},
-		{"SIGTERM", cancelledBy(syscall.SIGTERM), context.Canceled, 143},
-		{"failure after an interrupt", cancelledBy(os.Interrupt), failure, 130},
-		{"success after an interrupt", cancelledBy(os.Interrupt), nil, 0},
+		{"SIGTERM", canceledBy(syscall.SIGTERM), context.Canceled, 143},
+		{"failure after an interrupt", canceledBy(os.Interrupt), failure, 130},
+		{"success after an interrupt", canceledBy(os.Interrupt), nil, 0},
 	}
 
 	for _, tt := range tests {
@@ -139,7 +139,7 @@ func TestExitCode(t *testing.T) {
 
 // TestShouldReport guards the case that used to leave a box exposed without
 // a word: after Ctrl-C ended a 'firewall allow --ttl', a failed revoke was
-// swallowed because the context had been cancelled.
+// swallowed because the context had been canceled.
 func TestShouldReport(t *testing.T) {
 	t.Parallel()
 
@@ -186,7 +186,7 @@ func TestShouldReport(t *testing.T) {
 }
 
 // TestWatchable_LeavesIgnoredSignalsAlone covers 'nohup codebox ...': nohup
-// ignores SIGHUP, and handling it anyway cancelled the command when the
+// ignores SIGHUP, and handling it anyway canceled the command when the
 // terminal closed.
 func TestWatchable_LeavesIgnoredSignalsAlone(t *testing.T) {
 	signal.Ignore(syscall.SIGHUP)

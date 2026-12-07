@@ -25,7 +25,7 @@ import (
 // network access, and records every request so tests can assert on the wire
 // format.
 //
-// It deliberately mirrors API behaviour that matters to codebox, such as
+// It deliberately mirrors API behavior that matters to codebox, such as
 // name uniqueness, rejecting a firewall that is still applied to a server,
 // and rejecting a null rule list.
 type fakeAPI struct {
@@ -158,7 +158,7 @@ func (f *fakeAPI) failOn(pattern string, status int, code string) {
 }
 
 // blockOn makes requests matching pattern hang until the client gives up,
-// which is how a cancelled context looks from the server side.
+// which is how a canceled context looks from the server side.
 func (f *fakeAPI) blockOn(pattern string) {
 	f.hook(pattern, func(_ http.ResponseWriter, r *http.Request) bool {
 		<-r.Context().Done()

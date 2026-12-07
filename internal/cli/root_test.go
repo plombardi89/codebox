@@ -96,12 +96,12 @@ func TestRootCommand_Context(t *testing.T) {
 
 	for name, tt := range map[string]struct {
 		args         []string
-		cancelled    bool
+		canceled     bool
 		wantDeadline bool
 	}{
 		"no timeout": {},
 		"--timeout":  {args: []string{"--timeout", "30s"}, wantDeadline: true},
-		"cancelled":  {cancelled: true},
+		"canceled":   {canceled: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -123,7 +123,7 @@ func TestRootCommand_Context(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "caller"))
 			defer cancel()
 
-			if tt.cancelled {
+			if tt.canceled {
 				cancel()
 			}
 
@@ -139,8 +139,8 @@ func TestRootCommand_Context(t *testing.T) {
 				t.Errorf("deadline set = %v, want %v", ok, tt.wantDeadline)
 			}
 
-			if cancelled := got.Err() != nil; cancelled != tt.cancelled {
-				t.Errorf("subcommand context cancelled = %v, want %v", cancelled, tt.cancelled)
+			if canceled := got.Err() != nil; canceled != tt.canceled {
+				t.Errorf("subcommand context canceled = %v, want %v", canceled, tt.canceled)
 			}
 		})
 	}

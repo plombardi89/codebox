@@ -385,7 +385,7 @@ func includeArguments(line string) []string {
 // path as earlier versions wrote it, unquoted, with include, and reports
 // whether there was one. For a path with a space, which OpenSSH reads as two
 // files, it is the only Include there is of path, but includes cannot
-// recognise it. Only that exact line is replaced: one written another way is
+// recognize it. Only that exact line is replaced: one written another way is
 // the user's own.
 func repairLegacyInclude(content, path, include string) (string, bool) {
 	legacy := "Include " + path

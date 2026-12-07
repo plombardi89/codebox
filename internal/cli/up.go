@@ -89,7 +89,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	// Serialise concurrent codebox operations on this box. Without the lock
+	// Serialize concurrent codebox operations on this box. Without the lock
 	// two `up` runs both observe "no state", both create a VM, and the second
 	// Save overwrites the first box's resource IDs, orphaning a billed
 	// instance that codebox can no longer see or delete.
@@ -147,7 +147,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	// The provider records each resource identifier into req.Box as soon as
 	// that resource exists, so persist on every exit path -- including a
-	// mid-creation failure or a cancelled context. Without this, an interrupt
+	// mid-creation failure or a canceled context. Without this, an interrupt
 	// between creating the server and returning leaves a running, billed VM
 	// with no local record of it.
 	//
@@ -685,7 +685,7 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 		return boolFlag(cmd, flag) == (st.Network == state.NetworkPublic), nil
 
 	case "ssh-allow-cidr":
-		cidr, err := provider.NormaliseCIDR(stringFlag(cmd, flag))
+		cidr, err := provider.NormalizeCIDR(stringFlag(cmd, flag))
 		if err != nil {
 			return false, err
 		}
@@ -770,7 +770,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 //
 // It works under the box lock, on freshly loaded state. The lock was
 // released while waiting for SSH, and another command may have deleted the
-// box, stopped it or rebuilt its VM meanwhile; what this 'up' learnt is then
+// box, stopped it or rebuilt its VM meanwhile; what this 'up' learned is then
 // about a VM that is gone. So it is recorded only if the box still has the
 // VM broughtUp describes, and otherwise errVMChanged is returned. A key that
 // cannot be pinned is an errNotPinned, which fails 'up'.
@@ -854,7 +854,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 // was created for.
 func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, chosen bool, err error) {
 	if explicit := stringFlag(cmd, "ssh-allow-cidr"); explicit != "" {
-		cidr, err = provider.NormaliseCIDR(explicit)
+		cidr, err = provider.NormalizeCIDR(explicit)
 
 		return cidr, err == nil, err
 	}
@@ -868,7 +868,7 @@ func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, cho
 		return "", false, fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
 	}
 
-	cidr, err = provider.NormaliseCIDR(addr.String())
+	cidr, err = provider.NormalizeCIDR(addr.String())
 
 	return cidr, false, err
 }

@@ -170,7 +170,7 @@ codebox only touches cloud resources marked as the box's, the same way on both p
 - **Nothing found.** If none of the resources the box recorded exist, `up`, `down`, `rm` and `firewall` refuse rather than conclude the box was deleted: the usual cause is credentials for another Hetzner project or Azure subscription, and acting on it would create a duplicate VM or forget a running one. Switch the credentials, or deliberately run `codebox up <name> --recreate` to create the box afresh, or `codebox rm <name> --forget` to drop the local record. `ls --refresh` shows such a box as `unknown`.
 - **Unrecorded resources.** A resource a forced exit during creation left unrecorded is found by its marks, and recorded, by every command, so `down`, `up`, `firewall` and `rm` act on it.
 
-On Hetzner, `rm` deletes the box's SSH key only if it is labelled for the box. A key already in the project with the same public key, which codebox reuses since Hetzner allows a public key only once per project, is left in place.
+On Hetzner, `rm` deletes the box's SSH key only if it is labeled for the box. A key already in the project with the same public key, which codebox reuses since Hetzner allows a public key only once per project, is left in place.
 
 ### `codebox ssh <name>`
 
@@ -186,7 +186,7 @@ codebox ssh mybox --user-ssh-config        # through your own ~/.ssh/config, whi
 
 ssh reads codebox's own config file, `ssh_config` in the data directory, and no other: codebox runs `ssh -F ~/.codebox/ssh_config -o HostName=<address> codebox-<name>`, so neither your `~/.ssh/config` nor the system's `ssh_config` applies, and codebox leaves both alone. The box's entry in that file holds everything ssh needs to reach the box: its address, port and user, its key, and its pinned host key (see [Data directory](#data-directory)). codebox points the entry at where it has just found the box before running ssh, and passes the address on the command line as well, where it wins: with `--public`, the public IP, while the entry keeps the box's tailnet address, which file sync goes on using.
 
-`--user-ssh-config` connects through your own SSH configuration instead. It first adds `Include "<data dir>/ssh_config"` at the top of `~/.ssh/config` if there is none, so that afterwards a plain `ssh codebox-<name>` works from anywhere, and then runs ssh without `-F`, to the box's alias `codebox-<name>.<keyid>`, which no box of the same name in another data directory has. Your settings for every host apply to the box, but every option of its entry is passed on the command line as well, where it wins wherever your configuration sets it: your settings can add to how ssh reaches the box, not change where it connects, as whom, or which host key the box must present, and the box's key is the first ssh offers. If several data directories that each have a box of the same name are included, a plain `ssh codebox-<name>` reaches the first one's. `--manual` prints the command either way, and with `--user-ssh-config` adds the Include too.
+`--user-ssh-config` connects through your own SSH configuration instead. It first adds `Include "<data dir>/ssh_config"` at the top of `~/.ssh/config` if there is none, so that afterward a plain `ssh codebox-<name>` works from anywhere, and then runs ssh without `-F`, to the box's alias `codebox-<name>.<keyid>`, which no box of the same name in another data directory has. Your settings for every host apply to the box, but every option of its entry is passed on the command line as well, where it wins wherever your configuration sets it: your settings can add to how ssh reaches the box, not change where it connects, as whom, or which host key the box must present, and the box's key is the first ssh offers. If several data directories that each have a box of the same name are included, a plain `ssh codebox-<name>` reaches the first one's. `--manual` prints the command either way, and with `--user-ssh-config` adds the Include too.
 
 ssh checks the box's host key strictly against the one pinned for it, whichever address it connects to, and connects to no box whose key is not pinned. So if none is pinned yet, codebox first reaches the box itself and pins the key it presents, then runs ssh. `--manual` pins the key the same way before printing the command; if the box cannot be reached, it prints the command anyway and says that the key is not pinned yet, which the command needs to connect. See [Security notes](#security-notes).
 
@@ -244,7 +244,7 @@ codebox filesync stop mybox
 
 `start` accepts `--mode` (one of `two-way-safe`, `two-way-resolved`, `one-way-safe`, `one-way-replica`). Every path pair is parsed before any session is created, and remote paths must be absolute. A local path that does not exist is reported by mutagen; sessions for the pairs before it will already have been started.
 
-`start` looks up where the box can be reached now, as `codebox ssh` does, pins the box's host key if none is pinned yet, since mutagen's ssh checks it strictly, and points the box's entry in codebox's `ssh_config` there before creating sessions. Sessions connect through the box's own alias, `codebox-<name>.<keyid>`, where `<keyid>` identifies the box's key pair, so a session that outlives its box reaches no box rather than one created since under the same name. They are labelled `codebox=true` and `codebox-box=<name>`.
+`start` looks up where the box can be reached now, as `codebox ssh` does, pins the box's host key if none is pinned yet, since mutagen's ssh checks it strictly, and points the box's entry in codebox's `ssh_config` there before creating sessions. Sessions connect through the box's own alias, `codebox-<name>.<keyid>`, where `<keyid>` identifies the box's key pair, so a session that outlives its box reaches no box rather than one created since under the same name. They are labeled `codebox=true` and `codebox-box=<name>`.
 
 `ls` shows each session and its status, for the named box or, with no name, for every box in the data directory. `status` is another name for it.
 
@@ -316,7 +316,7 @@ The profile is recorded with the box and reused on `--recreate` unless a differe
 
 VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`) and are provisioned with cloud-init:
 
-- **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterwards
+- **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterward
 - **Packages:** the baseline set is installed after the tailnet join. Profile packages are installed last, once SSH and OpenCode are set up, so a large profile delays neither; a profile package that is not available is skipped rather than failing the rest
 - **User:** `dev` with passwordless sudo and SSH key auth
 - **Shell:** zsh with Oh My Zsh and the Aphrodite theme

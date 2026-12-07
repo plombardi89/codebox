@@ -202,7 +202,7 @@ type discoverer struct {
 	provider.Discoverer
 }
 
-// selectDiscoverers returns the providers to discover from, honouring an
+// selectDiscoverers returns the providers to discover from, honoring an
 // explicit --provider selection.
 func selectDiscoverers(reg *provider.Registry, only string) ([]discoverer, error) {
 	if only != "" {

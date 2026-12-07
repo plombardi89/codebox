@@ -293,7 +293,7 @@ func TestHost_FollowsTheNetworkMode(t *testing.T) {
 // TestLoad_NetworkMode covers state written before the mode was recorded: such
 // a box is assumed to be on the tailnet, the default. Its tailnet name is no
 // guide -- it was cleared after a failed wait, so a tailnet box without one was
-// taken for a public box and dialled on its firewalled IP. A recorded mode is
+// taken for a public box and dialed on its firewalled IP. A recorded mode is
 // kept; public is the case that differs from the default.
 func TestLoad_NetworkMode(t *testing.T) {
 	for _, tt := range []struct {

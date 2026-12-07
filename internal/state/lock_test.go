@@ -35,7 +35,7 @@ func TestLockBox_ExcludesSecondHolder(t *testing.T) {
 }
 
 // TestLockBox_DoesNotCreateBoxDirectory ensures acquiring a lock never
-// materialises a box directory. It previously did, so an 'up' that failed
+// materializes a box directory. It previously did, so an 'up' that failed
 // validation left an empty directory behind for a box that never existed. The
 // lock directory itself is created, owner-only, along with the data directory.
 func TestLockBox_DoesNotCreateBoxDirectory(t *testing.T) {
@@ -85,7 +85,7 @@ func TestLockBox_UnlockIsIdempotent(t *testing.T) {
 		t.Errorf("second unlock returned %v, want nil; a redundant release must be a no-op", err)
 	}
 
-	// The lock must be genuinely free afterwards.
+	// The lock must be genuinely free afterward.
 	again, err := state.LockBox(dataDir, "mybox")
 	if err != nil {
 		t.Fatalf("re-acquiring after double unlock: %v", err)

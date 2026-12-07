@@ -145,7 +145,7 @@ func TestUp_CreatesBox(t *testing.T) {
 
 	// Discovery rebuilds a box's local state from these tags on another
 	// machine, so they must say how the box is reached. The key tag is what
-	// lets a later create, and the Delete fallback, recognise the group as
+	// lets a later create, and the Delete fallback, recognize the group as
 	// this box's.
 	wantTags := map[string]string{
 		provider.LabelManaged: "true",
@@ -358,7 +358,7 @@ func TestUp_RefusesToPurgeAForeignVault(t *testing.T) {
 // discovery rebuilds each box's local state from its group's tags, its VM and
 // its escrowed key, skipping groups that are not the caller's codeboxes. An
 // adopted box must be reached the way it was created -- a tailnet box
-// dialled on its public IP meets its firewall -- and rebuilt in its own
+// dialed on its public IP meets its firewall -- and rebuilt in its own
 // region and size.
 func TestDiscover_RecoversBoxes(t *testing.T) {
 	t.Parallel()

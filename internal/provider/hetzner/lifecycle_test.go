@@ -130,7 +130,7 @@ func existingBox(serverID int64) provider.Request {
 	}
 }
 
-func TestUp_HonoursCancellation(t *testing.T) {
+func TestUp_HonorsCancellation(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
@@ -645,7 +645,7 @@ func TestDown_BoundsTheWholeGracePeriod(t *testing.T) {
 	}
 }
 
-// TestDown_KeepsTheCallersCancellationApart covers a 'down' cancelled during
+// TestDown_KeepsTheCallersCancellationApart covers a 'down' canceled during
 // the grace period, by Ctrl-C or --timeout: that is not the grace period
 // running out, and the guest's power is not cut.
 func TestDown_KeepsTheCallersCancellationApart(t *testing.T) {

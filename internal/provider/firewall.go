@@ -55,7 +55,7 @@ func unmapPrefix(p netip.Prefix) (netip.Prefix, bool) {
 	return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-mappedPrefixBits), true
 }
 
-// NormaliseCIDR validates a CIDR or bare IP address and returns it in
+// NormalizeCIDR validates a CIDR or bare IP address and returns it in
 // canonical CIDR form.
 //
 // A bare address is widened to a single-host prefix, so "203.0.113.7" and
@@ -67,7 +67,7 @@ func unmapPrefix(p netip.Prefix) (netip.Prefix, bool) {
 // than masked. Silently turning it into 203.0.113.0/24 would grant SSH to 256
 // addresses when one was intended, which is not a correction a firewall tool
 // should make on the user's behalf.
-func NormaliseCIDR(s string) (string, error) {
+func NormalizeCIDR(s string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("CIDR must not be empty")
 	}

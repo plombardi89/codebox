@@ -689,7 +689,7 @@ func (h *hetznerProvider) deleteServer(
 // deleteSSHKey removes the box's SSH key, if it has one, and clears its
 // recorded ID.
 //
-// Only a key codebox created for the box, labelled as such, is deleted. One
+// Only a key codebox created for the box, labeled as such, is deleted. One
 // uploaded by hand that the box reused, because it held the box's public
 // key, is someone else's, and is left in place.
 func (h *hetznerProvider) deleteSSHKey(

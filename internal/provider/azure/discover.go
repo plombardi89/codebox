@@ -218,7 +218,7 @@ func (a *azureProvider) syncBox(
 	// if it is a valid range, and only by a public box, the one kind that has
 	// such a range.
 	if cidr := tagValue(tags, tagSSHAllowCIDR); cidr != "" && network == state.NetworkPublic {
-		if box.SSHAllowCIDR, err = provider.NormaliseCIDR(cidr); err != nil {
+		if box.SSHAllowCIDR, err = provider.NormalizeCIDR(cidr); err != nil {
 			a.log.Warn("ignoring the box's recorded SSH source range", "name", name, "error", err)
 		}
 	}

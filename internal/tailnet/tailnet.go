@@ -174,7 +174,7 @@ func cliStatus(ctx context.Context) ([]byte, error) {
 
 	out, err := cmd.Output()
 	if err != nil {
-		// A cancelled lookup is not a disconnected client.
+		// A canceled lookup is not a disconnected client.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
