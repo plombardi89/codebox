@@ -1,0 +1,357 @@
+package podman
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"sync"
+)
+
+// fakeEngine is an in-memory podman, as strict as podman is about what it
+// refuses: a name that is taken, a volume or an image still in use.
+type fakeEngine struct {
+	mu sync.Mutex
+
+	containers map[string]*container // by ID
+	volumes    map[string]*volume    // by name
+	images     map[string]*fakeImage // by ID
+
+	// mounts are the volumes and image each container uses, by its ID.
+	uses map[string]containerSpec
+
+	nextID  int
+	writes  int
+	onWrite func()
+
+	// builds are the Containerfiles built, and execs the commands run in
+	// containers, with what they were given on standard input.
+	builds []string
+	execs  []fakeExec
+
+	// fail makes the method it names fail with its error, and execOutput
+	// is what a failing exec reports.
+	fail       map[string]error
+	execOutput string
+}
+
+type fakeImage struct {
+	image
+
+	tags []string
+}
+
+type fakeExec struct {
+	id    string
+	args  []string
+	stdin string
+}
+
+func newFakeEngine() *fakeEngine {
+	return &fakeEngine{
+		containers: map[string]*container{},
+		volumes:    map[string]*volume{},
+		images:     map[string]*fakeImage{},
+		uses:       map[string]containerSpec{},
+		fail:       map[string]error{},
+	}
+}
+
+var errFake = errors.New("fake podman failure")
+
+// write counts a change, calling onWrite first, outside the lock, and
+// returns the failure set for op, if any. The caller then takes the lock.
+func (f *fakeEngine) write(op string) error {
+	f.mu.Lock()
+	fn := f.onWrite
+	f.mu.Unlock()
+
+	if fn != nil {
+		fn()
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.writes++
+
+	return f.fail[op]
+}
+
+func (f *fakeEngine) newID(prefix string) string {
+	f.nextID++
+
+	return fmt.Sprintf("%s%063d", prefix, f.nextID)
+}
+
+func cloneContainer(c *container) *container {
+	cp := *c
+	cp.labels = maps.Clone(c.labels)
+
+	return &cp
+}
+
+func (f *fakeEngine) containerLocked(ref string) *container {
+	if c, ok := f.containers[ref]; ok {
+		return c
+	}
+
+	for _, c := range f.containers {
+		if c.name == ref {
+			return c
+		}
+	}
+
+	return nil
+}
+
+func (f *fakeEngine) container(_ context.Context, ref string) (*container, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if err := f.fail["container"]; err != nil {
+		return nil, err
+	}
+
+	if c := f.containerLocked(ref); c != nil {
+		return cloneContainer(c), nil
+	}
+
+	return nil, nil
+}
+
+func (f *fakeEngine) volume(_ context.Context, name string) (*volume, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if v, ok := f.volumes[name]; ok {
+		return &volume{name: v.name, labels: maps.Clone(v.labels)}, nil
+	}
+
+	return nil, nil
+}
+
+func (f *fakeEngine) imageLocked(ref string) *fakeImage {
+	if img, ok := f.images[ref]; ok {
+		return img
+	}
+
+	for _, img := range f.images {
+		if slices.Contains(img.tags, ref) {
+			return img
+		}
+	}
+
+	return nil
+}
+
+func (f *fakeEngine) image(_ context.Context, ref string) (*image, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if img := f.imageLocked(ref); img != nil {
+		return &image{id: img.id, labels: maps.Clone(img.labels)}, nil
+	}
+
+	return nil, nil
+}
+
+func (f *fakeEngine) build(_ context.Context, tag string, labels map[string]string, containerfile string) error {
+	if err := f.write("build"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// The tag moves to the new image, and the old one is left untagged.
+	for _, img := range f.images {
+		img.tags = slices.DeleteFunc(img.tags, func(t string) bool { return t == tag })
+	}
+
+	id := f.newID("i")
+	f.images[id] = &fakeImage{image: image{id: id, labels: maps.Clone(labels)}, tags: []string{tag}}
+	f.builds = append(f.builds, containerfile)
+
+	return nil
+}
+
+func (f *fakeEngine) createVolume(_ context.Context, name string, labels map[string]string) error {
+	if err := f.write("createVolume"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if _, ok := f.volumes[name]; ok {
+		return fmt.Errorf("volume with name %s already exists", name)
+	}
+
+	f.volumes[name] = &volume{name: name, labels: maps.Clone(labels)}
+
+	return nil
+}
+
+func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (string, error) {
+	if err := f.write("createContainer"); err != nil {
+		return "", err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.containerLocked(spec.name) != nil {
+		return "", fmt.Errorf("the container name %q is already in use", spec.name)
+	}
+
+	img := f.imageLocked(spec.image)
+	if img == nil {
+		return "", fmt.Errorf("image %s not known", spec.image)
+	}
+
+	for _, m := range spec.mounts {
+		if _, ok := f.volumes[m.volume]; !ok {
+			return "", fmt.Errorf("no such volume %s", m.volume)
+		}
+	}
+
+	// A container has its image's labels, and its own over them.
+	labels := maps.Clone(img.labels)
+	maps.Copy(labels, spec.labels)
+
+	id := f.newID("c")
+	f.containers[id] = &container{id: id, name: spec.name, status: "created", labels: labels}
+
+	spec.image = img.id
+	f.uses[id] = spec
+
+	return id, nil
+}
+
+func (f *fakeEngine) setStatus(op, id, status string) error {
+	if err := f.write(op); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	c, ok := f.containers[id]
+	if !ok {
+		return fmt.Errorf("no container with name or ID %q found", id)
+	}
+
+	c.status = status
+
+	return nil
+}
+
+func (f *fakeEngine) start(_ context.Context, id string) error {
+	return f.setStatus("start", id, "running")
+}
+
+func (f *fakeEngine) stop(_ context.Context, id string) error {
+	return f.setStatus("stop", id, "exited")
+}
+
+func (f *fakeEngine) exec(_ context.Context, id string, stdin io.Reader, args ...string) ([]byte, error) {
+	var in []byte
+
+	if stdin != nil {
+		var err error
+		if in, err = io.ReadAll(stdin); err != nil {
+			return nil, err
+		}
+	}
+
+	failed := f.write("exec")
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.execs = append(f.execs, fakeExec{id: id, args: args, stdin: string(in)})
+
+	if c, ok := f.containers[id]; !ok || !c.running() {
+		return nil, fmt.Errorf("container %s is not running", id)
+	}
+
+	if failed != nil {
+		return []byte(f.execOutput), failed
+	}
+
+	return nil, nil
+}
+
+func (f *fakeEngine) removeContainer(_ context.Context, id string) error {
+	if err := f.write("removeContainer"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if _, ok := f.containers[id]; !ok {
+		return fmt.Errorf("no container with ID %s", id)
+	}
+
+	delete(f.containers, id)
+	delete(f.uses, id)
+
+	return nil
+}
+
+func (f *fakeEngine) removeVolume(_ context.Context, name string) error {
+	if err := f.write("removeVolume"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for id, spec := range f.uses {
+		for _, m := range spec.mounts {
+			if m.volume == name {
+				return fmt.Errorf("volume %s is being used by container %s", name, id)
+			}
+		}
+	}
+
+	delete(f.volumes, name)
+
+	return nil
+}
+
+func (f *fakeEngine) removeImage(_ context.Context, ref string) error {
+	if err := f.write("removeImage"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	img := f.imageLocked(ref)
+	if img == nil {
+		return fmt.Errorf("image %s not known", ref)
+	}
+
+	for id, spec := range f.uses {
+		if spec.image == img.id {
+			return fmt.Errorf("image %s is in use by container %s", ref, id)
+		}
+	}
+
+	delete(f.images, img.id)
+
+	return nil
+}
+
+// writeCount returns how many changes the engine has been asked for.
+func (f *fakeEngine) writeCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.writes
+}

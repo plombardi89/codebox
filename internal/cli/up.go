@@ -415,12 +415,14 @@ func buildCreateRequest(
 	}
 
 	req := provider.Request{
-		Box:             st,
-		Config:          cfg,
-		SSHPublicKey:    pubKey,
-		KeyID:           keyID,
-		UserData:        provider.NewSecret(userData),
-		AllowedSSHCIDRs: in.allowedSSH,
+		Box:              st,
+		Config:           cfg,
+		SSHPublicKey:     pubKey,
+		KeyID:            keyID,
+		UserData:         provider.NewSecret(userData),
+		TailscaleAuthKey: provider.NewSecret(in.authKey),
+		ExtraPackages:    in.packages,
+		AllowedSSHCIDRs:  in.allowedSSH,
 	}
 
 	// Only read the private key for providers that escrow it.

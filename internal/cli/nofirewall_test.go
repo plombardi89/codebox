@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -112,20 +113,58 @@ func TestUp_NoTailscaleRefusedWithoutACloudFirewall(t *testing.T) {
 }
 
 // TestUp_TailnetBoxWithoutACloudFirewall: a provider without a firewall
-// creates tailnet boxes as any other does.
+// creates tailnet boxes as any other does. It is given the auth key and the
+// profile's packages, for a provider that sets the box up itself.
 func TestUp_TailnetBoxWithoutACloudFirewall(t *testing.T) {
 	env := newTailnetOnlyEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+	writeProfile(t, env, "python", "packages:\n  - python3\n")
 
-	if err := env.run("up", "newbox", "--provider", "local", "--wait", "0"); err != nil {
+	if err := env.run("up", "newbox", "--provider", "local", "--profile", "python", "--wait", "0"); err != nil {
 		t.Fatalf("up: %v", err)
+	}
+
+	if pkgs := env.provider.upRequests[0].ExtraPackages; !slices.Equal(pkgs, []string{"python3"}) {
+		t.Errorf("the provider was given the packages %q, want the profile's", pkgs)
 	}
 
 	if env.provider.upCalls != 1 {
 		t.Errorf("up calls = %d, want 1", env.provider.upCalls)
 	}
 
+	if key := env.provider.upRequests[0].TailscaleAuthKey.Reveal(); key != testAuthKey {
+		t.Errorf("the provider was given the auth key %q, want %q", key, testAuthKey)
+	}
+
 	if st := loadState(t, env, "newbox"); st.Network != state.NetworkTailscale || st.Provider != "local" {
 		t.Errorf("box recorded as %s on %q, want a tailnet box on local", st.Network, st.Provider)
+	}
+}
+
+// TestPublic_RefusedWithoutACloudFirewall: --public connects to the box's
+// public address, which a box of a provider without a firewall does not
+// have. The refusal says how the box is reached, before anything is run.
+func TestPublic_RefusedWithoutACloudFirewall(t *testing.T) {
+	for _, args := range [][]string{
+		{"ssh", "mybox", "--public"},
+		{"ssh", "mybox", "--public", "--manual"},
+		{"opencode", "mybox", "--public"},
+		{"auth", "github", "mybox", "--public"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			env := newTailnetOnlyEnv(t)
+			writeExistingBox(t, env, localBox())
+
+			stubExecSSH(t, func(args []string) { t.Errorf("ssh was run: %q", args) })
+
+			err := env.run(args...)
+			if !errors.Is(err, errNoFirewall) || !strings.Contains(err.Error(), "only over the tailnet") {
+				t.Errorf("error = %v, want errNoFirewall, saying how the box is reached", err)
+			}
+
+			if out := env.out.String(); out != "" {
+				t.Errorf("printed %q", out)
+			}
+		})
 	}
 }

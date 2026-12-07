@@ -19,6 +19,7 @@ import (
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -174,6 +175,24 @@ func publicAddress(st *state.Box) (string, error) {
 	}
 
 	return st.PublicHost(), nil
+}
+
+// checkPublicAddress refuses --public for a box whose provider gives it no
+// public address, and so no firewall to open one: a box reached only over
+// the tailnet. A provider not registered here is left for the address
+// lookup that follows to explain.
+func checkPublicAddress(reg *provider.Registry, st *state.Box) error {
+	p, err := reg.Get(st.Provider)
+	if err != nil {
+		return nil //nolint:nilerr // The lookup of the box's address reports it.
+	}
+
+	if _, ok := p.(provider.FirewallStore); !ok {
+		return fmt.Errorf("codebox %q runs on %s, which gives a box no public address for --public to "+
+			"connect to: %w; the box is reached only over the tailnet", st.Name, p.Name(), errNoFirewall)
+	}
+
+	return nil
 }
 
 // errNotReachedToPin reports that a box with no host key pinned could not be

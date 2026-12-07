@@ -20,9 +20,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
-func newAuthCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newAuthCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "auth",
 		Short: "Log a codebox in to the services its agents use",
@@ -32,12 +34,12 @@ func newAuthCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(newAuthGitHubCmd(dataDir, log))
+	cmd.AddCommand(newAuthGitHubCmd(reg, dataDir, log))
 
 	return cmd
 }
 
-func newAuthGitHubCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newAuthGitHubCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "github <name>",
 		Short: "Log the GitHub CLI on a codebox in to GitHub",
@@ -63,7 +65,7 @@ func newAuthGitHubCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runAuthGitHub(cmd, args, *dataDir, log)
+			return runAuthGitHub(cmd, args, reg, *dataDir, log)
 		},
 	}
 
@@ -100,12 +102,21 @@ const ghLoginToken = "gh auth login --hostname github.com --git-protocol https -
 // --with-token is warned about.
 const tokenExpiryWarning = 7 * 24 * time.Hour
 
-func runAuthGitHub(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
+func runAuthGitHub(
+	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+) error {
 	name := args[0]
 
 	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
 		return err
+	}
+
+	public := boolFlag(cmd, "public")
+	if public {
+		if err := checkPublicAddress(reg, st); err != nil {
+			return err
+		}
 	}
 
 	withToken := boolFlag(cmd, "with-token")
@@ -137,8 +148,6 @@ func runAuthGitHub(cmd *cobra.Command, args []string, dataDir string, log *slog.
 	if _, err := sshConfigFile(dataDir); err != nil {
 		return err
 	}
-
-	public := boolFlag(cmd, "public")
 
 	host, err := connectAddress(cmd, dataDir, st, timeout, public, log)
 	if err != nil {

@@ -1,0 +1,337 @@
+package podman
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os/exec"
+	"slices"
+	"strings"
+)
+
+// engine is what runs boxes: podman, or a fake in tests. Every method that
+// looks something up returns nil for what does not exist.
+type engine interface {
+	container(ctx context.Context, ref string) (*container, error)
+	volume(ctx context.Context, name string) (*volume, error)
+	image(ctx context.Context, ref string) (*image, error)
+
+	// build builds the image tag from containerfile, with no build context,
+	// labeled with labels.
+	build(ctx context.Context, tag string, labels map[string]string, containerfile string) error
+	createVolume(ctx context.Context, name string, labels map[string]string) error
+
+	// createContainer creates a container, without starting it, and
+	// returns its ID.
+	createContainer(ctx context.Context, spec containerSpec) (string, error)
+	start(ctx context.Context, id string) error
+	stop(ctx context.Context, id string) error
+
+	// exec runs args in the running container id, with stdin, if not nil,
+	// as their standard input, and returns their output.
+	exec(ctx context.Context, id string, stdin io.Reader, args ...string) ([]byte, error)
+
+	removeContainer(ctx context.Context, id string) error
+	removeVolume(ctx context.Context, name string) error
+	removeImage(ctx context.Context, ref string) error
+}
+
+// container is a container, as an engine reports it.
+type container struct {
+	id, name string
+
+	// status is podman's: "running", "exited", "created" and so on.
+	status string
+	labels map[string]string
+}
+
+// running reports whether the container is running.
+func (c *container) running() bool { return c.status == "running" }
+
+// volume is a named volume, as an engine reports it.
+type volume struct {
+	name   string
+	labels map[string]string
+}
+
+// image is an image, as an engine reports it.
+type image struct {
+	id     string
+	labels map[string]string
+}
+
+// containerSpec is how a box's container is created.
+type containerSpec struct {
+	name, hostname, image string
+	labels                map[string]string
+
+	// mounts are the volumes the container mounts, by name, and where.
+	mounts []mount
+}
+
+// mount is a volume mounted in a container.
+type mount struct {
+	volume, path string
+}
+
+// stopTimeout is how long podman gives a container's systemd to shut down
+// before it kills the container.
+const stopTimeout = "30"
+
+// podmanCLI is the engine that runs the podman command.
+type podmanCLI struct {
+	// run runs podman with args and stdin, if not nil, and returns its
+	// standard output, or an error with what it reported. A variable for
+	// tests.
+	run func(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error)
+}
+
+func newPodmanCLI() *podmanCLI {
+	return &podmanCLI{run: runPodman}
+}
+
+// errNoPodman reports that podman is not installed.
+var errNoPodman = errors.New("podman is not installed: install it to run codeboxes on this machine " +
+	"(see https://podman.io/docs/installation)")
+
+// runPodman runs the podman command.
+func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+	bin, err := exec.LookPath("podman")
+	if err != nil {
+		return nil, errNoPodman
+	}
+
+	var stdout, stderr bytes.Buffer
+
+	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: podman, with arguments codebox builds.
+	cmd.Stdin = stdin
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		return stdout.Bytes(), &commandError{args: args, err: err, stderr: lastLines(stderr.String(), 20)}
+	}
+
+	return stdout.Bytes(), nil
+}
+
+// commandError is a podman command that failed.
+type commandError struct {
+	args   []string
+	err    error
+	stderr string
+}
+
+func (e *commandError) Error() string {
+	msg := fmt.Sprintf("podman %s: %v", e.args[0], e.err)
+	if e.stderr != "" {
+		msg += ": " + e.stderr
+	}
+
+	return msg
+}
+
+func (e *commandError) Unwrap() error { return e.err }
+
+// exitCode returns the exit status of the command err reports, or -1 for
+// another error.
+func exitCode(err error) int {
+	var exited interface{ ExitCode() int }
+	if errors.As(err, &exited) {
+		return exited.ExitCode()
+	}
+
+	return -1
+}
+
+// lastLines returns the last n lines of s, trimmed.
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// exists reports whether 'podman <kind> exists ref' finds it: it exits 1
+// for what does not exist.
+func (p *podmanCLI) exists(ctx context.Context, kind, ref string) (bool, error) {
+	_, err := p.run(ctx, nil, kind, "exists", ref)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case exitCode(err) == 1:
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// inspect inspects ref, which exists, into one element of out's slice.
+func (p *podmanCLI) inspect(ctx context.Context, kind, ref string, out any) error {
+	data, err := p.run(ctx, nil, kind, "inspect", "--format", "json", ref)
+	if err != nil {
+		return err
+	}
+
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("reading 'podman %s inspect %s': %w", kind, ref, err)
+	}
+
+	return nil
+}
+
+func (p *podmanCLI) container(ctx context.Context, ref string) (*container, error) {
+	if ok, err := p.exists(ctx, "container", ref); !ok || err != nil {
+		return nil, err
+	}
+
+	var found []struct {
+		ID     string `json:"Id"`
+		Name   string
+		State  struct{ Status string }
+		Config struct {
+			Labels map[string]string
+		}
+	}
+
+	if err := p.inspect(ctx, "container", ref, &found); err != nil || len(found) == 0 {
+		return nil, err
+	}
+
+	c := found[0]
+
+	return &container{id: c.ID, name: c.Name, status: c.State.Status, labels: c.Config.Labels}, nil
+}
+
+func (p *podmanCLI) volume(ctx context.Context, name string) (*volume, error) {
+	if ok, err := p.exists(ctx, "volume", name); !ok || err != nil {
+		return nil, err
+	}
+
+	var found []struct {
+		Name   string
+		Labels map[string]string
+	}
+
+	if err := p.inspect(ctx, "volume", name, &found); err != nil || len(found) == 0 {
+		return nil, err
+	}
+
+	return &volume{name: found[0].Name, labels: found[0].Labels}, nil
+}
+
+func (p *podmanCLI) image(ctx context.Context, ref string) (*image, error) {
+	if ok, err := p.exists(ctx, "image", ref); !ok || err != nil {
+		return nil, err
+	}
+
+	var found []struct {
+		ID     string `json:"Id"`
+		Labels map[string]string
+	}
+
+	if err := p.inspect(ctx, "image", ref, &found); err != nil || len(found) == 0 {
+		return nil, err
+	}
+
+	return &image{id: found[0].ID, labels: found[0].Labels}, nil
+}
+
+// labelArgs returns labels as podman's --label options.
+func labelArgs(labels map[string]string) []string {
+	args := make([]string, 0, 2*len(labels))
+
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
+		args = append(args, "--label", k+"="+labels[k])
+	}
+
+	return args
+}
+
+func (p *podmanCLI) build(ctx context.Context, tag string, labels map[string]string, containerfile string) error {
+	args := append([]string{"build", "--tag", tag}, labelArgs(labels)...)
+
+	// "-" reads the Containerfile from standard input, with no context:
+	// nothing of the directory codebox runs in is sent to the build.
+	_, err := p.run(ctx, strings.NewReader(containerfile), append(args, "-")...)
+
+	return err
+}
+
+func (p *podmanCLI) createVolume(ctx context.Context, name string, labels map[string]string) error {
+	args := append([]string{"volume", "create"}, labelArgs(labels)...)
+	_, err := p.run(ctx, nil, append(args, name)...)
+
+	return err
+}
+
+func (p *podmanCLI) createContainer(ctx context.Context, spec containerSpec) (string, error) {
+	args := []string{"create", "--name", spec.name, "--hostname", spec.hostname, "--systemd", "always"}
+	args = append(args, labelArgs(spec.labels)...)
+
+	for _, m := range spec.mounts {
+		args = append(args, "--volume", m.volume+":"+m.path)
+	}
+
+	out, err := p.run(ctx, nil, append(args, spec.image)...)
+	if err != nil {
+		return "", err
+	}
+
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", fmt.Errorf("podman create %s reported no container ID", spec.name)
+	}
+
+	return id, nil
+}
+
+func (p *podmanCLI) start(ctx context.Context, id string) error {
+	_, err := p.run(ctx, nil, "start", id)
+
+	return err
+}
+
+func (p *podmanCLI) stop(ctx context.Context, id string) error {
+	_, err := p.run(ctx, nil, "stop", "--time", stopTimeout, id)
+
+	return err
+}
+
+func (p *podmanCLI) exec(ctx context.Context, id string, stdin io.Reader, args ...string) ([]byte, error) {
+	flags := []string{"exec"}
+	if stdin != nil {
+		flags = append(flags, "--interactive")
+	}
+
+	return p.run(ctx, stdin, append(append(flags, id), args...)...)
+}
+
+func (p *podmanCLI) removeContainer(ctx context.Context, id string) error {
+	_, err := p.run(ctx, nil, "rm", "--force", "--time", stopTimeout, id)
+
+	return err
+}
+
+func (p *podmanCLI) removeVolume(ctx context.Context, name string) error {
+	_, err := p.run(ctx, nil, "volume", "rm", name)
+
+	return err
+}
+
+func (p *podmanCLI) removeImage(ctx context.Context, ref string) error {
+	_, err := p.run(ctx, nil, "image", "rm", ref)
+
+	return err
+}

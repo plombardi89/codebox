@@ -1,0 +1,387 @@
+package podman
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"log/slog"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/spf13/pflag"
+	"golang.org/x/crypto/ssh"
+
+	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/state"
+)
+
+const testAuthKey = "tskey-auth-test"
+
+// newRequest returns the request that creates a tailnet box called mybox,
+// with a fresh key pair and the profile packages python3.
+func newRequest(t *testing.T) provider.Request {
+	t.Helper()
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	authorized := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+
+	keyID, err := provider.KeyID(authorized)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return provider.Request{
+		Box:              &state.Box{Name: "mybox", Provider: Name, Network: state.NetworkTailscale},
+		Config:           &Config{},
+		SSHPublicKey:     authorized,
+		KeyID:            keyID,
+		UserData:         provider.NewSecret("#cloud-config\n"),
+		TailscaleAuthKey: provider.NewSecret(testAuthKey),
+		ExtraPackages:    []string{"python3"},
+	}
+}
+
+// existing returns req as it acts on the box as it exists.
+func existing(req provider.Request) provider.Request {
+	req.UserData, req.TailscaleAuthKey, req.ExtraPackages = provider.Secret{}, provider.Secret{}, nil
+
+	return req
+}
+
+// created returns a provider and its engine with the box req creates.
+func created(t *testing.T, req provider.Request) (*podmanProvider, *fakeEngine) {
+	t.Helper()
+
+	p, e := newTestProvider()
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("creating Up: %v", err)
+	}
+
+	return p, e
+}
+
+// TestCreate_BuildsJoinsAndRecords: a box's image is built with its prompt
+// and profile packages; its container mounts its volumes, has its tailnet
+// name, and joins the tailnet with the auth key, which is given on standard
+// input, not on the command line. What it made is recorded, on this machine,
+// and the box has no public address.
+func TestCreate_BuildsJoinsAndRecords(t *testing.T) {
+	req := newRequest(t)
+	_, e := created(t, req)
+
+	st, n := req.Box, resourceNames("mybox", req.KeyID)
+
+	if len(e.builds) != 1 || !strings.Contains(e.builds[0], "[codebox:mybox]") ||
+		!strings.Contains(e.builds[0], "'python3'") {
+		t.Errorf("built %q, want the box's prompt and profile packages", e.builds)
+	}
+
+	spec := e.uses[st.VMID]
+	if spec.name != "codebox-mybox" || spec.hostname != "codebox-mybox" ||
+		!slices.Equal(spec.mounts, []mount{{n.homeVolume, "/home/dev"}, {n.tailscaleVolume, "/var/lib/tailscale"}}) {
+		t.Errorf("container created as %+v", spec)
+	}
+
+	if len(e.execs) != 1 {
+		t.Fatalf("ran %d commands in the container, want the join", len(e.execs))
+	}
+
+	join := e.execs[0]
+	if want := []string{"sh", "-c", joinScript, "join", "codebox-mybox"}; !slices.Equal(join.args, want) ||
+		join.stdin != testAuthKey || join.id != st.VMID {
+		t.Errorf("join ran %q in %s with %q on stdin", join.args, join.id, join.stdin)
+	}
+
+	want := map[string]string{
+		KeyHost: testHost, KeyContainerID: st.VMID, KeyImage: n.image,
+		KeyHomeVolume: n.homeVolume, KeyTailscaleVolume: n.tailscaleVolume,
+	}
+
+	for k, v := range want {
+		if st.ProviderData[k] != v {
+			t.Errorf("ProviderData[%s] = %q, want %q", k, st.ProviderData[k], v)
+		}
+	}
+
+	if st.Status != state.StatusUp || st.IP != "" || st.Image != n.image {
+		t.Errorf("box recorded as %q at %q from %q", st.Status, st.IP, st.Image)
+	}
+}
+
+func TestJoinScript_KeepsTheKeyOffTheCommandLine(t *testing.T) {
+	for _, want := range []string{
+		"cat > " + authKeyPath, "--auth-key=file:" + authKeyPath, `--hostname="$1"`, "--ssh",
+		"--accept-dns=false", "rm -f " + authKeyPath,
+	} {
+		if !strings.Contains(joinScript, want) {
+			t.Errorf("join script has no %q", want)
+		}
+	}
+}
+
+// TestCreate_ContainerThatCannotJoinIsRemoved: a box resumed is given no auth
+// key, so a container that could not join the tailnet would never join it.
+// It is removed, and the next create makes another, with the volumes and
+// image of the first.
+func TestCreate_ContainerThatCannotJoinIsRemoved(t *testing.T) {
+	p, e := newTestProvider()
+	e.fail["exec"] = errFake
+	e.execOutput = "backend error: invalid key: unable to validate API key\n"
+
+	req := newRequest(t)
+	st := req.Box
+
+	err := p.Up(t.Context(), req)
+	if err == nil || !strings.Contains(err.Error(), "invalid key") || !strings.Contains(err.Error(), "codebox up mybox") {
+		t.Fatalf("Up = %v, want the join's failure, and how to try again", err)
+	}
+
+	if len(e.containers) != 0 || st.ProviderData[KeyContainerID] != "" || st.VMID != "" {
+		t.Errorf("the container is left: %d containers, recorded %q, VMID %q",
+			len(e.containers), st.ProviderData[KeyContainerID], st.VMID)
+	}
+
+	if len(e.volumes) != 2 || len(e.images) != 1 {
+		t.Errorf("%d volumes and %d images left, want the box's two and one", len(e.volumes), len(e.images))
+	}
+
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
+	}
+
+	delete(e.fail, "exec")
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("creating Up again: %v", err)
+	}
+
+	if len(e.volumes) != 2 || st.Status != state.StatusUp {
+		t.Errorf("%d volumes, box %q; want the box up with the volumes it had", len(e.volumes), st.Status)
+	}
+}
+
+// TestRefusesABoxOnAnotherMachine: a box's container and volumes are on the
+// machine that created it, where alone it can be acted on. Elsewhere every
+// operation refuses, saying where it runs, and changes nothing.
+func TestRefusesABoxOnAnotherMachine(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+
+	req.Box.ProviderData[KeyHost] = "laptop"
+	writes := e.writeCount()
+
+	for name, op := range map[string]func() error{
+		"resuming Up":  func() error { return p.Up(t.Context(), existing(req)) },
+		"creating Up":  func() error { return p.Up(t.Context(), req) },
+		"Down":         func() error { return p.Down(t.Context(), existing(req)) },
+		"DestroyVM":    func() error { return p.DestroyVM(t.Context(), existing(req)) },
+		"Delete":       func() error { return p.Delete(t.Context(), existing(req)) },
+		"Status":       func() error { return p.Status(t.Context(), existing(req)) },
+		"CheckRebuild": func() error { return p.CheckRebuild(t.Context(), req) },
+	} {
+		err := op()
+		if !errors.Is(err, errOtherHost) || !strings.Contains(err.Error(), "laptop") ||
+			!strings.Contains(err.Error(), testHost) {
+			t.Errorf("%s = %v, want errOtherHost, naming both machines", name, err)
+		}
+	}
+
+	if e.writeCount() != writes {
+		t.Error("refused operations changed something")
+	}
+
+	p.hostname = func() (string, error) { return "", errFake }
+
+	if err := p.Down(t.Context(), existing(req)); !errors.Is(err, errFake) {
+		t.Errorf("Down with no name for this machine = %v, want the failure", err)
+	}
+}
+
+// TestCreate_Refusals: a podman box is reached only over the tailnet, so it
+// cannot be created without an auth key, or for its public address, and its
+// profile packages must be package names. Each is refused before anything
+// is made, by CheckRebuild as by a create.
+func TestCreate_Refusals(t *testing.T) {
+	for name, change := range map[string]func(*provider.Request){
+		"no auth key":         func(r *provider.Request) { r.TailscaleAuthKey = provider.Secret{} },
+		"a public box":        func(r *provider.Request) { r.Box.Network = state.NetworkPublic },
+		"a bad package":       func(r *provider.Request) { r.ExtraPackages = []string{"$(id)"} },
+		"another's settings":  func(r *provider.Request) { r.Config = struct{}{} },
+		"a box of the name's": func(r *provider.Request) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, e := newTestProvider()
+
+			if name == "a box of the name's" {
+				if err := p.Up(t.Context(), newRequest(t)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			req := newRequest(t)
+			change(&req)
+
+			writes := e.writeCount()
+
+			if err := p.CheckRebuild(t.Context(), req); err == nil {
+				t.Error("CheckRebuild accepted it")
+			}
+
+			if err := p.Up(t.Context(), req); err == nil {
+				t.Error("Up created it")
+			}
+
+			if e.writeCount() != writes {
+				t.Error("a refused create changed something")
+			}
+		})
+	}
+}
+
+// TestRebuild_LeavesTheTailnetAndReplacesTheImage: a rebuild takes a running
+// box off the tailnet before its container goes, so that the name is free
+// for the new one, and the new image replaces the old, which is removed.
+// Neither failing stops the rebuild.
+func TestRebuild_LeavesTheTailnetAndReplacesTheImage(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		req := newRequest(t)
+		p, e := created(t, req)
+		first := e.imageLocked(req.Box.ProviderData[KeyImage]).id
+
+		if failing {
+			e.fail["exec"] = errFake
+		}
+
+		if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+			t.Fatalf("DestroyVM (failing %v): %v", failing, err)
+		}
+
+		if last := e.execs[len(e.execs)-1]; !slices.Equal(last.args, []string{"tailscale", "logout"}) {
+			t.Errorf("last ran %q, want the box to leave the tailnet", last.args)
+		}
+
+		delete(e.fail, "exec")
+
+		if failing {
+			e.fail["removeImage"] = errFake
+		}
+
+		if err := p.Up(t.Context(), req); err != nil {
+			t.Fatalf("rebuilding Up (failing %v): %v", failing, err)
+		}
+
+		_, kept := e.images[first]
+		if kept != failing || len(e.images) != 2-boolInt(!failing) {
+			t.Errorf("failing %v: the first image kept %v, %d images", failing, kept, len(e.images))
+		}
+	}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+
+	return 0
+}
+
+// TestEngineFailures: podman failing at any step fails the operation, with
+// what failed.
+func TestEngineFailures(t *testing.T) {
+	create := func(p *podmanProvider, req provider.Request) error { return p.Up(t.Context(), req) }
+	resume := func(p *podmanProvider, req provider.Request) error { return p.Up(t.Context(), existing(req)) }
+	down := func(p *podmanProvider, req provider.Request) error { return p.Down(t.Context(), existing(req)) }
+	destroy := func(p *podmanProvider, req provider.Request) error { return p.DestroyVM(t.Context(), existing(req)) }
+	remove := func(p *podmanProvider, req provider.Request) error { return p.Delete(t.Context(), existing(req)) }
+
+	for _, tt := range []struct {
+		op, want string
+		// exists is set for a failure on a box that has been created, and
+		// before is what is done to it first; nil for nothing.
+		exists bool
+		before func(p *podmanProvider, req provider.Request) error
+		run    func(p *podmanProvider, req provider.Request) error
+	}{
+		{"build", "building the box's image", false, nil, create},
+		{"createVolume", "creating volume", false, nil, create},
+		{"createContainer", "creating container", false, nil, create},
+		{"start", "starting container", false, nil, create},
+		{"container", "looking up container", false, nil, create},
+		{"start", "starting container", true, down, resume},
+		{"stop", "stopping container", true, nil, down},
+		{"removeContainer", "removing container", true, nil, destroy},
+		{"removeVolume", "removing volume", true, nil, destroy},
+		{"removeImage", "removing image", true, nil, remove},
+	} {
+		p, e := newTestProvider()
+		req := newRequest(t)
+
+		if tt.exists {
+			if err := p.Up(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if tt.before != nil {
+			if err := tt.before(p, req); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		e.fail[tt.op] = errFake
+
+		if err := tt.run(p, req); !errors.Is(err, errFake) || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s failing: %v, want %q and the failure", tt.op, err, tt.want)
+		}
+	}
+}
+
+func TestStatus(t *testing.T) {
+	for status, want := range map[string]string{
+		"running": state.StatusUp, "exited": state.StatusDown, "created": state.StatusDown,
+		"stopped": state.StatusDown, "paused": state.StatusUnknown,
+	} {
+		req := newRequest(t)
+		p, e := created(t, req)
+		e.containers[req.Box.VMID].status = status
+
+		if err := p.Status(t.Context(), existing(req)); err != nil || req.Box.Status != want {
+			t.Errorf("a container %s: Status = %v, box %q; want %q", status, err, req.Box.Status, want)
+		}
+	}
+}
+
+func TestNew(t *testing.T) {
+	p := New(slog.New(slog.DiscardHandler))
+
+	pp, ok := p.(*podmanProvider)
+	if !ok || p.Name() != "podman" || !pp.UsesTailscaleSSH() {
+		t.Fatalf("New = %T named %q", p, p.Name())
+	}
+
+	if _, ok := pp.engine.(*podmanCLI); !ok {
+		t.Errorf("engine = %T, want podman", pp.engine)
+	}
+
+	fs := pflag.NewFlagSet("up", pflag.ContinueOnError)
+	p.RegisterFlags(fs)
+
+	if fs.HasFlags() {
+		t.Error("the podman provider has flags")
+	}
+
+	if cfg, err := p.ParseConfig(fs); err != nil || cfg == nil {
+		t.Errorf("ParseConfig = %v, %v", cfg, err)
+	}
+}

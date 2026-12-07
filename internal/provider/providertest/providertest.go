@@ -271,6 +271,7 @@ func (b *box) create(e *env) provider.Request {
 	req := b.existing(e)
 	req.SSHPrivateKey = provider.NewSecret(b.private)
 	req.UserData = provider.NewSecret("#cloud-config\n")
+	req.TailscaleAuthKey = provider.NewSecret("tskey-auth-conformance")
 
 	return req
 }
@@ -307,7 +308,9 @@ func (e *env) mustDelete(req provider.Request) {
 	}
 }
 
-// expectVM checks the state of the box's VM in the cloud and as recorded.
+// expectVM checks the state of the box's VM in the cloud and as recorded. A
+// running box of a provider with a cloud firewall has a public address, which
+// the firewall protects; one without, reached only over the tailnet, has none.
 func (e *env) expectVM(b *box, want VMState) {
 	e.t.Helper()
 
@@ -317,8 +320,9 @@ func (e *env) expectVM(b *box, want VMState) {
 
 	switch want {
 	case VMRunning:
-		if b.st.Status != state.StatusUp || b.st.IP == "" {
-			e.t.Errorf("box recorded as %q at %q, want up with an address", b.st.Status, b.st.IP)
+		if b.st.Status != state.StatusUp || (e.fw != nil) != (b.st.IP != "") {
+			e.t.Errorf("box recorded as %q at %q, want up, with a public address if it has a firewall",
+				b.st.Status, b.st.IP)
 		}
 	case VMStopped:
 		if b.st.Status != state.StatusDown {
@@ -698,7 +702,10 @@ func testDeleteFindsUnrecorded(e *env) {
 // on that box's. Every operation refuses, before it changes anything.
 func testKeyIdentityRequired(e *env) {
 	b := e.createdBox()
-	e.mustAllow(b, rangeA, true)
+
+	if e.fw != nil {
+		e.mustAllow(b, rangeA, true)
+	}
 
 	for _, keyID := range []string{"", "not-a-key-id"} {
 		req := b.existing(e)
@@ -723,7 +730,10 @@ func testNotOwnedRefused(e *env) {
 	for _, keyID := range []string{otherKeyID, ""} {
 		b := e.newBox("mybox-" + strconv.Itoa(len(keyID)))
 		e.mustUp(b.create(e))
-		e.mustAllow(b, rangeA, true)
+
+		if e.fw != nil {
+			e.mustAllow(b, rangeA, true)
+		}
 
 		e.c.GiveToAnotherBox(e.t, b.st, keyID)
 

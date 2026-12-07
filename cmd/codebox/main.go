@@ -19,6 +19,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
+	"github.com/plombardi89/codebox/internal/provider/podman"
 )
 
 func main() {
@@ -54,6 +55,7 @@ func run() int {
 	reg := provider.NewRegistry()
 	reg.MustRegister(azure.New(log))
 	reg.MustRegister(hetzner.New(log))
+	reg.MustRegister(podman.New(log))
 
 	err := cli.Execute(ctx, reg, log, &levelVar)
 

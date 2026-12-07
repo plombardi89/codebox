@@ -19,16 +19,17 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
-func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newOpenCodeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "opencode <name>",
 		Short:             "Attach to the OpenCode server running on a codebox",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runOpenCode(cmd, args, *dataDir, log)
+			return runOpenCode(cmd, args, reg, *dataDir, log)
 		},
 	}
 
@@ -42,7 +43,9 @@ func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return cmd
 }
 
-func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
+func runOpenCode(
+	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+) error {
 	name := args[0]
 
 	st, err := loadRunningBox(dataDir, name)
@@ -78,6 +81,11 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	}
 
 	public := boolFlag(cmd, "public")
+	if public {
+		if err := checkPublicAddress(reg, st); err != nil {
+			return err
+		}
+	}
 
 	host, err := connectAddress(cmd, dataDir, st, timeout, public, log)
 	if err != nil {

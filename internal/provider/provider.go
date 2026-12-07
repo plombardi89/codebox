@@ -155,6 +155,14 @@ type Request struct {
 	// it must create a VM returns ErrNeedsCreate instead.
 	UserData Secret
 
+	// TailscaleAuthKey is the auth key a tailnet box joins the tailnet with,
+	// and ExtraPackages the packages of its profile, for a provider that sets
+	// a box up itself rather than with UserData. They are set with UserData,
+	// and empty when resuming a box; the key is empty too for a box that does
+	// not join the tailnet.
+	TailscaleAuthKey Secret
+	ExtraPackages    []string
+
 	// AllowedSSHCIDRs lists the source ranges permitted to reach the box's
 	// SSH port from the public internet.
 	//
