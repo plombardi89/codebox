@@ -282,6 +282,20 @@ type KeyEscrower interface {
 	EscrowsPrivateKey() bool
 }
 
+// TailscaleSSH is implemented by a provider whose tailnet boxes run Tailscale
+// SSH: tailscaled answers SSH on the box's tailnet address, on port 22, and
+// logs the connecting tailnet machine in as the tailnet policy allows, with
+// no key. codebox reaches such a box that way, and offers it no key.
+//
+// Tailscale SSH answers as soon as the box joins the tailnet, which can be
+// long before the box has finished booting, so its answering says less about
+// a box's readiness than sshd's does.
+type TailscaleSSH interface {
+	// UsesTailscaleSSH reports whether the provider's tailnet boxes are
+	// reached with Tailscale SSH rather than with the box's key.
+	UsesTailscaleSSH() bool
+}
+
 // Registry holds named Provider implementations and allows lookup by name.
 //
 // A Registry is built once during start-up and is read-only thereafter; it is

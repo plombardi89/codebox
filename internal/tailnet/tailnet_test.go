@@ -104,6 +104,29 @@ func TestResolve_UsesTheIPWithoutMagicDNS(t *testing.T) {
 	}
 }
 
+// TestResolve_PrefersIPv4WithoutMagicDNS: of a machine's Tailscale IPs, its
+// IPv4 address is used, whatever order they are listed in, and its IPv6
+// address only when it has no other.
+func TestResolve_PrefersIPv4WithoutMagicDNS(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ ips, want string }{
+		{`["fd7a:115c:a1e0::5", "100.64.0.5"]`, "100.64.0.5"},
+		{`["fd7a:115c:a1e0::5"]`, "fd7a:115c:a1e0::5"},
+	} {
+		addr, err := resolve([]byte(`{"BackendState": "Running", "CurrentTailnet": {"MagicDNSEnabled": false}, "Peer": {
+			"nodekey:a": {"HostName": "codebox-mybox", "Online": true, "TailscaleIPs": `+tt.ips+`}
+		}}`), "codebox-mybox")
+		if err != nil {
+			t.Fatalf("resolve with %s: %v", tt.ips, err)
+		}
+
+		if addr != tt.want {
+			t.Errorf("address with %s = %q, want %q", tt.ips, addr, tt.want)
+		}
+	}
+}
+
 // TestResolve_ReportsAMissingCLI runs the real lookup with an empty PATH and
 // nothing where the Tailscale app would install the CLI, so the answer does
 // not depend on whether the machine running the test has Tailscale.

@@ -237,7 +237,7 @@ func boxSSHTarget(
 		return sshTarget{}, fmt.Errorf("adding an Include of %s to ~/.ssh/config: %w", configFile, err)
 	}
 
-	opts, err := sshconfig.Options(dataDir, st.Name, host, st.SSHPort)
+	opts, err := sshconfig.Options(dataDir, st.Name, host, sshconfig.BoxAccess(st))
 	if err != nil {
 		return sshTarget{}, err
 	}
@@ -277,7 +277,7 @@ func pointBoxEntry(ctx context.Context, dataDir string, st *state.Box, host stri
 
 	// The edit waits for the lock on ssh_config with a deadline of its own.
 	//nolint:contextcheck // See note above; ctx bounds the wait for the box's lock.
-	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, host, now.SSHPort); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, host, sshconfig.BoxAccess(now)); err != nil {
 		return "", fmt.Errorf("writing the box's SSH config entry: %w", err)
 	}
 

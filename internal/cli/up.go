@@ -436,11 +436,31 @@ func buildCreateRequest(
 	st.Profile = in.profile
 	st.SSHAllowCIDR = in.sshAllowCIDR
 
+	// How the new VM is reached over SSH: a tailnet box of a provider that
+	// runs Tailscale SSH with it, and every other with its key, on sshd.
+	wasTailscaleSSH := st.TailscaleSSH
+	st.TailscaleSSH = in.network == state.NetworkTailscale && usesTailscaleSSH(p)
+
+	switch {
+	case st.TailscaleSSH:
+		st.SSHPort = state.TailscaleSSHPort
+	case wasTailscaleSSH:
+		st.SSHPort = state.DefaultSSHPort
+	}
+
 	// A new VM is a new machine on the tailnet, which may be given a
 	// different name than its predecessor; it is resolved afresh.
 	st.TailscaleHost = ""
 
 	return req, nil
+}
+
+// usesTailscaleSSH reports whether the tailnet boxes of p are reached with
+// Tailscale SSH.
+func usesTailscaleSSH(p provider.Provider) bool {
+	t, ok := p.(provider.TailscaleSSH)
+
+	return ok && t.UsesTailscaleSSH()
 }
 
 // prepareNewBox validates everything needed to create a box, then creates
@@ -734,7 +754,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 		hostKeys := hostkey.NewVerifier(sshDir, name)
 
 		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
-			st.SSHPort, timeout, log,
+			sshconfig.BoxAccess(st), timeout, log,
 			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
 		if err != nil {
 			// The recorded tailnet name is kept: without it, later commands
@@ -847,7 +867,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 			"name", name, "error", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), st.SSHPort); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), sshconfig.BoxAccess(st)); err != nil {
 		return fmt.Errorf("updating the SSH config entry: %w", err)
 	}
 
