@@ -11,7 +11,7 @@ permissions:
 
 env:
   # Must match GOLANGCI_VERSION in the Makefile, which explains why.
-  GOLANGCI_VERSION: 2.13.1
+  GOLANGCI_VERSION: 2.15.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -87,5 +87,5 @@ jobs:
       # unpinned tool makes the build non-reproducible.
       - name: govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck ./...
