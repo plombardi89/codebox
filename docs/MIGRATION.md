@@ -174,6 +174,11 @@ rather than `Firewaller`: the firewall operations are written once, as
 `FirewallStore` is optional, since a provider whose boxes are reachable only
 over the tailnet has no public address to protect: codebox refuses the
 firewall commands, and `--no-tailscale`, for its boxes, and the suite skips
-its firewall scenarios. See `internal/provider/provider.go`,
+its firewall scenarios. A provider whose tailnet boxes run Tailscale SSH
+implements `provider.TailscaleSSH`, and codebox reaches them on port 22 with
+no key. A provider that sets a box up itself, rather than with cloud-init,
+reads the auth key and the profile's packages from the request's
+`TailscaleAuthKey` and `ExtraPackages`, and builds the box from
+`internal/boxsetup`, as cloud-init does. See `internal/provider/provider.go`,
 `internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
 `internal/provider/providertest`, the suite every provider runs.
