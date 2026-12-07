@@ -1,8 +1,8 @@
 module github.com/plombardi89/codebox
 
-go 1.26.0
+go 1.27.0
 
-toolchain go1.26.11
+toolchain go1.27.4
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.21.0
