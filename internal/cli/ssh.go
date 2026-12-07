@@ -22,8 +22,20 @@ import (
 
 func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
-		Use:               "ssh <name>",
-		Short:             "SSH into a codebox",
+		Use:   "ssh <name>",
+		Short: "SSH into a codebox",
+		Long: "SSH into a codebox.\n\n" +
+			"ssh reads codebox's own SSH config file, ssh_config in the data directory, and no\n" +
+			"other: neither ~/.ssh/config nor the system's ssh_config applies, and codebox\n" +
+			"leaves both alone.\n\n" +
+			"--user-ssh-config connects through your own SSH configuration instead. It first\n" +
+			"adds an Include of codebox's ssh_config at the top of ~/.ssh/config, if there is\n" +
+			"none, backing the file up the first time, so that afterwards a plain\n" +
+			"'ssh codebox-<name>' works from anywhere. Your settings for every host then apply\n" +
+			"to the box, but not to how it is reached or which host key it must present: the\n" +
+			"box's own options are passed on the command line, where they win. If several\n" +
+			"data directories that each have a box of that name are included, a plain\n" +
+			"'ssh codebox-<name>' reaches the first one's.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -32,6 +44,9 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	}
 
 	cmd.Flags().Bool("manual", false, "print the ssh command instead of executing it")
+	cmd.Flags().Bool("user-ssh-config", false,
+		"include codebox's ssh_config in ~/.ssh/config, if it is not, and connect through your own SSH "+
+			"configuration; 'ssh codebox-<name>' then works too")
 	addPublicFlag(cmd)
 
 	addWaitFlag(cmd, "")
@@ -48,7 +63,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 	}
 
 	manual := boolFlag(cmd, "manual")
-	public := boolFlag(cmd, "public")
+	route := sshRoute{public: boolFlag(cmd, "public"), userConfig: boolFlag(cmd, "user-ssh-config")}
 
 	// --wait: poll until SSH is reachable before connecting.
 	timeout, err := waitTimeout(cmd)
@@ -58,15 +73,14 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 
 	// First, so a data directory ssh cannot be pointed into fails before
 	// any wait.
-	configFile, err := sshConfigFile(dataDir)
-	if err != nil {
+	if _, err := sshConfigFile(dataDir); err != nil {
 		return err
 	}
 
 	var host string
 
 	switch {
-	case manual && public:
+	case manual && route.public:
 		if host, err = publicAddress(st); err != nil {
 			return err
 		}
@@ -79,7 +93,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 			}
 		}
 	default:
-		if host, err = connectAddress(cmd, dataDir, st, timeout, public, log); err != nil {
+		if host, err = connectAddress(cmd, dataDir, st, timeout, route.public, log); err != nil {
 			return err
 		}
 	}
@@ -90,7 +104,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		}
 	}
 
-	target, err := boxSSHTarget(cmd.Context(), dataDir, configFile, st, host, public, log)
+	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, route, log)
 	if err != nil {
 		return err
 	}
@@ -160,38 +174,75 @@ func (t sshTarget) args(extra ...string) []string {
 	return slices.Concat(t.options, extra, []string{t.destination})
 }
 
-// boxSSHTarget points the box's entry in codebox's ssh_config, configFile,
-// at host, where the box was just found, and returns how ssh reaches it
-// there: with -F configFile and the box's alias.
+// sshRoute is how ssh is to reach a box.
+type sshRoute struct {
+	// public is set when ssh connects to the box's public address, the
+	// break-glass path.
+	public bool
+	// userConfig is set when ssh reads the user's own configuration, made
+	// to include codebox's ssh_config, rather than that file alone.
+	userConfig bool
+}
+
+// boxSSHTarget points the box's entry in codebox's ssh_config at host, where
+// the box was just found, and returns how ssh reaches it there, by route.
 //
-// ssh then reads that file alone -- neither the user's ~/.ssh/config nor
-// the system's ssh_config -- so nothing but the box's entry decides how the
-// box is reached, which key it is offered, or which host key it must
-// present; see sshconfig.Options. host is passed on the command line as
-// well, where it wins over the entry. With public, it is the box's public
-// address, which only this command uses: the entry keeps the address the
-// box has over the tailnet, which file sync goes on using.
+// By default ssh is run with -F and codebox's ssh_config, and reads that file
+// and no other -- neither the user's ~/.ssh/config nor the system's
+// ssh_config -- so nothing but the box's entry decides how the box is reached,
+// which key it is offered, or which host key it must present; see
+// sshconfig.Options. host is passed on the command line as well, where it
+// wins over the entry. With route.public, it is the box's public address,
+// which only this command uses: the entry keeps the address the box has over
+// the tailnet, which file sync goes on using.
+//
+// With route.userConfig, ssh reads the user's configuration, which is made
+// to include codebox's ssh_config first, and connects to the box's internal
+// alias, which no box in another data directory that is included too has.
+// Every option of the box's entry, and host, is passed on the command line,
+// where it wins over whatever the user's configuration says, wherever it says
+// it: only what the entry leaves unset is the user's to set.
 func boxSSHTarget(
-	ctx context.Context, dataDir, configFile string, st *state.Box, host string, public bool, log *slog.Logger,
+	ctx context.Context, dataDir string, st *state.Box, host string, route sshRoute, log *slog.Logger,
 ) (sshTarget, error) {
+	configFile, err := sshConfigFile(dataDir)
+	if err != nil {
+		return sshTarget{}, err
+	}
+
 	hostName, err := sshconfig.HostName(host)
 	if err != nil {
 		return sshTarget{}, err
 	}
 
 	entryHost := host
-	if public {
+	if route.public {
 		entryHost = st.Host()
 	}
 
-	if _, err := pointBoxEntry(ctx, dataDir, st, entryHost, log); err != nil {
+	keyID, err := pointBoxEntry(ctx, dataDir, st, entryHost, log)
+	if err != nil {
 		return sshTarget{}, err
 	}
 
-	return sshTarget{
-		options:     append([]string{"-F", configFile}, sshconfig.Flags(hostName)...),
-		destination: sshconfig.HostAlias(st.Name),
-	}, nil
+	if !route.userConfig {
+		return sshTarget{
+			options:     append([]string{"-F", configFile}, sshconfig.Flags(hostName)...),
+			destination: sshconfig.HostAlias(st.Name),
+		}, nil
+	}
+
+	//nolint:contextcheck // The edit waits for the locks it takes with a deadline of its own.
+	if err := sshconfig.EnsureInclude(dataDir); err != nil {
+		return sshTarget{}, fmt.Errorf("adding an Include of %s to ~/.ssh/config: %w", configFile, err)
+	}
+
+	opts, err := sshconfig.Options(dataDir, st.Name, host, st.SSHPort)
+	if err != nil {
+		return sshTarget{}, err
+	}
+
+	return sshTarget{options: sshconfig.Flags(opts...), destination: sshconfig.InternalAlias(st.Name, keyID)}, nil
 }
 
 // pointBoxEntry points the box's entry in codebox's ssh_config, which ssh

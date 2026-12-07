@@ -75,8 +75,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 
 	// First, so a data directory ssh cannot be pointed into fails before
 	// any wait.
-	configFile, err := sshConfigFile(dataDir)
-	if err != nil {
+	if _, err := sshConfigFile(dataDir); err != nil {
 		return err
 	}
 
@@ -87,7 +86,7 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	target, err := boxSSHTarget(cmd.Context(), dataDir, configFile, st, host, public, log)
+	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{public: public}, log)
 	if err != nil {
 		return err
 	}

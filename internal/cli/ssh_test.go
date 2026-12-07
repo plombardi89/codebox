@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,6 +81,151 @@ func TestSSH_RunsSSHWithCodeboxsOwnConfig(t *testing.T) {
 				t.Errorf("~/.ssh was created (stat error %v)", err)
 			}
 		})
+	}
+}
+
+// TestSSH_UserSSHConfig: --user-ssh-config includes codebox's ssh_config in
+// ~/.ssh/config, once, at the top, backing the file up first, and connects
+// through the user's configuration -- without -F -- to the box's internal
+// alias, which no box of the same name in another data directory has. The
+// box's options all come on the command line, where they win over the
+// user's own. --manual prints the same command, and includes the file too.
+func TestSSH_UserSSHConfig(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("manual=%v", manual), func(t *testing.T) {
+			env := newTestEnv(t)
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			pin(t, env, newHostKey(t).PublicKey())
+			stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+
+			const original = "Host prod\n    HostName prod.example.com\n"
+
+			userConfig := filepath.Join(env.home, ".ssh", "config")
+			if err := os.MkdirAll(filepath.Dir(userConfig), 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+
+			if err := os.WriteFile(userConfig, []byte(original), 0o600); err != nil {
+				t.Fatalf("writing ~/.ssh/config: %v", err)
+			}
+
+			var ran []string
+
+			stubExecSSH(t, func(args []string) { ran = args })
+
+			args := []string{"ssh", "mybox", "--user-ssh-config"}
+			if manual {
+				args = append(args, "--manual")
+			}
+
+			for range 2 {
+				if err := env.run(args...); err != nil {
+					t.Fatalf("%v: %v", args, err)
+				}
+			}
+
+			opts, err := sshconfig.Options(env.dataDir, "mybox", tailnetName, 2222)
+			if err != nil {
+				t.Fatalf("Options: %v", err)
+			}
+
+			want := slices.Concat([]string{"ssh"}, sshconfig.Flags(opts...),
+				[]string{sshconfig.InternalAlias("mybox", keyIDOf(t, env, "mybox"))})
+
+			if manual {
+				if got := env.out.String(); got != shellJoin(want)+"\n" || ran != nil {
+					t.Errorf("printed %q and ran %q, want only %q printed", got, ran, shellJoin(want))
+				}
+			} else if !slices.Equal(ran, want) {
+				t.Errorf("ran %q, want %q", ran, want)
+			}
+
+			include := `Include "` + sshconfig.ConfigPath(env.dataDir) + `"` + "\n"
+
+			if got, _ := os.ReadFile(userConfig); string(got) != include+"\n"+original {
+				t.Errorf("~/.ssh/config = %q, want the Include once, at the top, and the rest as it was", got)
+			}
+
+			if got, _ := os.ReadFile(userConfig + ".codebox-backup"); string(got) != original {
+				t.Errorf("backup = %q, want the config as it was", got)
+			}
+
+			if entry, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); !strings.Contains(string(entry), "HostName "+tailnetName+"\n") {
+				t.Errorf("ssh_config = %q, want the entry pointed at %s", entry, tailnetName)
+			}
+		})
+	}
+}
+
+// TestSSH_UserSSHConfig_OnlyThePinVouchesForTheBox runs ssh -G as
+// --user-ssh-config runs ssh, over a user configuration that sets, before
+// the Include and for every host, what would let something other than the
+// box's pin vouch for it: the box's options on the command line win.
+func TestSSH_UserSSHConfig_OnlyThePinVouchesForTheBox(t *testing.T) {
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		t.Skip("ssh is not installed")
+	}
+
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	pin(t, env, newHostKey(t).PublicKey())
+	stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+
+	var ran []string
+
+	stubExecSSH(t, func(args []string) { ran = args })
+
+	if err := env.run("ssh", "mybox", "--user-ssh-config"); err != nil {
+		t.Fatalf("ssh --user-ssh-config: %v", err)
+	}
+
+	// ssh reads ~/.ssh/config from the password database, not $HOME, so
+	// the user's configuration is given with -F here.
+	userConfig := filepath.Join(t.TempDir(), "config")
+	ambient := "Host *\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n" +
+		"    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n    ControlMaster auto\n    ControlPath /tmp/cm-%C\n" +
+		"    CheckHostIP yes\n    UpdateHostKeys yes\n    HostName 203.0.113.66\n    Port 22\n    User root\n" +
+		"    IdentitiesOnly no\n    HostKeyAlias someone-else\n" +
+		`Include "` + sshconfig.ConfigPath(env.dataDir) + `"` + "\n"
+
+	if err := os.WriteFile(userConfig, []byte(ambient), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), sshPath, slices.Concat([]string{"-G", "-F", userConfig}, ran[1:])...)
+	cmd.Env = []string{"HOME=" + t.TempDir()}
+
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("ssh -G: %v", err)
+	}
+
+	got := map[string]string{}
+
+	for line := range strings.Lines(string(out)) {
+		if keyword, value, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			got[keyword] = value
+		}
+	}
+
+	for keyword, want := range map[string]string{
+		"hostname":              tailnetName,
+		"port":                  "2222",
+		"user":                  "dev",
+		"identitiesonly":        "yes",
+		"userknownhostsfile":    knownHostsPath(env),
+		"hostkeyalias":          "codebox-mybox",
+		"globalknownhostsfile":  "/dev/null",
+		"controlmaster":         "false",
+		"controlpath":           "",
+		"stricthostkeychecking": "true",
+		"checkhostip":           "no",
+		"updatehostkeys":        "false",
+	} {
+		if got[keyword] != want {
+			t.Errorf("ssh -G: %s = %q, want %q", keyword, got[keyword], want)
+		}
 	}
 }
 
@@ -190,9 +336,11 @@ func TestShellJoin(t *testing.T) {
 // and refuses another key. The data directory's path has a space and a
 // quote, which the options must carry.
 //
-// ssh reads only codebox's ssh_config, given with -F, and has no agent, so
-// nothing of the developer's configuration applies, and it reads only the
-// test's known_hosts file.
+// ssh reads only codebox's ssh_config, given with -F, or as
+// --user-ssh-config has it read the user's configuration, a file that
+// includes it after settings of the user's own that would have ssh take any
+// key. It has no agent, so nothing of the developer's configuration applies,
+// and it reads only the test's known_hosts file.
 func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
@@ -209,13 +357,42 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 		"codebox ssh": func(t *testing.T, dataDir string, port int) []string {
 			t.Helper()
 
-			target, err := boxSSHTarget(t.Context(), dataDir, sshconfig.ConfigPath(dataDir), saveTestBox(t, dataDir, port),
-				"127.0.0.1", false, discardLog())
+			target, err := boxSSHTarget(t.Context(), dataDir, saveTestBox(t, dataDir, port), "127.0.0.1", sshRoute{},
+				discardLog())
 			if err != nil {
 				t.Fatalf("boxSSHTarget: %v", err)
 			}
 
 			return slices.Concat([]string{sshPath}, target.args(isolated...))
+		},
+		"codebox ssh --user-ssh-config": func(t *testing.T, dataDir string, port int) []string {
+			t.Helper()
+
+			target, err := boxSSHTarget(t.Context(), dataDir, saveTestBox(t, dataDir, port), "127.0.0.1",
+				sshRoute{userConfig: true}, discardLog())
+			if err != nil {
+				t.Fatalf("boxSSHTarget: %v", err)
+			}
+
+			// ssh reads ~/.ssh/config from the password database, not
+			// $HOME, so the user's configuration is given with -F here:
+			// the file codebox added its Include to, with settings for
+			// every host ahead of it that would have ssh take any key and
+			// record it, hashed, as Debian and Ubuntu set it.
+			userConfig := filepath.Join(os.Getenv("HOME"), ".ssh", "config")
+
+			const ambient = "Host *\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n" +
+				"    HashKnownHosts yes\n    UpdateHostKeys yes\n"
+
+			if content, err := os.ReadFile(userConfig); err != nil {
+				t.Fatalf("reading ~/.ssh/config: %v", err)
+			} else if !strings.HasPrefix(string(content), ambient) {
+				if err := os.WriteFile(userConfig, append([]byte(ambient), content...), 0o600); err != nil {
+					t.Fatalf("writing ~/.ssh/config: %v", err)
+				}
+			}
+
+			return slices.Concat([]string{sshPath, "-F", userConfig}, target.args(isolated...))
 		},
 		"ssh_config entry, by the internal alias": func(t *testing.T, dataDir string, port int) []string {
 			t.Helper()

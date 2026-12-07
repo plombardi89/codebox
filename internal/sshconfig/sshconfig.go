@@ -44,11 +44,13 @@ func HostAlias(name string) string {
 // InternalAlias returns the box's other SSH config host alias, which carries
 // the ID of its key pair, keyID.
 //
-// Box names are unique only within a data directory, and every data
-// directory's ssh_config is included in ~/.ssh/config, where the first entry
-// for a host wins. HostAlias can thus lead to another data directory's box of
-// the same name; this alias cannot, so it is the one codebox's own tools, such
-// as file sync, connect through.
+// Box names are unique only within a data directory, and with 'codebox ssh
+// --user-ssh-config' the ssh_config of several data directories may be
+// included in ~/.ssh/config, where the first entry for a host wins.
+// HostAlias can thus lead to another data directory's box of the same name;
+// this alias cannot. File sync connects through it too, so a session that
+// outlives its box reaches no box, rather than one created since under the
+// same name, with another key pair.
 //
 // The key ID is joined with a dot, which no box name can contain, so this is
 // never another box's HostAlias: with a hyphen, the box named dev-<keyID>
