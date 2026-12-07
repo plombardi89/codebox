@@ -178,7 +178,7 @@ func TestEnsureInclude_Idempotent(t *testing.T) {
 // TestEnsureInclude_ToleratesFormattingVariants covers a duplication bug: the
 // Include check compared lines with an exact string match, so a config the
 // user had reformatted (extra spaces, lowercase keyword, a tab indent) was not
-// recognised and a second Include was appended on every single run.
+// recognized and a second Include was appended on every single run.
 func TestEnsureInclude_ToleratesFormattingVariants(t *testing.T) {
 	dataDir := t.TempDir()
 	home := t.TempDir()

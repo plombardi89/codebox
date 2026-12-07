@@ -122,7 +122,7 @@ func openUnshared(ctx context.Context, s FirewallStore, req Request) (BoxFirewal
 }
 
 // sameSource reports whether a source codebox's rule holds denotes the
-// normalised CIDR. A source written by hand need not be in canonical form --
+// normalized CIDR. A source written by hand need not be in canonical form --
 // "203.0.113.7" rather than "203.0.113.7/32" -- and comparing raw strings
 // would make revoking it silently do nothing.
 func sameSource(existing, cidr string) bool {
@@ -130,7 +130,7 @@ func sameSource(existing, cidr string) bool {
 		return true
 	}
 
-	norm, err := NormaliseCIDR(existing)
+	norm, err := NormalizeCIDR(existing)
 
 	return err == nil && norm == cidr
 }
@@ -145,7 +145,7 @@ func sameSource(existing, cidr string) bool {
 // been sent, even if it or a later step then fails, since it may have taken
 // effect: such a caller can then roll back what this call did.
 func AllowSSH(ctx context.Context, s FirewallStore, req Request, cidr string) (added bool, err error) {
-	cidr, err = NormaliseCIDR(cidr)
+	cidr, err = NormalizeCIDR(cidr)
 	if err != nil {
 		return false, err
 	}
@@ -176,7 +176,7 @@ func AllowSSH(ctx context.Context, s FirewallStore, req Request, cidr string) (a
 // false when the range was not permitted, which is not an error, and true as
 // soon as the change has been sent, as AllowSSH's added is.
 func RevokeSSH(ctx context.Context, s FirewallStore, req Request, cidr string) (removed bool, err error) {
-	target, err := NormaliseCIDR(cidr)
+	target, err := NormalizeCIDR(cidr)
 	if err != nil {
 		return false, err
 	}

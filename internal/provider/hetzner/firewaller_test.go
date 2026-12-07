@@ -70,7 +70,7 @@ func TestFirewaller_LeavesAnOperatorsSSHPortRule(t *testing.T) {
 
 // TestAllowSSH_AttachesAFirewallWhenNoneExists documents that allowing access
 // to an unprotected box protects it: the new firewall permits only the range.
-// It is labelled with the box's key, so that 'up --recreate' can later adopt
+// It is labeled with the box's key, so that 'up --recreate' can later adopt
 // it by name.
 func TestAllowSSH_AttachesAFirewallWhenNoneExists(t *testing.T) {
 	t.Parallel()

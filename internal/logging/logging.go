@@ -2,7 +2,7 @@
 // runtime via a *slog.LevelVar.
 //
 // All loggers created here redact attributes whose keys look sensitive. That
-// is a defence-in-depth safety net, not a licence to log secrets: callers must
+// is a defense-in-depth safety net, not a license to log secrets: callers must
 // still avoid passing credentials to the logger in the first place, because
 // redaction can only act on the attribute key, never on a value that has
 // already been formatted into an opaque string.
@@ -17,7 +17,7 @@ import (
 // Placeholder replaces the value of any attribute considered sensitive.
 const Placeholder = "[REDACTED]"
 
-// sensitiveNeedles are matched against attribute keys after normalisation
+// sensitiveNeedles are matched against attribute keys after normalization
 // (lowercased, with "-" and "_" removed). Matching is substring-based so that
 // "ssh-private-key", "SSHPrivateKey" and "priv_key_pem" all match.
 //
@@ -36,9 +36,9 @@ var sensitiveNeedles = []string{
 	"userdata",
 }
 
-// normaliseKey lowercases a key and strips separators so that naming style
-// does not affect whether a key is recognised as sensitive.
-func normaliseKey(key string) string {
+// normalizeKey lowercases a key and strips separators so that naming style
+// does not affect whether a key is recognized as sensitive.
+func normalizeKey(key string) string {
 	key = strings.ToLower(key)
 	key = strings.ReplaceAll(key, "-", "")
 	key = strings.ReplaceAll(key, "_", "")
@@ -49,10 +49,10 @@ func normaliseKey(key string) string {
 // IsSensitiveKey reports whether an attribute key names something that must
 // never appear in logs.
 func IsSensitiveKey(key string) bool {
-	normalised := normaliseKey(key)
+	normalized := normalizeKey(key)
 
 	for _, needle := range sensitiveNeedles {
-		if strings.Contains(normalised, needle) {
+		if strings.Contains(normalized, needle) {
 			return true
 		}
 	}

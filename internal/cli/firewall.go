@@ -199,12 +199,12 @@ func reportUnprotected(errOut io.Writer, name string, fw provider.FirewallState)
 // revoking it -- killed, or on a machine that went to sleep -- so it is
 // flagged with what to do.
 func describeRule(st *state.Box, cidr string, now time.Time) string {
-	normalised, err := provider.NormaliseCIDR(cidr)
+	normalized, err := provider.NormalizeCIDR(cidr)
 	if err != nil {
-		normalised = cidr
+		normalized = cidr
 	}
 
-	grant, ok := st.TTLGrantFor(normalised)
+	grant, ok := st.TTLGrantFor(normalized)
 
 	switch {
 	case !ok:
@@ -214,7 +214,7 @@ func describeRule(st *state.Box, cidr string, now time.Time) string {
 	default:
 		return fmt.Sprintf("%s  (--ttl grant expired %s but was not revoked; the command holding it may have "+
 			"stopped: revoke it with 'codebox firewall revoke %s %s')",
-			cidr, grant.Expires.Local().Format(grantTimeLayout), st.Name, normalised)
+			cidr, grant.Expires.Local().Format(grantTimeLayout), st.Name, normalized)
 	}
 }
 
@@ -520,7 +520,7 @@ func revokeHeldGrant(
 ) error {
 	out := cmd.OutOrStdout()
 
-	// The command context may already be cancelled, so the revoke gets a
+	// The command context may already be canceled, so the revoke gets a
 	// fresh bounded context of its own; otherwise the box would stay exposed.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 2*time.Minute)
 	defer cancel()
@@ -623,7 +623,7 @@ func revokeForgottenGrant(
 }
 
 // revokeGrant removes an allowance this command created, reporting whether it
-// was there. ctx must not be the command's own context, which is cancelled by
+// was there. ctx must not be the command's own context, which is canceled by
 // the very interrupt that should trigger the revoke.
 func revokeGrant(
 	ctx context.Context, p provider.Provider, req provider.Request, name, cidr string, out io.Writer,
@@ -683,7 +683,7 @@ func resolveAllowCIDR(cmd *cobra.Command, args []string) (string, error) {
 	}
 
 	if len(args) == nameAndCIDR {
-		return provider.NormaliseCIDR(args[1])
+		return provider.NormalizeCIDR(args[1])
 	}
 
 	addr, err := publicip.Detect(cmd.Context())
@@ -691,7 +691,7 @@ func resolveAllowCIDR(cmd *cobra.Command, args []string) (string, error) {
 		return "", err
 	}
 
-	return provider.NormaliseCIDR(addr.String())
+	return provider.NormalizeCIDR(addr.String())
 }
 
 func newFirewallRevokeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -747,7 +747,7 @@ func runFirewallRevoke(
 	case all:
 
 	case len(args) == nameAndCIDR:
-		if cidr, err = provider.NormaliseCIDR(args[1]); err != nil {
+		if cidr, err = provider.NormalizeCIDR(args[1]); err != nil {
 			return err
 		}
 

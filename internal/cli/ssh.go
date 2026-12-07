@@ -30,7 +30,7 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 			"leaves both alone.\n\n" +
 			"--user-ssh-config connects through your own SSH configuration instead. It first\n" +
 			"adds an Include of codebox's ssh_config at the top of ~/.ssh/config, if there is\n" +
-			"none, backing the file up the first time, so that afterwards a plain\n" +
+			"none, backing the file up the first time, so that afterward a plain\n" +
 			"'ssh codebox-<name>' works from anywhere. Your settings for every host then apply\n" +
 			"to the box, but cannot change where ssh connects, as whom, or which host key the\n" +
 			"box must present: the box's own options are passed on the command line, where\n" +

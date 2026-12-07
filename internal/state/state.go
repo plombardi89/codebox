@@ -3,7 +3,7 @@
 // A box's state file is the only local record of the cloud resources codebox
 // created. Losing it means a running, billed VM that codebox can no longer see
 // or delete, so writes are atomic and durable and concurrent access is
-// serialised with an advisory lock.
+// serialized with an advisory lock.
 package state
 
 import (
@@ -131,7 +131,7 @@ type TTLGrant struct {
 	// ID identifies the grant, and so the command holding it.
 	ID string `json:"id"`
 
-	// CIDR is the range allowed, in normalised form.
+	// CIDR is the range allowed, in normalized form.
 	CIDR string `json:"cidr"`
 
 	// Expires is when the holding command is due to revoke it. A record
@@ -222,7 +222,7 @@ func (s *Box) HasHost() bool {
 	return s.Host() != ""
 }
 
-// EnsureProviderData initialises the ProviderData map if it is nil.
+// EnsureProviderData initializes the ProviderData map if it is nil.
 func (s *Box) EnsureProviderData() {
 	if s.ProviderData == nil {
 		s.ProviderData = make(map[string]string)

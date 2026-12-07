@@ -34,7 +34,7 @@ type fakeProvider struct {
 
 	// idsBeforeFailure are written into Request.Box before err is returned,
 	// mimicking a provider that has already created cloud resources when a
-	// later step fails or the context is cancelled.
+	// later step fails or the context is canceled.
 	idsBeforeFailure map[string]string
 
 	// vmMissing makes Up behave as if the box's VM is gone: it returns
@@ -228,7 +228,7 @@ func (f *fakeProvider) CheckRebuild(_ context.Context, req provider.Request) err
 }
 
 // fakeFirewall is a fakeProvider's in-memory cloud firewall, whose rule set
-// is recorded so command behaviour can be asserted without a cloud.
+// is recorded so command behavior can be asserted without a cloud.
 //
 // Guarded by a mutex: the --ttl path changes the rules from the command
 // goroutine while a test observes them from another.

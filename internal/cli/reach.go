@@ -406,7 +406,7 @@ func loadSigner(keyPath string) (ssh.Signer, error) {
 // ignoreErr discards an error that cannot affect the outcome, explicitly.
 func ignoreErr(error) {}
 
-// dialSSH opens an SSH client connection. Unlike ssh.Dial it honours ctx, so
+// dialSSH opens an SSH client connection. Unlike ssh.Dial it honors ctx, so
 // an interrupt does not wait out the dial or the handshake.
 func dialSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) (*ssh.Client, func(), error) {
 	dialer := net.Dialer{Timeout: cfg.Timeout}

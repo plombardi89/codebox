@@ -84,7 +84,7 @@ func TestAllowSSH_ComparesRangesNotStrings(t *testing.T) {
 	}
 
 	if want := []string{"203.0.113.7", "*", "198.51.100.0/24"}; !slices.Equal(m.state.Sources, want) {
-		t.Errorf("sources = %v, want %v: the others kept as they were, the new range normalised", m.state.Sources, want)
+		t.Errorf("sources = %v, want %v: the others kept as they were, the new range normalized", m.state.Sources, want)
 	}
 
 	if _, err := provider.AllowSSH(bg, m, boxReq, "not a range"); err == nil {

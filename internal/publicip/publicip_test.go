@@ -115,6 +115,6 @@ func TestDetect_StopsWhenTheContextEnds(t *testing.T) {
 	cancel()
 
 	if _, err := detect(ctx, ipv4Client(), []string{resolver(t, "203.0.113.7")}, time.Second); err == nil {
-		t.Error("detect succeeded with a cancelled context")
+		t.Error("detect succeeded with a canceled context")
 	}
 }

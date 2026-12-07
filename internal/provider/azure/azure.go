@@ -122,7 +122,7 @@ type timing struct {
 	powerDeadline time.Duration
 
 	// lroPoll is how often long-running operations are polled. Zero leaves
-	// the SDK default, which honours the service's Retry-After.
+	// the SDK default, which honors the service's Retry-After.
 	lroPoll time.Duration
 }
 
@@ -642,7 +642,7 @@ func (a *azureProvider) createNetworkPrereqs(
 
 	// The tags are what 'codebox sync' rebuilds a box's local state from on
 	// another machine, so everything needed to reach the box is recorded:
-	// without the network mode, an adopted tailnet box would be dialled on
+	// without the network mode, an adopted tailnet box would be dialed on
 	// its public IP, which its firewall denies.
 	tags := map[string]*string{
 		tagUserID:  to.Ptr(identity.ObjectID),
@@ -1150,7 +1150,7 @@ func verifyVaultOwnership(props *armkeyvault.DeletedVaultProperties, kvName, wan
 
 	// VaultID is the full ARM ID of the original vault; the resource group ID
 	// is its prefix. Compare case-insensitively, as ARM IDs are not
-	// case-normalised.
+	// case-normalized.
 	if !strings.HasPrefix(strings.ToLower(*props.VaultID), strings.ToLower(wantRGID)+"/") {
 		return fmt.Errorf(
 			"refusing to purge soft-deleted Key Vault %q: it belongs to %q, not to %q "+

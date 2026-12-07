@@ -19,7 +19,7 @@ func md5Fingerprint(publicKey string) (string, error) {
 }
 
 // usableSSHKey reports whether the SSH key the box's state records may be
-// the box's: labelled as created for it, or carrying no labels at all, as a
+// the box's: labeled as created for it, or carrying no labels at all, as a
 // key uploaded by hand that held the box's public key and was reused for it.
 // Only the former is the box's to delete (see provider.OwnedBy).
 func usableSSHKey(labels map[string]string, box, key string) bool {

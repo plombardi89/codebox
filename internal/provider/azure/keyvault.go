@@ -10,7 +10,7 @@ import (
 const keyVaultPrefix = "cb-"
 
 // keyVaultName returns a deterministic Key Vault name derived from the full
-// ARM resource group ID. The ID is normalised to lowercase before hashing so
+// ARM resource group ID. The ID is normalized to lowercase before hashing so
 // the result is stable across case variations.
 //
 // Format: "cb-" + first 16 hex chars of SHA-256 = 19 characters, within the

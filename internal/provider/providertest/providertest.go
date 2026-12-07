@@ -195,7 +195,7 @@ func (e *env) newBox(name string) *box {
 
 	block, err := ssh.MarshalPrivateKey(priv, "")
 	if err != nil {
-		e.t.Fatalf("marshalling key: %v", err)
+		e.t.Fatalf("marshaling key: %v", err)
 	}
 
 	b := &box{
