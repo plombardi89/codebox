@@ -15,114 +15,145 @@ import (
 	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
-// TestSSHBaseArgs_CheckThePinnedHostKey: ssh is pointed at the box's own
-// known_hosts file and alias, so it checks the key codebox pinned wherever
-// the box is reached, and strictly: it connects to no box whose key is not
-// pinned, and pins none itself, codebox being the only writer of the file.
-func TestSSHBaseArgs_CheckThePinnedHostKey(t *testing.T) {
-	dataDir := filepath.Join(t.TempDir(), "my data")
-
-	args, err := sshBaseArgs(dataDir, "mybox", 2222)
-	if err != nil {
-		t.Fatalf("sshBaseArgs: %v", err)
-	}
-
-	knownHosts := hostkey.Path(datadir.SSHDir(dataDir, "mybox"))
-
-	for _, want := range []string{
-		"IdentitiesOnly=yes",
-		// ssh parses -o as a line of its config file, so the path, which
-		// has a space, is quoted.
-		`UserKnownHostsFile="` + knownHosts + `"`,
-		"HostKeyAlias=codebox-mybox",
-		"StrictHostKeyChecking=yes",
-		// Nor does ssh record the box's address, or other keys it offers.
-		"CheckHostIP=no",
-		"UpdateHostKeys=no",
-		// Nothing else vouches for a key -- a global known_hosts file with
-		// an entry under the alias -- and no shared connection, which makes
-		// no host key check of its own, skips the check.
-		"GlobalKnownHostsFile=/dev/null",
-		"ControlMaster=no",
-		"ControlPath=none",
+// TestSSH_RunsSSHWithCodeboxsOwnConfig: ssh reads codebox's ssh_config
+// alone, with -F, and is told on the command line where to find the box --
+// its public address with --public. The box's entry is pointed at where it
+// is reached over the tailnet first, and nothing is written in ~/.ssh. None
+// of the entry's other options is repeated on the command line: the entry is
+// the one place they are set. --manual prints the same command.
+func TestSSH_RunsSSHWithCodeboxsOwnConfig(t *testing.T) {
+	for name, tt := range map[string]struct {
+		args      []string
+		wantHost  string
+		wantEntry string
+	}{
+		"ssh":                   {args: []string{"ssh", "mybox"}, wantHost: tailnetName, wantEntry: tailnetName},
+		"ssh --public":          {args: []string{"ssh", "mybox", "--public"}, wantHost: "192.0.2.1", wantEntry: "codebox-mybox"},
+		"ssh --manual":          {args: []string{"ssh", "mybox", "--manual"}, wantHost: tailnetName, wantEntry: tailnetName},
+		"ssh --manual --public": {args: []string{"ssh", "mybox", "--manual", "--public"}, wantHost: "192.0.2.1", wantEntry: "codebox-mybox"},
 	} {
-		if i := slices.Index(args, want); i < 1 || args[i-1] != "-o" {
-			t.Errorf("ssh arguments %q do not include -o %s", args, want)
-		}
-	}
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			pin(t, env, newHostKey(t).PublicKey())
+			stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
 
-	for _, arg := range args {
-		if strings.Contains(arg, "UserKnownHostsFile=/dev/null") || strings.HasPrefix(arg, "StrictHostKeyChecking=") &&
-			arg != "StrictHostKeyChecking=yes" {
-			t.Errorf("ssh arguments %q do not check the host key strictly", args)
-		}
+			var ran []string
+
+			stubExecSSH(t, func(args []string) { ran = args })
+
+			if err := env.run(tt.args...); err != nil {
+				t.Fatalf("%v: %v", tt.args, err)
+			}
+
+			want := []string{
+				"ssh", "-F", sshconfig.ConfigPath(env.dataDir), "-o", "HostName=" + tt.wantHost, "codebox-mybox",
+			}
+
+			if slices.Contains(tt.args, "--manual") {
+				if got := env.out.String(); got != shellJoin(want)+"\n" || ran != nil {
+					t.Errorf("printed %q and ran %q, want only %q printed", got, ran, shellJoin(want))
+				}
+			} else if !slices.Equal(ran, want) {
+				t.Errorf("ran %q, want %q", ran, want)
+			}
+
+			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
+			if err != nil {
+				t.Fatalf("reading ssh_config: %v", err)
+			}
+
+			for _, want := range []string{
+				"Host codebox-mybox codebox-mybox." + keyIDOf(t, env, "mybox") + "\n",
+				"HostName " + tt.wantEntry + "\n",
+				"StrictHostKeyChecking yes\n",
+			} {
+				if !strings.Contains(string(entry), want) {
+					t.Errorf("ssh_config = %q, want %q", entry, want)
+				}
+			}
+
+			if _, err := os.Stat(filepath.Join(env.home, ".ssh")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("~/.ssh was created (stat error %v)", err)
+			}
+		})
 	}
 }
 
-// TestSSHBaseArgs_OnlyThePinVouchesForTheBox runs ssh -G with the box's
-// options and a config file of settings the user or the system may make for
-// every host, which would let something other than the box's pin vouch for
-// it, skip the check, or have ssh record keys itself. None of them may apply.
-func TestSSHBaseArgs_OnlyThePinVouchesForTheBox(t *testing.T) {
-	sshPath, err := exec.LookPath("ssh")
-	if err != nil {
-		t.Skip("ssh is not installed")
+// tailnetName is where tests find mybox on the tailnet.
+const tailnetName = "codebox-mybox-1.tail.ts.net"
+
+// TestSSH_LeavesABoxRebuiltMeanwhile: the box is looked up, and its host key
+// pinned, without its lock, which is taken only to point its entry at where
+// it was found. A box rebuilt in between is not pointed at what was found,
+// and ssh is not run.
+func TestSSH_LeavesABoxRebuiltMeanwhile(t *testing.T) {
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	pin(t, env, newHostKey(t).PublicKey())
+
+	stubTailnet(t, func(context.Context, string) (string, error) {
+		st := loadState(t, env, "mybox")
+		st.VMID = "vm-2"
+		env.writeBox(t, st)
+
+		return tailnetName, nil
+	})
+
+	ran := false
+
+	stubExecSSH(t, func([]string) { ran = true })
+
+	if err := env.run("ssh", "mybox"); err == nil || !strings.Contains(err.Error(), "rebuilt") {
+		t.Fatalf("ssh: error = %v, want the rebuilt box refused", err)
 	}
 
-	config := filepath.Join(t.TempDir(), "config")
-	ambient := "Host *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
-		"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n" +
-		"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n"
-
-	if err := os.WriteFile(config, []byte(ambient), 0o600); err != nil {
-		t.Fatalf("writing config: %v", err)
+	if ran {
+		t.Error("ssh was run")
 	}
 
-	base, err := sshBaseArgs(t.TempDir(), "mybox", 2222)
-	if err != nil {
-		t.Fatalf("sshBaseArgs: %v", err)
-	}
-
-	cmd := exec.CommandContext(t.Context(), sshPath, slices.Concat([]string{"-G", "-F", config}, base,
-		[]string{"dev@192.0.2.1"})...)
-	cmd.Env = []string{"HOME=" + t.TempDir()}
-
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("ssh -G: %v", err)
-	}
-
-	got := map[string]string{}
-
-	for line := range strings.Lines(string(out)) {
-		if keyword, value, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
-			got[keyword] = value
-		}
-	}
-
-	for keyword, want := range map[string]string{
-		"hostkeyalias":          "codebox-mybox",
-		"globalknownhostsfile":  "/dev/null",
-		"controlmaster":         "false",
-		"controlpath":           "",
-		"stricthostkeychecking": "true",
-		"checkhostip":           "no",
-		"updatehostkeys":        "false",
-	} {
-		if got[keyword] != want {
-			t.Errorf("ssh -G: %s = %q, want %q", keyword, got[keyword], want)
-		}
+	if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); strings.Contains(string(config), "Host ") {
+		t.Errorf("ssh_config = %q, written for a box rebuilt meanwhile", config)
 	}
 }
 
-// TestSSHBaseArgs_RefusesAPathSSHWouldMisread: ssh expands %-tokens in a
-// known_hosts path, so a data directory with one is refused rather than
-// pointing ssh at another file.
-func TestSSHBaseArgs_RefusesAPathSSHWouldMisread(t *testing.T) {
-	if args, err := sshBaseArgs(filepath.Join(t.TempDir(), "pct%d"), "mybox", 2222); err == nil {
-		t.Errorf("sshBaseArgs = %q, want the path refused", args)
+// TestSSH_RefusesADataDirectorySSHWouldMisread: ssh expands %-tokens in the
+// paths in its config file, so a data directory with one is refused --
+// before any wait, and with nothing run.
+func TestSSH_RefusesADataDirectorySSHWouldMisread(t *testing.T) {
+	for _, args := range [][]string{
+		{"ssh", "mybox", "--wait", "1h"},
+		{"ssh", "mybox", "--manual"},
+		{"opencode", "mybox", "--wait", "1h"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			reachAt127(t)
+
+			env := newTestEnv(t)
+			env.dataDir = filepath.Join(t.TempDir(), "pct%d")
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+			ran := false
+
+			stubExecSSH(t, func([]string) { ran = true })
+
+			start := time.Now()
+
+			if err := env.run(append(args, "--timeout", "1m")...); err == nil || !strings.Contains(err.Error(), `"%"`) {
+				t.Errorf("%v: error = %v, want the data directory refused", args, err)
+			}
+
+			if time.Since(start) > 30*time.Second {
+				t.Error("the data directory was refused only after a wait")
+			}
+
+			if ran || env.out.Len() != 0 {
+				t.Errorf("ran ssh = %v, printed %q; want neither", ran, env.out)
+			}
+		})
 	}
 }
 
@@ -156,12 +187,12 @@ func TestShellJoin(t *testing.T) {
 // no key pinned for the box it refuses the box, and records nothing: codebox
 // pins the key before running ssh, and is the only writer of the box's
 // known_hosts file. Once codebox has pinned the key, ssh connects to the box
-// and refuses another key -- with HashKnownHosts too, as Debian and Ubuntu
-// set it. The data directory's path has a space, which the options must
-// carry.
+// and refuses another key. The data directory's path has a space and a
+// quote, which the options must carry.
 //
-// ssh is run with -F /dev/null and no agent, so nothing of the developer's
-// configuration applies, and it reads only the test's known_hosts file.
+// ssh reads only codebox's ssh_config, given with -F, and has no agent, so
+// nothing of the developer's configuration applies, and it reads only the
+// test's known_hosts file.
 func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
@@ -172,19 +203,21 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 
 	isolated := []string{"-o", "BatchMode=yes", "-o", "IdentityAgent=none", "-o", "ConnectTimeout=10"}
 
-	for name, connect := range map[string]func(t *testing.T, dataDir string, port int) ([]string, error){
-		"command-line options": func(_ *testing.T, dataDir string, port int) ([]string, error) {
-			base, err := sshBaseArgs(dataDir, "mybox", port)
+	// Each returns the command that runs ssh, but for the remote command, to
+	// reach the box at port.
+	for name, connect := range map[string]func(t *testing.T, dataDir string, port int) []string{
+		"codebox ssh": func(t *testing.T, dataDir string, port int) []string {
+			t.Helper()
 
-			return slices.Concat([]string{"-F", "/dev/null"}, isolated, base, []string{"dev@127.0.0.1"}), err
-		},
-		"command-line options, hashed": func(_ *testing.T, dataDir string, port int) ([]string, error) {
-			base, err := sshBaseArgs(dataDir, "mybox", port)
+			target, err := boxSSHTarget(t.Context(), dataDir, sshconfig.ConfigPath(dataDir), saveTestBox(t, dataDir, port),
+				"127.0.0.1", false, discardLog())
+			if err != nil {
+				t.Fatalf("boxSSHTarget: %v", err)
+			}
 
-			return slices.Concat([]string{"-F", "/dev/null", "-o", "HashKnownHosts=yes"}, isolated, base,
-				[]string{"dev@127.0.0.1"}), err
+			return slices.Concat([]string{sshPath}, target.args(isolated...))
 		},
-		"ssh_config entry": func(t *testing.T, dataDir string, port int) ([]string, error) {
+		"ssh_config entry, by the internal alias": func(t *testing.T, dataDir string, port int) []string {
 			t.Helper()
 
 			_, keyID, err := boxKey(dataDir, "mybox")
@@ -193,15 +226,15 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 			}
 
 			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", keyID, "127.0.0.1", port); err != nil {
-				return nil, err
+				t.Fatalf("WriteBoxEntry: %v", err)
 			}
 
-			return slices.Concat([]string{"-F", sshconfig.ConfigPath(dataDir)}, isolated,
-				[]string{sshconfig.InternalAlias("mybox", keyID)}), nil
+			return slices.Concat([]string{sshPath, "-F", sshconfig.ConfigPath(dataDir)}, isolated,
+				[]string{sshconfig.InternalAlias("mybox", keyID)})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dataDir := filepath.Join(t.TempDir(), "my data")
+			dataDir := filepath.Join(t.TempDir(), "it's my data")
 			sshDir := datadir.SSHDir(dataDir, "mybox")
 			knownHosts := hostkey.Path(sshDir)
 
@@ -218,15 +251,12 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 			run := func(srv *testSSHServer) (string, error) {
 				t.Helper()
 
-				args, err := connect(t, dataDir, srv.port)
-				if err != nil {
-					t.Fatalf("building the ssh command: %v", err)
-				}
+				args := append(connect(t, dataDir, srv.port), "true")
 
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
 
-				cmd := exec.CommandContext(ctx, sshPath, append(args, "true")...)
+				cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 				cmd.Env = []string{"HOME=" + t.TempDir()}
 
 				out, err := cmd.CombinedOutput()
@@ -274,4 +304,19 @@ func TestOpenSSH_ConnectsOnlyToThePinnedKey(t *testing.T) {
 			}
 		})
 	}
+}
+
+// saveTestBox saves the state of a running box, mybox, in dataDir, with its
+// SSH server on port.
+func saveTestBox(t *testing.T, dataDir string, port int) *state.Box {
+	t.Helper()
+
+	box := tailnetBox(state.StatusUp)
+	box.SSHPort = port
+
+	if err := state.Save(state.Path(datadir.BoxDir(dataDir, box.Name)), box, discardLog()); err != nil {
+		t.Fatalf("saving the box: %v", err)
+	}
+
+	return box
 }

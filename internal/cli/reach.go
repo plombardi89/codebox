@@ -112,11 +112,12 @@ func connectAddress(
 	address := func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) }
 
 	if public {
-		if st.PublicHost() == "" {
-			return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
+		host, err := publicAddress(st)
+		if err != nil {
+			return "", err
 		}
 
-		address = func(context.Context) (string, error) { return st.PublicHost(), nil }
+		address = func(context.Context) (string, error) { return host, nil }
 	}
 
 	unreachable := func(err error) error {
@@ -159,6 +160,15 @@ func connectAddress(
 	}
 
 	return host, nil
+}
+
+// publicAddress returns the box's public address, for the break-glass path.
+func publicAddress(st *state.Box) (string, error) {
+	if st.PublicHost() == "" {
+		return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
+	}
+
+	return st.PublicHost(), nil
 }
 
 // errNotReachedToPin reports that a box with no host key pinned could not be

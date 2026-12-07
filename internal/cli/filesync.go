@@ -160,20 +160,12 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 // The address is resolved afresh, as 'codebox ssh' does: a tailnet box may
 // have been renamed on the tailnet since its address was recorded. The box's
 // host key is pinned first if it is not, since mutagen's ssh checks it
-// strictly and pins none itself; that takes the box's lock, so the lock is
-// taken only afterwards. The alias is the one carrying the box's key, which
-// no box of the same name in another data directory shares. It is written
-// under the box lock, and only if the box still has the VM that was reached,
-// so it cannot race a command that is deleting or rebuilding the box.
+// strictly and pins none itself. The alias is the one carrying the box's
+// key, which no box of the same name in another data directory shares.
 func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger) (mutagen.Box, string, error) {
 	st, err := loadRunningBox(dataDir, name)
 	if err != nil {
 		return mutagen.Box{}, "", err
-	}
-
-	box, err := syncBox(dataDir, name)
-	if err != nil {
-		return mutagen.Box{}, "", fmt.Errorf("identifying the box by its key: %w", err)
 	}
 
 	host, err := connectAddress(cmd, dataDir, st, 0, false, log)
@@ -181,26 +173,16 @@ func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger)
 		return mutagen.Box{}, "", err
 	}
 
-	release, err := lockBox(dataDir, name, log)
+	keyID, err := pointBoxEntry(cmd.Context(), dataDir, st, host, log)
 	if err != nil {
 		return mutagen.Box{}, "", err
-	}
-
-	defer release()
-
-	if now, err := loadRunningBox(dataDir, name); err != nil || !sameVM(now, st) {
-		return mutagen.Box{}, "", fmt.Errorf("%s was deleted, stopped or rebuilt meanwhile; run the command again", name)
 	}
 
 	if err := sshconfig.EnsureInclude(dataDir); err != nil {
 		return mutagen.Box{}, "", fmt.Errorf("setting up SSH config include: %w", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, name, box.KeyID, host, st.SSHPort); err != nil {
-		return mutagen.Box{}, "", fmt.Errorf("writing SSH config entry: %w", err)
-	}
-
-	return box, sshconfig.InternalAlias(name, box.KeyID), nil
+	return mutagen.Box{Name: name, KeyID: keyID}, sshconfig.InternalAlias(name, keyID), nil
 }
 
 // pathPair is a validated local:remote sync pair.

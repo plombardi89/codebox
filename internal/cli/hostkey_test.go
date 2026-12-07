@@ -402,9 +402,13 @@ func TestSSH_PinsTheHostKeyBeforeRunningSSH(t *testing.T) {
 	var (
 		args         []string
 		pinnedAtExec string
+		entryAtExec  []byte
 	)
 
-	stubExecSSH(t, func(a []string) { args, pinnedAtExec = a, readKnownHosts(t, env) })
+	stubExecSSH(t, func(a []string) {
+		args, pinnedAtExec = a, readKnownHosts(t, env)
+		entryAtExec, _ = os.ReadFile(sshconfig.ConfigPath(env.dataDir))
+	})
 
 	if err := env.run("ssh", "mybox"); err != nil {
 		t.Fatalf("ssh: %v", err)
@@ -418,8 +422,9 @@ func TestSSH_PinsTheHostKeyBeforeRunningSSH(t *testing.T) {
 		t.Errorf("known_hosts when ssh ran = %q, want %q", pinnedAtExec, want)
 	}
 
-	if !slices.Contains(args, "StrictHostKeyChecking=yes") {
-		t.Errorf("ssh arguments %q do not check the host key strictly", args)
+	if !slices.Equal(args[1:3], []string{"-F", sshconfig.ConfigPath(env.dataDir)}) ||
+		!strings.Contains(string(entryAtExec), "StrictHostKeyChecking yes") {
+		t.Errorf("ssh arguments %q with ssh_config %q do not check the host key strictly", args, entryAtExec)
 	}
 }
 
@@ -444,7 +449,7 @@ func TestSSH_ManualPinsTheHostKeyFirst(t *testing.T) {
 			t.Errorf("known_hosts = %q, want %q", got, want)
 		}
 
-		if !strings.Contains(env.out.String(), "dev@127.0.0.1") {
+		if !strings.Contains(env.out.String(), "HostName=127.0.0.1") {
 			t.Errorf("output = %q, want the ssh command", env.out)
 		}
 	})
@@ -461,7 +466,7 @@ func TestSSH_ManualPinsTheHostKeyFirst(t *testing.T) {
 			t.Fatalf("ssh --manual: %v", err)
 		}
 
-		if !strings.Contains(env.out.String(), "dev@127.0.0.1") {
+		if !strings.Contains(env.out.String(), "HostName=127.0.0.1") {
 			t.Errorf("output = %q, want the ssh command", env.out)
 		}
 

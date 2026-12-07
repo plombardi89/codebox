@@ -450,9 +450,10 @@ func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
 }
 
 // TestSSH_Manual prints the ssh command for the address codebox would
-// connect to, offering only the box's key: offering every agent key first can
-// exhaust sshd's MaxAuthTries. --public is the break-glass path, for when the
-// tailnet is unavailable and the firewall has been opened.
+// connect to, through the box's entry in codebox's ssh_config, which offers
+// only the box's key: offering every agent key first can exhaust sshd's
+// MaxAuthTries. --public is the break-glass path, for when the tailnet is
+// unavailable and the firewall has been opened.
 func TestSSH_Manual(t *testing.T) {
 	for name, tt := range map[string]struct {
 		public    bool
@@ -460,9 +461,9 @@ func TestSSH_Manual(t *testing.T) {
 		lookupErr error
 		want      string
 	}{
-		"resolved on the tailnet":      {addr: "codebox-mybox-1.tail.ts.net", want: "dev@codebox-mybox-1.tail.ts.net"},
-		"recorded when lookup fails":   {lookupErr: tailnet.ErrNotRunning, want: "dev@codebox-mybox"},
-		"public address with --public": {public: true, want: "dev@192.0.2.1"},
+		"resolved on the tailnet":      {addr: "codebox-mybox-1.tail.ts.net", want: "codebox-mybox-1.tail.ts.net"},
+		"recorded when lookup fails":   {lookupErr: tailnet.ErrNotRunning, want: "codebox-mybox"},
+		"public address with --public": {public: true, want: "192.0.2.1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnvWithBox(t)
@@ -487,18 +488,26 @@ func TestSSH_Manual(t *testing.T) {
 				t.Fatalf("%v: %v", args, err)
 			}
 
+			if want := "-F " + sshconfig.ConfigPath(env.dataDir) + " -o HostName=" + tt.want + " codebox-mybox\n"; !strings.HasSuffix(env.out.String(), want) {
+				t.Errorf("output = %q, want it to end with %q", env.out, want)
+			}
+
+			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
+			if err != nil {
+				t.Fatalf("reading ssh_config: %v", err)
+			}
+
 			knownHosts := hostkey.Path(datadir.SSHDir(env.dataDir, "mybox"))
 
 			for _, want := range []string{
-				tt.want, "IdentitiesOnly=yes",
+				"IdentitiesOnly yes",
 				// The box's own pinned key, under its alias, whatever the
-				// address: quoted for ssh, which parses -o as a config
-				// line, and again for the shell the command is pasted into.
-				`-o 'UserKnownHostsFile="` + knownHosts + `"'`,
-				"-o HostKeyAlias=codebox-mybox", "-o StrictHostKeyChecking=yes",
+				// address.
+				`UserKnownHostsFile "` + knownHosts + `"`,
+				"HostKeyAlias codebox-mybox", "StrictHostKeyChecking yes",
 			} {
-				if !strings.Contains(env.out.String(), want) {
-					t.Errorf("output = %q, want %q", env.out, want)
+				if !strings.Contains(string(entry), want) {
+					t.Errorf("ssh_config = %q, want %q", entry, want)
 				}
 			}
 		})

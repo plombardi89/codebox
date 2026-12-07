@@ -1,6 +1,7 @@
-// Package sshconfig manages an SSH config file for codebox instances so that
-// tools like mutagen (which shell out to the system ssh) can reach codeboxes
-// using a host alias without needing custom SSH flags.
+// Package sshconfig manages codebox's own SSH config file, which has an entry
+// for each box with everything ssh needs to reach it. codebox runs ssh with
+// it as its only config file, and mutagen reaches boxes through it for file
+// sync.
 package sshconfig
 
 import (

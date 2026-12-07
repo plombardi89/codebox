@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +17,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
@@ -76,19 +73,26 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 		return err
 	}
 
-	// Built first, so a data directory ssh cannot be pointed into fails
-	// before any wait.
-	baseArgs, err := sshBaseArgs(dataDir, name, st.SSHPort)
+	// First, so a data directory ssh cannot be pointed into fails before
+	// any wait.
+	configFile, err := sshConfigFile(dataDir)
 	if err != nil {
 		return err
 	}
 
-	host, err := connectAddress(cmd, dataDir, st, timeout, boolFlag(cmd, "public"), log)
+	public := boolFlag(cmd, "public")
+
+	host, err := connectAddress(cmd, dataDir, st, timeout, public, log)
 	if err != nil {
 		return err
 	}
 
-	sshArgs := tunnelArgs(baseArgs, localPort, host)
+	target, err := boxSSHTarget(cmd.Context(), dataDir, configFile, st, host, public, log)
+	if err != nil {
+		return err
+	}
+
+	sshArgs := tunnelArgs(target, localPort)
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))
 
@@ -193,21 +197,19 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 }
 
 // tunnelArgs builds the arguments for the SSH tunnel to a box's OpenCode
-// server, given the box's sshBaseArgs. The server is managed by a systemd
-// user service on the VM, so only port forwarding (-N) is needed.
-func tunnelArgs(baseArgs []string, localPort int, host string) []string {
-	return append(slices.Clone(baseArgs),
+// server, which target reaches. The server is managed by a systemd user
+// service on the VM, so only port forwarding (-N) is needed.
+func tunnelArgs(target sshTarget, localPort int) []string {
+	return target.args(
 		// Without this, ssh only warns when it cannot bind the local port and
 		// keeps running; the health check then succeeds against whatever
 		// already listens there, and the TUI attaches to the wrong server.
 		"-o", "ExitOnForwardFailure=yes",
 		"-N",
 		// Bound to loopback explicitly: with no address, ssh binds every
-		// interface when GatewayPorts is set in the user's ssh config, and
-		// OpenCode, which runs commands on the box, would be open to their
-		// network.
+		// interface when GatewayPorts is set, and OpenCode, which runs
+		// commands on the box, would be open to the network.
 		"-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, remoteOpenCodePort),
-		fmt.Sprintf("%s@%s", state.DefaultUser, host),
 	)
 }
 
