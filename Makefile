@@ -6,7 +6,7 @@ GOTEST=$(GOCMD) test
 # Must match GOLANGCI_VERSION in .github/workflows/ci.yml. Formatter and
 # linter config keys change between minor versions, so a skew shows up as a
 # config-schema failure in CI rather than a lint finding.
-GOLANGCI_VERSION=2.13.1
+GOLANGCI_VERSION=2.15.0
 GOLINT=golangci-lint run -c .golangci.yaml
 
 # Minimum total statement coverage enforced by `make cover`. This is a ratchet:

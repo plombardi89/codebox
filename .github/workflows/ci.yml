@@ -11,7 +11,7 @@ permissions:
 
 env:
   # Must match GOLANGCI_VERSION in the Makefile, which explains why.
-  GOLANGCI_VERSION: 2.13.1
+  GOLANGCI_VERSION: 2.15.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
