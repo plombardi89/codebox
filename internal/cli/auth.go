@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,9 +17,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 func newAuthCmd(dataDir *string, log *slog.Logger) *cobra.Command {
@@ -43,18 +44,21 @@ func newAuthGitHubCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		Long: "Log the GitHub CLI, gh, on a codebox in to GitHub, and set git on the box up\n" +
 			"to use that login when it pushes over HTTPS.\n\n" +
 			"By default gh logs in with GitHub's device flow. codebox runs it on the box,\n" +
-			"opens " + githubDeviceURL + " in your browser here, and copies the\n" +
-			"one-time code gh shows to your clipboard if it can. Enter the code there and\n" +
-			"approve: gh on the box then receives a token of its own from GitHub, which\n" +
-			"never passes through this machine. It has gh's standard scopes -- repo,\n" +
-			"read:org and gist -- so it reaches every repository you can, and it does not\n" +
-			"expire.\n\n" +
+			"shows its output as plain text, tries to open " + githubDeviceURL + "\n" +
+			"in your browser here, and copies the one-time code gh shows to your clipboard\n" +
+			"if it can. Enter the code there and approve: gh on the box then receives a\n" +
+			"token of its own from GitHub, which never passes through this machine. It has\n" +
+			"gh's standard scopes -- repo, read:org and gist -- so it reaches every\n" +
+			"repository you can. It does not expire, unless gh on the box is set to use\n" +
+			"expiring credentials, which it then refreshes itself. 'gh auth logout' on\n" +
+			"the box signs it out; from gh 2.106 on, that also revokes its token.\n\n" +
 			"--with-token logs in with a token of your own instead, such as a fine-grained\n" +
 			"personal access token limited to the repositories the box works on. It is\n" +
 			"read from standard input, or asked for without echo when that is a terminal,\n" +
 			"and checked with GitHub first: a token GitHub refuses is not sent to the box.\n" +
-			"codebox says when the token expires, and warns when that is in less than 7\n" +
-			"days. It reaches the box only on ssh's standard input, never on a command line.\n\n" +
+			"codebox says when GitHub says the token expires, and warns when that is in\n" +
+			"less than 7 days. It reaches the box only on ssh's standard input, never on a\n" +
+			"command line.\n\n" +
 			"Run it again to log in anew, for example with a new token.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
@@ -78,8 +82,10 @@ func newAuthGitHubCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 const githubDeviceURL = "https://github.com/login/device"
 
 // ghLoginRest sets git on the box up to push over HTTPS with gh's login, and
-// reports the account gh logged in as.
-const ghLoginRest = "gh auth setup-git --hostname github.com && gh auth status --hostname github.com"
+// reports the account gh logged in as. --active checks that account alone:
+// without it, gh fails the check when any other account it has stored for
+// the host has a problem, and a login that worked would be reported failed.
+const ghLoginRest = "gh auth setup-git --hostname github.com && gh auth status --active --hostname github.com"
 
 // ghLoginBrowser logs gh in with GitHub's device flow. Without a terminal, gh
 // prints its one-time code and the address to enter it at, and waits for the
@@ -169,21 +175,30 @@ func runAuthGitHub(cmd *cobra.Command, args []string, dataDir string, log *slog.
 
 	writeProgress(errOut, "Logging %s in to GitHub...\n", name)
 
+	// The box's output is shown as plain text: a box that has been taken
+	// over must not be able to drive this terminal, to rewrite what codebox
+	// says or to set the clipboard. One writer takes both streams, so exec
+	// writes to it from a single goroutine.
+	boxOut := &plainText{w: errOut}
+
+	var output io.Writer = boxOut
+
 	if withToken {
 		login.Stdin = strings.NewReader(token + "\n")
-		login.Stdout = errOut
-		login.Stderr = errOut
 	} else {
-		// One writer for both streams, so exec writes to it from a single
-		// goroutine.
-		watcher := &deviceCodeWatcher{out: errOut, found: func(code string) {
+		output = &deviceCodeWatcher{out: boxOut, found: func(code string) {
 			announceDeviceCode(ctx, errOut, code)
 		}}
-		login.Stdout = watcher
-		login.Stderr = watcher
 	}
 
-	if err := login.Run(); err != nil {
+	login.Stdout = output
+	login.Stderr = output
+
+	err = login.Run()
+
+	ignoreErr(boxOut.Flush())
+
+	if err != nil {
 		return ghLoginError(ctx, name, err)
 	}
 
@@ -272,21 +287,90 @@ func (w *deviceCodeWatcher) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// announceDeviceCode opens GitHub's device flow page here, copies the code to
-// the clipboard, and says what to do with it.
+// announceDeviceCode tries to open GitHub's device flow page here, copies the
+// code to the clipboard, and says what to do with them. An opener that starts
+// may still fail to show a browser, so the page is named either way.
 func announceDeviceCode(ctx context.Context, out io.Writer, code string) {
-	verb := "Opened"
-	if err := openBrowser(ctx, githubDeviceURL); err != nil {
-		verb = "Open"
+	tried := ""
+	if err := openBrowser(ctx, githubDeviceURL); err == nil {
+		tried = " (codebox has tried to open it)"
 	}
 
-	where := ""
+	copied := ""
 	if err := copyToClipboard(ctx, code); err == nil {
-		where = " (copied to your clipboard)"
+		copied = " (copied to your clipboard)"
 	}
 
-	writeProgress(out, "%s %s in your browser, enter the code %s%s, and approve.\n",
-		verb, githubDeviceURL, code, where)
+	writeProgress(out, "In your browser, go to %s%s, enter the code %s%s, and approve.\n",
+		githubDeviceURL, tried, code, copied)
+}
+
+// plainText passes text on to w with its terminal control characters shown
+// rather than acted on, as escapes such as \x1b; line breaks and tabs pass as
+// they are. Characters are judged whole: a UTF-8 sequence split across writes
+// is kept until its end comes, and Flush passes on what is left at the end.
+type plainText struct {
+	w       io.Writer
+	pending []byte
+}
+
+func (p *plainText) Write(b []byte) (int, error) {
+	data := append(p.pending, b...)
+	p.pending = nil
+
+	for i := max(len(data)-utf8.UTFMax+1, 0); i < len(data); i++ {
+		if utf8.RuneStart(data[i]) && !utf8.FullRune(data[i:]) {
+			p.pending = slices.Clone(data[i:])
+			data = data[:i]
+
+			break
+		}
+	}
+
+	if _, err := p.w.Write(neutralize(data)); err != nil {
+		return 0, err
+	}
+
+	return len(b), nil
+}
+
+// Flush passes on an unfinished UTF-8 sequence left at the end of the text.
+func (p *plainText) Flush() error {
+	if len(p.pending) == 0 {
+		return nil
+	}
+
+	_, err := p.w.Write(neutralize(p.pending))
+	p.pending = nil
+
+	return err
+}
+
+// neutralize renders the C0 and C1 control characters in text, and bytes that
+// are not UTF-8, which a terminal could take for C1 controls, as escapes.
+func neutralize(text []byte) []byte {
+	out := make([]byte, 0, len(text))
+
+	for len(text) > 0 {
+		r, size := utf8.DecodeRune(text)
+
+		switch {
+		case r == utf8.RuneError && size == 1:
+			out = fmt.Appendf(out, `\x%02x`, text[0])
+		case r == '\n' || r == '\t':
+			out = append(out, text[:size]...)
+		case r < 0x20 || r == 0x7f:
+			out = fmt.Appendf(out, `\x%02x`, r)
+		case r >= 0x80 && r < 0xa0:
+			out = fmt.Appendf(out, `\u%04x`, r)
+		default:
+			out = append(out, text[:size]...)
+		}
+
+		text = text[size:]
+	}
+
+	return out
 }
 
 // openBrowser opens url in the browser on this machine. A variable for tests.
@@ -369,10 +453,7 @@ func readGitHubToken(cmd *cobra.Command) (string, error) {
 	if stdinIsTerminal(in) {
 		raw, err = promptSecret(cmd.Context(), in, cmd.ErrOrStderr(), "GitHub token: ")
 	} else {
-		var data []byte
-
-		data, err = io.ReadAll(io.LimitReader(in, 64*1024))
-		raw = string(data)
+		raw, err = readAll(cmd.Context(), io.LimitReader(in, 64*1024))
 	}
 
 	if err != nil {
@@ -392,6 +473,30 @@ func readGitHubToken(cmd *cobra.Command) (string, error) {
 	return token, nil
 }
 
+// readAll reads in to its end, or until ctx is done: a program piping a token
+// in may write it and never close the pipe, and an interrupt or --timeout must
+// still end the wait. The read itself is abandoned then.
+func readAll(ctx context.Context, in io.Reader) (string, error) {
+	type result struct {
+		data []byte
+		err  error
+	}
+
+	read := make(chan result, 1)
+
+	go func() {
+		data, err := io.ReadAll(in)
+		read <- result{data, err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-read:
+		return string(r.data), r.err
+	}
+}
+
 // stdinIsTerminal reports whether standard input is a terminal. A variable
 // for tests.
 var stdinIsTerminal = isTerminal
@@ -399,18 +504,17 @@ var stdinIsTerminal = isTerminal
 // promptSecret asks for a secret on a terminal without echoing it. A variable
 // for tests.
 //
-// The read runs in its own goroutine so that an interrupt ends the prompt, as
-// askYesNo's does; the terminal's echo is then restored, which the abandoned
-// read would leave off.
+// Echo is off before the prompt is shown, so nothing typed in answer is
+// echoed. The read runs in its own goroutine so that an interrupt ends the
+// prompt, as askYesNo's does; either way the terminal is then restored, and
+// the abandoned read, which leaves the terminal alone, cannot undo that.
 var promptSecret = func(ctx context.Context, in io.Reader, errOut io.Writer, prompt string) (string, error) {
 	f, ok := in.(*os.File)
 	if !ok {
 		return "", errors.New("standard input is not a terminal")
 	}
 
-	fd := int(f.Fd()) //nolint:gosec // G115: a file descriptor is always within int range.
-
-	saved, err := term.GetState(fd)
+	restore, err := echoOff(int(f.Fd())) //nolint:gosec // G115: a file descriptor is always within int range.
 	if err != nil {
 		return "", err
 	}
@@ -418,26 +522,30 @@ var promptSecret = func(ctx context.Context, in io.Reader, errOut io.Writer, pro
 	writeProgress(errOut, "%s", prompt)
 
 	type result struct {
-		secret []byte
-		err    error
+		line string
+		err  error
 	}
 
 	read := make(chan result, 1)
 
 	go func() {
-		secret, err := term.ReadPassword(fd)
-		read <- result{secret, err}
+		line, err := bufio.NewReader(f).ReadString('\n')
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+
+		read <- result{line, err}
 	}()
 
 	select {
 	case <-ctx.Done():
 		writeProgress(errOut, "\n")
 
-		return "", errors.Join(ctx.Err(), term.Restore(fd, saved))
+		return "", errors.Join(ctx.Err(), restore())
 	case r := <-read:
 		writeProgress(errOut, "\n")
 
-		return string(r.secret), r.err
+		return r.line, errors.Join(r.err, restore())
 	}
 }
 
@@ -510,7 +618,7 @@ func checkGitHubToken(ctx context.Context, token string) (githubToken, error) {
 func reportGitHubToken(out io.Writer, info githubToken, now time.Time) {
 	switch {
 	case info.expiry == "":
-		writeProgress(out, "The token is %s's, and does not expire.\n", info.login)
+		writeProgress(out, "The token is %s's; GitHub gives no expiry date for it.\n", info.login)
 	case info.expires.IsZero():
 		writeProgress(out, "The token is %s's, and expires %s.\n", info.login, info.expiry)
 	default:

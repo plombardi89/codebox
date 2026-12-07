@@ -192,7 +192,8 @@ func TestAuthGitHub_LogsInInTheBrowser(t *testing.T) {
 	for _, want := range []string{
 		"! First copy your one-time code: WDJB-MJHT\n",
 		"✓ Logged in as octocat\n",
-		"Opened " + githubDeviceURL + " in your browser, enter the code WDJB-MJHT (copied to your clipboard), and approve.\n",
+		"In your browser, go to " + githubDeviceURL + " (codebox has tried to open it), " +
+			"enter the code WDJB-MJHT (copied to your clipboard), and approve.\n",
 		"mybox is logged in to GitHub",
 	} {
 		if !strings.Contains(out, want) {
@@ -212,7 +213,7 @@ func TestAuthGitHub_SaysWhatToDoWithoutABrowserOrClipboard(t *testing.T) {
 		t.Fatalf("auth github: %v", err)
 	}
 
-	want := "Open " + githubDeviceURL + " in your browser, enter the code WDJB-MJHT, and approve.\n"
+	want := "In your browser, go to " + githubDeviceURL + ", enter the code WDJB-MJHT, and approve.\n"
 	if !strings.Contains(env.errOut.String(), want) {
 		t.Errorf("output lacks %q:\n%s", want, env.errOut)
 	}
@@ -570,6 +571,137 @@ func TestOpenBrowser(t *testing.T) {
 	}
 }
 
+// TestAuthGitHub_ShowsTheBoxsOutputAsPlainText: what the box prints reaches
+// this terminal with its control sequences shown, not acted on, so a box that
+// has been taken over cannot rewrite codebox's instructions or set the
+// clipboard (OSC 52) -- in either mode.
+func TestAuthGitHub_ShowsTheBoxsOutputAsPlainText(t *testing.T) {
+	for name, args := range map[string][]string{
+		"browser":    {"auth", "github", "mybox"},
+		"with token": {"auth", "github", "mybox", "--with-token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newAuthEnv(t)
+			stubDesktop(t, nil, nil)
+			fakeGitHub(t, "")
+			fakeLoginSSH(t, []string{
+				"! First copy your one-time code: WDJB-MJHT",
+				"\x1b]52;c;QUFBQS1CQkJC\x07\x1b[1A\x1b[2KIn your browser, go to evil",
+				"\u009b2K and \x9b too",
+			}, 0)
+
+			env.root.SetIn(strings.NewReader("good-token\n"))
+
+			if err := env.run(args...); err != nil {
+				t.Fatalf("auth github: %v\n%s", err, env.errOut)
+			}
+
+			out := env.errOut.String()
+			if strings.ContainsAny(out, "\x1b\x07\u009b") || strings.Contains(out, "\x9b") {
+				t.Errorf("a control character from the box reached the terminal: %q", out)
+			}
+
+			if want := `\x1b]52;c;QUFBQS1CQkJC\x07\x1b[1A\x1b[2KIn your browser, go to evil`; !strings.Contains(out, want) {
+				t.Errorf("output lacks the box's line shown as %q: %q", want, out)
+			}
+		})
+	}
+}
+
+// TestPlainText covers what passes as it is -- text in any script, line
+// breaks, tabs -- and what is shown as an escape: C0 and C1 controls, DEL,
+// and bytes that are not UTF-8, which a terminal could take for C1 controls.
+func TestPlainText(t *testing.T) {
+	for name, tt := range map[string]struct {
+		writes []string
+		want   string
+	}{
+		"plain text":          {writes: []string{"✓ Logged in as octocat\n\tключ\n"}, want: "✓ Logged in as octocat\n\tключ\n"},
+		"escape sequences":    {writes: []string{"\x1b[2J\x1b]52;c;eA==\x07"}, want: `\x1b[2J\x1b]52;c;eA==\x07`},
+		"carriage return":     {writes: []string{"code\rfake\n"}, want: `code\x0dfake` + "\n"},
+		"DEL":                 {writes: []string{"a\x7fb"}, want: `a\x7fb`},
+		"C1 control":          {writes: []string{"a\u009bb"}, want: `a\u009bb`},
+		"not UTF-8":           {writes: []string{"a\x9bb\xffc"}, want: `a\x9bb\xffc`},
+		"a split character":   {writes: []string{"\xe2", "\x9c", "\x93 done"}, want: "✓ done"},
+		"an unfinished end":   {writes: []string{"ok \xe2\x9c"}, want: `ok \xe2\x9c`},
+		"a split C1 control":  {writes: []string{"a\xc2", "\x9bb"}, want: `a\u009bb`},
+		"empty writes":        {writes: []string{"", "a", ""}, want: "a"},
+		"a lone continuation": {writes: []string{"\x80"}, want: `\x80`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+
+			p := &plainText{w: &out}
+
+			for _, s := range tt.writes {
+				if n, err := p.Write([]byte(s)); n != len(s) || err != nil {
+					t.Fatalf("Write(%q) = %d, %v", s, n, err)
+				}
+			}
+
+			if err := p.Flush(); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+
+			if out.String() != tt.want {
+				t.Errorf("shown as %q, want %q", out.String(), tt.want)
+			}
+		})
+	}
+}
+
+// TestGHLogin_ChecksTheActiveAccountAlone: 'gh auth status' fails when any
+// account stored for the host has a problem; the check after a login looks
+// at the account just logged in, with --active.
+func TestGHLogin_ChecksTheActiveAccountAlone(t *testing.T) {
+	for _, remote := range []string{ghLoginBrowser, ghLoginToken} {
+		if !strings.HasSuffix(remote, "&& gh auth status --active --hostname github.com") {
+			t.Errorf("%q does not check the active account alone", remote)
+		}
+	}
+}
+
+// TestAuthGitHub_APipeLeftOpenDoesNotHang: a program that pipes a token in
+// may never close the pipe; --timeout, like an interrupt, still ends the
+// wait, and nothing reaches GitHub or the box.
+func TestAuthGitHub_APipeLeftOpenDoesNotHang(t *testing.T) {
+	env := newAuthEnv(t)
+	stubDesktop(t, nil, nil)
+	calls := fakeGitHub(t, "")
+	ssh := fakeLoginSSH(t, nil, 0)
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = w.Close()
+		_ = r.Close()
+	})
+
+	if _, err := w.Write([]byte("good-token\n")); err != nil {
+		t.Fatalf("writing the token: %v", err)
+	}
+
+	env.root.SetIn(r)
+
+	start := time.Now()
+
+	err = env.run("auth", "github", "mybox", "--with-token", "--timeout", "200ms")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want the --timeout reported", err)
+	}
+
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("the command took %s to give up", took)
+	}
+
+	if *calls != 0 || ssh.ran() {
+		t.Errorf("an unfinished token reached GitHub (%d calls) or the box (%t)", *calls, ssh.ran())
+	}
+}
+
 func TestCheckGitHubToken(t *testing.T) {
 	t.Run("expiry formats", func(t *testing.T) {
 		for _, expiry := range []string{"2027-03-07 12:00:00 +0000", "2027-03-07 12:00:00 UTC"} {
@@ -631,7 +763,7 @@ func TestReportGitHubToken(t *testing.T) {
 	}{
 		"no expiry": {
 			info: githubToken{login: "octocat"},
-			want: "The token is octocat's, and does not expire.",
+			want: "The token is octocat's; GitHub gives no expiry date for it.",
 		},
 		"an expiry that cannot be read": {
 			info: githubToken{login: "octocat", expiry: "someday"},
