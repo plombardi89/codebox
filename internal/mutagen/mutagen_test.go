@@ -505,7 +505,12 @@ func TestPrepare_RewritesAStaleWrapper(t *testing.T) {
 				t.Fatalf("stat: %v", err)
 			}
 
-			if rewritten := !os.SameFile(before, after); rewritten != tt.rewrite {
+			// A rewrite usually gives the file a new inode, but not always: a
+			// symlink is removed before the new file is created, and a
+			// filesystem such as ext4 can hand its freed inode number straight
+			// to the new file. A change of file type is a rewrite too.
+			rewritten := !os.SameFile(before, after) || before.Mode().Type() != after.Mode().Type()
+			if rewritten != tt.rewrite {
 				t.Errorf("rewritten = %v, want %v", rewritten, tt.rewrite)
 			}
 
