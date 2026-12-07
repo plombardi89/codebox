@@ -1,6 +1,6 @@
 # codebox
 
-CLI for managing remote development VMs on Hetzner Cloud or Azure. Spins up a Fedora VM with Go, OpenCode, zsh, and SSH key auth pre-configured via cloud-init.
+CLI for managing remote development VMs on Hetzner Cloud or Azure. Spins up a Fedora VM with Go, OpenCode, [Herdr](https://herdr.dev), [Paseo](https://paseo.sh), the GitHub CLI, zsh, and SSH key auth pre-configured via cloud-init.
 
 Boxes join a Tailscale tailnet and are reached over it. The cloud firewall denies inbound SSH from the public internet by default.
 
@@ -317,12 +317,15 @@ The profile is recorded with the box and reused on `--recreate` unless a differe
 VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`) and are provisioned with cloud-init:
 
 - **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterward
-- **Packages:** the baseline set is installed after the tailnet join. Profile packages are installed last, once SSH and OpenCode are set up, so a large profile delays neither; a profile package that is not available is skipped rather than failing the rest
+- **Packages:** the baseline set, the GitHub CLI among it, is installed after the tailnet join. Profile packages are installed last, once SSH, OpenCode, Herdr and Paseo are set up, so a large profile delays none of them; a profile package that is not available is skipped rather than failing the rest
 - **User:** `dev` with passwordless sudo and SSH key auth
-- **Shell:** zsh with Oh My Zsh and the Aphrodite theme
+- **Shell:** zsh with Oh My Zsh and the Aphrodite theme, with `~/.local/bin` on the PATH of login shells
 - **Prompt:** `[codebox:<name>]` prepended to the zsh prompt
 - **Go:** installed to `/usr/local/go`
 - **OpenCode:** runs as a systemd user service on port 4096 with linger enabled
+- **Herdr:** installed to `~/.local/bin`, with its OpenCode integration (see [Herdr and Paseo](#herdr-and-paseo))
+- **Paseo:** Node.js from Fedora, the Paseo CLI in `~/.local/bin`, and its daemon as a systemd user service on `127.0.0.1:6767` (see [Herdr and Paseo](#herdr-and-paseo))
+- **GitHub CLI:** `gh`, installed but not logged in
 - **SSH:** port 2222, root login disabled, password auth disabled
 - **Firewall:** the cloud firewall denies inbound SSH; in-guest firewalld additionally opens 2222/tcp and removes the default ssh service
 - **SELinux:** port 2222 allowed for sshd
@@ -331,12 +334,63 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 
 The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
 
-A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages, the firewalld, SELinux, sshd and fail2ban setup, and the OpenCode install and service. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
+A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages, the firewalld, SELinux, sshd and fail2ban setup, the OpenCode install and service, the Herdr install and its OpenCode integration, and Node.js, the Paseo install and its service. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
 
 ```sh
 cloud-init status --long     # "done", or "error" naming the scripts_user module
 cloud-init status --wait     # wait for setup to finish; non-zero if it failed
 sudo grep 'codebox setup failed' /var/log/cloud-init-output.log   # the failed steps
+```
+
+## Herdr and Paseo
+
+Every box comes with two tools for running several coding agents at once: [Herdr](https://herdr.dev), a terminal multiplexer that tracks which agent is working, blocked or idle, and [Paseo](https://paseo.sh), which runs agents on the box and lets you drive them from its desktop, phone, web and command-line apps. Both connect through your own SSH configuration, so first make a plain `ssh codebox-<name>` work, once (see [`codebox ssh`](#codebox-ssh-name)):
+
+```sh
+codebox ssh mybox --user-ssh-config
+```
+
+**Herdr.** Add the box as a machine in your local Herdr. It finds the Herdr installed on the box and starts its server there, which keeps your agents running when you disconnect:
+
+```sh
+herdr machine add codebox-mybox
+```
+
+Herdr's OpenCode integration is installed as well, so that Herdr can resume OpenCode sessions after its server restarts. Its plugin does nothing outside a Herdr pane, the box's `opencode serve` included.
+
+**Paseo.** The daemon runs as a systemd user service, `paseo`, that starts on every boot and listens on `127.0.0.1:6767` only. Connect to it over SSH, from the desktop app with **Settings → Add host → Remote SSH**, or from the command line:
+
+```sh
+paseo --host ssh://dev@codebox-mybox:2222 ls
+```
+
+To use the phone app, run `paseo daemon pair` on the box. It turns on Paseo's end-to-end encrypted relay, which the daemon connects out to, so no port needs opening. Paseo's direct Tailscale connection does not work: the box's firewall admits SSH alone.
+
+Paseo runs the agents installed on the box, as `dev`, with their own credentials: OpenCode is installed, and uses the same sign-in as the box's `opencode serve`. npm installs `dev`'s global packages into `~/.local`, so `npm install -g @getpaseo/cli` updates Paseo without sudo (then `systemctl --user restart paseo`), and an agent's CLI installed with npm is on the PATH of both your shell and the daemon.
+
+**Boxes created earlier.** cloud-init runs only when a box is created, so a box made before Herdr and Paseo were added gets them from `up --recreate`, which also replaces its disk, or by hand, on the box:
+
+```sh
+sudo dnf install -y gh nodejs npm
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+curl -fsSL https://herdr.dev/install.sh | sh
+mkdir -p ~/.config/opencode && ~/.local/bin/herdr integration install opencode
+npm config set prefix ~/.local && npm install -g @getpaseo/cli
+mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/paseo.service <<'EOF'
+[Unit]
+Description=Paseo daemon
+After=network-online.target
+
+[Service]
+Environment=PATH=/home/dev/.local/bin:/home/dev/.opencode/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin
+ExecStart=/home/dev/.local/bin/paseo daemon run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload && systemctl --user enable --now paseo.service
 ```
 
 ## Data directory
