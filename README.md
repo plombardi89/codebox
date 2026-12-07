@@ -161,7 +161,7 @@ Remote and local deletion happen together by default. Removing only the local st
 
 `--keep-local` marks the box `deleted` and forgets its pinned host key; `codebox up` creates it again with the same key pair.
 
-`--forget` is the escape hatch for a box whose state is unreadable, whose key pair is lost, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state.
+`--forget` is the escape hatch for a box whose state is unreadable, whose key pair is lost, whose provider is gone, or whose cloud account no longer exists. It makes no cloud calls: it lists the resources codebox had recorded, so you can find and remove them yourself, asks for confirmation, and removes the local state. It removes the box's directory only if something in it shows it is a box's — its `state.json`, even one that cannot be read, or its key pair, or either half of it — so a directory of the box's name in a mistaken `--data-dir`, a project's `src` say, is refused, and left as it is.
 
 codebox only touches cloud resources marked as the box's, the same way on both providers. Everything it creates carries three labels on Hetzner, or tags on Azure's resource group: `codebox-managed=true`, `codebox-box=<name>` and `codebox-key=<keyid>`, where `<keyid>` identifies the box's key pair. Box names are unique only within a data directory, so it is the key pair that tells a box's resources from those of a box of the same name on another machine. Every command that acts on a box's cloud resources checks them first:
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/spf13/cobra"
@@ -16,6 +17,7 @@ import (
 	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -193,6 +195,10 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 		return err
 	}
 
+	if err := requireBoxDir(boxDir, datadir.SSHDir(dataDir, name)); err != nil {
+		return err
+	}
+
 	errOut := cmd.ErrOrStderr()
 
 	if err := describeRecordedResources(errOut, boxDir); err != nil {
@@ -219,6 +225,33 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Forgot codebox %s. Its cloud resources, if any, were not touched.\n", name)
 
 	return err
+}
+
+// requireBoxDir refuses boxDir, the directory 'rm --forget' would remove,
+// unless it shows it is a box's: it holds a state file, or a key pair in
+// sshDir, or either half of one. A box whose state cannot be read still has
+// its state file, and one whose state file is gone still has its keys.
+//
+// The directory is removed outright, whatever is in it. With the wrong data
+// directory -- a project's, say -- a directory of the box's name is someone
+// else's, such as the project's src.
+func requireBoxDir(boxDir, sshDir string) error {
+	marks := []string{state.Path(boxDir), sshkey.PrivateKeyPath(sshDir), sshkey.PublicKeyPath(sshDir)}
+
+	for _, path := range marks {
+		info, err := os.Lstat(path)
+
+		switch {
+		case err == nil && !info.IsDir():
+			return nil
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("checking that %s is a box's directory: %w", boxDir, err)
+		}
+	}
+
+	return fmt.Errorf("%s does not look like a box's directory: it holds no %s and no key pair in %s, so "+
+		"'rm --forget' removed nothing. Check that --data-dir (or CODEBOX_DATA_DIR) is codebox's data directory; "+
+		"if this is a box's directory, remove it yourself", boxDir, filepath.Base(marks[0]), sshDir)
 }
 
 // describeRecordedResources prints what a box's state records about its cloud

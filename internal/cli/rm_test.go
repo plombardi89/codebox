@@ -93,3 +93,121 @@ func TestRm_ForgetOfAMissingBox(t *testing.T) {
 		t.Errorf("error = %v, want errNoSuchBox", err)
 	}
 }
+
+// TestRm_ForgetRefusesADirectoryThatIsNotABox covers --forget pointed at the
+// wrong data directory, a project's say, where a directory of the box's name
+// is the project's own. It holds neither a state file nor a key pair, so
+// nothing says it is a box's, and it is left as it is, all of it.
+func TestRm_ForgetRefusesADirectoryThatIsNotABox(t *testing.T) {
+	for name, files := range map[string][]string{
+		"a project's directory":         {"main.go", "pkg/util.go"},
+		"an ssh directory with no keys": {"ssh/known_hosts", "notes.txt"},
+		"directories named as a box's files": {
+			"state.json/a", "ssh/id_ed25519/b", "ssh/id_ed25519.pub/c",
+		},
+		"an empty directory": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			dir := filepath.Join(env.dataDir, "src")
+
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+
+			for _, f := range files {
+				path := filepath.Join(dir, f)
+
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+
+				if err := os.WriteFile(path, []byte("keep me\n"), 0o600); err != nil {
+					t.Fatalf("writing %s: %v", f, err)
+				}
+			}
+
+			err := env.run("rm", "src", "--forget", "--yes")
+			if err == nil || !strings.Contains(err.Error(), dir) {
+				t.Fatalf("rm --forget = %v, want an error naming %s", err, dir)
+			}
+
+			for _, f := range files {
+				if data, err := os.ReadFile(filepath.Join(dir, f)); err != nil || string(data) != "keep me\n" {
+					t.Errorf("%s = (%q, %v), want it left as it was", f, data, err)
+				}
+			}
+
+			if _, err := os.Stat(dir); err != nil {
+				t.Errorf("the directory was removed: %v", err)
+			}
+		})
+	}
+}
+
+// TestRm_ForgetOfAnUnreadableDirectory: a directory that cannot be looked
+// into cannot show it is a box's, and is not removed.
+func TestRm_ForgetOfAnUnreadableDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+
+	env := newTestEnv(t)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp})
+
+	dir := filepath.Join(env.dataDir, "mybox")
+
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Errorf("chmod: %v", err)
+		}
+	})
+
+	if err := env.run("rm", "mybox", "--forget", "--yes"); err == nil || !strings.Contains(err.Error(), dir) {
+		t.Errorf("rm --forget = %v, want an error naming %s", err, dir)
+	}
+
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("the directory was removed: %v", err)
+	}
+}
+
+// TestRm_ForgetsABoxWithOnlyItsKeys covers a box directory with no state
+// file, but the box's key pair, or half of it: it is a box's, and --forget
+// removes it.
+func TestRm_ForgetsABoxWithOnlyItsKeys(t *testing.T) {
+	for name, remove := range map[string][]string{
+		"the key pair":         nil,
+		"only the public key":  {"id_ed25519"},
+		"only the private key": {"id_ed25519.pub"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp})
+
+			dir := filepath.Join(env.dataDir, "mybox")
+
+			if err := os.Remove(state.Path(dir)); err != nil {
+				t.Fatalf("removing the state file: %v", err)
+			}
+
+			for _, f := range remove {
+				if err := os.Remove(filepath.Join(dir, "ssh", f)); err != nil {
+					t.Fatalf("removing %s: %v", f, err)
+				}
+			}
+
+			if err := env.run("rm", "mybox", "--forget", "--yes"); err != nil {
+				t.Fatalf("rm --forget: %v", err)
+			}
+
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the box's directory survived (stat error %v)", err)
+			}
+		})
+	}
+}
