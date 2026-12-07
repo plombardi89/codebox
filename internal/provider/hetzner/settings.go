@@ -2,7 +2,9 @@ package hetzner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -101,14 +103,37 @@ func resolveSettings(ctx context.Context, client *hcloud.Client, req provider.Re
 	return s, nil
 }
 
-// CheckRebuild implements provider.Provider.
+// CheckRebuild implements provider.Provider. It refuses what the create
+// would -- settings Hetzner does not have, another box's server or firewall
+// of the box's name, a shared firewall -- reading what it needs from the
+// API, and changing nothing there or in req.Box.
 func (h *hetznerProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
 	client, err := h.newClient()
 	if err != nil {
 		return fmt.Errorf("creating hcloud client: %w", err)
 	}
 
-	_, err = resolveSettings(ctx, client, req)
+	if _, err := resolveSettings(ctx, client, req); err != nil {
+		return err
+	}
 
-	return err
+	box := *req.Box
+	box.ProviderData = maps.Clone(req.Box.ProviderData)
+	req.Box = &box
+
+	res, err := h.resolve(ctx, client, req)
+	if errors.Is(err, provider.ErrNothingFound) {
+		// The box is created afresh, as Up creates it.
+		for _, k := range resourceKeys {
+			delete(box.ProviderData, k)
+		}
+
+		res, err = h.resolve(ctx, client, req)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	return checkCreate(&box, res)
 }

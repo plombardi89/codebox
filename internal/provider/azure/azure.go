@@ -220,7 +220,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	identity, nsg, err := a.createNetworkPrereqs(ctx, c, st, rgName, location, keyID, req.AllowedSSHCIDRs)
+	identity, nsg, err := a.createNetworkPrereqs(ctx, b, st, location, keyID, req.AllowedSSHCIDRs)
 	if err != nil {
 		return err
 	}
@@ -244,6 +244,13 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	// therefore a VM with no SSH firewall rule at all.
 	nsgID, err := requireID(nsg.ID, "network security group")
 	if err != nil {
+		return err
+	}
+
+	// Associating the group with the box's network interface replaces the
+	// one it goes through, which may have changed since the group's rule
+	// was written.
+	if _, err := a.unsharedFirewall(ctx, b, st.Name); err != nil {
 		return err
 	}
 
@@ -338,8 +345,9 @@ func createSettings(req provider.Request) (cfg *Config, vmSize, location string,
 // CheckRebuild implements provider.Provider. It returns the error Up would
 // return for rebuilding the box's VM with req's settings -- a config of the
 // wrong type, another subscription, another region, an empty size, a size
-// the subscription cannot have in the box's region -- reading what it needs
-// from Azure, and changing nothing there or in req.Box.
+// the subscription cannot have in the box's region, a shared security group
+// -- reading what it needs from Azure, and changing nothing there or in
+// req.Box.
 func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
 	cfg, vmSize, location, err := createSettings(req)
 	if err != nil {
@@ -370,9 +378,10 @@ func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) 
 // checkCreate checks what creating the box's VM in b, the box's resource
 // group as resolve found it, needs before anything is created, and returns
 // the region to create it in: that the group is the box's, that the box is
-// not moved to another region, and that the subscription can have a VM of
-// size vmSize there. Up calls it before it creates anything, and
-// CheckRebuild before 'up --recreate' destroys the VM.
+// not moved to another region, that the subscription can have a VM of size
+// vmSize there, and that the box's security group is not shared. Up calls it
+// before it creates anything, and CheckRebuild before 'up --recreate'
+// destroys the VM.
 func (a *azureProvider) checkCreate(
 	ctx context.Context, cfg *Config, name string, b *boxGroup, vmSize, location string,
 ) (string, error) {
@@ -397,6 +406,14 @@ func (a *azureProvider) checkCreate(
 
 	if err := checkVMSize(ctx, b.c, vmSize, location); err != nil {
 		return "", err
+	}
+
+	// Creating the VM writes codebox's rule in the box's security group, and
+	// attaches the group to the box's network interface.
+	if b.group != nil {
+		if _, err := a.unsharedFirewall(ctx, b, name); err != nil {
+			return "", err
+		}
 	}
 
 	return location, nil
@@ -597,12 +614,13 @@ func tagValue(tags map[string]*string, key string) string {
 	return ""
 }
 
-// createNetworkPrereqs creates the resource group, resolves the user identity,
-// and creates the NSG. It returns the identity info and the NSG.
+// createNetworkPrereqs creates the resource group b names, resolves the user
+// identity, and creates the NSG. It returns the identity info and the NSG.
 func (a *azureProvider) createNetworkPrereqs(
-	ctx context.Context, c *clients, st *state.Box,
-	rgName, location, keyID string, allowedSSH []string,
+	ctx context.Context, b *boxGroup, st *state.Box, location, keyID string, allowedSSH []string,
 ) (*identityInfo, *armnetwork.SecurityGroup, error) {
+	c, rgName := b.c, b.name
+
 	identity, err := identityFromCredential(ctx, c.cred)
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolving Azure identity: %w", err)
@@ -646,14 +664,12 @@ func (a *azureProvider) createNetworkPrereqs(
 
 	// When the VM is rebuilt inside an existing group, the NSG already
 	// exists, perhaps with rules an operator added. Keep those, and reset
-	// only codebox's own SSH rule to what this box's network mode calls for.
-	var existing *armnetwork.SecurityGroup
-
-	switch resp, err := c.nsgs.Get(ctx, rgName, resourceName, nil); {
-	case err == nil:
-		existing = &resp.SecurityGroup
-	case !isNotFound(err):
-		return nil, nil, fmt.Errorf("reading network security group: %w", err)
+	// only codebox's own SSH rule to what this box's network mode calls for
+	// -- unless the NSG is shared, when the rule would admit that range to
+	// whatever else it protects.
+	existing, err := a.unsharedFirewall(ctx, b, st.Name)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	nsg, err := a.writeSSHRules(ctx, c, rgName, to.Ptr(location), existing, allowedSSH)

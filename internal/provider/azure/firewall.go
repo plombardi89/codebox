@@ -138,6 +138,12 @@ func (a *azureProvider) OpenFirewall(ctx context.Context, req provider.Request) 
 		return nil, fmt.Errorf("box %q has no VM for a firewall to protect: %w", req.Box.Name, provider.ErrNeedsCreate)
 	}
 
+	return a.readFirewall(ctx, b)
+}
+
+// readFirewall reads the box's network security group, and the network
+// interface it protects the VM through, in b, the box's resource group.
+func (a *azureProvider) readFirewall(ctx context.Context, b *boxGroup) (*boxFirewall, error) {
 	fw := &boxFirewall{a: a, b: b}
 
 	switch resp, err := b.c.nsgs.Get(ctx, b.name, resourceName, nil); {
@@ -155,6 +161,24 @@ func (a *azureProvider) OpenFirewall(ctx context.Context, req provider.Request) 
 	}
 
 	return fw, nil
+}
+
+// unsharedFirewall reads the box's network security group, as readFirewall
+// does, for a create, which writes codebox's rule in it and attaches it to
+// the box's network interface: it refuses a group that is shared, as a
+// firewall operation does (see provider.CheckUnshared). It returns the
+// group, or nil if the box has none.
+func (a *azureProvider) unsharedFirewall(ctx context.Context, b *boxGroup, name string) (*armnetwork.SecurityGroup, error) {
+	fw, err := a.readFirewall(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := provider.CheckUnshared(fw.State(), name); err != nil {
+		return nil, err
+	}
+
+	return fw.nsg, nil
 }
 
 // boxFirewall is the box's network security group, as OpenFirewall read it.

@@ -159,4 +159,32 @@ func TestFirewall_AttachedByLabelSelector(t *testing.T) {
 	if _, err := provider.AllowSSH(ctx, p, req, "203.0.113.7"); !errors.Is(err, provider.ErrSharedFirewall) {
 		t.Errorf("AllowSSH = %v, want ErrSharedFirewall", err)
 	}
+
+	// A rebuild would rewrite codebox's rule, with --no-tailscale to admit a
+	// public range, for every server the selector matches: it is refused
+	// before the server is destroyed, and the create refuses it before it
+	// creates anything, even the SSH key the box has lost meanwhile.
+	req.AllowedSSHCIDRs = []string{"203.0.113.7/32"}
+
+	if err := p.CheckRebuild(ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+		t.Errorf("CheckRebuild = %v, want ErrSharedFirewall", err)
+	}
+
+	if err := p.DestroyVM(ctx, req); err != nil {
+		t.Fatalf("DestroyVM: %v", err)
+	}
+
+	api.mu.Lock()
+	delete(api.sshKeys, recorded(t, req.Box, KeySSHKeyID))
+	api.mu.Unlock()
+
+	writes := api.writeCount()
+
+	if err := p.Up(ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+		t.Errorf("creating Up = %v, want ErrSharedFirewall", err)
+	}
+
+	if api.writeCount() != writes {
+		t.Error("a create behind a shared firewall changed something before refusing it")
+	}
 }

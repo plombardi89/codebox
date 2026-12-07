@@ -90,6 +90,20 @@ type FirewallState struct {
 // firewall is shared (see FirewallShared).
 var ErrSharedFirewall = errors.New("the box's firewall is shared")
 
+// CheckUnshared returns an error wrapping ErrSharedFirewall if st, the
+// firewall of the box called box, is shared, and nil otherwise. codebox
+// neither changes nor attaches a shared firewall: not for a firewall
+// operation, and not to create the box's VM, which writes codebox's rule
+// and attaches the firewall to the VM too.
+func CheckUnshared(st FirewallState, box string) error {
+	if st.Attachment != FirewallShared {
+		return nil
+	}
+
+	return fmt.Errorf("%s is attached to something besides box %q, or the box goes through another "+
+		"firewall in its place, so codebox will not change it: %w", st.Name, box, ErrSharedFirewall)
+}
+
 // openUnshared reads the box's firewall for a change to it, refusing a shared
 // one.
 func openUnshared(ctx context.Context, s FirewallStore, req Request) (BoxFirewall, FirewallState, error) {
@@ -100,9 +114,8 @@ func openUnshared(ctx context.Context, s FirewallStore, req Request) (BoxFirewal
 
 	st := fw.State()
 
-	if st.Attachment == FirewallShared {
-		return nil, st, fmt.Errorf("%s is attached to something besides box %q, or the box goes through another "+
-			"firewall in its place, so codebox will not change it: %w", st.Name, req.Box.Name, ErrSharedFirewall)
+	if err := CheckUnshared(st, req.Box.Name); err != nil {
+		return nil, st, err
 	}
 
 	return fw, st, nil

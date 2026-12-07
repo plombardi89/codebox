@@ -150,6 +150,7 @@ var scenarios = []scenario{
 	{name: "a firewall shared with something else is not changed", run: testFirewallShared},
 	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite},
 	{name: "rebuild settings are checked before anything is destroyed", run: testCheckRebuild},
+	{name: "a rebuild behind a shared firewall is refused before anything is destroyed", run: testRebuildShared},
 	{name: "the VM's identity changes when it is rebuilt", run: testVMIdentity},
 }
 
@@ -766,6 +767,50 @@ func testCheckRebuild(e *env) {
 	if e.c.Writes() != writes {
 		e.t.Error("a create with invalid settings changed something in the cloud before refusing them")
 	}
+}
+
+// testRebuildShared covers 'up --recreate' of a box whose firewall is
+// shared with something else, out of band. Creating the VM rewrites
+// codebox's rule to admit what the new VM is created with -- with
+// --no-tailscale, a public range -- and attaches the firewall to it, which
+// would change who can reach that something else, as 'firewall allow' will
+// not. CheckRebuild refuses it, before the VM is destroyed, and a create
+// refuses it before it changes anything.
+func testRebuildShared(e *env) {
+	b := e.createdBox()
+	e.c.ShareFirewall(e.t, b.st)
+
+	req := b.create(e)
+	req.AllowedSSHCIDRs = []string{rangeA}
+
+	writes := e.c.Writes()
+
+	if err := e.p.CheckRebuild(e.ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+		e.t.Errorf("CheckRebuild = %v, want ErrSharedFirewall", err)
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("CheckRebuild changed something in the cloud")
+	}
+
+	e.expectVM(b, VMRunning)
+	e.expectFirewall(b, provider.FirewallShared)
+
+	// The VM goes all the same, as when the firewall is shared once
+	// CheckRebuild has passed: the create refuses too.
+	e.mustDestroyVM(b.existing(e))
+
+	writes = e.c.Writes()
+
+	if err := e.p.Up(e.ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+		e.t.Errorf("creating Up = %v, want ErrSharedFirewall", err)
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("a create behind a shared firewall changed something in the cloud before refusing it")
+	}
+
+	e.expectVM(b, VMAbsent)
 }
 
 // testVMIdentity covers what tells a box's VMs apart: a VM stopped and started

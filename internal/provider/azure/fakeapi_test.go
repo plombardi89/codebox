@@ -60,6 +60,10 @@ type fakeAzure struct {
 	failures      map[string]int
 	blocks        map[string]bool
 
+	// hooks run before the named SDK operation is handled, as something
+	// done out of band at that moment.
+	hooks map[string]func()
+
 	// writes counts the requests received that change something.
 	writes int
 
@@ -106,6 +110,7 @@ func newFakeAzure() *fakeAzure {
 		secrets:       map[string]map[string]string{},
 		failures:      map[string]int{},
 		blocks:        map[string]bool{},
+		hooks:         map[string]func(){},
 		skus:          fakeSKUs(),
 	}
 }
@@ -239,6 +244,14 @@ func (f *fakeAzure) stopFailing(apiName string) {
 	delete(f.failures, apiName)
 }
 
+// before makes fn run before the named SDK operation is handled.
+func (f *fakeAzure) before(apiName string, fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.hooks[apiName] = fn
+}
+
 // blockOn makes the named SDK operation hang until its context is done.
 func (f *fakeAzure) blockOn(apiName string) {
 	f.mu.Lock()
@@ -342,7 +355,12 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 
 	status, fail := rt.f.failures[method]
 	block := rt.f.blocks[method]
+	hook := rt.f.hooks[method]
 	rt.f.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
 
 	if block {
 		<-req.Context().Done()

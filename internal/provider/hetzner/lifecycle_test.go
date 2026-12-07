@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -549,6 +550,48 @@ func TestCheckRebuild_SaysWhatIsWrong(t *testing.T) {
 
 	if err := p.CheckRebuild(context.Background(), createRequest(t, "mybox")); err == nil {
 		t.Error("CheckRebuild succeeded although the server type could not be looked up")
+	}
+}
+
+// TestCheckRebuild_OfABoxWhoseResourcesAreGone covers 'up --recreate' of a
+// box none of whose resources exist, which creates the box afresh: it is
+// checked as the box created afresh, and its record is left as it is.
+func TestCheckRebuild_OfABoxWhoseResourcesAreGone(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+
+	if err := p.Up(context.Background(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	api.mu.Lock()
+	clear(api.servers)
+	clear(api.sshKeys)
+	clear(api.firewalls)
+	api.mu.Unlock()
+
+	recorded := maps.Clone(req.Box.ProviderData)
+	writes := api.writeCount()
+
+	if err := p.CheckRebuild(context.Background(), req); err != nil {
+		t.Errorf("CheckRebuild: %v", err)
+	}
+
+	if !maps.Equal(req.Box.ProviderData, recorded) {
+		t.Errorf("CheckRebuild changed the box's record to %v, from %v", req.Box.ProviderData, recorded)
+	}
+
+	// Created afresh, the box would take another box's server of its name.
+	api.addServer("mybox", "running", provider.OwnerLabels("mybox", "0123456789abcdef"))
+
+	if err := p.CheckRebuild(context.Background(), req); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("CheckRebuild = %v, want another box's server refused", err)
+	}
+
+	if api.writeCount() != writes {
+		t.Error("CheckRebuild changed something")
 	}
 }
 

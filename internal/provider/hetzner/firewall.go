@@ -53,9 +53,8 @@ func recordedServerID(st *state.Box) int64 {
 func (h *hetznerProvider) ensureFirewall(
 	ctx context.Context, client *hcloud.Client, st *state.Box, fw *hcloud.Firewall, allowed []string, key string,
 ) (*hcloud.Firewall, error) {
-	if fw != nil && attachment(fw, recordedServerID(st)) == provider.FirewallShared {
-		return nil, fmt.Errorf("firewall %s is attached to something other than box %q; refusing to change "+
-			"its rules: %w", fw.Name, st.Name, provider.ErrSharedFirewall)
+	if err := provider.CheckUnshared(firewallState(fw, recordedServerID(st)), st.Name); err != nil {
+		return nil, err
 	}
 
 	rules := mergeSSHRules(fw, allowed)
@@ -282,18 +281,24 @@ type boxFirewall struct {
 }
 
 // State implements provider.BoxFirewall.
+func (b *boxFirewall) State() provider.FirewallState {
+	return firewallState(b.fw, b.server.ID)
+}
+
+// firewallState is fw, the box's firewall or nil if it has none, as seen by
+// the box whose server is serverID, which is 0 for a box without one.
 //
 // A Hetzner server with no firewall attached accepts inbound traffic on
 // every port.
-func (b *boxFirewall) State() provider.FirewallState {
-	if b.fw == nil {
+func firewallState(fw *hcloud.Firewall, serverID int64) provider.FirewallState {
+	if fw == nil {
 		return provider.FirewallState{Name: "no firewall", OpenWhenUnprotected: true}
 	}
 
 	return provider.FirewallState{
-		Name:                fmt.Sprintf("firewall %s (%d)", b.fw.Name, b.fw.ID),
-		Sources:             currentSSHCIDRs(b.fw),
-		Attachment:          attachment(b.fw, b.server.ID),
+		Name:                fmt.Sprintf("firewall %s (%d)", fw.Name, fw.ID),
+		Sources:             currentSSHCIDRs(fw),
+		Attachment:          attachment(fw, serverID),
 		OpenWhenUnprotected: true,
 	}
 }

@@ -311,11 +311,54 @@ func TestFirewall_SharedNSG(t *testing.T) {
 				t.Errorf("AllowSSH = %v, want ErrSharedFirewall", err)
 			}
 
+			// A rebuild, with --no-tailscale, would write a public range into
+			// the group, and attach it to the box's interface.
+			req.AllowedSSHCIDRs = []string{"203.0.113.7/32"}
+
+			if err := p.CheckRebuild(ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+				t.Errorf("CheckRebuild = %v, want ErrSharedFirewall", err)
+			}
+
+			f.deleteVM(req.Box.ProviderData[KeyResourceGroup])
+
+			if err := p.Up(ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+				t.Errorf("creating Up = %v, want ErrSharedFirewall", err)
+			}
+
 			for _, call := range f.callsSince(calls) {
 				if strings.HasSuffix(call, "CreateOrUpdate") {
 					t.Errorf("%s was called on a shared group", call)
 				}
 			}
 		})
+	}
+}
+
+// TestUp_RechecksTheGroupBeforeAttachingIt covers a box's security group
+// shared while its VM is being created, after codebox's rule was written but
+// before the group is associated with the box's network interface: the
+// association would replace the group the interface goes through, so the
+// create refuses it.
+func TestUp_RechecksTheGroupBeforeAttachingIt(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
+	ctx := context.Background()
+
+	f.deleteVM(rg)
+	f.before("PublicIPAddressesClient.BeginCreateOrUpdate", func() {
+		f.pointNICAt(rg, armID(rg, "Microsoft.Network/networkSecurityGroups", "operators"))
+	})
+
+	calls := f.callCount()
+
+	if err := p.Up(ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
+		t.Fatalf("Up = %v, want ErrSharedFirewall", err)
+	}
+
+	if slices.Contains(f.callsSince(calls), "InterfacesClient.BeginCreateOrUpdate") {
+		t.Error("the box's network interface was pointed at its group, in place of the one it went through")
 	}
 }

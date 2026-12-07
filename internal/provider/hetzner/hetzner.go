@@ -281,20 +281,8 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req provider.Request, res *boxResources) error {
 	st, key := req.Box, req.KeyID
 
-	// Names are unique per project, so another box's server or firewall of
-	// the box's name would make the create fail partway. It may be that of
-	// another machine's box of the same name, and is not touched.
-	if res.foreignServer {
-		return fmt.Errorf(
-			"a server named %q already exists in this Hetzner project but was not created for this box; "+
-				"it may belong to another machine's box of the same name. Choose a different box name", st.Name)
-	}
-
-	if res.foreignFirewall {
-		return fmt.Errorf(
-			"a firewall named %q already exists in this Hetzner project but was not created for this box; "+
-				"it may belong to another machine's box of the same name. Delete it in the Hetzner console "+
-				"if it is unused, or choose a different box name", boxname.HostPrefix+st.Name)
+	if err := checkCreate(st, res); err != nil {
+		return err
 	}
 
 	settings, err := resolveSettings(ctx, client, req)
@@ -371,6 +359,42 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 	}
 
 	h.log.Debug("server created", "server_id", result.Server.ID, "ip", st.IP)
+
+	return nil
+}
+
+// checkCreate refuses to create the box's server among res, the box's
+// resources as resolve found them, for what would make the create fail or
+// do harm once it has started. Up calls it before it creates anything, and
+// CheckRebuild before 'up --recreate' destroys the server.
+func checkCreate(st *state.Box, res *boxResources) error {
+	// Names are unique per project, so another box's server or firewall of
+	// the box's name would make the create fail partway. It may be that of
+	// another machine's box of the same name, and is not touched.
+	if res.foreignServer {
+		return fmt.Errorf(
+			"a server named %q already exists in this Hetzner project but was not created for this box; "+
+				"it may belong to another machine's box of the same name. Choose a different box name", st.Name)
+	}
+
+	if res.foreignFirewall {
+		return fmt.Errorf(
+			"a firewall named %q already exists in this Hetzner project but was not created for this box; "+
+				"it may belong to another machine's box of the same name. Delete it in the Hetzner console "+
+				"if it is unused, or choose a different box name", boxname.HostPrefix+st.Name)
+	}
+
+	// The server is created with the box's firewall attached, and codebox's
+	// rule in it rewritten to admit what the server is created with, which
+	// would change who can reach whatever else the firewall protects.
+	var serverID int64
+	if res.server != nil {
+		serverID = res.server.ID
+	}
+
+	if res.firewall != nil {
+		return provider.CheckUnshared(firewallState(res.firewall, serverID), st.Name)
+	}
 
 	return nil
 }
