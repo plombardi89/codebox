@@ -259,8 +259,11 @@ func labelArgs(labels map[string]string) []string {
 	return args
 }
 
+// build builds with --pull=newer: what podman built before is reused, as long
+// as the base image is the registry's latest, and built afresh, with newer
+// packages and tools, once Fedora publishes another.
 func (p *podmanCLI) build(ctx context.Context, tag string, labels map[string]string, containerfile string) error {
-	args := append([]string{"build", "--tag", tag}, labelArgs(labels)...)
+	args := append([]string{"build", "--pull=newer", "--tag", tag}, labelArgs(labels)...)
 
 	// "-" reads the Containerfile from standard input, with no context:
 	// nothing of the directory codebox runs in is sent to the build.

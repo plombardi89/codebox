@@ -179,7 +179,7 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 
 	want := []call{
-		{"build --tag localhost/codebox-x:k --label a=1 --label b=2 -", "FROM scratch\n"},
+		{"build --pull=newer --tag localhost/codebox-x:k --label a=1 --label b=2 -", "FROM scratch\n"},
 		{"volume create --label a=1 --label b=2 codebox-x-home", ""},
 		{"create --name codebox-x --hostname codebox-x --systemd always --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k", ""},
