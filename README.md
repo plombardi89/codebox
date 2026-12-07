@@ -42,6 +42,9 @@ export TAILSCALE_AUTHKEY=tskey-auth-...
 # Create a box and wait for it to be ready
 codebox up mybox
 
+# Log its GitHub CLI in to GitHub, in your browser here
+codebox auth github mybox
+
 # SSH in over the tailnet
 codebox ssh mybox
 
@@ -207,6 +210,24 @@ codebox opencode mybox -s <session-id>          # reconnect to a session
 codebox opencode mybox --public                 # tunnel over the public IP (break-glass)
 ```
 
+### `codebox auth github <name>`
+
+Log the GitHub CLI on a box, `gh`, in to GitHub, and set git on the box up to use that login when it pushes over HTTPS. The `auth` group is for logging boxes in to the services their agents use; GitHub is the first.
+
+```sh
+codebox auth github mybox                                   # in your browser, here
+codebox auth github mybox --with-token < token.txt          # with a token of your own
+codebox auth github mybox --with-token                      # asks for the token, without echo
+codebox auth github mybox --wait 5m                         # wait for SSH first
+codebox auth github mybox --public                          # over the public IP (break-glass)
+```
+
+By default `gh` logs in with GitHub's device flow. codebox runs `gh auth login` on the box, without a terminal, through its own `ssh_config` as `codebox ssh` does, and shows its output. When `gh` prints its one-time code, codebox opens `https://github.com/login/device` in your browser here and copies the code to your clipboard (with `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS); without either, it says what to open and which code to enter. It opens that address and no other, whatever the box prints. Approve, and `gh` on the box receives a token of its own from GitHub, which never passes through your machine. That token has `gh`'s standard scopes, `repo`, `read:org` and `gist`, so it reaches every repository you can, and it does not expire. On GitHub it can be revoked only together with every other `gh` login: revoking GitHub CLI's access in your GitHub settings signs out every `gh`, this machine's included. `gh auth logout` on the box removes the box's copy.
+
+`--with-token` logs in with a token of your own instead: a fine-grained personal access token can be limited to the repositories the box works on, with an expiry. The token is read from standard input, or asked for without echo when that is a terminal, and checked with GitHub before anything else: a token GitHub refuses is reported, and nothing is sent to the box. codebox says whose token it is and when it expires, and warns when that is in less than 7 days. It reaches `gh` on the box on ssh's standard input, never on a command line, and is not written anywhere by codebox. A token does not renew itself: when it expires, make a new one and run the command again with it.
+
+Either way the login is stored by `gh` on the box, under `~/.config/gh`. It survives `down` and `up`, but not `up --recreate`, which replaces the disk. Anything running on the box as `dev`, every agent included, can use it.
+
 ### `codebox ls`
 
 List codeboxes and their last known state.
@@ -325,7 +346,7 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 - **OpenCode:** runs as a systemd user service on port 4096 with linger enabled
 - **Herdr:** installed to `~/.local/bin`, with its OpenCode integration (see [Herdr and Paseo](#herdr-and-paseo))
 - **Paseo:** Node.js from Fedora, the Paseo CLI in `~/.local/bin`, and its daemon as a systemd user service on `127.0.0.1:6767` (see [Herdr and Paseo](#herdr-and-paseo))
-- **GitHub CLI:** `gh`, installed but not logged in
+- **GitHub CLI:** `gh`, installed but not logged in; see [`codebox auth github`](#codebox-auth-github-name)
 - **SSH:** port 2222, root login disabled, password auth disabled
 - **Firewall:** the cloud firewall denies inbound SSH; in-guest firewalld additionally opens 2222/tcp and removes the default ssh service
 - **SELinux:** port 2222 allowed for sshd

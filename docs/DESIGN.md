@@ -67,3 +67,6 @@ A codebox is VM running in a cloud such as Azure or Hetzner.
   - Install Herdr, with its OpenCode integration.
   - Install Paseo, and run its daemon as a user service listening on localhost only.
   - Install the GitHub CLI.
+- `codebox auth github <name>` logs a box's GitHub CLI in to GitHub: in the browser on the user's machine, with
+  GitHub's device flow run on the box, or with a token of the user's own. The first of an `auth` group for the
+  services a box's agents use.
