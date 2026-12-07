@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -712,11 +713,11 @@ func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
 		t.Fatalf("WriteBoxEntry dev: %v", err)
 	}
 
-	if got := sshG(t, sshconfig.ConfigPath(dataDir), sshconfig.InternalAlias("dev", testKeyID))["hostname"]; got != "192.0.2.1" {
+	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.InternalAlias("dev", testKeyID))["hostname"]; got != "192.0.2.1" {
 		t.Errorf("dev's internal alias leads to %s, want dev's address 192.0.2.1", got)
 	}
 
-	if got := sshG(t, sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+testKeyID))["hostname"]; got != "192.0.2.2" {
+	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+testKeyID))["hostname"]; got != "192.0.2.2" {
 		t.Errorf("dev-%s's alias leads to %s, want its address 192.0.2.2", testKeyID, got)
 	}
 }
@@ -740,28 +741,15 @@ func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 		t.Fatalf("reading ssh_config: %v", err)
 	}
 
-	ambient := "\nHost *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
-		"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n" +
-		"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n"
-
 	path := filepath.Join(t.TempDir(), "config")
-	if err := os.WriteFile(path, append(entry, ambient...), 0o600); err != nil {
+	if err := os.WriteFile(path, append(entry, "\n"+ambientConfig...), 0o600); err != nil {
 		t.Fatalf("writing config: %v", err)
 	}
 
 	for _, alias := range []string{sshconfig.HostAlias("mybox"), sshconfig.InternalAlias("mybox", testKeyID)} {
-		config := sshG(t, path, alias)
+		config := sshG(t, "-F", path, alias)
 
-		for keyword, want := range map[string]string{
-			"hostname":              "192.0.2.1",
-			"hostkeyalias":          "codebox-mybox",
-			"globalknownhostsfile":  "/dev/null",
-			"controlmaster":         "false",
-			"controlpath":           "",
-			"stricthostkeychecking": "true",
-			"checkhostip":           "no",
-			"updatehostkeys":        "false",
-		} {
+		for keyword, want := range onlyThePin("192.0.2.1") {
 			if got := config[keyword]; got != want {
 				t.Errorf("ssh -G %s: %s = %q, want %q", alias, keyword, got, want)
 			}
@@ -769,10 +757,141 @@ func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 	}
 }
 
-// sshG returns the configuration ssh applies to host with the config file at
-// path, as 'ssh -G' prints it: lowercase keywords and their values. It skips
-// the test where ssh is not installed.
-func sshG(t *testing.T, path, host string) map[string]string {
+// ambientConfig is what a user's or the system's configuration may set for
+// every host that would let something other than a box's pin vouch for it,
+// skip the check, or have ssh record keys itself.
+const ambientConfig = "Host *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
+	"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n" +
+	"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n" +
+	"    HostName 203.0.113.66\n"
+
+// onlyThePin is the configuration, as 'ssh -G' prints it, that leaves only
+// a box's pin to vouch for it, with ssh connecting to host.
+func onlyThePin(host string) map[string]string {
+	return map[string]string{
+		"hostname":              host,
+		"hostkeyalias":          "codebox-mybox",
+		"globalknownhostsfile":  "/dev/null",
+		"controlmaster":         "false",
+		"controlpath":           "",
+		"stricthostkeychecking": "true",
+		"checkhostip":           "no",
+		"updatehostkeys":        "false",
+	}
+}
+
+// TestFlags_OnlyThePinVouchesForTheBox runs ssh -G with a box's Options on
+// the command line, where ssh reads a config file that sets for every host
+// what would let something else vouch for the box. The options come first,
+// and win. The data directory has a space in it, which the values carry.
+func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "it's my data")
+
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", 2222)
+	if err != nil {
+		t.Fatalf("Options: %v", err)
+	}
+
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte(ambientConfig), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	config := sshG(t, slices.Concat([]string{"-F", path}, sshconfig.Flags(opts...), []string{"codebox-mybox"})...)
+
+	want := onlyThePin("192.0.2.1")
+	want["port"] = "2222"
+	want["user"] = "dev"
+	want["identitiesonly"] = "yes"
+	want["identityfile"] = filepath.Join(dataDir, "mybox", "ssh", "id_ed25519")
+	want["userknownhostsfile"] = filepath.Join(dataDir, "mybox", "ssh", "known_hosts")
+
+	for keyword, want := range want {
+		if got := config[keyword]; got != want {
+			t.Errorf("ssh -G: %s = %q, want %q", keyword, got, want)
+		}
+	}
+}
+
+// TestOptions_AreWhatTheEntrySays: the box's entry in ssh_config and the
+// options passed on the command line are one list, rendered two ways.
+func TestOptions_AreWhatTheEntrySays(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "my data")
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	entry, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		t.Fatalf("reading ssh_config: %v", err)
+	}
+
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", 2222)
+	if err != nil {
+		t.Fatalf("Options: %v", err)
+	}
+
+	want := "Host codebox-mybox codebox-mybox." + testKeyID + "\n"
+	for _, o := range opts {
+		want += "    " + o.Keyword + " " + o.Value + "\n"
+	}
+
+	if string(entry) != want {
+		t.Errorf("ssh_config = %q, want %q", entry, want)
+	}
+
+	flags := sshconfig.Flags(opts...)
+	if len(flags) != 2*len(opts) {
+		t.Fatalf("Flags = %q, want -o and an option for each of %d", flags, len(opts))
+	}
+
+	for i, o := range opts {
+		if flags[2*i] != "-o" || flags[2*i+1] != o.Keyword+"="+o.Value {
+			t.Errorf("Flags[%d:%d] = %q, want -o %s=%s", 2*i, 2*i+2, flags[2*i:2*i+2], o.Keyword, o.Value)
+		}
+	}
+}
+
+// TestHostName takes an IP address or a DNS name, and refuses what ssh would
+// read as something else: a newline would start another option in a config
+// file, a space ends the value, and a % is expanded.
+func TestHostName(t *testing.T) {
+	for _, host := range []string{
+		"192.0.2.1", "2001:db8::1", "codebox-mybox", "codebox-mybox-1.tail1234.ts.net", "a_b.example",
+	} {
+		if o, err := sshconfig.HostName(host); err != nil || o != (sshconfig.Option{Keyword: "HostName", Value: host}) {
+			t.Errorf("HostName(%q) = (%+v, %v), want it taken", host, o, err)
+		}
+	}
+
+	for _, host := range []string{
+		"", "a b", "evil\n    ProxyCommand touch /tmp/x", `"quoted"`, "%h", "-oProxyCommand=x", "host#comment", "fe80::1%eth0",
+	} {
+		if o, err := sshconfig.HostName(host); err == nil {
+			t.Errorf("HostName(%q) = %+v, want it refused", host, o)
+		}
+	}
+}
+
+// TestWriteBoxEntry_RefusesAHostSSHWouldMisread: an address with a newline
+// would add options of its own to the box's entry. Nothing is written.
+func TestWriteBoxEntry_RefusesAHostSSHWouldMisread(t *testing.T) {
+	dataDir := t.TempDir()
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1\n    ProxyCommand touch /tmp/x", 2222); err == nil {
+		t.Error("WriteBoxEntry accepted the address")
+	}
+
+	if _, err := os.Stat(sshconfig.ConfigPath(dataDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ssh_config was written (stat error %v)", err)
+	}
+}
+
+// sshG returns the configuration ssh applies with args, as 'ssh -G' prints
+// it: lowercase keywords and their values. It skips the test where ssh is
+// not installed.
+func sshG(t *testing.T, args ...string) map[string]string {
 	t.Helper()
 
 	sshPath, err := exec.LookPath("ssh")
@@ -780,12 +899,12 @@ func sshG(t *testing.T, path, host string) map[string]string {
 		t.Skip("ssh is not installed")
 	}
 
-	cmd := exec.CommandContext(t.Context(), sshPath, "-G", "-F", path, host)
+	cmd := exec.CommandContext(t.Context(), sshPath, append([]string{"-G"}, args...)...)
 	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
 
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("ssh -G -F %s %s: %v", path, host, err)
+		t.Fatalf("ssh -G %q: %v", args, err)
 	}
 
 	config := map[string]string{}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -72,18 +73,110 @@ func lock(dataDir string) (state.Unlock, error) {
 	return state.LockSSHConfig(ctx, dataDir)
 }
 
-// WriteBoxEntry writes or updates a Host entry for the given box in the
-// codebox SSH config file at <dataDir>/ssh_config. The entry is for both of
-// the box's aliases; with an empty keyID, only for HostAlias.
-func WriteBoxEntry(dataDir, name, keyID, ip string, port int) (err error) {
+// Option is an OpenSSH configuration option: a keyword and its value, quoted
+// where it must be, as a line of a config file has them.
+type Option struct {
+	Keyword string
+	Value   string
+}
+
+// Flags renders options as ssh command-line options: -o and Keyword=Value
+// for each. ssh parses the value of -o as a line of its config file, so the
+// values are the same as in one.
+func Flags(opts ...Option) []string {
+	flags := make([]string, 0, 2*len(opts))
+
+	for _, o := range opts {
+		flags = append(flags, "-o", o.Keyword+"="+o.Value)
+	}
+
+	return flags
+}
+
+// hostNamePattern matches an IP address or a DNS name, as HostName takes
+// them. It leaves out whatever ssh would read differently: a space, which
+// ends the value, a quote, a newline, which would start another option in a
+// config file, or a %, which ssh expands in a HostName.
+var hostNamePattern = regexp.MustCompile(`^[A-Za-z0-9._:][A-Za-z0-9._:-]*$`)
+
+// HostName returns the option that has ssh connect to host, an IP address or
+// a DNS name. Any other host is refused.
+func HostName(host string) (Option, error) {
+	if !hostNamePattern.MatchString(host) {
+		return Option{}, fmt.Errorf("%q is not an IP address or a DNS name ssh can connect to", host)
+	}
+
+	return Option{Keyword: "HostName", Value: host}, nil
+}
+
+// Options returns the options ssh needs to reach the box name, in dataDir,
+// at host on port: what its entry in ssh_config says, and what is passed on
+// the command line where ssh reads more configuration than that file.
+//
+// IdentitiesOnly matters: without it ssh offers every key in the agent before
+// IdentityFile, and with six or more loaded -- common with 1Password or
+// Secretive -- sshd's MaxAuthTries ends the connection with "Too many
+// authentication failures" before the box's key is tried, and fail2ban on the
+// box may then ban the address.
+//
+// The host key is checked against the box's own known_hosts file, under its
+// alias rather than the address, which changes. The check is strict: ssh
+// refuses a box whose key is not pinned, as well as a different key, and
+// records nothing in the file -- not the key, nor the box's address, nor
+// other keys the box offers. codebox pins the key, under the box's lock,
+// when it first reaches the box; until then ssh fails.
+//
+// Nor may anything else vouch for the key or skip the check: there is no
+// global known_hosts file, where an entry under the alias would let another
+// key in, and no connection sharing, since a session over an existing master
+// connection makes no host key check of its own. ssh takes each option from
+// the first place that sets it, and these come before anything else that
+// might set them for every host.
+//
+// A KnownHostsCommand, which could also supply a key, is not disabled: it
+// can come only from the user's own configuration, and the keyword, which
+// OpenSSH 8.5 added, would make an older ssh refuse it.
+func Options(dataDir, name, host string, port int) ([]Option, error) {
+	hostName, err := HostName(host)
+	if err != nil {
+		return nil, err
+	}
+
 	sshDir := datadir.SSHDir(dataDir, name)
 
 	_, keyPath, err := configPathArg(sshkey.PrivateKeyPath(sshDir))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	_, knownHosts, err := configPathArg(hostkey.Path(sshDir))
+	if err != nil {
+		return nil, err
+	}
+
+	return []Option{
+		hostName,
+		{Keyword: "Port", Value: strconv.Itoa(port)},
+		{Keyword: "User", Value: state.DefaultUser},
+		{Keyword: "IdentityFile", Value: keyPath},
+		{Keyword: "IdentitiesOnly", Value: "yes"},
+		{Keyword: "UserKnownHostsFile", Value: knownHosts},
+		{Keyword: "HostKeyAlias", Value: hostkey.Alias(name)},
+		{Keyword: "StrictHostKeyChecking", Value: "yes"},
+		{Keyword: "CheckHostIP", Value: "no"},
+		{Keyword: "UpdateHostKeys", Value: "no"},
+		{Keyword: "GlobalKnownHostsFile", Value: "/dev/null"},
+		{Keyword: "ControlMaster", Value: "no"},
+		{Keyword: "ControlPath", Value: "none"},
+	}, nil
+}
+
+// WriteBoxEntry writes or updates a Host entry for the given box in the
+// codebox SSH config file at <dataDir>/ssh_config, with the box's Options.
+// The entry is for both of the box's aliases; with an empty keyID, only for
+// HostAlias.
+func WriteBoxEntry(dataDir, name, keyID, host string, port int) (err error) {
+	opts, err := Options(dataDir, name, host, port)
 	if err != nil {
 		return err
 	}
@@ -103,7 +196,7 @@ func WriteBoxEntry(dataDir, name, keyID, ip string, port int) (err error) {
 		patterns += " " + InternalAlias(name, keyID)
 	}
 
-	entry := formatEntry(patterns, ip, port, keyPath, knownHosts, hostkey.Alias(name))
+	entry := formatEntry(patterns, opts)
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -395,39 +488,18 @@ func readIfExists(path string) ([]byte, error) {
 	return data, nil
 }
 
-// formatEntry renders a single Host block for the SSH config. keyPath and
-// knownHosts are already rendered as config arguments.
-//
-// IdentitiesOnly matters: without it ssh offers every key in the agent before
-// IdentityFile, and with six or more loaded -- common with 1Password or
-// Secretive -- sshd's MaxAuthTries ends the connection with "Too many
-// authentication failures" before the box's key is tried, and fail2ban on the
-// box may then ban the address.
-//
-// The host key is checked against the box's own known_hosts file, under
-// hostKeyAlias rather than the address, which changes. The check is strict:
-// ssh refuses a box whose key is not pinned, as well as a different key, and
-// records nothing in the file -- not the key, nor the box's address, nor other
-// keys the box offers. codebox pins the key, under the box's lock, when it
-// first reaches the box; until then 'ssh codebox-<name>' fails.
-//
-// Nor may anything else vouch for the key or skip the check. ssh takes each
-// option from the first place that sets it, and the rest of the user's and
-// the system's configuration comes after this entry, so the entry sets
-// these: no global known_hosts file, where an entry under the alias would let
-// another key in, and no connection sharing, since a session over an
-// existing master connection makes no host key check of its own.
-//
-// A KnownHostsCommand, which could also supply a key, is not disabled: it
-// can come only from the user's own configuration, and the keyword, which
-// OpenSSH 8.5 added, would make an older ssh refuse the whole file, and with
-// it ~/.ssh/config, which includes it.
-func formatEntry(patterns, ip string, port int, keyPath, knownHosts, hostKeyAlias string) string {
-	return fmt.Sprintf("Host %s\n    HostName %s\n    Port %d\n    User %s\n    IdentityFile %s\n"+
-		"    IdentitiesOnly yes\n    UserKnownHostsFile %s\n    HostKeyAlias %s\n"+
-		"    StrictHostKeyChecking yes\n    CheckHostIP no\n    UpdateHostKeys no\n"+
-		"    GlobalKnownHostsFile /dev/null\n    ControlMaster no\n    ControlPath none\n",
-		patterns, ip, port, state.DefaultUser, keyPath, knownHosts, hostKeyAlias)
+// formatEntry renders a single Host block for the SSH config: a Host line for
+// patterns, and a line for each option.
+func formatEntry(patterns string, opts []Option) string {
+	var b strings.Builder
+
+	b.WriteString("Host " + patterns + "\n")
+
+	for _, o := range opts {
+		b.WriteString("    " + o.Keyword + " " + o.Value + "\n")
+	}
+
+	return b.String()
 }
 
 // hostBlockPattern matches a "Host <alias>" line.
