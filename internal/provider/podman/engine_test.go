@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -393,6 +396,41 @@ func TestPodmanCLI_CreateContainerFailures(t *testing.T) {
 	}
 }
 
+// TestPodmanCLI_RemoveImage: an image podman removed, but not an image it
+// was built from, which a container outside its list holds, is told from
+// one it did not remove.
+func TestPodmanCLI_RemoveImage(t *testing.T) {
+	inUse := func() ([]byte, error) {
+		return nil, &commandError{
+			args: []string{"image", "rm"}, err: exited{2},
+			stderr: "Error: image used by 39973d52be6e: image is in use by a container: consider listing external containers",
+		}
+	}
+
+	// exit is podman's exit status the error carries, 0 for none; kept is
+	// set for errImageParentsKept.
+	for name, tt := range map[string]struct {
+		rm, exists func() ([]byte, error)
+		exit       int
+		kept       bool
+	}{
+		"removed":             {rm: answer("")},
+		"its parent held":     {rm: inUse, exists: exitWith(1), exit: 2, kept: true},
+		"itself in use":       {rm: inUse, exists: answer(""), exit: 2},
+		"another failure":     {rm: exitWith(125), exists: exitWith(1), exit: 125},
+		"cannot tell if gone": {rm: inUse, exists: exitWith(125), exit: 2},
+	} {
+		cli, _ := scripted(map[string]func() ([]byte, error){"image rm x": tt.rm, "image exists x": tt.exists})
+
+		err := cli.removeImage(t.Context(), "x")
+
+		if code := exitCode(err); errors.Is(err, errImageParentsKept) != tt.kept || (err == nil) != (tt.exit == 0) ||
+			err != nil && code != tt.exit {
+			t.Errorf("%s: removeImage = %v (exit %d), want exit %d, parents kept %v", name, err, code, tt.exit, tt.kept)
+		}
+	}
+}
+
 // stubPodman puts a podman on PATH that runs script.
 func stubPodman(t *testing.T, script string) {
 	t.Helper()
@@ -438,6 +476,91 @@ func TestRunPodman(t *testing.T) {
 
 		if _, err := runPodman(ctx, nil, "build"); !errors.Is(err, context.Canceled) {
 			t.Errorf("error = %v, want the cancellation", err)
+		}
+	})
+
+	// A build interrupted has the step it runs ended, not podman, which
+	// then cleans up after itself: again and again, as it starts another,
+	// until it stops.
+	t.Run("build interrupted", func(t *testing.T) {
+		if _, ok := descendants(os.Getpid()); !ok {
+			t.Skip("needs /proc")
+		}
+
+		sleep, err := exec.LookPath("sleep")
+		if err != nil {
+			t.Skip("needs sleep")
+		}
+
+		tmp := t.TempDir()
+		t.Setenv("TMPDIR", tmp)
+		stubPodman(t, sleep+" 0.3\n"+sleep+" 300 &\nwait $!\necho > \"$TMPDIR/cleaned\"\nexit 1\n")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(100*time.Millisecond, cancel)
+
+		start := time.Now()
+
+		if _, err := runPodman(ctx, nil, "build"); !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v, want the cancellation", err)
+		}
+
+		if _, err := os.Stat(filepath.Join(tmp, "cleaned")); err != nil || time.Since(start) > 10*time.Second {
+			t.Errorf("podman cleaned up: %v, after %s; want it let to, at once", err, time.Since(start))
+		}
+	})
+
+	// A build runs in a process group of its own, which Ctrl-C at a
+	// terminal does not signal: codebox stops it. Nothing else does.
+	t.Run("build in a group of its own", func(t *testing.T) {
+		if _, ok := descendants(os.Getpid()); !ok {
+			t.Skip("needs /proc")
+		}
+
+		stubPodman(t, `read -r stat < /proc/$$/stat; echo "$stat"`)
+
+		for command, own := range map[string]bool{"build": true, "ps": false} {
+			out, err := runPodman(t.Context(), nil, command)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, rest, _ := strings.Cut(string(out), ") ")
+
+			fields := strings.Fields(rest)
+			if len(fields) < 3 || (fields[2] != strconv.Itoa(syscall.Getpgrp())) != own {
+				t.Errorf("podman %s ran in group %v, this process's is %d; want its own %v", command, fields,
+					syscall.Getpgrp(), own)
+			}
+		}
+	})
+
+	// One that will not stop is killed, in time.
+	t.Run("build that will not stop", func(t *testing.T) {
+		if _, ok := descendants(os.Getpid()); !ok {
+			t.Skip("needs /proc")
+		}
+
+		sleep, err := exec.LookPath("sleep")
+		if err != nil {
+			t.Skip("needs sleep")
+		}
+
+		delay := buildStopDelay
+		buildStopDelay = 200 * time.Millisecond
+
+		t.Cleanup(func() { buildStopDelay = delay })
+
+		stubPodman(t, "exec "+sleep+" 300\n")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+
+		if _, err := runPodman(ctx, nil, "build"); !errors.Is(err, context.DeadlineExceeded) ||
+			time.Since(start) > 10*time.Second {
+			t.Errorf("error = %v after %s, want the deadline, soon after", err, time.Since(start))
 		}
 	})
 
