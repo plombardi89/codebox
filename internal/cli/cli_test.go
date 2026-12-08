@@ -628,6 +628,64 @@ func TestLs_RefreshSkipsABusyBox(t *testing.T) {
 	}
 }
 
+// TestLsRefresh_RecordsChangesNotLooks: a refresh that finds a box as
+// recorded saves nothing, and one that finds it changed keeps the time it
+// was last updated, so that two machines refreshing it agree.
+func TestLsRefresh_RecordsChangesNotLooks(t *testing.T) {
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+	path := state.Path(filepath.Join(env.dataDir, "mybox"))
+	before := readTestFile(t, path)
+	updated := loadState(t, env, "mybox").UpdatedAt
+
+	if err := env.run("ls", "--refresh"); err != nil {
+		t.Fatal(err)
+	}
+
+	if after := readTestFile(t, path); after != before {
+		t.Errorf("a refresh that found nothing new rewrote the state:\n%s\nwas\n%s", after, before)
+	}
+
+	env.provider.liveStatus = state.StatusDown
+
+	if err := env.run("ls", "--refresh"); err != nil {
+		t.Fatal(err)
+	}
+
+	if st := loadState(t, env, "mybox"); st.Status != state.StatusDown || !st.UpdatedAt.Equal(updated) {
+		t.Errorf("status %s, updated %v; want down, updated %v", st.Status, st.UpdatedAt, updated)
+	}
+}
+
+// TestLsRefresh_LeavesABoxOnAnotherMachine: a box only another machine's
+// provider can look up is listed as recorded, not as unknown.
+func TestLsRefresh_LeavesABoxOnAnotherMachine(t *testing.T) {
+	env := newTestEnv(t)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+	env.provider.err = fmt.Errorf("a podman container on desk: %w", provider.ErrOtherMachine)
+
+	if err := env.run("ls", "--refresh"); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(env.out.String(), "mybox  up") {
+		t.Errorf("ls printed %q, want mybox up, as recorded", env.out)
+	}
+}
+
+func readTestFile(t *testing.T, path string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return string(data)
+}
+
 func TestLs_RefreshStopsWhenInterrupted(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})

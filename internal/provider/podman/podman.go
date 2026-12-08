@@ -226,9 +226,6 @@ func resourceNames(box, keyID string) names {
 	}
 }
 
-// errOtherHost reports a box that runs on another machine than this one.
-var errOtherHost = errors.New("the box runs on another machine")
-
 // checkHost refuses a box that runs on another machine: its container and
 // volumes are there, and podman here does not see them. One with none
 // recorded is taken to be this machine's.
@@ -245,7 +242,7 @@ func (p *podmanProvider) checkHost(st *state.Box) error {
 
 	if host != recorded {
 		return fmt.Errorf("box %q is a podman container on %s, and this is %s: %w; run the command there",
-			st.Name, recorded, host, errOtherHost)
+			st.Name, recorded, host, provider.ErrOtherMachine)
 	}
 
 	return nil

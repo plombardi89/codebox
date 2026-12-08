@@ -223,9 +223,9 @@ func TestRefusesABoxOnAnotherMachine(t *testing.T) {
 		"CheckRebuild": func() error { return p.CheckRebuild(t.Context(), req) },
 	} {
 		err := op()
-		if !errors.Is(err, errOtherHost) || !strings.Contains(err.Error(), "laptop") ||
+		if !errors.Is(err, provider.ErrOtherMachine) || !strings.Contains(err.Error(), "laptop") ||
 			!strings.Contains(err.Error(), testHost) {
-			t.Errorf("%s = %v, want errOtherHost, naming both machines", name, err)
+			t.Errorf("%s = %v, want ErrOtherMachine, naming both machines", name, err)
 		}
 	}
 

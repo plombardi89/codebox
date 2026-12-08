@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,6 +147,11 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 		switch {
 		case errors.Is(err, state.ErrLocked):
 			box.Status = statusBusy
+
+		// Its provider can look it up only there; what was recorded stands.
+		case errors.Is(err, provider.ErrOtherMachine):
+			log.Debug("not refreshing a box that runs on another machine", "name", box.Name, "error", err)
+
 		case err != nil:
 			log.Warn("cannot refresh box; its status is unknown", "name", box.Name,
 				"error", explainRefusal(box.Name, err))
@@ -164,6 +170,9 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 // The box is loaded again once the lock is held, so the save cannot overwrite
 // what a concurrent 'down' or 'up' wrote after the listing was read. A box
 // another command is working on is skipped and shown busy.
+//
+// A box found as recorded is not saved, and one found changed keeps the time
+// it was last updated: a refresh records what changed, not when it looked.
 func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string, log *slog.Logger) (*state.Box, error) {
 	release, err := lockBox(dataDir, name, log)
 	if err != nil {
@@ -189,8 +198,24 @@ func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string
 		return nil, err
 	}
 
+	recorded, err := json.Marshal(st)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := p.Status(cmd.Context(), req); err != nil {
 		return nil, err
+	}
+
+	var was state.Box
+	if err := json.Unmarshal(recorded, &was); err != nil {
+		return nil, err
+	}
+
+	st.UpdatedAt = was.UpdatedAt
+
+	if found, err := json.Marshal(st); err == nil && bytes.Equal(found, recorded) {
+		return st, nil
 	}
 
 	if err := state.Save(stateFile, st, log); err != nil {

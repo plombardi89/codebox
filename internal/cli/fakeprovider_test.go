@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/spf13/pflag"
 
@@ -233,6 +234,9 @@ func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
 	if f.liveStatus != "" {
 		req.Box.Status = f.liveStatus
 	}
+
+	// As the providers do, whether or not anything changed.
+	req.Box.UpdatedAt = time.Now()
 
 	return f.err
 }

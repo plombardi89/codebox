@@ -55,6 +55,12 @@ var ErrNotOwned = errors.New("a cloud resource recorded for the box is not marke
 // of the box is missing, which is how a box is deliberately created afresh.
 var ErrNothingFound = errors.New("none of the box's recorded cloud resources exist")
 
+// ErrOtherMachine is returned for a box whose resources are on another
+// machine than this one, such as a podman container, which this machine
+// cannot act on: the state of boxes can be shared between machines (see
+// statesync), but not their containers.
+var ErrOtherMachine = errors.New("the box runs on another machine")
+
 // Secret wraps a credential so it cannot be logged by accident.
 //
 // Secret implements fmt.Formatter, fmt.Stringer and slog.LogValuer so that
