@@ -83,7 +83,7 @@ codebox firewall allow mybox --ttl 1h          # auto-revoke after an hour
 
 Opening a box to an entire address family (`0.0.0.0/0`, `::/0`) requires confirmation, and `--allow-any` is the explicit way to ask for it. An IPv4-mapped IPv6 range is treated as the IPv4 range it denotes, so `::ffff:0.0.0.0/96` is `0.0.0.0/0` and needs the same confirmation. With `--ttl`, codebox stays running and revokes the rule when the time expires, when you press Ctrl-C, or when it can no longer write its output (a closed pipe), whichever comes first. A negative `--ttl` is refused; `0`, the default, means no time limit. It only ever revokes a rule it added: if the allow itself fails, the range is revoked at once if, and only if, the allow got as far as sending the rule, which may then have taken effect; a range that was already allowed is left alone. It does not hold the box's lock while it waits, so `firewall revoke` and other commands keep working.
 
-Each `--ttl` grant is recorded with the box, and revoked only while that record is there. Anything that takes the range over removes it, and the waiting command then leaves the range alone, even if it has been granted again: `firewall revoke` of the range (or `--all`), a permanent `firewall allow` of the same range (which says the grant is now permanent), `up --recreate` and `rm --keep-local`. The waiting command reads the box's state every 15 seconds. A box forgotten with `rm --forget` during the wait keeps its cloud resources, rule included, and the command revokes the rule, from the record the grant was made with, if the grant was still recorded when it last read the state; not if it had been taken over before. Grants are tracked per machine: a range taken over on another machine that adopted the box with `codebox sync` is not seen here, and this machine's command still revokes it. `firewall ls` shows when each `--ttl` grant expires, and flags one past its expiry, whose command stopped without revoking it.
+Each `--ttl` grant is recorded with the box, and revoked only while that record is there. Anything that takes the range over removes it, and the waiting command then leaves the range alone, even if it has been granted again: `firewall revoke` of the range (or `--all`), a permanent `firewall allow` of the same range (which says the grant is now permanent), `up --recreate` and `rm --keep-local`. The waiting command reads the box's state every 15 seconds. A box forgotten with `rm --forget` during the wait keeps its cloud resources, rule included, and the command revokes the rule, from the record the grant was made with, if the grant was still recorded when it last read the state; not if it had been taken over before. `firewall ls` shows when each `--ttl` grant expires, and flags one past its expiry, whose command stopped without revoking it.
 
 ### Tailscale keys
 
@@ -303,19 +303,6 @@ mutagen runs the system's `ssh` and `scp`, with options of its own, and has no w
 
 Once `filesync stop`, `down` or `rm` has ended a box's sessions, codebox stops the daemon if it has none left; `down` and `rm` run no mutagen command at all until file sync has been used from the data directory. Nothing starts the daemon again when your machine restarts: run any `codebox filesync` command, `codebox filesync ls` say, to start it and resume syncing. After upgrading mutagen, stop the daemon — `MUTAGEN_DATA_DIRECTORY=~/.codebox/mutagen mutagen daemon stop` — so that the next command starts the new version, since mutagen refuses a daemon of another version. The daemon's socket is in the data directory, at `mutagen/daemon/daemon.sock`, and a Unix socket's path can have at most 107 bytes on Linux and 103 on macOS: a data directory whose path is too long for it is refused, with a suggestion to choose a shorter one with `--data-dir`.
 
-### `codebox sync`
-
-Discover codeboxes that already exist in the cloud and adopt them on this machine, reconstructing local state and SSH keys.
-
-```sh
-codebox sync
-codebox sync --provider azure
-```
-
-Only providers that can enumerate a user's boxes support this. Azure does so via resource group tags and Key Vault; Hetzner has no equivalent. A box that already exists locally is skipped before anything is written, and an existing SSH key is never replaced. A resource group not tagged as its box's, with the box's name and key ID, is reported rather than adopted, and so is a box whose escrowed private key is not the pair the group is tagged with: every command on it would refuse its resources as not its own. The command exits non-zero if any box could not be adopted.
-
-An adopted box keeps what it was created with: its network mode, profile, region, VM size and, for a box created with `--no-tailscale --ssh-allow-cidr`, that range, so a later `up --recreate` admits the same addresses.
-
 ### Global flags
 
 | Flag | Default | Description |
@@ -473,7 +460,7 @@ Do not run an older codebox against a data directory used by this one: older ver
 ## Security notes
 
 - Secrets are typed and cannot be rendered by any formatting verb or log call. The logger additionally redacts attributes whose keys look sensitive.
-- SSH private keys are per-box, ed25519, mode 0600, and never leave the machine except to Azure Key Vault, which exists so a box can be adopted from another machine.
+- SSH private keys are per-box, ed25519, mode 0600, and never leave the machine that created the box. An Azure box created while codebox kept a copy in a Key Vault of the box's own still has it there, in its resource group, until `codebox rm` deletes the group.
 - Cloud firewalls deny inbound SSH by default on both providers, and `codebox firewall` merges rather than replaces, so rules codebox did not create are left alone.
 - codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent; to a box reached with Tailscale SSH, it offers none.
 - A box's SSH host key is pinned by codebox the first time it reaches the box, in the box's own `known_hosts` file, under the alias `codebox-<name>` rather than an address: tailnet names and IPs change, and `--public` connects to the public IP. From then on every connection checks it — the readiness probe in `up`, the probes of `ssh --wait` and `opencode --wait`, and ssh as `codebox ssh`, the OpenCode tunnel and file sync run it, and as a plain `ssh codebox-<name>` runs it once `--user-ssh-config` has included codebox's `ssh_config` — and a box presenting a different key is refused. ssh checks the key strictly and pins none itself: codebox pins it before running ssh, so a plain `ssh codebox-<name>` before then fails with `Host key verification failed`. `codebox ssh <name>` or `codebox up <name>` pins it.
