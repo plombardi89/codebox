@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -367,24 +368,18 @@ func waitForSSH(
 	defer writeProgress(progress, "\n")
 
 	for attempt := 1; ; attempt++ {
-		host, err := address(ctx)
-		if err == nil {
-			addr := net.JoinHostPort(host, strconv.Itoa(access.Port))
-			log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
+		host, err := readyAttempt(ctx, attempt, attemptDeadline(deadline, timeout), auth, hostKeys, access, log, address)
 
-			// The configuration is built afresh too: ssh, run meanwhile,
-			// may have pinned a key, which decides the key asked for.
-			cfg := sshClientConfig(auth, hostKeys)
+		// A box reached as the command was interrupted is not ready: the
+		// wait for its services, which may run to its end, is not required.
+		if err == nil && ctx.Err() == nil {
+			writeProgress(progress, " ready")
 
-			if err = probeReady(ctx, deadline, addr, cfg, access, log); err == nil {
-				writeProgress(progress, " ready")
+			return host, nil
+		}
 
-				return host, nil
-			}
-
-			if mismatch, ok := errors.AsType[*hostkey.MismatchError](err); ok {
-				return "", mismatch
-			}
+		if mismatch, ok := errors.AsType[*hostkey.MismatchError](err); ok {
+			return "", mismatch
 		}
 
 		lastErr = err
@@ -407,13 +402,54 @@ func waitForSSH(
 	}
 }
 
+// bootGrace is how long an attempt to reach a box that starts as the wait
+// for it ends is given, at the most: the box may answer in that time, as
+// its connection did. A variable for tests.
+var bootGrace = 5 * time.Second
+
+// attemptDeadline returns when an attempt to reach a box that starts now
+// must end: as the wait does, at deadline, or, for an attempt that starts
+// as the wait ends, a moment after, no more than bootGrace, nor than the
+// whole wait, timeout.
+func attemptDeadline(deadline time.Time, timeout time.Duration) time.Time {
+	if grace := time.Now().Add(min(bootGrace, timeout)); grace.After(deadline) {
+		return grace
+	}
+
+	return deadline
+}
+
+// readyAttempt makes one attempt to reach the box, as access says, at the
+// address address looks up, by deadline, and returns that address if the
+// box is ready.
+func readyAttempt(
+	ctx context.Context, attempt int, deadline time.Time, auth []ssh.AuthMethod, hostKeys *hostkey.Verifier,
+	access sshconfig.Access, log *slog.Logger, address func(context.Context) (string, error),
+) (string, error) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	host, err := address(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(access.Port))
+	log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
+
+	// The configuration is built afresh too: ssh, run meanwhile, may have
+	// pinned a key, which decides the key asked for.
+	if err := probeReady(ctx, addr, sshClientConfig(auth, hostKeys), access, log); err != nil {
+		return "", err
+	}
+
+	return host, nil
+}
+
 // probeReady makes one SSH connection to the box at addr, as access says,
-// and, on a box reached with Tailscale SSH, waits until deadline for the box
-// to finish booting.
-func probeReady(
-	ctx context.Context, deadline time.Time, addr string, cfg *ssh.ClientConfig, access sshconfig.Access,
-	log *slog.Logger,
-) error {
+// and, on a box reached with Tailscale SSH, waits until ctx is done for the
+// box to finish booting, and then for its services.
+func probeReady(ctx context.Context, addr string, cfg *ssh.ClientConfig, access sshconfig.Access, log *slog.Logger) error {
 	client, stop, err := dialSSH(ctx, sshNetwork(access), addr, cfg)
 	if err != nil {
 		return err
@@ -422,17 +458,7 @@ func probeReady(
 	defer stop()
 
 	if access.TailscaleSSH {
-		// An attempt made as the wait ends still has a moment for the box
-		// to answer, as its connection did.
-		bootDeadline := time.Now().Add(bootGrace)
-		if deadline.After(bootDeadline) {
-			bootDeadline = deadline
-		}
-
-		bootCtx, cancel := context.WithDeadline(ctx, bootDeadline)
-		defer cancel()
-
-		if err := awaitBoot(bootCtx, client, log); err != nil {
+		if err := awaitBoot(ctx, client, log); err != nil {
 			ignoreErr(client.Close())
 
 			return err
@@ -440,7 +466,7 @@ func probeReady(
 
 		// The box is up: its services are waited for, but not required,
 		// and the connection's end, whenever the wait closed it, is not.
-		awaitServices(bootCtx, client, log)
+		awaitServices(ctx, client, log)
 		ignoreErr(client.Close())
 
 		return nil
@@ -456,16 +482,32 @@ func serviceCheck(url string) string {
 
 // awaitServices waits, over client, until each service every box runs
 // answers on its health endpoint, or ctx is done, which closes client. A
-// service that has not answered by then is only warned of: the box is up,
-// and the service may still be starting, as Paseo is for some seconds after
-// a box boots.
+// service that has not answered by the end of the wait is only warned of:
+// the box is up, and the service may still be starting, as Paseo is for
+// some seconds after a box boots. Each is asked at once, so that one that
+// never answers costs another none of the wait.
 func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
 	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
 	defer stop()
 
-	for _, svc := range boxsetup.Services() {
-		err := runOnBox(client, serviceCheck(svc.Health))
-		if err != nil {
+	services := boxsetup.Services()
+	answered := make([]bool, len(services))
+
+	var wg sync.WaitGroup
+
+	for i, svc := range services {
+		wg.Go(func() { answered[i] = runOnBox(client, serviceCheck(svc.Health)) == nil })
+	}
+
+	wg.Wait()
+
+	// An interrupted wait says nothing of the services.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+
+	for i, svc := range services {
+		if !answered[i] {
 			log.Warn("a service on the box is not answering yet; it may still be starting",
 				"service", svc.Unit, "health", svc.Health)
 		}
@@ -483,10 +525,6 @@ func runOnBox(client *ssh.Client, command string) error {
 
 	return session.Run(command)
 }
-
-// bootGrace is how long a box reached with Tailscale SSH is given to report
-// it has booted, at the least. A variable for tests.
-var bootGrace = 5 * time.Second
 
 // bootCheck is the command that waits for a box to finish booting, and then
 // reports how it went.
@@ -596,8 +634,8 @@ func ignoreErr(error) {}
 // first large packets, and a link on the way that carries only smaller ones
 // loses them, so this is almost always an MTU problem.
 var errKeyExchangeStalled = errors.New("the box answered, but the SSH key exchange stalled; this is " +
-	"almost always an MTU problem: a link between here and the box carries smaller packets than " +
-	"the tailnet sends, and the larger ones are lost")
+	"usually an MTU problem: a link between here and the box carries smaller packets than are sent " +
+	"over it, and the larger ones are lost")
 
 // heardConn is a connection that records whether anything has been read from
 // it.

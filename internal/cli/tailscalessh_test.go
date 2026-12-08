@@ -48,6 +48,15 @@ func startTailscaleSSHServer(t *testing.T, hostKey ssh.Signer, boot func() (stri
 // booted is a boot check's answer on a box that has finished booting.
 func booted() (string, uint32) { return "running\n", 0 }
 
+// asReady reports whether got are the commands a box is asked as it becomes
+// ready: the boot check, then each of its services' health, all at once.
+func asReady(got []string) bool {
+	want := readyChecks()
+
+	return len(got) == len(want) && got[0] == want[0] &&
+		slices.Equal(slices.Sorted(slices.Values(got[1:])), slices.Sorted(slices.Values(want[1:])))
+}
+
 // readyChecks are the commands a ready box is asked: the boot check, then
 // each of its services' health.
 func readyChecks() []string {
@@ -112,7 +121,7 @@ func TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot(t *testing.T) {
 				t.Errorf("ready at %q after %s, want 127.0.0.1 once the box has booted", host, time.Since(start))
 			}
 
-			if got := srv.Commands(); !slices.Equal(got, readyChecks()) {
+			if got := srv.Commands(); !asReady(got) {
 				t.Errorf("the box was asked %q, want the boot check, then each service's", got)
 			}
 
@@ -171,14 +180,11 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 	}
 }
 
-// TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf: a box that has booted
-// is ready, whether or not its services answer by the end of the wait: one
-// that does not may still be starting. It is warned of.
-func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
-	grace := bootGrace
-	bootGrace = 50 * time.Millisecond
-
-	t.Cleanup(func() { bootGrace = grace })
+// startBootedServer runs a Tailscale SSH server whose box has booted, and
+// whose health checks for the services blocked never answer, until the test
+// ends.
+func startBootedServer(t *testing.T, blocked ...boxsetup.Service) *testSSHServer {
+	t.Helper()
 
 	stop := make(chan struct{})
 
@@ -187,18 +193,32 @@ func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
 	cfg := &ssh.ServerConfig{NoClientAuth: true}
 	cfg.AddHostKey(newHostKey(t))
 
-	paseo := serviceCheck(boxsetup.Paseo.Health)
-
-	srv := serveTestSSH(t, cfg, func(command string) (string, uint32) {
-		switch command {
-		case bootCheck:
+	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
+		if command == bootCheck {
 			return "running\n", 0
-		case paseo:
-			<-stop
+		}
+
+		for _, svc := range blocked {
+			if command == serviceCheck(svc.Health) {
+				<-stop
+			}
 		}
 
 		return "", 0
 	})
+}
+
+// TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf: a box that has booted
+// is ready, whether or not its services answer by the end of the wait: one
+// that does not may still be starting. It is warned of, and only it: one
+// that never answers costs the others none of the wait.
+func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
+	grace := bootGrace
+	bootGrace = 50 * time.Millisecond
+
+	t.Cleanup(func() { bootGrace = grace })
+
+	srv := startBootedServer(t, boxsetup.OpenCode)
 
 	var logged bytes.Buffer
 
@@ -210,9 +230,48 @@ func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
 		t.Fatalf("waitForSSH = %q, %v; want the box ready", host, err)
 	}
 
-	if !strings.Contains(logged.String(), "not answering yet") || !strings.Contains(logged.String(), "paseo.service") ||
-		strings.Contains(logged.String(), "opencode-serve.service") {
-		t.Errorf("logged %q, want a warning about Paseo alone", logged.String())
+	if !strings.Contains(logged.String(), "not answering yet") || !strings.Contains(logged.String(), "opencode-serve.service") ||
+		strings.Contains(logged.String(), "paseo.service") {
+		t.Errorf("logged %q, want a warning about OpenCode alone", logged.String())
+	}
+}
+
+// TestWaitForSSH_InterruptedWhileWaitingForServices: an interrupt during the
+// wait for the box's services, which is not required, still ends the wait as
+// an interrupt does, and the box is not reported ready.
+func TestWaitForSSH_InterruptedWhileWaitingForServices(t *testing.T) {
+	srv := startBootedServer(t, boxsetup.OpenCode, boxsetup.Paseo)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(200*time.Millisecond, cancel)
+
+	var logged bytes.Buffer
+
+	_, err := waitForSSH(ctx, io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(srv.port), time.Minute, slog.New(slog.NewTextHandler(&logged, nil)), at127)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("waitForSSH = %v, want the interrupt", err)
+	}
+
+	if strings.Contains(logged.String(), "not answering") {
+		t.Errorf("logged %q for an interrupted wait", logged.String())
+	}
+}
+
+// TestWaitForSSH_AShortWaitIsShort: an attempt that starts as the wait ends
+// is given a moment more, but never more than the wait itself.
+func TestWaitForSSH_AShortWaitIsShort(t *testing.T) {
+	stop := make(chan struct{})
+
+	t.Cleanup(func() { close(stop) })
+
+	srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { <-stop; return "", 0 })
+	start := time.Now()
+
+	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(srv.port), 100*time.Millisecond, discardLog(), at127)
+	if !errors.Is(err, errStillBooting) || time.Since(start) > 2*time.Second {
+		t.Errorf("waitForSSH = %v after %s, want the box still booting, at once", err, time.Since(start))
 	}
 }
 
@@ -398,13 +457,9 @@ func TestSSH_TailscaleSSHBox(t *testing.T) {
 				t.Errorf("known_hosts = %q, want the box's key pinned: %q", got, want)
 			}
 
-			var wantChecks []string
-			if slices.Contains(args, "--wait") {
-				wantChecks = readyChecks()
-			}
-
-			if got := srv.Commands(); !slices.Equal(got, wantChecks) {
-				t.Errorf("the box was asked %q, want %q", got, wantChecks)
+			got := srv.Commands()
+			if slices.Contains(args, "--wait") != (len(got) > 0) || (len(got) > 0 && !asReady(got)) {
+				t.Errorf("the box was asked %q, want the ready checks with --wait alone", got)
 			}
 
 			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
