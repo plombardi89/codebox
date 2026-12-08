@@ -192,7 +192,8 @@ func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger)
 		return "", err
 	}
 
-	host, err := connectAddress(cmd, dataDir, st, 0, false, log)
+	// Not waited for: how the box was set up does not matter.
+	host, err := connectAddress(cmd, dataDir, st, 0, false, false, log)
 	if err != nil {
 		return "", err
 	}

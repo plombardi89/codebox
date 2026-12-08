@@ -140,7 +140,8 @@ func BoxAccess(st *state.Box) Access {
 // Secretive -- sshd's MaxAuthTries ends the connection with "Too many
 // authentication failures" before the box's key is tried, and fail2ban on the
 // box may then ban the address. A box reached with Tailscale SSH is offered
-// no key at all.
+// no key at all; one reached with its key says so, so that a route given on
+// the command line to a box whose entry offers none offers it.
 //
 // The host key is checked against the box's own known_hosts file, under its
 // alias rather than the address, which changes. The check is strict: ssh
@@ -189,7 +190,10 @@ func Options(dataDir, name, host string, access Access) ([]Option, error) {
 			Option{Keyword: "AddressFamily", Value: "inet"},
 		)
 	} else {
-		opts = append(opts, Option{Keyword: "IdentityFile", Value: keyPath})
+		opts = append(opts,
+			Option{Keyword: "PubkeyAuthentication", Value: "yes"},
+			Option{Keyword: "IdentityFile", Value: keyPath},
+		)
 	}
 
 	return append(opts,

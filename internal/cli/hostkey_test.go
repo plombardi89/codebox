@@ -252,7 +252,7 @@ func TestConnectAddress_PinsTheHostKey(t *testing.T) {
 				cmd := env.root
 				cmd.SetContext(context.Background())
 
-				if _, err := connectAddress(cmd, env.dataDir, box, wait, public, discardLog()); err != nil {
+				if _, err := connectAddress(cmd, env.dataDir, box, wait, public, true, discardLog()); err != nil {
 					t.Fatalf("connectAddress: %v", err)
 				}
 
@@ -269,7 +269,7 @@ func TestConnectAddress_PinsTheHostKey(t *testing.T) {
 
 				box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox")).port
 
-				_, err := connectAddress(cmd, env.dataDir, box, wait, public, discardLog())
+				_, err := connectAddress(cmd, env.dataDir, box, wait, public, true, discardLog())
 				if !errors.Is(err, hostkey.ErrMismatch) {
 					t.Fatalf("connectAddress = %v, want ErrMismatch", err)
 				}
@@ -314,7 +314,7 @@ func TestConnectAddress_DoesNotPinTheKeyOfAChangedBox(t *testing.T) {
 			cmd := env.root
 			cmd.SetContext(context.Background())
 
-			host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, false, discardLog())
+			host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, false, true, discardLog())
 			if !errors.Is(err, errVMChanged) || host != "" {
 				t.Fatalf("connectAddress = (%q, %v), want errVMChanged and no address", host, err)
 			}

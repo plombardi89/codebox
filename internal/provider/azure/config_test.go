@@ -1,11 +1,13 @@
 package azure
 
 import (
+	"log/slog"
 	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
 
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
 )
 
@@ -80,5 +82,14 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 
 	if cfg.Location != DefaultLocation {
 		t.Errorf("Location = %q, want the default", cfg.Location)
+	}
+}
+
+// TestUsesTailscaleSSH: a tailnet box is reached with Tailscale SSH.
+func TestUsesTailscaleSSH(t *testing.T) {
+	t.Parallel()
+
+	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.TailscaleSSH); !ok || !p.UsesTailscaleSSH() {
+		t.Error("the provider's tailnet boxes are not reached with Tailscale SSH")
 	}
 }

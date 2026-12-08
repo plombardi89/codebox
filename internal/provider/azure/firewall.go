@@ -128,7 +128,10 @@ func (a *azureProvider) writeSSHRules(
 }
 
 // An Azure VM has a public address, so the box has a cloud firewall.
-var _ provider.FirewallStore = (*azureProvider)(nil)
+var (
+	_ provider.FirewallStore = (*azureProvider)(nil)
+	_ provider.TailscaleSSH  = (*azureProvider)(nil)
+)
 
 // OpenFirewall implements provider.FirewallStore.
 func (a *azureProvider) OpenFirewall(ctx context.Context, req provider.Request) (provider.BoxFirewall, error) {

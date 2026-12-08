@@ -56,6 +56,42 @@ always so for Hetzner: use a box from that machine.
 - Creating an Azure box no longer needs permission to create Key Vaults or
   write their secrets.
 
+## Cloud boxes are reached with Tailscale SSH
+
+A Hetzner or Azure box on the tailnet now runs Tailscale SSH: it is
+reached on port 22 of its tailnet address, with no key, by any machine
+your tailnet policy lets in as `dev`. sshd stays, on port 2222 behind the
+box's cloud firewall, with the box's key, for the break-glass path:
+`--public` connects there, from the machine that created the box.
+
+- **Before creating or rebuilding a box**, add an `ssh` rule letting you
+  in as `dev`, and a grant of `tcp:22`, to your tailnet policy (see the
+  README's Tailscale keys). Without the `ssh` rule, the box refuses the
+  login, and codebox gives its reason; without the grant, nothing reaches
+  the box's port 22 over the tailnet, and the wait for it times out. Name
+  yourself, or a group you trust: `dev` has passwordless sudo.
+- **An existing cloud box** keeps being reached with its key, on port
+  2222, until a new VM is made for it: by `up --recreate`, or by `up` when
+  its VM was deleted outside codebox. Keep the policy's `tcp:2222` grant
+  while you have such boxes.
+- **`up` waits for up to 10 minutes**, not 5, by default: a cloud box is
+  ready once cloud-init has set it up. A setup that failed now fails
+  `up`, naming the steps that failed, rather than being reported as a
+  box with a service that failed to start.
+
+### State schema version 2
+
+This version writes each box's state as `schema_version` 2, and reads
+version 1 as it is. Once it has saved a box's state, an older codebox
+refuses it, as written by a newer version, rather than misreading how
+the box is reached.
+
+Before upgrading, let any `codebox firewall allow --ttl` that is waiting
+finish, or interrupt it, which revokes its range: an older codebox's
+waiting command cannot read the box's state once this version has saved
+it, and leaves the range open, saying so. If one did, `codebox firewall ls <name>`
+shows the range, and `codebox firewall revoke <name> <range>` closes it.
+
 ## Command changes
 
 | Before | Now |
@@ -201,7 +237,8 @@ over the tailnet has no public address to protect: codebox refuses the
 firewall commands, and `--no-tailscale`, for its boxes, and the suite skips
 its firewall scenarios. A provider whose tailnet boxes run Tailscale SSH
 implements `provider.TailscaleSSH`, and codebox reaches them on port 22 with
-no key. A provider that sets a box up itself, rather than with cloud-init,
+no key; the cloud-init document of such a box enables it, and keeps sshd,
+on port 2222, which `--public` reaches with the box's key. A provider that sets a box up itself, rather than with cloud-init,
 reads the auth key and the profile's packages from the request's
 `TailscaleAuthKey` and `ExtraPackages`, builds the box from
 `internal/boxsetup`, as cloud-init does -- returning

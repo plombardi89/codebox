@@ -65,7 +65,7 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 	// provider requires no changes here.
 	registerProviderFlags(cmd, reg)
 
-	addWaitFlag(cmd, "5m")
+	addWaitFlag(cmd, "10m")
 	addConfirmFlag(cmd)
 
 	return cmd
@@ -228,7 +228,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	release()
 
-	return finishUp(cmd, st, dataDir, name, wait, log)
+	return finishUp(cmd, st, dataDir, name, wait, setUpByCloudInit(reg, st), log)
 }
 
 // rejoin calls Up again for a box whose VM is not on the tailnet, as
@@ -428,11 +428,20 @@ func buildCreateRequest(
 
 	// A VM reached with its key trusts pubKey alone: without the private key
 	// that pairs with it, nothing could log in to it. One reached with
-	// Tailscale SSH is logged in to with no key.
-	if !tailscaleSSH {
-		if err := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey); err != nil {
-			return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, err)
-		}
+	// Tailscale SSH is logged in to with no key -- but for at its public
+	// address, if its provider gives it one: the break-glass path.
+	keyErr := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey)
+
+	_, public := p.(provider.FirewallStore)
+
+	switch {
+	case keyErr == nil:
+	case !tailscaleSSH:
+		return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, keyErr)
+	case public:
+		log.Warn("the box will be reached over the tailnet, but not on its public address, should the tailnet "+
+			"be unavailable: that takes its private key, which this machine does not have",
+			"name", st.Name, "error", keyErr)
 	}
 
 	self, ok := p.(provider.SelfProvisioner)
@@ -442,6 +451,7 @@ func buildCreateRequest(
 		TailScaleAuth: in.authKey,
 		ExtraPackages: in.packages,
 		BoxName:       st.Name,
+		TailscaleSSH:  tailscaleSSH,
 		Unsent:        ok && self.ProvisionsBoxes(),
 	}, log)
 	if err != nil {
@@ -760,14 +770,17 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 // lock would block every other command on the box -- including 'firewall
 // allow', the way in when the tailnet is the problem. The lock is taken again
 // only to record the result.
-func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout time.Duration, log *slog.Logger) error {
+func finishUp(
+	cmd *cobra.Command, st *state.Box, dataDir, name string, timeout time.Duration, cloudInit bool, log *slog.Logger,
+) error {
 	// The box as this 'up' left it, to tell whether it is still the same VM
 	// once the wait is over.
 	broughtUp := *st
 
 	var (
-		addr    string
-		hostKey ssh.PublicKey
+		addr     string
+		hostKey  ssh.PublicKey
+		setupErr error
 	)
 
 	if timeout > 0 {
@@ -780,8 +793,18 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 		hostKeys := hostkey.NewVerifier(sshDir, name)
 
 		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
-			sshconfig.BoxAccess(st), timeout, log,
+			sshconfig.BoxAccess(st), cloudInit, timeout, log,
 			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
+
+		// A box whose setup failed is up: what was learned of it is
+		// recorded, and its key pinned, so that it can be looked into,
+		// and then 'up' fails, saying so.
+		if errors.Is(err, errSetupFailed) {
+			setupErr = fmt.Errorf("%w; 'codebox ssh %s' to look into it, and 'codebox up %s --recreate' to set "+
+				"it up afresh", err, name, name)
+			err = nil
+		}
+
 		if err != nil {
 			// The recorded tailnet name is kept: without it, later commands
 			// fall back to the public IP, which the box's firewall denies.
@@ -816,7 +839,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\nSSH Port: %d\n",
 		st.Name, st.Provider, st.Status, dash(st.Host()), st.SSHPort)
 
-	return err
+	return errors.Join(err, setupErr)
 }
 
 // recordReachable records addr, where a tailnet box was reached ("" if it

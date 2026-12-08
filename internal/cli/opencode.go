@@ -87,7 +87,7 @@ func runOpenCode(
 		}
 	}
 
-	host, err := connectAddress(cmd, dataDir, st, timeout, public, log)
+	host, err := connectAddress(cmd, dataDir, st, timeout, public, setUpByCloudInit(reg, st), log)
 	if err != nil {
 		return err
 	}

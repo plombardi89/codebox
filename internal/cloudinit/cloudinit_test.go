@@ -80,6 +80,42 @@ func TestGenerate_Order(t *testing.T) {
 	)
 }
 
+// TestGenerate_TailscaleSSH: a box reached with Tailscale SSH joins the
+// tailnet with it, once the system's SSH host keys are made, which Tailscale
+// SSH then presents, as sshd does; a failure to make them is reported, and
+// the join goes ahead. sshd is still set up, on port 2222, for the
+// break-glass path. Any other tailnet box joins without Tailscale SSH.
+func TestGenerate_TailscaleSSH(t *testing.T) {
+	const keygen = `ssh-keygen -A || codebox_failed="$codebox_failed ssh-host-keys"`
+
+	for _, tailscaleSSH := range []bool{true, false} {
+		out, err := cloudinit.Generate(cloudinit.Config{
+			SSHPubKey: pubKey, TailScaleAuth: "tskey-auth-example", BoxName: "mybox", TailscaleSSH: tailscaleSSH,
+		}, discardLogger())
+		if err != nil {
+			t.Fatalf("Generate (Tailscale SSH %v): %v", tailscaleSSH, err)
+		}
+
+		if !tailscaleSSH {
+			if strings.Contains(out, "ssh-keygen") || !strings.Contains(out, "--ssh=false") {
+				t.Errorf("without Tailscale SSH: want no host keys made, and --ssh=false:\n%s", out)
+			}
+
+			continue
+		}
+
+		assertOrder(t, out,
+			keygen,
+			"tailscale-install.sh",
+			"tailscale up",
+			"--ssh=true",
+			"printf 'Port 2222",
+			"systemctl restart sshd",
+			"systemctl enable --now fail2ban",
+		)
+	}
+}
+
 // assertOrder fails unless every step appears in out, each after the one
 // before it.
 func assertOrder(t *testing.T, out string, steps ...string) {
