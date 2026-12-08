@@ -27,6 +27,7 @@ func newTestProvider() (*podmanProvider, *fakeEngine) {
 		log:      slog.New(slog.DiscardHandler),
 		engine:   e,
 		hostname: func() (string, error) { return testHost, nil },
+		getenv:   func(string) string { return "" },
 	}, e
 }
 

@@ -385,7 +385,7 @@ func TestNew(t *testing.T) {
 	p := New(slog.New(slog.DiscardHandler))
 
 	pp, ok := p.(*podmanProvider)
-	if !ok || p.Name() != "podman" || !pp.UsesTailscaleSSH() || !pp.ProvisionsBoxes() {
+	if !ok || p.Name() != "podman" || !pp.UsesTailscaleSSH() || !pp.ProvisionsBoxes() || pp.getenv == nil {
 		t.Fatalf("New = %T named %q", p, p.Name())
 	}
 
@@ -534,25 +534,60 @@ func TestUp_TailscaleStateUnknown(t *testing.T) {
 // TestCreate_OnlyWithRootlessPodmanHere: a box's container is made only by a
 // podman that runs it rootless, as a box needs, and on this machine, which
 // its state records -- but on macOS, where podman runs containers in a VM of
-// its own, and is a client of a service there. Any other is refused, before
-// anything is made, by a create as by CheckRebuild.
+// its own, a podman machine, its default connection. Any other is refused,
+// before anything is made, by a create as by CheckRebuild, as is podman
+// pointed elsewhere by its environment.
 func TestCreate_OnlyWithRootlessPodmanHere(t *testing.T) {
+	machine := []connection{{name: "podman-machine-default", isDefault: true, isMachine: true}}
+
 	for _, tt := range []struct {
 		name      string
 		how       engineInfo
 		machineVM bool
+		conns     []connection
+		env       string
 		refused   bool
 	}{
-		{"rootless, local", engineInfo{rootless: true}, false, false},
-		{"rootful", engineInfo{rootless: false}, false, true},
-		{"a service elsewhere", engineInfo{rootless: true, remote: true}, false, true},
-		{"a podman machine on macOS", engineInfo{rootless: true, remote: true}, true, false},
-		{"a rootful podman machine", engineInfo{rootless: false, remote: true}, true, true},
+		{name: "rootless, local", how: engineInfo{rootless: true}},
+		{name: "rootful", how: engineInfo{rootless: false}, refused: true},
+		{name: "a service elsewhere", how: engineInfo{rootless: true, remote: true}, refused: true},
+		{name: "CONTAINER_HOST", how: engineInfo{rootless: true}, env: "CONTAINER_HOST", refused: true},
+		{
+			name: "a podman machine on macOS", how: engineInfo{rootless: true, remote: true}, machineVM: true,
+			conns: machine,
+		},
+		{
+			name: "CONTAINER_CONNECTION on macOS", how: engineInfo{rootless: true, remote: true}, machineVM: true,
+			conns: machine, env: "CONTAINER_CONNECTION", refused: true,
+		},
+		{
+			name: "a service elsewhere on macOS", how: engineInfo{rootless: true, remote: true}, machineVM: true,
+			conns: []connection{
+				{name: "podman-machine-default", isMachine: true},
+				{name: "server", isDefault: true},
+			},
+			refused: true,
+		},
+		{
+			name: "no default connection on macOS", how: engineInfo{rootless: true, remote: true}, machineVM: true,
+			refused: true,
+		},
+		{
+			name: "a rootful podman machine", how: engineInfo{rootless: false, remote: true}, machineVM: true,
+			conns: machine, refused: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p, e := newTestProvider()
 			p.machineVM = tt.machineVM
-			e.how = tt.how
+			p.getenv = func(name string) string {
+				if name == tt.env {
+					return "ssh://elsewhere"
+				}
+
+				return ""
+			}
+			e.how, e.conns = tt.how, tt.conns
 
 			req := newRequest(t)
 
@@ -576,6 +611,33 @@ func TestCreate_OnlyWithRootlessPodmanHere(t *testing.T) {
 
 	if err := p.Up(t.Context(), newRequest(t)); !errors.Is(err, errFake) {
 		t.Errorf("Up with podman not saying how it runs containers = %v, want the failure", err)
+	}
+}
+
+// TestEveryOperationChecksPodman: podman is checked before every operation
+// acts on a box, not only before a create: one that has become rootful, or
+// is pointed elsewhere, since the box was made is refused.
+func TestEveryOperationChecksPodman(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	e.how = engineInfo{rootless: false}
+
+	writes := e.writeCount()
+
+	for name, err := range map[string]error{
+		"resuming Up": p.Up(t.Context(), existing(req)),
+		"Down":        p.Down(t.Context(), existing(req)),
+		"DestroyVM":   p.DestroyVM(t.Context(), existing(req)),
+		"Delete":      p.Delete(t.Context(), existing(req)),
+		"Status":      p.Status(t.Context(), existing(req)),
+	} {
+		if !errors.Is(err, errEngine) {
+			t.Errorf("%s = %v, want errEngine", name, err)
+		}
+	}
+
+	if e.writeCount() != writes {
+		t.Error("a refused operation changed something")
 	}
 }
 

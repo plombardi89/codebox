@@ -292,6 +292,27 @@ func TestPodmanCLI_Info(t *testing.T) {
 	}
 }
 
+func TestPodmanCLI_Connections(t *testing.T) {
+	cli, _ := scripted(map[string]func() ([]byte, error){
+		"system connection list --format json": answer(`[{"Name":"podman-machine-default",` +
+			`"URI":"ssh://core@127.0.0.1:53298/run/user/501/podman/podman.sock","IsMachine":true,"Default":true},` +
+			`{"Name":"server","URI":"ssh://root@example.com/run/podman/podman.sock","Default":false}]`),
+	})
+
+	got, err := cli.connections(t.Context())
+	if err != nil || !slices.Equal(got, []connection{
+		{name: "podman-machine-default", isDefault: true, isMachine: true}, {name: "server"},
+	}) {
+		t.Errorf("connections = %+v, %v", got, err)
+	}
+
+	cli, _ = scripted(map[string]func() ([]byte, error){"system connection list --format json": answer("[")})
+
+	if _, err := cli.connections(t.Context()); err == nil {
+		t.Error("unreadable list: want an error")
+	}
+}
+
 func TestPodmanCLI_LoginState(t *testing.T) {
 	settle, poll := tailscaleSettle, statePoll
 	tailscaleSettle, statePoll = 200*time.Millisecond, time.Millisecond

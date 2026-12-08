@@ -81,7 +81,7 @@ type Config struct{}
 // New returns a podman provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &podmanProvider{
-		log: log, engine: newPodmanCLI(), hostname: os.Hostname,
+		log: log, engine: newPodmanCLI(), hostname: os.Hostname, getenv: os.Getenv,
 		machineVM: runtime.GOOS == "darwin",
 	}
 }
@@ -103,18 +103,39 @@ type podmanProvider struct {
 	// machineVM is set where podman always runs containers in a VM of its
 	// own, a podman machine, which it reaches as a podman service: macOS.
 	machineVM bool
+
+	// getenv reads codebox's environment. A variable for tests.
+	getenv func(string) string
 }
 
 // errEngine reports a podman that does not run containers as a box needs.
 var errEngine = errors.New("podman does not run containers as a box needs")
 
+// remoteSelectors are the environment variables that point podman at a
+// podman service elsewhere.
+//
+//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
+var remoteSelectors = []string{"CONTAINER_HOST", "CONTAINER_CONNECTION"}
+
 // checkEngine refuses a podman that does not run containers rootless, on
-// this machine, before a box's container is made. A rootful container's
-// root is the machine's, and may change the routes that keep a box off the
-// machine's networks; and a box's state records this machine as where it
-// runs, which a podman service elsewhere would make untrue -- but on macOS,
-// where podman always runs containers in a VM of its own.
+// this machine. Every operation checks it, before it acts on a box. A
+// rootful container's root is the machine's, and may change the routes that
+// keep a box off the networks around it; and a box's state records this
+// machine as where it runs, which a podman service elsewhere would make
+// untrue, and which would be given the box's auth key.
+//
+// On macOS podman always runs containers through a service, in a VM of its
+// own, a podman machine: there the default connection must be a podman
+// machine's. Anywhere, podman pointed elsewhere by its environment is
+// refused.
 func (p *podmanProvider) checkEngine(ctx context.Context) error {
+	for _, name := range remoteSelectors {
+		if p.getenv(name) != "" {
+			return fmt.Errorf("%s points podman at a podman service, which may be on another machine: %w; "+
+				"unset it, so that a box runs on this machine's podman, as its state records", name, errEngine)
+		}
+	}
+
 	info, err := p.engine.info(ctx)
 	if err != nil {
 		return fmt.Errorf("asking podman how it runs containers: %w", err)
@@ -126,12 +147,39 @@ func (p *podmanProvider) checkEngine(ctx context.Context) error {
 			"podman, run as yourself rather than with sudo", errEngine)
 	case info.remote && !p.machineVM:
 		return fmt.Errorf("podman runs containers through a podman service, which may be on another machine: "+
-			"%w; unset CONTAINER_HOST and CONTAINER_CONNECTION, or make a local connection the default "+
-			"('podman system connection'), so that the box runs on this machine, as its state records",
-			errEngine)
+			"%w; make a local connection the default ('podman system connection'), so that a box runs on "+
+			"this machine, as its state records", errEngine)
+	case info.remote:
+		return p.checkMachine(ctx)
 	}
 
 	return nil
+}
+
+// checkMachine refuses a podman on macOS whose default connection is not a
+// podman machine's.
+func (p *podmanProvider) checkMachine(ctx context.Context) error {
+	connections, err := p.engine.connections(ctx)
+	if err != nil {
+		return fmt.Errorf("listing podman's connections: %w", err)
+	}
+
+	for _, c := range connections {
+		if !c.isDefault {
+			continue
+		}
+
+		if c.isMachine {
+			return nil
+		}
+
+		return fmt.Errorf("podman's default connection, %s, is not a podman machine's, and may be to another "+
+			"machine: %w; make a podman machine's connection the default ('podman system connection default')",
+			c.name, errEngine)
+	}
+
+	return fmt.Errorf("podman has no default connection, to a podman machine: %w; start one with "+
+		"'podman machine init' and 'podman machine start'", errEngine)
 }
 
 var (
@@ -238,6 +286,10 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 	st := req.Box
 
 	if err := p.checkHost(st); err != nil {
+		return nil, err
+	}
+
+	if err := p.checkEngine(ctx); err != nil {
 		return nil, err
 	}
 
@@ -737,10 +789,6 @@ func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request)
 		return err
 	}
 
-	if err := p.checkEngine(ctx); err != nil {
-		return err
-	}
-
 	if res.network != nil {
 		return checkNetwork(res.network)
 	}
@@ -759,10 +807,6 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	}
 
 	if err := p.checkVolumesFree(ctx, st, res); err != nil {
-		return err
-	}
-
-	if err := p.checkEngine(ctx); err != nil {
 		return err
 	}
 

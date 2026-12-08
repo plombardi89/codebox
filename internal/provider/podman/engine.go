@@ -26,8 +26,10 @@ type engine interface {
 	// networks returns every podman network.
 	networks(ctx context.Context) ([]network, error)
 
-	// info reports how podman runs containers.
+	// info reports how podman runs containers, and connections the podman
+	// services it knows.
 	info(ctx context.Context) (engineInfo, error)
+	connections(ctx context.Context) ([]connection, error)
 
 	createNetwork(ctx context.Context, spec network) error
 
@@ -70,6 +72,15 @@ type engineInfo struct {
 	// remote is set when podman is a client of a podman service, which
 	// runs the containers, rather than running them itself.
 	remote bool
+}
+
+// connection is a podman service podman knows.
+type connection struct {
+	name string
+
+	// isDefault is set for the one podman uses, and isMachine for a podman
+	// machine's.
+	isDefault, isMachine bool
 }
 
 // container is a container, as an engine reports it.
@@ -430,6 +441,30 @@ func (p *podmanCLI) info(ctx context.Context) (engineInfo, error) {
 	}
 
 	return engineInfo{rootless: info.Host.Security.Rootless, remote: info.Host.ServiceIsRemote}, nil
+}
+
+func (p *podmanCLI) connections(ctx context.Context) ([]connection, error) {
+	data, err := p.run(ctx, nil, "system", "connection", "list", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+
+	var found []struct {
+		Name      string
+		Default   bool
+		IsMachine bool
+	}
+
+	if err := json.Unmarshal(data, &found); err != nil {
+		return nil, fmt.Errorf("reading 'podman system connection list': %w", err)
+	}
+
+	all := make([]connection, len(found))
+	for i, c := range found {
+		all[i] = connection{name: c.Name, isDefault: c.Default, isMachine: c.IsMachine}
+	}
+
+	return all, nil
 }
 
 func (p *podmanCLI) image(ctx context.Context, ref string) (*image, error) {

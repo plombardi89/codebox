@@ -37,8 +37,9 @@ type fakeEngine struct {
 
 	// how is how the engine runs containers, and caps the capabilities a
 	// container is given, but for those its spec drops.
-	how  engineInfo
-	caps []string
+	how   engineInfo
+	caps  []string
+	conns []connection
 
 	// builds are the Containerfiles built, and execs the commands run in
 	// containers, with what they were given on standard input.
@@ -179,6 +180,13 @@ func (f *fakeEngine) info(context.Context) (engineInfo, error) {
 	defer f.mu.Unlock()
 
 	return f.how, f.fail["info"]
+}
+
+func (f *fakeEngine) connections(context.Context) ([]connection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.conns), f.fail["connections"]
 }
 
 func (f *fakeEngine) networks(context.Context) ([]network, error) {
