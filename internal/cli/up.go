@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
@@ -185,10 +186,14 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	err = p.Up(cmd.Context(), req)
 
+	if errors.Is(err, provider.ErrNeedsJoin) {
+		err = rejoin(cmd.Context(), p, req, name, err, log)
+	}
+
 	if errors.Is(err, provider.ErrNeedsCreate) {
 		log.Warn("the box has no VM to start; creating a new one", "name", name)
 
-		in, inErr := resolveCreateInputs(cmd, dataDir, st, log)
+		in, inErr := resolveCreateInputs(cmd, p, dataDir, st, log)
 		if inErr != nil {
 			return fmt.Errorf("the VM of %s no longer exists and must be recreated: %w", name, inErr)
 		}
@@ -223,6 +228,26 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	release()
 
 	return finishUp(cmd, st, dataDir, name, wait, log)
+}
+
+// rejoin calls Up again for a box whose VM is not on the tailnet, as
+// needsJoin, the provider's ErrNeedsJoin, says, with TAILSCALE_AUTHKEY to
+// join it with. Nothing else of the request changes: the VM is kept, and so
+// is its pinned host key.
+func rejoin(
+	ctx context.Context, p provider.Provider, req provider.Request, name string, needsJoin error, log *slog.Logger,
+) error {
+	key := os.Getenv("TAILSCALE_AUTHKEY")
+	if key == "" {
+		return fmt.Errorf("%w; set TAILSCALE_AUTHKEY to a pre-authorized auth key, and run 'codebox up %s' "+
+			"again: the box keeps its VM, and joins the tailnet with the key", needsJoin, name)
+	}
+
+	log.Warn("the box is not on the tailnet; joining it again", "name", name)
+
+	req.TailscaleAuthKey = provider.NewSecret(key)
+
+	return p.Up(ctx, req)
 }
 
 // startCreate records that a box's VM is about to be created, before the
@@ -281,12 +306,14 @@ type createInputs struct {
 }
 
 // resolveCreateInputs determines and validates everything needed to create a
-// box's VM, before anything is created or destroyed.
+// box's VM with p, before anything is created or destroyed.
 //
 // prev is the box's existing state, if any. Its network mode and profile
 // apply unless the flags choose otherwise, so a VM rebuilt without repeating
 // the original flags is the same kind of box.
-func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, log *slog.Logger) (createInputs, error) {
+func resolveCreateInputs(
+	cmd *cobra.Command, p provider.Provider, dataDir string, prev *state.Box, log *slog.Logger,
+) (createInputs, error) {
 	var in createInputs
 
 	switch {
@@ -303,6 +330,13 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 
 	switch in.network {
 	case state.NetworkPublic:
+		// A box reached over its public address relies on its firewall
+		// admitting only the chosen source.
+		if _, ok := p.(provider.FirewallStore); !ok {
+			return in, fmt.Errorf("%s gives a box no public address, so it cannot be created with "+
+				"--no-tailscale: %w; its boxes are reached only over the tailnet", p.Name(), errNoFirewall)
+		}
+
 		// Without a tailnet the box is only reachable over its public
 		// address, so the firewall is scoped to a single source rather than
 		// left open.
@@ -362,7 +396,7 @@ func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, lo
 		}
 
 		for _, pkg := range prof.Packages {
-			if err := cloudinit.ValidatePackage(pkg); err != nil {
+			if err := boxsetup.ValidatePackage(pkg); err != nil {
 				return in, fmt.Errorf("profile %q: %w", in.profile, err)
 			}
 		}
@@ -389,11 +423,14 @@ func buildCreateRequest(
 		return provider.Request{}, err
 	}
 
+	self, ok := p.(provider.SelfProvisioner)
+
 	userData, err := cloudinit.Generate(cloudinit.Config{
 		SSHPubKey:     pubKey,
 		TailScaleAuth: in.authKey,
 		ExtraPackages: in.packages,
 		BoxName:       st.Name,
+		Unsent:        ok && self.ProvisionsBoxes(),
 	}, log)
 	if err != nil {
 		return provider.Request{}, fmt.Errorf("generating cloud-init: %w", err)
@@ -405,12 +442,14 @@ func buildCreateRequest(
 	}
 
 	req := provider.Request{
-		Box:             st,
-		Config:          cfg,
-		SSHPublicKey:    pubKey,
-		KeyID:           keyID,
-		UserData:        provider.NewSecret(userData),
-		AllowedSSHCIDRs: in.allowedSSH,
+		Box:              st,
+		Config:           cfg,
+		SSHPublicKey:     pubKey,
+		KeyID:            keyID,
+		UserData:         provider.NewSecret(userData),
+		TailscaleAuthKey: provider.NewSecret(in.authKey),
+		ExtraPackages:    in.packages,
+		AllowedSSHCIDRs:  in.allowedSSH,
 	}
 
 	// Only read the private key for providers that escrow it.
@@ -427,11 +466,31 @@ func buildCreateRequest(
 	st.Profile = in.profile
 	st.SSHAllowCIDR = in.sshAllowCIDR
 
+	// How the new VM is reached over SSH: a tailnet box of a provider that
+	// runs Tailscale SSH with it, and every other with its key, on sshd.
+	wasTailscaleSSH := st.TailscaleSSH
+	st.TailscaleSSH = in.network == state.NetworkTailscale && usesTailscaleSSH(p)
+
+	switch {
+	case st.TailscaleSSH:
+		st.SSHPort = state.TailscaleSSHPort
+	case wasTailscaleSSH:
+		st.SSHPort = state.DefaultSSHPort
+	}
+
 	// A new VM is a new machine on the tailnet, which may be given a
 	// different name than its predecessor; it is resolved afresh.
 	st.TailscaleHost = ""
 
 	return req, nil
+}
+
+// usesTailscaleSSH reports whether the tailnet boxes of p are reached with
+// Tailscale SSH.
+func usesTailscaleSSH(p provider.Provider) bool {
+	t, ok := p.(provider.TailscaleSSH)
+
+	return ok && t.UsesTailscaleSSH()
 }
 
 // prepareNewBox validates everything needed to create a box, then creates
@@ -454,7 +513,7 @@ func prepareNewBox(
 		return nil, nil, provider.Request{}, err
 	}
 
-	in, err := resolveCreateInputs(cmd, dataDir, prev, log)
+	in, err := resolveCreateInputs(cmd, p, dataDir, prev, log)
 	if err != nil {
 		return nil, nil, provider.Request{}, err
 	}
@@ -518,7 +577,7 @@ func prepareRecreate(
 		return nil, provider.Request{}, err
 	}
 
-	in, err := resolveCreateInputs(cmd, dataDir, st, log)
+	in, err := resolveCreateInputs(cmd, p, dataDir, st, log)
 	if err != nil {
 		return nil, provider.Request{}, err
 	}
@@ -575,6 +634,7 @@ func prepareRecreate(
 	if destroyErr != nil {
 		st.Network, st.Profile = prevState.Network, prevState.Profile
 		st.SSHAllowCIDR, st.TailscaleHost = prevState.SSHAllowCIDR, prevState.TailscaleHost
+		st.TailscaleSSH, st.SSHPort = prevState.TailscaleSSH, prevState.SSHPort
 	}
 
 	// DestroyVM clears the identifiers of what it deleted, even on failure.
@@ -725,7 +785,7 @@ func finishUp(cmd *cobra.Command, st *state.Box, dataDir, name string, timeout t
 		hostKeys := hostkey.NewVerifier(sshDir, name)
 
 		reached, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
-			st.SSHPort, timeout, log,
+			sshconfig.BoxAccess(st), timeout, log,
 			func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) })
 		if err != nil {
 			// The recorded tailnet name is kept: without it, later commands
@@ -838,7 +898,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 			"name", name, "error", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), st.SSHPort); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, st.Host(), sshconfig.BoxAccess(st)); err != nil {
 		return fmt.Errorf("updating the SSH config entry: %w", err)
 	}
 

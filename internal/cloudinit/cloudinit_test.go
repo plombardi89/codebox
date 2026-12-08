@@ -3,9 +3,11 @@ package cloudinit_test
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"gopkg.in/yaml.v3"
 )
@@ -16,14 +18,16 @@ func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // TestGenerate_Order pins the steps that depend on the ones before them.
 // semanage must label port 2222 before sshd is moved there and restarted;
-// OpenCode must be installed, and its binary found, before its service is
-// enabled; Herdr's OpenCode integration needs OpenCode's config directory,
-// and Paseo's daemon runs OpenCode, so both come after it, each installed
-// and its binary found before it is used; profile packages come after SSH,
+// OpenCode must be installed, and its binary found, before its unit is
+// enabled, and the unit enabled before the dev user's manager is started by
+// its lingering, which starts the unit, and before the unit is started;
+// Herdr's OpenCode integration needs OpenCode's config directory, and
+// Paseo's daemon runs OpenCode, so both come after it, each installed and
+// its binary found before it is used; profile packages come after SSH,
 // OpenCode, Herdr and Paseo so that a bad one cannot hold them up; the
 // upgrade starts after the rest, and the failed steps are reported once every
-// step has run. The prompt is added to the .zshrc that sets the theme, before
-// zsh becomes the login shell.
+// step has run. The theme and prompt are set in the .zshrc oh-my-zsh writes,
+// after it is written.
 func TestGenerate_Order(t *testing.T) {
 	cfg := cloudinit.Config{
 		SSHPubKey:     pubKey,
@@ -46,8 +50,9 @@ func TestGenerate_Order(t *testing.T) {
 		"systemctl restart sshd",
 		"opencode.ai/install",
 		"test -x ~/.opencode/bin/opencode",
+		"default.target.wants/opencode-serve.service",
 		"loginctl enable-linger dev",
-		"systemctl --user enable --now opencode-serve.service",
+		"systemctl --user start opencode-serve.service",
 		"curl -fsS -o /dev/null http://127.0.0.1:4096/global/health",
 		"herdr.dev/install.sh",
 		"test -x ~/.local/bin/herdr",
@@ -56,7 +61,7 @@ func TestGenerate_Order(t *testing.T) {
 		"npm config set prefix ~/.local && npm install -g @getpaseo/cli",
 		"test -x ~/.local/bin/paseo",
 		"> ~/.config/systemd/user/paseo.service",
-		"systemctl --user enable --now paseo.service",
+		"systemctl --user start paseo.service",
 		"curl -fsS -o /dev/null http://127.0.0.1:6767/api/health",
 		"dnf install -y --skip-unavailable",
 		"systemd-run --unit=codebox-upgrade",
@@ -64,9 +69,14 @@ func TestGenerate_Order(t *testing.T) {
 	)
 
 	assertOrder(t, out,
+		"ohmyzsh/master/tools/install.sh",
 		"ZSH_THEME",
 		"source ~/.codebox-prompt.zsh",
-		"chsh -s /usr/bin/zsh dev",
+	)
+
+	assertOrder(t, out,
+		"dnf install -y '",
+		"usermod -s /usr/bin/zsh dev",
 	)
 }
 
@@ -245,6 +255,44 @@ func TestGenerate_WithBoxName(t *testing.T) {
 	}
 }
 
+// TestGenerate_RunsEveryBoxSetupStep: a VM is set up with every step every
+// box has, and its own, each as it is, a required one recording its failure,
+// and a best-effort one not.
+func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
+	box := boxsetup.Config{BoxName: "mybox", ExtraPackages: []string{"python3"}}
+
+	out, err := cloudinit.Generate(cloudinit.Config{
+		SSHPubKey: pubKey, BoxName: box.BoxName, ExtraPackages: box.ExtraPackages,
+	}, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	var doc struct {
+		RunCmd []string `yaml:"runcmd"`
+	}
+
+	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("parsing user-data: %v", err)
+	}
+
+	boxSteps, err := boxsetup.BoxSteps(box)
+	if err != nil {
+		t.Fatalf("BoxSteps: %v", err)
+	}
+
+	for _, step := range append(boxsetup.Steps(), boxSteps...) {
+		want := step.Script
+		if step.Required {
+			want += ` || codebox_failed="$codebox_failed ` + step.Name + `"`
+		}
+
+		if !slices.Contains(doc.RunCmd, want) {
+			t.Errorf("runcmd has no entry %q for step %s", want, step.Name)
+		}
+	}
+}
+
 // TestGenerate_MinimalConfigOmitsOptionalBlocks covers a box with no name,
 // no auth key (--no-tailscale) and no profile.
 func TestGenerate_MinimalConfigOmitsOptionalBlocks(t *testing.T) {
@@ -305,6 +353,13 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("error = %q, want it to explain the size limit", err)
+	}
+
+	// A document that goes to no cloud's API is not held to its limit.
+	cfg.Unsent = true
+
+	if out, err := cloudinit.Generate(cfg, discardLogger()); err != nil || len(out) <= cloudinit.MaxUserDataBytes {
+		t.Errorf("Generate of an unsent document = %d bytes, %v; want it all", len(out), err)
 	}
 }
 

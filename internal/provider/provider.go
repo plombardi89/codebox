@@ -23,6 +23,14 @@ import (
 // again.
 var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created")
 
+// ErrNeedsJoin is returned by Provider.Up when the box's VM exists but is not
+// on the tailnet -- it never joined, or its machine was removed from the
+// tailnet -- and the request carries no auth key to join it with.
+//
+// The caller calls Up again with Request.TailscaleAuthKey set, and nothing
+// else changed: the VM, and everything on it, is kept, and joined again.
+var ErrNeedsJoin = errors.New("the box's VM is not on the tailnet, and must join it again")
+
 // ErrNotOwned is returned when a cloud resource the box's state records
 // exists but is not marked as the box's (see OwnedBy): it belongs to another
 // box, such as one of the same name on another machine that took its name
@@ -155,6 +163,14 @@ type Request struct {
 	// it must create a VM returns ErrNeedsCreate instead.
 	UserData Secret
 
+	// TailscaleAuthKey is the auth key a tailnet box joins the tailnet with,
+	// and ExtraPackages the packages of its profile, for a provider that sets
+	// a box up itself rather than with UserData. They are set with UserData,
+	// and empty when resuming a box -- but for the key, after ErrNeedsJoin;
+	// the key is empty too for a box that does not join the tailnet.
+	TailscaleAuthKey Secret
+	ExtraPackages    []string
+
 	// AllowedSSHCIDRs lists the source ranges permitted to reach the box's
 	// SSH port from the public internet.
 	//
@@ -187,6 +203,8 @@ func (r Request) SaveCheckpoint() error {
 // all of them are gone (ErrNothingFound). It also finds what a forced exit
 // during a create left unrecorded, by the marks that show it is the box's,
 // and records it.
+//
+// A provider whose boxes have a cloud firewall also implements FirewallStore.
 type Provider interface {
 	// Name returns the identifier this provider is registered under.
 	Name() string
@@ -233,10 +251,6 @@ type Provider interface {
 	// at all. CheckRebuild changes nothing, and returns the error Up would,
 	// explaining what to do differently.
 	CheckRebuild(ctx context.Context, req Request) error
-
-	// FirewallStore gives AllowSSH, RevokeSSH, RevokeAllSSH and
-	// ListSSHRules access to the box's cloud firewall.
-	FirewallStore
 }
 
 // Discoverer is implemented by providers that can enumerate a user's existing
@@ -282,6 +296,29 @@ type KeyEscrower interface {
 	// EscrowsPrivateKey reports whether Request.SSHPrivateKey must be
 	// populated for this provider.
 	EscrowsPrivateKey() bool
+}
+
+// TailscaleSSH is implemented by a provider whose tailnet boxes run Tailscale
+// SSH: tailscaled answers SSH on the box's tailnet address, on port 22, and
+// logs the connecting tailnet machine in as the tailnet policy allows, with
+// no key. codebox reaches such a box that way, and offers it no key.
+//
+// Tailscale SSH answers as soon as the box joins the tailnet, which can be
+// long before the box has finished booting, so its answering says less about
+// a box's readiness than sshd's does.
+type TailscaleSSH interface {
+	// UsesTailscaleSSH reports whether the provider's tailnet boxes are
+	// reached with Tailscale SSH rather than with the box's key.
+	UsesTailscaleSSH() bool
+}
+
+// SelfProvisioner is implemented by a provider that sets a box up itself,
+// from internal/boxsetup, rather than with Request.UserData, which tells it
+// only that a request creates the box. The document then goes to no cloud's
+// API, whose limit on its size does not apply.
+type SelfProvisioner interface {
+	// ProvisionsBoxes reports whether the provider sets boxes up itself.
+	ProvisionsBoxes() bool
 }
 
 // Registry holds named Provider implementations and allows lookup by name.

@@ -16,6 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
 )
 
@@ -71,7 +72,7 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 		{
 			name:   "the OpenCode service does not start",
 			cfg:    full,
-			fail:   []string{"su *enable --now opencode-serve.service"},
+			fail:   []string{"su *start opencode-serve.service"},
 			failed: "opencode-service",
 			joins:  1,
 		},
@@ -80,6 +81,13 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 			cfg:    full,
 			fail:   []string{"curl *127.0.0.1:4096/global/health"},
 			failed: "opencode-health",
+			joins:  1,
+		},
+		{
+			name:   "the OpenCode unit is not written",
+			cfg:    full,
+			fail:   []string{"su *ExecStart=/home/dev/.opencode/bin/opencode serve*"},
+			failed: "opencode-unit",
 			joins:  1,
 		},
 		{
@@ -120,7 +128,7 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 		{
 			name:   "the Paseo service does not start",
 			cfg:    full,
-			fail:   []string{"su *enable --now paseo.service"},
+			fail:   []string{"su *start paseo.service"},
 			failed: "paseo-service",
 			joins:  1,
 		},
@@ -134,9 +142,22 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 		{
 			name:   "Herdr and Paseo both fail",
 			cfg:    full,
-			fail:   []string{"su *herdr.dev/install.sh*", "su *enable --now paseo.service"},
+			fail:   []string{"su *herdr.dev/install.sh*", "su *start paseo.service"},
 			failed: "herdr-install paseo-service",
 			joins:  1,
+		},
+		{
+			name:   "the dev user does not linger",
+			cfg:    full,
+			fail:   []string{"loginctl enable-linger dev"},
+			failed: "linger",
+			joins:  1,
+		},
+		{
+			name:  "Go and the shell setup are best-effort",
+			cfg:   full,
+			fail:  []string{"curl *go.dev/dl/*", "su *ohmyzsh*", "usermod *"},
+			joins: 1,
 		},
 		{
 			name:  "profile packages are best-effort",
@@ -172,6 +193,9 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 				"semanage port -a -t ssh_port_t -p tcp 2222",
 				"systemctl restart sshd",
 				"systemd-run --unit=codebox-upgrade --description=codebox deferred package upgrade dnf -y upgrade",
+				// Go for the box's own architecture.
+				"curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +
+					"https://go.dev/dl/go" + boxsetup.GoVersion + ".linux-amd64.tar.gz",
 			} {
 				if !slices.Contains(run.calls, call) {
 					t.Errorf("%q was not run; calls:\n%s", call, strings.Join(run.calls, "\n"))
@@ -286,11 +310,14 @@ func runRuncmd(t *testing.T, shell, userData string, fail []string) runcmdRun {
 	bin := filepath.Join(root, "bin")
 
 	for _, name := range []string{
-		"chsh", "curl", "dnf", "firewall-cmd", "loginctl", "rm", "semanage",
-		"sh", "sleep", "su", "systemctl", "systemd-run", "tailscale", "tar",
+		"curl", "dnf", "firewall-cmd", "loginctl", "rm", "semanage", "sh", "sleep", "su",
+		"systemctl", "systemd-run", "tailscale", "tar", "usermod",
 	} {
 		writeFile(t, filepath.Join(bin, name), "#!"+shell+"\n"+stub, 0o755)
 	}
+
+	// The box is an x86_64 machine.
+	writeFile(t, filepath.Join(bin, "uname"), "#!"+shell+"\nprintf 'x86_64\\n'\n"+stub, 0o755)
 
 	var script strings.Builder
 

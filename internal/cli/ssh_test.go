@@ -126,7 +126,7 @@ func TestSSH_UserSSHConfig(t *testing.T) {
 				}
 			}
 
-			opts, err := sshconfig.Options(env.dataDir, "mybox", tailnetName, 2222)
+			opts, err := sshconfig.Options(env.dataDir, "mybox", tailnetName, sshconfig.Access{Port: 2222})
 			if err != nil {
 				t.Fatalf("Options: %v", err)
 			}
@@ -543,7 +543,7 @@ func pointTestEntry(t *testing.T, dataDir string, port int) string {
 		t.Fatalf("reading key ID: %v", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", keyID, "127.0.0.1", port); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", keyID, "127.0.0.1", sshconfig.Access{Port: port}); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 

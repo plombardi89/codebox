@@ -56,6 +56,7 @@ func TestLoad_ReadsEveryField(t *testing.T) {
   "network": "public",
   "ssh_allow_cidr": "198.51.100.0/24",
   "tailscale_host": "codebox-mybox-1.tail.ts.net",
+  "tailscale_ssh": true,
   "ttl_grants": [
     {"id": "grant-1", "cidr": "203.0.113.7/32", "expires": "2025-06-15T12:00:00Z"}
   ],
@@ -86,6 +87,7 @@ func TestLoad_ReadsEveryField(t *testing.T) {
 		Network:       state.NetworkPublic,
 		SSHAllowCIDR:  "198.51.100.0/24",
 		TailscaleHost: "codebox-mybox-1.tail.ts.net",
+		TailscaleSSH:  true,
 		TTLGrants: []state.TTLGrant{
 			{ID: "grant-1", CIDR: "203.0.113.7/32", Expires: time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)},
 		},

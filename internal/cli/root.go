@@ -80,12 +80,12 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		newUpCmd(reg, &dataDir, log),
 		newDownCmd(reg, &dataDir, log),
 		newRmCmd(reg, &dataDir, log),
-		newSSHCmd(&dataDir, log),
-		newOpenCodeCmd(&dataDir, log),
+		newSSHCmd(reg, &dataDir, log),
+		newOpenCodeCmd(reg, &dataDir, log),
 		newSyncCmd(reg, &dataDir, log),
 		newFileSyncCmd(&dataDir, log),
 		newFirewallCmd(reg, &dataDir, log),
-		newAuthCmd(&dataDir, log),
+		newAuthCmd(reg, &dataDir, log),
 		newLsCmd(reg, &dataDir, log),
 	)
 

@@ -17,16 +17,19 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
-func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
+func newOpenCodeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "opencode <name>",
 		Short:             "Attach to the OpenCode server running on a codebox",
 		Args:              withBoxName(cobra.ExactArgs(1)),
 		ValidArgsFunction: completeBoxNames(dataDir, log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runOpenCode(cmd, args, *dataDir, log)
+			return runOpenCode(cmd, args, reg, *dataDir, log)
 		},
 	}
 
@@ -40,11 +43,9 @@ func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return cmd
 }
 
-// remoteOpenCodePort is the port that the opencode-serve systemd user service
-// listens on inside the VM. This is hardcoded in the cloud-init template.
-const remoteOpenCodePort = 4096
-
-func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
+func runOpenCode(
+	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+) error {
 	name := args[0]
 
 	st, err := loadRunningBox(dataDir, name)
@@ -80,6 +81,11 @@ func runOpenCode(cmd *cobra.Command, args []string, dataDir string, log *slog.Lo
 	}
 
 	public := boolFlag(cmd, "public")
+	if public {
+		if err := checkPublicAddress(reg, st); err != nil {
+			return err
+		}
+	}
 
 	host, err := connectAddress(cmd, dataDir, st, timeout, public, log)
 	if err != nil {
@@ -208,7 +214,7 @@ func tunnelArgs(target sshTarget, localPort int) []string {
 		// Bound to loopback explicitly: with no address, ssh binds every
 		// interface when GatewayPorts is set, and OpenCode, which runs
 		// commands on the box, would be open to the network.
-		"-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, remoteOpenCodePort),
+		"-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, boxsetup.OpenCodePort),
 	)
 }
 

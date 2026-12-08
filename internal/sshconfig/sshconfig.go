@@ -112,15 +112,35 @@ func HostName(host string) (Option, error) {
 	return Option{Keyword: "HostName", Value: host}, nil
 }
 
+// Access is how ssh reaches a box.
+type Access struct {
+	// Port is the port SSH answers on.
+	Port int
+
+	// TailscaleSSH is set for a box reached with Tailscale SSH, which logs
+	// the connecting tailnet machine in with no key: ssh offers none, and
+	// connects over IPv4. Such a box may run Tailscale with an MTU too small
+	// for IPv6, and an address ssh tried first and could not connect to
+	// would hold every connection up until it timed out.
+	TailscaleSSH bool
+}
+
+// BoxAccess returns how ssh reaches the box st over its usual route.
+func BoxAccess(st *state.Box) Access {
+	return Access{Port: st.SSHPort, TailscaleSSH: st.TailscaleSSH}
+}
+
 // Options returns the options ssh needs to reach the box name, in dataDir,
-// at host on port: what its entry in ssh_config says, and what is passed on
-// the command line where ssh reads more configuration than that file.
+// at host, as access says: what its entry in ssh_config says, and what is
+// passed on the command line where ssh reads more configuration than that
+// file.
 //
 // IdentitiesOnly matters: without it ssh offers every key in the agent before
 // IdentityFile, and with six or more loaded -- common with 1Password or
 // Secretive -- sshd's MaxAuthTries ends the connection with "Too many
 // authentication failures" before the box's key is tried, and fail2ban on the
-// box may then ban the address.
+// box may then ban the address. A box reached with Tailscale SSH is offered
+// no key at all.
 //
 // The host key is checked against the box's own known_hosts file, under its
 // alias rather than the address, which changes. The check is strict: ssh
@@ -139,7 +159,7 @@ func HostName(host string) (Option, error) {
 // A KnownHostsCommand, which could also supply a key, is not disabled: it
 // can come only from the user's own configuration, and the keyword, which
 // OpenSSH 8.5 added, would make an older ssh refuse it.
-func Options(dataDir, name, host string, port int) ([]Option, error) {
+func Options(dataDir, name, host string, access Access) ([]Option, error) {
 	hostName, err := HostName(host)
 	if err != nil {
 		return nil, err
@@ -157,29 +177,40 @@ func Options(dataDir, name, host string, port int) ([]Option, error) {
 		return nil, err
 	}
 
-	return []Option{
+	opts := []Option{
 		hostName,
-		{Keyword: "Port", Value: strconv.Itoa(port)},
+		{Keyword: "Port", Value: strconv.Itoa(access.Port)},
 		{Keyword: "User", Value: state.DefaultUser},
-		{Keyword: "IdentityFile", Value: keyPath},
-		{Keyword: "IdentitiesOnly", Value: "yes"},
-		{Keyword: "UserKnownHostsFile", Value: knownHosts},
-		{Keyword: "HostKeyAlias", Value: hostkey.Alias(name)},
-		{Keyword: "StrictHostKeyChecking", Value: "yes"},
-		{Keyword: "CheckHostIP", Value: "no"},
-		{Keyword: "UpdateHostKeys", Value: "no"},
-		{Keyword: "GlobalKnownHostsFile", Value: "/dev/null"},
-		{Keyword: "ControlMaster", Value: "no"},
-		{Keyword: "ControlPath", Value: "none"},
-	}, nil
+	}
+
+	if access.TailscaleSSH {
+		opts = append(opts,
+			Option{Keyword: "PubkeyAuthentication", Value: "no"},
+			Option{Keyword: "AddressFamily", Value: "inet"},
+		)
+	} else {
+		opts = append(opts, Option{Keyword: "IdentityFile", Value: keyPath})
+	}
+
+	return append(opts,
+		Option{Keyword: "IdentitiesOnly", Value: "yes"},
+		Option{Keyword: "UserKnownHostsFile", Value: knownHosts},
+		Option{Keyword: "HostKeyAlias", Value: hostkey.Alias(name)},
+		Option{Keyword: "StrictHostKeyChecking", Value: "yes"},
+		Option{Keyword: "CheckHostIP", Value: "no"},
+		Option{Keyword: "UpdateHostKeys", Value: "no"},
+		Option{Keyword: "GlobalKnownHostsFile", Value: "/dev/null"},
+		Option{Keyword: "ControlMaster", Value: "no"},
+		Option{Keyword: "ControlPath", Value: "none"},
+	), nil
 }
 
 // WriteBoxEntry writes or updates a Host entry for the given box in the
 // codebox SSH config file at <dataDir>/ssh_config, with the box's Options.
 // The entry is for both of the box's aliases; with an empty keyID, only for
 // HostAlias.
-func WriteBoxEntry(dataDir, name, keyID, host string, port int) (err error) {
-	opts, err := Options(dataDir, name, host, port)
+func WriteBoxEntry(dataDir, name, keyID, host string, access Access) (err error) {
+	opts, err := Options(dataDir, name, host, access)
 	if err != nil {
 		return err
 	}

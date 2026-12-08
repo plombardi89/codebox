@@ -15,6 +15,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/state"
 )
 
 // testKeyID is the ID of a box's key pair, which tells its internal alias
@@ -24,7 +25,7 @@ const testKeyID = "0123456789abcdef"
 func TestWriteBoxEntry_NewFile(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 
@@ -75,12 +76,12 @@ func TestWriteBoxEntry_UpdateExisting(t *testing.T) {
 	dataDir := t.TempDir()
 
 	// Write initial entry.
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry (initial): %v", err)
 	}
 
 	// Update with new IP.
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "5.6.7.8", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "5.6.7.8", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry (update): %v", err)
 	}
 
@@ -108,11 +109,11 @@ func TestWriteBoxEntry_UpdateExisting(t *testing.T) {
 func TestRemoveBoxEntry(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.1.1.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.1.1.1", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry box1: %v", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box2", testKeyID, "2.2.2.2", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "box2", testKeyID, "2.2.2.2", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry box2: %v", err)
 	}
 
@@ -557,7 +558,7 @@ func TestLockUserConfig(t *testing.T) {
 func TestWriteBoxEntry_Permissions(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.2.3.4", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.2.3.4", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 
@@ -583,7 +584,7 @@ func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 
 	for i := range boxes {
 		wg.Go(func() {
-			if err := sshconfig.WriteBoxEntry(dataDir, fmt.Sprintf("box%02d", i), testKeyID, "192.0.2.1", 2222); err != nil {
+			if err := sshconfig.WriteBoxEntry(dataDir, fmt.Sprintf("box%02d", i), testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
 				t.Errorf("WriteBoxEntry: %v", err)
 			}
 		})
@@ -620,7 +621,7 @@ func TestPathsAreQuotedAndAbsolute(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			abs := filepath.Join(base, filepath.Base(dataDir))
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
 				t.Fatalf("WriteBoxEntry: %v", err)
 			}
 
@@ -664,7 +665,7 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 		t.Run(bad, func(t *testing.T) {
 			dataDir := filepath.Join(t.TempDir(), bad)
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err == nil {
+			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err == nil {
 				t.Error("WriteBoxEntry accepted the path")
 			}
 
@@ -705,11 +706,11 @@ func TestInternalAlias_IsNoBoxsAlias(t *testing.T) {
 func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "dev-"+testKeyID, "fedcba9876543210", "192.0.2.2", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "dev-"+testKeyID, "fedcba9876543210", "192.0.2.2", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry dev-%s: %v", testKeyID, err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "dev", testKeyID, "192.0.2.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "dev", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry dev: %v", err)
 	}
 
@@ -732,7 +733,7 @@ func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
 func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 
@@ -787,7 +788,7 @@ func onlyThePin(host string) map[string]string {
 func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "it's my data")
 
-	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", 2222)
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", sshconfig.Access{Port: 2222})
 	if err != nil {
 		t.Fatalf("Options: %v", err)
 	}
@@ -813,12 +814,63 @@ func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
 	}
 }
 
+// TestFlags_TailscaleSSHOffersNoKey: a box reached with Tailscale SSH is
+// offered no key, even where a config file has ssh offer one to every host,
+// and is connected to over IPv4 alone. Only the pin vouches for it still.
+func TestFlags_TailscaleSSHOffersNoKey(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "it's my data")
+
+	opts, err := sshconfig.Options(dataDir, "mybox", "codebox-mybox.tail.ts.net",
+		sshconfig.Access{Port: 22, TailscaleSSH: true})
+	if err != nil {
+		t.Fatalf("Options: %v", err)
+	}
+
+	for _, o := range opts {
+		if o.Keyword == "IdentityFile" {
+			t.Errorf("Options = %v, offer a key", opts)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "config")
+
+	ambient := ambientConfig + "    PubkeyAuthentication yes\n    AddressFamily any\n    IdentityFile ~/.ssh/work\n"
+	if err := os.WriteFile(path, []byte(ambient), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	config := sshG(t, slices.Concat([]string{"-F", path}, sshconfig.Flags(opts...), []string{"codebox-mybox"})...)
+
+	want := onlyThePin("codebox-mybox.tail.ts.net")
+	want["port"] = "22"
+	want["user"] = "dev"
+	want["pubkeyauthentication"] = "false"
+	want["addressfamily"] = "inet"
+	want["identitiesonly"] = "yes"
+	want["userknownhostsfile"] = filepath.Join(dataDir, "mybox", "ssh", "known_hosts")
+
+	for keyword, want := range want {
+		if got := config[keyword]; got != want {
+			t.Errorf("ssh -G: %s = %q, want %q", keyword, got, want)
+		}
+	}
+}
+
+// TestBoxAccess: a box is reached as its state records.
+func TestBoxAccess(t *testing.T) {
+	for _, want := range []sshconfig.Access{{Port: 2222}, {Port: 22, TailscaleSSH: true}} {
+		if got := sshconfig.BoxAccess(&state.Box{SSHPort: want.Port, TailscaleSSH: want.TailscaleSSH}); got != want {
+			t.Errorf("BoxAccess = %+v, want %+v", got, want)
+		}
+	}
+}
+
 // TestOptions_AreWhatTheEntrySays: the box's entry in ssh_config and the
 // options passed on the command line are one list, rendered two ways.
 func TestOptions_AreWhatTheEntrySays(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "my data")
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 
@@ -827,7 +879,7 @@ func TestOptions_AreWhatTheEntrySays(t *testing.T) {
 		t.Fatalf("reading ssh_config: %v", err)
 	}
 
-	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", 2222)
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", sshconfig.Access{Port: 2222})
 	if err != nil {
 		t.Fatalf("Options: %v", err)
 	}
@@ -879,7 +931,7 @@ func TestHostName(t *testing.T) {
 func TestWriteBoxEntry_RefusesAHostSSHWouldMisread(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1\n    ProxyCommand touch /tmp/x", 2222); err == nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1\n    ProxyCommand touch /tmp/x", sshconfig.Access{Port: 2222}); err == nil {
 		t.Error("WriteBoxEntry accepted the address")
 	}
 
@@ -945,7 +997,7 @@ func TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias(t *testing.T) {
 		t.Fatalf("seeding: %v", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", 2222); err != nil {
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
 		t.Fatalf("WriteBoxEntry: %v", err)
 	}
 

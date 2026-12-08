@@ -3,9 +3,10 @@
 //
 // Every provider must behave the same way in the situations the suite sets
 // up: what a box's lifecycle does, which resources an operation may act on,
-// and what the firewall operations report. Each provider runs the suite
-// against its own fake cloud, through a Harness its tests implement, so a
-// policy is written down once and a provider that drifts from it fails.
+// and, for a provider whose boxes have a cloud firewall, what the firewall
+// operations report. Each provider runs the suite against its own fake cloud,
+// through a Harness its tests implement, so a policy is written down once and
+// a provider that drifts from it fails.
 package providertest
 
 import (
@@ -31,7 +32,9 @@ import (
 
 // Harness adapts a provider and its fake cloud to the suite.
 type Harness interface {
-	// New returns a provider wired to a fresh fake cloud, and that cloud.
+	// New returns a provider wired to a fresh fake cloud, and that cloud. If
+	// the provider implements provider.FirewallStore, the cloud must
+	// implement FirewallCloud.
 	New(t *testing.T) (provider.Provider, Cloud)
 }
 
@@ -78,6 +81,20 @@ type Cloud interface {
 	// DeleteVM deletes the box's VM, leaving the rest of its resources.
 	DeleteVM(t *testing.T, box *state.Box)
 
+	// GiveToAnotherBox marks every resource the box's state records as the
+	// resources of the box of the same name with the key pair keyID, or,
+	// with keyID "", strips their marks, as if the box's resources had been
+	// deleted and their names taken by another box's.
+	GiveToAnotherBox(t *testing.T, box *state.Box, keyID string)
+
+	// DeleteEverything deletes all of the box's resources, as if the box
+	// were looked for with credentials for another account.
+	DeleteEverything(t *testing.T, box *state.Box)
+}
+
+// FirewallCloud is the fake cloud of a provider whose boxes have a cloud
+// firewall, as the suite drives it out of band.
+type FirewallCloud interface {
 	// DetachFirewall detaches the box's firewall from everything it
 	// protects, leaving the firewall itself.
 	DetachFirewall(t *testing.T, box *state.Box)
@@ -99,19 +116,10 @@ type Cloud interface {
 
 	// RestoreFirewallAttach undoes FailFirewallAttach.
 	RestoreFirewallAttach(t *testing.T)
-
-	// GiveToAnotherBox marks every resource the box's state records as the
-	// resources of the box of the same name with the key pair keyID, or,
-	// with keyID "", strips their marks, as if the box's resources had been
-	// deleted and their names taken by another box's.
-	GiveToAnotherBox(t *testing.T, box *state.Box, keyID string)
-
-	// DeleteEverything deletes all of the box's resources, as if the box
-	// were looked for with credentials for another account.
-	DeleteEverything(t *testing.T, box *state.Box)
 }
 
-// Run runs the suite against the provider h builds.
+// Run runs the suite against the provider h builds. Scenarios about the
+// firewall are skipped for a provider without one.
 func Run(t *testing.T, h Harness) {
 	t.Helper()
 
@@ -120,7 +128,22 @@ func Run(t *testing.T, h Harness) {
 			t.Parallel()
 
 			p, c := h.New(t)
-			sc.run(&env{t: t, ctx: context.Background(), p: p, c: c})
+			e := &env{t: t, ctx: context.Background(), p: p, c: c}
+
+			if fw, ok := p.(provider.FirewallStore); ok {
+				fc, ok := c.(FirewallCloud)
+				if !ok {
+					t.Fatalf("%s has a firewall, but its fake cloud %T does not implement FirewallCloud", p.Name(), c)
+				}
+
+				e.fw, e.fc = fw, fc
+			}
+
+			if sc.firewall && e.fw == nil {
+				t.Skipf("%s has no cloud firewall", p.Name())
+			}
+
+			sc.run(e)
 		})
 	}
 }
@@ -130,6 +153,10 @@ func Run(t *testing.T, h Harness) {
 type scenario struct {
 	name string
 	run  func(e *env)
+
+	// firewall marks a scenario about the firewall, which only a provider
+	// with one can be put in.
+	firewall bool
 }
 
 var scenarios = []scenario{
@@ -143,10 +170,13 @@ var scenarios = []scenario{
 	{name: "destroy the VM and rebuild it", run: testDestroyAndRebuild},
 	{name: "delete", run: testDelete},
 	{name: "delete finds unrecorded resources", run: testDeleteFindsUnrecorded},
-	{name: "firewall allow, revoke and list", run: testFirewallAllowRevokeList},
-	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach},
-	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach},
-	{name: "a revoke retried after its attach failed leaves the box protected", run: testFirewallRevokeRetried},
+	{name: "firewall allow, revoke and list", run: testFirewallAllowRevokeList, firewall: true},
+	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach, firewall: true},
+	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach, firewall: true},
+	{
+		name: "a revoke retried after its attach failed leaves the box protected", run: testFirewallRevokeRetried,
+		firewall: true,
+	},
 	{name: "a request without the box's key identity is refused", run: testKeyIdentityRequired},
 	{name: "resources recorded for the box that another box owns are refused", run: testNotOwnedRefused},
 	{name: "none of the box's recorded resources found is refused", run: testNothingFoundRefused},
@@ -154,20 +184,26 @@ var scenarios = []scenario{
 	{name: "a box without a VM", run: testBoxWithoutVM},
 	{name: "a box whose create made nothing", run: testNothingCreated},
 	{name: "a box of the same name on another machine is left alone", run: testSameNameElsewhere},
-	{name: "a box whose firewall is gone", run: testFirewallMissing},
-	{name: "a firewall shared with something else is not changed", run: testFirewallShared},
-	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite},
+	{name: "a box whose firewall is gone", run: testFirewallMissing, firewall: true},
+	{name: "a firewall shared with something else is not changed", run: testFirewallShared, firewall: true},
+	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite, firewall: true},
 	{name: "rebuild settings are checked before anything is destroyed", run: testCheckRebuild},
-	{name: "a rebuild behind a shared firewall is refused before anything is destroyed", run: testRebuildShared},
+	{
+		name: "a rebuild behind a shared firewall is refused before anything is destroyed", run: testRebuildShared,
+		firewall: true,
+	},
 	{name: "the VM's identity changes when it is rebuilt", run: testVMIdentity},
 }
 
-// env is one scenario's provider and cloud.
+// env is one scenario's provider and cloud, and, for a provider with a cloud
+// firewall, that firewall and the cloud's control of it; nil otherwise.
 type env struct {
 	t   *testing.T
 	ctx context.Context
 	p   provider.Provider
 	c   Cloud
+	fw  provider.FirewallStore
+	fc  FirewallCloud
 }
 
 // box is a box under test, with its own key pair.
@@ -235,6 +271,7 @@ func (b *box) create(e *env) provider.Request {
 	req := b.existing(e)
 	req.SSHPrivateKey = provider.NewSecret(b.private)
 	req.UserData = provider.NewSecret("#cloud-config\n")
+	req.TailscaleAuthKey = provider.NewSecret("tskey-auth-conformance")
 
 	return req
 }
@@ -271,7 +308,9 @@ func (e *env) mustDelete(req provider.Request) {
 	}
 }
 
-// expectVM checks the state of the box's VM in the cloud and as recorded.
+// expectVM checks the state of the box's VM in the cloud and as recorded. A
+// running box of a provider with a cloud firewall has a public address, which
+// the firewall protects; one without, reached only over the tailnet, has none.
 func (e *env) expectVM(b *box, want VMState) {
 	e.t.Helper()
 
@@ -281,8 +320,9 @@ func (e *env) expectVM(b *box, want VMState) {
 
 	switch want {
 	case VMRunning:
-		if b.st.Status != state.StatusUp || b.st.IP == "" {
-			e.t.Errorf("box recorded as %q at %q, want up with an address", b.st.Status, b.st.IP)
+		if b.st.Status != state.StatusUp || (e.fw != nil) != (b.st.IP != "") {
+			e.t.Errorf("box recorded as %q at %q, want up, with a public address if it has a firewall",
+				b.st.Status, b.st.IP)
 		}
 	case VMStopped:
 		if b.st.Status != state.StatusDown {
@@ -455,40 +495,54 @@ func testCreateCheckpointFails(e *env) {
 type operation struct {
 	name string
 	run  func(e *env, req provider.Request) error
+
+	// firewall marks an operation on the box's firewall, which only a
+	// provider with one supports.
+	firewall bool
 }
 
 // operations are every operation that acts on a box's resources.
 var operations = []operation{
-	{"resuming Up", func(e *env, req provider.Request) error { return e.p.Up(e.ctx, req) }},
+	{"resuming Up", func(e *env, req provider.Request) error { return e.p.Up(e.ctx, req) }, false},
 	{"creating Up", func(e *env, req provider.Request) error {
 		req.UserData = provider.NewSecret("#cloud-config\n")
 
 		return e.p.Up(e.ctx, req)
-	}},
-	{"Down", func(e *env, req provider.Request) error { return e.p.Down(e.ctx, req) }},
-	{"DestroyVM", func(e *env, req provider.Request) error { return e.p.DestroyVM(e.ctx, req) }},
-	{"Delete", func(e *env, req provider.Request) error { return e.p.Delete(e.ctx, req) }},
-	{"Status", func(e *env, req provider.Request) error { return e.p.Status(e.ctx, req) }},
+	}, false},
+	{"Down", func(e *env, req provider.Request) error { return e.p.Down(e.ctx, req) }, false},
+	{"DestroyVM", func(e *env, req provider.Request) error { return e.p.DestroyVM(e.ctx, req) }, false},
+	{"Delete", func(e *env, req provider.Request) error { return e.p.Delete(e.ctx, req) }, false},
+	{"Status", func(e *env, req provider.Request) error { return e.p.Status(e.ctx, req) }, false},
 	{"AllowSSH", func(e *env, req provider.Request) error {
-		_, err := provider.AllowSSH(e.ctx, e.p, req, "192.0.2.1")
+		_, err := provider.AllowSSH(e.ctx, e.fw, req, "192.0.2.1")
 
 		return err
-	}},
+	}, true},
 	{"RevokeSSH", func(e *env, req provider.Request) error {
-		_, err := provider.RevokeSSH(e.ctx, e.p, req, rangeA)
+		_, err := provider.RevokeSSH(e.ctx, e.fw, req, rangeA)
 
 		return err
-	}},
+	}, true},
 	{"RevokeAllSSH", func(e *env, req provider.Request) error {
-		_, err := provider.RevokeAllSSH(e.ctx, e.p, req)
+		_, err := provider.RevokeAllSSH(e.ctx, e.fw, req)
 
 		return err
-	}},
+	}, true},
 	{"ListSSHRules", func(e *env, req provider.Request) error {
-		_, err := provider.ListSSHRules(e.ctx, e.p, req)
+		_, err := provider.ListSSHRules(e.ctx, e.fw, req)
 
 		return err
-	}},
+	}, true},
+}
+
+// operations returns the operations the provider supports: all of them, or,
+// for a provider without a firewall, all but the firewall's.
+func (e *env) operations() []operation {
+	if e.fw != nil {
+		return operations
+	}
+
+	return slices.DeleteFunc(slices.Clone(operations), func(op operation) bool { return op.firewall })
 }
 
 // expectRefused runs every operation on the box with req, but those named in
@@ -501,7 +555,7 @@ func (e *env) expectRefused(b *box, req provider.Request, want error, except ...
 	before := *b.st
 	before.ProviderData = maps.Clone(b.st.ProviderData)
 
-	for _, op := range operations {
+	for _, op := range e.operations() {
 		if slices.Contains(except, op.name) {
 			continue
 		}
@@ -648,7 +702,10 @@ func testDeleteFindsUnrecorded(e *env) {
 // on that box's. Every operation refuses, before it changes anything.
 func testKeyIdentityRequired(e *env) {
 	b := e.createdBox()
-	e.mustAllow(b, rangeA, true)
+
+	if e.fw != nil {
+		e.mustAllow(b, rangeA, true)
+	}
 
 	for _, keyID := range []string{"", "not-a-key-id"} {
 		req := b.existing(e)
@@ -673,7 +730,10 @@ func testNotOwnedRefused(e *env) {
 	for _, keyID := range []string{otherKeyID, ""} {
 		b := e.newBox("mybox-" + strconv.Itoa(len(keyID)))
 		e.mustUp(b.create(e))
-		e.mustAllow(b, rangeA, true)
+
+		if e.fw != nil {
+			e.mustAllow(b, rangeA, true)
+		}
 
 		e.c.GiveToAnotherBox(e.t, b.st, keyID)
 
@@ -757,11 +817,18 @@ func testUnrecordedFound(e *env) {
 
 	listed := e.newBox("listed")
 	e.mustUp(listed.create(e))
-	e.mustAllow(listed, rangeA, true)
+
+	if e.fw != nil {
+		e.mustAllow(listed, rangeA, true)
+	}
+
 	forget(listed)
 
 	e.expectStatus(listed, state.StatusUp)
-	e.mustList(listed, rangeA)
+
+	if e.fw != nil {
+		e.mustList(listed, rangeA)
+	}
 
 	for _, b := range []*box{resumed, stopped, destroyed, listed} {
 		if len(b.st.ProviderData) == 0 {
@@ -777,17 +844,21 @@ func testUnrecordedFound(e *env) {
 }
 
 // testBoxWithoutVM covers a box whose VM was deleted out of band. Its status
-// and its firewall are those of a VM it does not have, so each asks for the
-// VM to be created.
+// and its firewall, if it has one, are those of a VM it does not have, so each
+// asks for the VM to be created.
 func testBoxWithoutVM(e *env) {
 	b := e.createdBox()
-	e.mustAllow(b, rangeA, true)
+
+	if e.fw != nil {
+		e.mustAllow(b, rangeA, true)
+	}
+
 	e.c.DeleteVM(e.t, b.st)
 
 	writes := e.c.Writes()
 	asksForACreate := []string{"resuming Up", "Status", "AllowSSH", "RevokeSSH", "RevokeAllSSH", "ListSSHRules"}
 
-	for _, op := range operations {
+	for _, op := range e.operations() {
 		if !slices.Contains(asksForACreate, op.name) {
 			continue
 		}
@@ -917,7 +988,7 @@ func testCheckRebuild(e *env) {
 // refuses it before it changes anything.
 func testRebuildShared(e *env) {
 	b := e.createdBox()
-	e.c.ShareFirewall(e.t, b.st)
+	e.fc.ShareFirewall(e.t, b.st)
 
 	req := b.create(e)
 	req.AllowedSSHCIDRs = []string{rangeA}
@@ -1002,7 +1073,7 @@ const (
 )
 
 func (e *env) allow(b *box, cidr string) (bool, error) {
-	return provider.AllowSSH(e.ctx, e.p, b.existing(e), cidr)
+	return provider.AllowSSH(e.ctx, e.fw, b.existing(e), cidr)
 }
 
 func (e *env) mustAllow(b *box, cidr string, wantAdded bool) {
@@ -1015,7 +1086,7 @@ func (e *env) mustAllow(b *box, cidr string, wantAdded bool) {
 }
 
 func (e *env) revoke(b *box, cidr string) (bool, error) {
-	return provider.RevokeSSH(e.ctx, e.p, b.existing(e), cidr)
+	return provider.RevokeSSH(e.ctx, e.fw, b.existing(e), cidr)
 }
 
 func (e *env) mustRevoke(b *box, cidr string, wantRemoved bool) {
@@ -1028,7 +1099,7 @@ func (e *env) mustRevoke(b *box, cidr string, wantRemoved bool) {
 }
 
 func (e *env) revokeAll(b *box) ([]string, error) {
-	removed, err := provider.RevokeAllSSH(e.ctx, e.p, b.existing(e))
+	removed, err := provider.RevokeAllSSH(e.ctx, e.fw, b.existing(e))
 	slices.Sort(removed)
 
 	return removed, err
@@ -1038,7 +1109,7 @@ func (e *env) revokeAll(b *box) ([]string, error) {
 func (e *env) expectFirewall(b *box, attachment provider.Attachment, sources ...string) {
 	e.t.Helper()
 
-	st, err := provider.ListSSHRules(e.ctx, e.p, b.existing(e))
+	st, err := provider.ListSSHRules(e.ctx, e.fw, b.existing(e))
 	if err != nil {
 		e.t.Fatalf("ListSSHRules: %v", err)
 	}
@@ -1098,7 +1169,7 @@ func testFirewallReattach(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
-	e.c.DetachFirewall(e.t, b.st)
+	e.fc.DetachFirewall(e.t, b.st)
 
 	e.expectFirewall(b, provider.FirewallDetached, rangeA)
 
@@ -1113,8 +1184,8 @@ func testFirewallMissing(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
-	e.c.DetachFirewall(e.t, b.st)
-	e.c.DeleteFirewall(e.t, b.st)
+	e.fc.DetachFirewall(e.t, b.st)
+	e.fc.DeleteFirewall(e.t, b.st)
 
 	e.expectFirewall(b, provider.FirewallMissing)
 
@@ -1143,7 +1214,7 @@ func testFirewallShared(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
-	e.c.ShareFirewall(e.t, b.st)
+	e.fc.ShareFirewall(e.t, b.st)
 
 	writes := e.c.Writes()
 
@@ -1176,7 +1247,7 @@ func testFirewallFailedWrite(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
-	e.c.FailFirewallWrites(e.t)
+	e.fc.FailFirewallWrites(e.t)
 
 	if added, err := e.allow(b, rangeB); err == nil || !added {
 		e.t.Errorf("AllowSSH = (%v, %v), want it reported added, with the failure", added, err)
@@ -1199,8 +1270,8 @@ func testFirewallFailedAttach(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
-	e.c.DetachFirewall(e.t, b.st)
-	e.c.FailFirewallAttach(e.t)
+	e.fc.DetachFirewall(e.t, b.st)
+	e.fc.FailFirewallAttach(e.t)
 
 	if added, err := e.allow(b, rangeB); err == nil || !added {
 		e.t.Errorf("AllowSSH of a new range = (%v, %v), want it added and the attach's failure", added, err)
@@ -1223,16 +1294,16 @@ func testFirewallRevokeRetried(e *env) {
 	b := e.createdBox()
 
 	e.mustAllow(b, rangeA, true)
-	e.c.DetachFirewall(e.t, b.st)
+	e.fc.DetachFirewall(e.t, b.st)
 
-	st, err := provider.ListSSHRules(e.ctx, e.p, b.existing(e))
+	st, err := provider.ListSSHRules(e.ctx, e.fw, b.existing(e))
 	if err != nil {
 		e.t.Fatalf("ListSSHRules: %v", err)
 	}
 
 	open := st.OpenWhenUnprotected
 
-	e.c.FailFirewallAttach(e.t)
+	e.fc.FailFirewallAttach(e.t)
 
 	if removed, err := e.revoke(b, rangeA); !removed || (err != nil) != open {
 		e.t.Errorf("RevokeSSH with a failed attach = (%v, %v), want it removed, and a failure if and only if "+
@@ -1249,7 +1320,7 @@ func testFirewallRevokeRetried(e *env) {
 			"only if the VM is open without the firewall (%v)", removed, err, open)
 	}
 
-	e.c.RestoreFirewallAttach(e.t)
+	e.fc.RestoreFirewallAttach(e.t)
 
 	e.mustRevoke(b, rangeA, false)
 

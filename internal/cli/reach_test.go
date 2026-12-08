@@ -28,11 +28,13 @@ import (
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-// testSSHServer is an SSH server on 127.0.0.1 that accepts one key pair and
-// records the commands it is asked to run, and the subsystems, as
-// "subsystem <name>".
+// testSSHServer is an SSH server on 127.0.0.1 that records the commands it is
+// asked to run, and the subsystems, as "subsystem <name>".
 type testSSHServer struct {
 	port int
+
+	// answer, if set, gives a command's output and exit status.
+	answer func(command string) (string, uint32)
 
 	mu       sync.Mutex
 	commands []string
@@ -97,6 +99,15 @@ func startSSHServerWithHostKey(t *testing.T, sshDir string, hostKey ssh.Signer) 
 	}
 	cfg.AddHostKey(hostKey)
 
+	return serveTestSSH(t, cfg, nil)
+}
+
+// serveTestSSH runs an SSH server configured with cfg on 127.0.0.1. A command
+// it is asked to run gets what answer returns for it, its output and exit
+// status, and with no answer, nothing and 0.
+func serveTestSSH(t *testing.T, cfg *ssh.ServerConfig, answer func(command string) (string, uint32)) *testSSHServer {
+	t.Helper()
+
 	var lc net.ListenConfig
 
 	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
@@ -111,7 +122,7 @@ func startSSHServerWithHostKey(t *testing.T, sshDir string, hostKey ssh.Signer) 
 		t.Fatalf("unexpected listener address %v", ln.Addr())
 	}
 
-	srv := &testSSHServer{port: tcpAddr.Port}
+	srv := &testSSHServer{port: tcpAddr.Port, answer: answer}
 
 	go func() {
 		for {
@@ -177,7 +188,17 @@ func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 
 				_ = req.Reply(true, nil)
 
-				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+				var (
+					out    string
+					status uint32
+				)
+
+				if s.answer != nil {
+					out, status = s.answer(command)
+				}
+
+				_, _ = io.WriteString(ch, out)
+				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 				_ = ch.Close()
 			}
 		}()
@@ -247,7 +268,7 @@ func TestWaitForSSH_RetriesUntilTheBoxIsFound(t *testing.T) {
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, box.Name))
 	hostKeys := hostkey.NewVerifier(datadir.SSHDir(env.dataDir, box.Name), box.Name)
 
-	host, err := waitForSSH(context.Background(), io.Discard, keyPath, hostKeys, box.SSHPort, 5*time.Second,
+	host, err := waitForSSH(context.Background(), io.Discard, keyPath, hostKeys, sshconfig.BoxAccess(box), 5*time.Second,
 		discardLog(), address)
 	if err != nil {
 		t.Fatalf("waitForSSH: %v", err)
@@ -266,8 +287,9 @@ func TestWaitForSSH_StopsOnCancellation(t *testing.T) {
 
 	start := time.Now()
 
-	_, err := waitForSSH(ctx, io.Discard, sshkey.PrivateKeyPath(sshDir), hostkey.NewVerifier(sshDir, "mybox"), 2222,
-		time.Hour, discardLog(), func(context.Context) (string, error) { return "", tailnet.ErrPeerNotOnline })
+	_, err := waitForSSH(ctx, io.Discard, sshkey.PrivateKeyPath(sshDir), hostkey.NewVerifier(sshDir, "mybox"),
+		sshconfig.Access{Port: 2222}, time.Hour, discardLog(),
+		func(context.Context) (string, error) { return "", tailnet.ErrPeerNotOnline })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error = %v, want the context's", err)
 	}

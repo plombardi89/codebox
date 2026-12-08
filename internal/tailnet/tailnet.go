@@ -146,14 +146,27 @@ func resolve(raw []byte, hostname string) (string, error) {
 }
 
 // address returns what to connect to a machine at, or "" if it reports
-// neither a MagicDNS name nor a Tailscale IP.
+// neither a MagicDNS name nor a Tailscale IP. Of its IPs, its IPv4 address is
+// preferred: a box may run Tailscale with an MTU too small for IPv6.
 func address(p *peerStatus, magicDNS bool) string {
 	if name := strings.TrimSuffix(p.DNSName, "."); magicDNS && name != "" {
 		return name
 	}
 
-	if len(p.TailscaleIPs) > 0 && p.TailscaleIPs[0].IsValid() {
-		return p.TailscaleIPs[0].String()
+	var found netip.Addr
+
+	for _, ip := range p.TailscaleIPs {
+		if ip.Is4() {
+			return ip.String()
+		}
+
+		if !found.IsValid() {
+			found = ip
+		}
+	}
+
+	if found.IsValid() {
+		return found.String()
 	}
 
 	return ""

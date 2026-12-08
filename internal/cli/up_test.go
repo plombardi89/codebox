@@ -467,17 +467,29 @@ func TestUp_FailedRecreateKeepsTheSurvivingVMsSettings(t *testing.T) {
 	tailnet := tailnetBox(state.StatusUp)
 	tailnet.TailscaleHost, tailnet.Profile = "codebox-mybox-1.tail.ts.net", "python"
 
+	tailscaleSSH := tailnetBox(state.StatusUp)
+	tailscaleSSH.TailscaleSSH, tailscaleSSH.SSHPort = true, state.TailscaleSSHPort
+
 	for name, tt := range map[string]struct {
 		box   *state.Box
 		flags []string
+		// tailscaleSSH is set for a provider that reaches its tailnet
+		// boxes with Tailscale SSH.
+		tailscaleSSH bool
 	}{
 		"public box rebuilt for the tailnet": {box: publicBox, flags: []string{"--no-tailscale=false"}},
 		"tailnet box rebuilt public": {
 			box: tailnet, flags: []string{"--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24", "--profile", "go"},
 		},
+		"Tailscale SSH box rebuilt public": {
+			box: tailscaleSSH, flags: []string{"--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"},
+			tailscaleSSH: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t)
+			env.provider.tailscaleSSH = tt.tailscaleSSH
+
 			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
 			tt.box.ProviderData = map[string]string{"server_id": "1", "volume_id": "2"}
@@ -499,6 +511,11 @@ func TestUp_FailedRecreateKeepsTheSurvivingVMsSettings(t *testing.T) {
 				t.Errorf("state = network %q, cidr %q, host %q, profile %q; want the surviving VM's: %q, %q, %q, %q",
 					st.Network, st.SSHAllowCIDR, st.TailscaleHost, st.Profile,
 					tt.box.Network, tt.box.SSHAllowCIDR, tt.box.TailscaleHost, tt.box.Profile)
+			}
+
+			if st.TailscaleSSH != tt.box.TailscaleSSH || st.SSHPort != tt.box.SSHPort {
+				t.Errorf("state = Tailscale SSH %v on port %d; want the surviving VM's: %v on %d",
+					st.TailscaleSSH, st.SSHPort, tt.box.TailscaleSSH, tt.box.SSHPort)
 			}
 
 			if _, ok := st.ProviderData["volume_id"]; ok || st.ProviderData["server_id"] != "1" {
@@ -691,6 +708,34 @@ func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
 
 	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
 		t.Errorf("state was not preserved: %+v", st)
+	}
+}
+
+// TestUp_AHugeProfileForAProviderThatProvisionsBoxes: a provider that sets a
+// box up itself sends the cloud-init document to no cloud, whose limit on
+// its size does not then apply.
+func TestUp_AHugeProfileForAProviderThatProvisionsBoxes(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.selfProvisions = true
+
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	var profile strings.Builder
+
+	profile.WriteString("packages:\n")
+
+	for i := range cloudinit.MaxUserDataBytes / 16 {
+		fmt.Fprintf(&profile, "  - package-%06d\n", i)
+	}
+
+	writeProfile(t, env, "huge", profile.String())
+
+	if err := env.run("up", "mybox", "--profile", "huge", "--wait", "0"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	if got := len(env.provider.upRequests[0].ExtraPackages); got != cloudinit.MaxUserDataBytes/16 {
+		t.Errorf("the provider was given %d packages", got)
 	}
 }
 

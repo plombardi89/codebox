@@ -256,6 +256,9 @@ func mergeSSHRules(fw *hcloud.Firewall, allowed []string) []hcloud.FirewallRule 
 	return append(merged, sshRules(allowed)...)
 }
 
+// A Hetzner server has a public address, so the box has a cloud firewall.
+var _ provider.FirewallStore = (*hetznerProvider)(nil)
+
 // OpenFirewall implements provider.FirewallStore.
 func (h *hetznerProvider) OpenFirewall(ctx context.Context, req provider.Request) (provider.BoxFirewall, error) {
 	client, err := h.newClient()

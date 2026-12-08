@@ -168,8 +168,21 @@ them. Every request carries the box's `KeyID`, which a provider requires;
 every operation first checks the box's resources, marked with
 `provider.OwnerLabels`, and refuses with `provider.ErrNotOwned` or
 `provider.ErrNothingFound`; and `CheckRebuild` is part of the interface. A
-provider implements `provider.FirewallStore` rather than `Firewaller`: the
-firewall operations are written once, as `provider.AllowSSH`, `RevokeSSH`,
-`RevokeAllSSH` and `ListSSHRules`. See `internal/provider/provider.go`,
+provider whose boxes have a cloud firewall implements `provider.FirewallStore`
+rather than `Firewaller`: the firewall operations are written once, as
+`provider.AllowSSH`, `RevokeSSH`, `RevokeAllSSH` and `ListSSHRules`.
+`FirewallStore` is optional, since a provider whose boxes are reachable only
+over the tailnet has no public address to protect: codebox refuses the
+firewall commands, and `--no-tailscale`, for its boxes, and the suite skips
+its firewall scenarios. A provider whose tailnet boxes run Tailscale SSH
+implements `provider.TailscaleSSH`, and codebox reaches them on port 22 with
+no key. A provider that sets a box up itself, rather than with cloud-init,
+reads the auth key and the profile's packages from the request's
+`TailscaleAuthKey` and `ExtraPackages`, builds the box from
+`internal/boxsetup`, as cloud-init does -- returning
+`provider.ErrNeedsJoin` from `Up` for a box whose VM is not on the tailnet,
+so that codebox calls it again with the key alone -- and implements
+`provider.SelfProvisioner`, so that the cloud-init document, which only
+tells it a request creates the box, is not held to a cloud's size limit. See `internal/provider/provider.go`,
 `internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
 `internal/provider/providertest`, the suite every provider runs.

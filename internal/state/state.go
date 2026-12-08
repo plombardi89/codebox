@@ -56,6 +56,10 @@ const (
 const (
 	DefaultSSHPort = 2222
 	DefaultUser    = "dev"
+
+	// TailscaleSSHPort is the port Tailscale SSH answers on, on a box's
+	// tailnet address.
+	TailscaleSSHPort = 22
 )
 
 // SchemaVersion is the current on-disk format version.
@@ -111,6 +115,12 @@ type Box struct {
 	// box joins as codebox-<name>-1 while its predecessor still holds the
 	// name.
 	TailscaleHost string `json:"tailscale_host"`
+
+	// TailscaleSSH is set for a tailnet box reached with Tailscale SSH, on
+	// TailscaleSSHPort, which logs the connecting tailnet machine in with no
+	// key, rather than with the box's key, on sshd. It is chosen with the
+	// box's VM, by its provider.
+	TailscaleSSH bool `json:"tailscale_ssh"`
 
 	// TTLGrants are the public SSH allowances that 'firewall allow --ttl'
 	// commands are holding open, to revoke when their time is up.

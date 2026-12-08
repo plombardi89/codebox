@@ -40,9 +40,26 @@ func newFirewallCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *
 	return cmd
 }
 
-// firewallBox resolves the box and its provider for a firewall command.
+// errNoFirewall is returned for a firewall change, or a box created with
+// --no-tailscale, on a provider whose boxes have no cloud firewall: they are
+// reachable only over the tailnet, with no public address to open.
+var errNoFirewall = errors.New("the box's provider has no cloud firewall")
+
+// firewallOf returns p's firewall, or an error wrapping errNoFirewall naming
+// what to do instead of what was asked of it.
+func firewallOf(p provider.Provider, name string) (provider.FirewallStore, error) {
+	fw, ok := p.(provider.FirewallStore)
+	if !ok {
+		return nil, fmt.Errorf("codebox %q runs on %s, which gives a box no public address and so no firewall to "+
+			"change: %w; the box is reached only over the tailnet", name, p.Name(), errNoFirewall)
+	}
+
+	return fw, nil
+}
+
+// firewallBox resolves the box and its firewall for a firewall command.
 func firewallBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string) (
-	provider.Provider, provider.Request, error,
+	provider.FirewallStore, provider.Request, error,
 ) {
 	st, err := loadBoxByName(dataDir, name)
 	if err != nil {
@@ -58,12 +75,17 @@ func firewallBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name strin
 		return nil, provider.Request{}, err
 	}
 
+	fw, err := firewallOf(p, name)
+	if err != nil {
+		return nil, provider.Request{}, err
+	}
+
 	req, err := existingBoxRequest(dataDir, st, cfg)
 	if err != nil {
 		return nil, provider.Request{}, err
 	}
 
-	return p, req, nil
+	return fw, req, nil
 }
 
 // saveFirewallState persists what a firewall change recorded in the box --
@@ -462,7 +484,7 @@ var grantRecorded = func(dataDir, name, grantID string) (recorded, ok bool) {
 // is gone by the end -- forgotten with 'rm --forget' -- that is all there is
 // to tell whether the grant is still the command's to revoke.
 func holdGrant(
-	cmd *cobra.Command, p provider.Provider, req provider.Request,
+	cmd *cobra.Command, p provider.FirewallStore, req provider.Request,
 	dataDir, name, cidr, grantID string, deadline time.Time, log *slog.Logger,
 ) (err error) {
 	// The grant was recorded just now.
@@ -515,7 +537,7 @@ func announceGrant(out io.Writer, name, cidr, network string, deadline time.Time
 // local state has since been removed, and recorded whether the grant was on
 // record when the state was last read.
 func revokeHeldGrant(
-	cmd *cobra.Command, p provider.Provider, held provider.Request,
+	cmd *cobra.Command, p provider.FirewallStore, held provider.Request,
 	dataDir, name, cidr, grantID string, recorded bool, log *slog.Logger,
 ) error {
 	out := cmd.OutOrStdout()
@@ -600,7 +622,7 @@ func revokeHeldGrant(
 // revoke finds none of them. 'rm --forget' left them running, grant
 // included, and nothing but this command knows to close it.
 func revokeForgottenGrant(
-	ctx context.Context, p provider.Provider, held provider.Request, name, cidr string, out io.Writer,
+	ctx context.Context, p provider.FirewallStore, held provider.Request, name, cidr string, out io.Writer,
 ) error {
 	removed, err := provider.RevokeSSH(ctx, p, held, cidr)
 
@@ -626,7 +648,7 @@ func revokeForgottenGrant(
 // was there. ctx must not be the command's own context, which is canceled by
 // the very interrupt that should trigger the revoke.
 func revokeGrant(
-	ctx context.Context, p provider.Provider, req provider.Request, name, cidr string, out io.Writer,
+	ctx context.Context, p provider.FirewallStore, req provider.Request, name, cidr string, out io.Writer,
 ) (bool, error) {
 	removed, err := provider.RevokeSSH(ctx, p, req, cidr)
 	if err != nil {
