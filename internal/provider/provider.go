@@ -152,10 +152,6 @@ type Request struct {
 	// without a valid ID (see RequireKeyID) rather than guess.
 	KeyID string
 
-	// SSHPrivateKey is supplied only by providers that escrow it, such as
-	// Azure storing it in Key Vault for cross-machine discovery.
-	SSHPrivateKey Secret
-
 	// UserData is the rendered cloud-init document. It embeds bootstrap
 	// credentials, so it is treated as a secret.
 	//
@@ -251,14 +247,6 @@ type Provider interface {
 	// at all. CheckRebuild changes nothing, and returns the error Up would,
 	// explaining what to do differently.
 	CheckRebuild(ctx context.Context, req Request) error
-}
-
-// KeyEscrower is implemented by providers that store a box's SSH private key
-// in a managed secret store.
-type KeyEscrower interface {
-	// EscrowsPrivateKey reports whether Request.SSHPrivateKey must be
-	// populated for this provider.
-	EscrowsPrivateKey() bool
 }
 
 // TailscaleSSH is implemented by a provider whose tailnet boxes run Tailscale

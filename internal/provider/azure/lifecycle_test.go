@@ -18,8 +18,6 @@ import (
 	"github.com/plombardi89/codebox/internal/state"
 )
 
-const testPrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n-----END OPENSSH PRIVATE KEY-----\n"
-
 // Public keys for the box under test and for a same-named box elsewhere.
 const (
 	testPublicKey  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDtqJ7zOtqQtYqOo0CpvDXNlMhV3HeJDpjrASKGLWdop test"
@@ -71,12 +69,11 @@ func boxTags(name, keyID string) map[string]*string {
 // createRequest builds a request for creating a new box.
 func createRequest(name string) provider.Request {
 	return provider.Request{
-		Box:           &state.Box{Name: name, Provider: Name},
-		Config:        &Config{VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription},
-		SSHPublicKey:  testPublicKey,
-		KeyID:         testKeyID,
-		SSHPrivateKey: provider.NewSecret(testPrivateKey),
-		UserData:      provider.NewSecret("#cloud-config\n"),
+		Box:          &state.Box{Name: name, Provider: Name},
+		Config:       &Config{VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription},
+		SSHPublicKey: testPublicKey,
+		KeyID:        testKeyID,
+		UserData:     provider.NewSecret("#cloud-config\n"),
 	}
 }
 
@@ -99,7 +96,6 @@ func TestUp_CreatesBox(t *testing.T) {
 		KeyResourceGroup:  rg,
 		KeyVMName:         "codebox",
 		KeySubscriptionID: testSubscription,
-		KeyKeyVaultName:   keyVaultName(resourceGroupID(testSubscription, rg)),
 	}
 
 	for k, v := range want {
@@ -127,10 +123,6 @@ func TestUp_CreatesBox(t *testing.T) {
 	wantImageID := "/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f/Images/" + image + "/Versions/latest"
 	if got := f.vmImageID(rg); got != wantImageID || st.Image != image {
 		t.Errorf("VM image = %q, recorded as %q; want %q, recorded as %q", got, st.Image, wantImageID, image)
-	}
-
-	if got, ok := f.secret(want[KeyKeyVaultName], sshPrivateKeySecretName); !ok || got != testPrivateKey {
-		t.Errorf("escrowed private key = %q (present %v), want the request's key", got, ok)
 	}
 
 	nsg, ok := f.nsg(rg)
@@ -315,44 +307,47 @@ func TestDestroyVM_RemovesVMAndDisk(t *testing.T) {
 	}
 }
 
-func TestUp_PurgesItsOwnSoftDeletedVault(t *testing.T) {
+// TestUp_ABoxFromWhenKeysWereInKeyVault covers a box created when codebox
+// kept its private key in a Key Vault: its state records the vault, and its
+// group has the tags 'codebox sync' read. It is stopped, resumed and deleted
+// as any other box, and its record of the vault goes with the box's others.
+func TestUp_ABoxFromWhenKeysWereInKeyVault(t *testing.T) {
 	t.Parallel()
 
 	p, f := newTestProvider(t)
-	rg := rgPrefix + "mybox"
-	kv := keyVaultName(resourceGroupID(testSubscription, rg))
+	req := upBox(t, p)
+	rg := req.Box.ProviderData[KeyResourceGroup]
 
-	f.addDeletedVault(kv, armID(rg, "Microsoft.KeyVault/vaults", kv))
+	req.Box.ProviderData[KeyKeyVaultName] = "cb-0123456789abcdef"
 
-	upBox(t, p)
+	f.mu.Lock()
+	tags := f.rgs[key(rg)].Tags
+	tags["codebox-network"] = to.Ptr(state.NetworkTailscale)
+	tags["codebox-profile"] = to.Ptr("python")
+	f.mu.Unlock()
 
-	if !f.hasVault(kv) {
-		t.Error("vault was not recreated after purging the soft-deleted one")
-	}
-}
-
-func TestUp_RefusesToPurgeAForeignVault(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	rg := rgPrefix + "mybox"
-	kv := keyVaultName(resourceGroupID(testSubscription, rg))
-
-	f.addDeletedVault(kv, "/subscriptions/other/resourceGroups/someone-else/providers/Microsoft.KeyVault/vaults/"+kv)
-
-	if err := p.Up(context.Background(), createRequest("mybox")); err == nil {
-		t.Fatal("Up purged a soft-deleted vault belonging to another resource group")
+	if err := p.Down(context.Background(), req); err != nil {
+		t.Fatalf("Down: %v", err)
 	}
 
-	if f.called("VaultsClient.BeginPurgeDeleted") {
-		t.Error("purge was attempted on a foreign vault")
+	if err := p.Up(context.Background(), req); err != nil || req.Box.Status != state.StatusUp {
+		t.Fatalf("resuming Up = %v, status %q; want the box up", err, req.Box.Status)
+	}
+
+	if err := p.Delete(context.Background(), req); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if f.hasResourceGroup(rg) || req.Box.ProviderData[KeyKeyVaultName] != "" {
+		t.Errorf("group left: %v, vault still recorded as %q", f.hasResourceGroup(rg),
+			req.Box.ProviderData[KeyKeyVaultName])
 	}
 }
 
 // TestUp_RecordsResourceGroupWhenVMCreationFails covers the most common
 // first-run failure (quota, or a VM size the region does not offer). The
-// group, network, public IP and vault already exist; without the group
-// recorded, 'rm' could not clean any of it up.
+// group, network and public IP already exist; without the group recorded,
+// 'rm' could not clean any of it up.
 func TestUp_RecordsResourceGroupWhenVMCreationFails(t *testing.T) {
 	t.Parallel()
 
@@ -365,7 +360,7 @@ func TestUp_RecordsResourceGroupWhenVMCreationFails(t *testing.T) {
 		t.Fatal("Up succeeded despite VM creation failing")
 	}
 
-	for _, k := range []string{KeyResourceGroup, KeySubscriptionID, KeyKeyVaultName} {
+	for _, k := range []string{KeyResourceGroup, KeySubscriptionID} {
 		if req.Box.ProviderData[k] == "" {
 			t.Errorf("ProviderData[%q] not recorded; the created resources are orphaned", k)
 		}
@@ -377,30 +372,6 @@ func TestUp_RecordsResourceGroupWhenVMCreationFails(t *testing.T) {
 
 	if f.hasResourceGroup(rgPrefix + "mybox") {
 		t.Error("resource group survived Delete")
-	}
-}
-
-// TestUp_DoesNotCreateAVMWhenEscrowFails ensures the expensive resource is
-// created last, so a Key Vault failure does not leave a running, billed VM
-// for a box that never finished being created.
-func TestUp_DoesNotCreateAVMWhenEscrowFails(t *testing.T) {
-	t.Parallel()
-
-	p, f := newTestProvider(t)
-	f.failOn("Client.SetSecret", http.StatusForbidden)
-
-	req := createRequest("mybox")
-
-	if err := p.Up(context.Background(), req); err == nil {
-		t.Fatal("Up succeeded despite the key escrow failing")
-	}
-
-	if f.called("VirtualMachinesClient.BeginCreateOrUpdate") {
-		t.Error("a VM was created although escrowing its key failed")
-	}
-
-	if req.Box.ProviderData[KeyResourceGroup] == "" {
-		t.Error("resource group not recorded")
 	}
 }
 
@@ -819,8 +790,8 @@ func TestUp_SavesTheSubscriptionBeforeCreatingTheGroup(t *testing.T) {
 
 // TestUp_RefusesAnotherBoxsResourceGroup covers a box created under a name a
 // box on another machine already uses: the create must not overwrite that
-// box's tags, firewall rule and escrowed key, nor record its group, which
-// would let 'rm' here delete the other box entirely.
+// box's tags and firewall rule, nor record its group, which would let 'rm'
+// here delete the other box entirely.
 func TestUp_RefusesAnotherBoxsResourceGroup(t *testing.T) {
 	t.Parallel()
 

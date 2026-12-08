@@ -162,6 +162,93 @@ func TestUp_ResumeRecreatesAMissingVM(t *testing.T) {
 	}
 }
 
+// TestUp_AMissingVMIsCreatedOnlyWithTheBoxsPrivateKey: a VM created for a
+// box whose VM is gone trusts the box's public key alone. Without the
+// private key that pairs with it, or with another, nothing could log in to
+// it with the box's key, so no VM is created; with the private key alone, the
+// public key it derives is the one the VM trusts.
+func TestUp_AMissingVMIsCreatedOnlyWithTheBoxsPrivateKey(t *testing.T) {
+	for name, tt := range map[string]struct {
+		change      func(t *testing.T, sshDir string)
+		wantCreated bool
+	}{
+		"no private key": {change: func(t *testing.T, sshDir string) {
+			t.Helper()
+
+			if err := os.Remove(sshkey.PrivateKeyPath(sshDir)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"another private key": {change: func(t *testing.T, sshDir string) {
+			t.Helper()
+
+			other := t.TempDir()
+			if err := sshkey.Generate(other, discardLog()); err != nil {
+				t.Fatal(err)
+			}
+
+			key, err := os.ReadFile(sshkey.PrivateKeyPath(other))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(sshkey.PrivateKeyPath(sshDir), key, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"no public key": {
+			change: func(t *testing.T, sshDir string) {
+				t.Helper()
+
+				if err := os.Remove(sshkey.PublicKeyPath(sshDir)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCreated: true,
+		},
+		"a public key with a tab before its comment": {
+			change: func(t *testing.T, sshDir string) {
+				t.Helper()
+
+				pub, err := sshkey.ReadPublicKey(sshDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				fields := strings.Fields(pub)
+				tabbed := fields[0] + " " + fields[1] + "\tme@laptop\n"
+
+				if err := os.WriteFile(sshkey.PublicKeyPath(sshDir), []byte(tabbed), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCreated: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			env.provider.vmMissing = true
+
+			tt.change(t, datadir.SSHDir(env.dataDir, "mybox"))
+
+			// What the VM is to trust, as read once the files have changed.
+			pub, _, _ := boxKey(env.dataDir, "mybox")
+
+			err := env.run("up", "mybox", "--wait", "0")
+
+			switch {
+			case tt.wantCreated && (err != nil || env.provider.upCalls != 2 ||
+				env.provider.upRequests[1].SSHPublicKey != pub):
+				t.Errorf("up = %v after %d calls; want a VM created trusting the box's key", err, env.provider.upCalls)
+			case !tt.wantCreated && (err == nil || env.provider.upCalls != 1):
+				t.Errorf("up = %v after %d calls; want it refused before a VM is created", err, env.provider.upCalls)
+			}
+		})
+	}
+}
+
 func TestUp_MissingVMWithoutAnAuthKeyExplains(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", "")

@@ -8,7 +8,6 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/spf13/pflag"
@@ -35,10 +34,6 @@ type Config struct {
 	VMSizeSet   bool
 	LocationSet bool
 }
-
-// EscrowsPrivateKey implements provider.KeyEscrower. Azure stores the key in
-// Key Vault so a box can be adopted from another machine.
-func (a *azureProvider) EscrowsPrivateKey() bool { return true }
 
 // Name implements provider.Provider.
 func (a *azureProvider) Name() string { return Name }
@@ -139,7 +134,6 @@ type clients struct {
 	vnets  *armnetwork.VirtualNetworksClient
 	pips   *armnetwork.PublicIPAddressesClient
 	nics   *armnetwork.InterfacesClient
-	vaults *armkeyvault.VaultsClient
 }
 
 // clientsFor resolves the subscription and credential for a request, and
@@ -163,9 +157,8 @@ func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
 	compute, errCompute := armcompute.NewClientFactory(subID, cred, a.clientOptions)
 	network, errNetwork := armnetwork.NewClientFactory(subID, cred, a.clientOptions)
 	resources, errResources := armresources.NewClientFactory(subID, cred, a.clientOptions)
-	keyvault, errKeyVault := armkeyvault.NewClientFactory(subID, cred, a.clientOptions)
 
-	if err := errors.Join(errCompute, errNetwork, errResources, errKeyVault); err != nil {
+	if err := errors.Join(errCompute, errNetwork, errResources); err != nil {
 		return nil, fmt.Errorf("creating Azure clients: %w", err)
 	}
 
@@ -180,6 +173,5 @@ func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
 		vnets:  network.NewVirtualNetworksClient(),
 		pips:   network.NewPublicIPAddressesClient(),
 		nics:   network.NewInterfacesClient(),
-		vaults: keyvault.NewVaultsClient(),
 	}, nil
 }

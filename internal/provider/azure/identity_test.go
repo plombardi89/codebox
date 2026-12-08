@@ -5,15 +5,14 @@ import (
 	"testing"
 )
 
-// TestIdentityFromCredential_RequiresBothIDs ensures a token missing either
-// ID is refused rather than read as "": ownership tags and checks compare
-// the object ID, and the Key Vault's access policy names the tenant.
-func TestIdentityFromCredential_RequiresBothIDs(t *testing.T) {
+// TestIdentityFromCredential_RequiresTheObjectID ensures a token without the
+// object ID is refused rather than read as "": ownership tags and checks
+// compare it.
+func TestIdentityFromCredential_RequiresTheObjectID(t *testing.T) {
 	t.Parallel()
 
 	for name, cred := range map[string]claimsCredential{
 		"no oid": {"tid": "tenant"},
-		"no tid": {"oid": "object"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

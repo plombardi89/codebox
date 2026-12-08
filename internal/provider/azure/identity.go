@@ -13,19 +13,17 @@ import (
 
 // jwtClaims holds the subset of JWT claims we need.
 type jwtClaims struct {
-	OID      string `json:"oid"`
-	TenantID string `json:"tid"`
+	OID string `json:"oid"`
 }
 
 // identityInfo contains the user's Azure AD identity details extracted from
 // their credential's access token.
 type identityInfo struct {
 	ObjectID string
-	TenantID string
 }
 
-// identityFromCredential extracts the caller's Azure AD Object ID and Tenant
-// ID by requesting an ARM token and decoding the JWT payload.
+// identityFromCredential extracts the caller's Azure AD Object ID by
+// requesting an ARM token and decoding the JWT payload.
 func identityFromCredential(ctx context.Context, cred azcore.TokenCredential) (*identityInfo, error) {
 	token, err := cred.GetToken(ctx, policy.TokenRequestOptions{
 		Scopes: []string{"https://management.azure.com/.default"},
@@ -43,14 +41,7 @@ func identityFromCredential(ctx context.Context, cred azcore.TokenCredential) (*
 		return nil, fmt.Errorf("JWT does not contain an oid claim")
 	}
 
-	if claims.TenantID == "" {
-		return nil, fmt.Errorf("JWT does not contain a tid claim")
-	}
-
-	return &identityInfo{
-		ObjectID: claims.OID,
-		TenantID: claims.TenantID,
-	}, nil
+	return &identityInfo{ObjectID: claims.OID}, nil
 }
 
 // decodeJWTClaims splits a JWT into its three parts and base64-decodes the

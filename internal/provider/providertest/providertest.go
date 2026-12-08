@@ -13,7 +13,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"maps"
@@ -208,10 +207,9 @@ type env struct {
 
 // box is a box under test, with its own key pair.
 type box struct {
-	st      *state.Box
-	pub     string
-	private string
-	keyID   string
+	st    *state.Box
+	pub   string
+	keyID string
 }
 
 // newBox returns a box called name, with a fresh key pair, that has not been
@@ -219,7 +217,7 @@ type box struct {
 func (e *env) newBox(name string) *box {
 	e.t.Helper()
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		e.t.Fatalf("generating key: %v", err)
 	}
@@ -229,19 +227,13 @@ func (e *env) newBox(name string) *box {
 		e.t.Fatalf("converting key: %v", err)
 	}
 
-	block, err := ssh.MarshalPrivateKey(priv, "")
-	if err != nil {
-		e.t.Fatalf("marshaling key: %v", err)
-	}
-
 	b := &box{
 		st: &state.Box{
 			Name: name, Provider: e.p.Name(), Status: state.StatusProvisioning,
 			SSHPort: state.DefaultSSHPort, Network: state.NetworkTailscale,
 			CreatedAt: time.Now(), UpdatedAt: time.Now(),
 		},
-		pub:     strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
-		private: string(pem.EncodeToMemory(block)),
+		pub: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
 	}
 
 	if b.keyID, err = provider.KeyID(b.pub); err != nil {
@@ -269,7 +261,6 @@ func (b *box) existing(e *env) provider.Request {
 // create returns the request for creating the box's VM.
 func (b *box) create(e *env) provider.Request {
 	req := b.existing(e)
-	req.SSHPrivateKey = provider.NewSecret(b.private)
 	req.UserData = provider.NewSecret("#cloud-config\n")
 	req.TailscaleAuthKey = provider.NewSecret("tskey-auth-conformance")
 

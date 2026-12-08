@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -416,11 +417,16 @@ func resolveCreateInputs(
 func buildCreateRequest(
 	cmd *cobra.Command, p provider.Provider, st *state.Box, dataDir string, in createInputs, log *slog.Logger,
 ) (provider.Request, error) {
-	sshDir := datadir.SSHDir(dataDir, st.Name)
-
 	pubKey, keyID, err := boxKey(dataDir, st.Name)
 	if err != nil {
 		return provider.Request{}, err
+	}
+
+	// The VM will trust pubKey alone: without the private key that pairs
+	// with it, nothing could log in to the VM with its key -- the
+	// break-glass path, and on a box reached with its key, every path.
+	if err := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey); err != nil {
+		return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, err)
 	}
 
 	self, ok := p.(provider.SelfProvisioner)
@@ -450,16 +456,6 @@ func buildCreateRequest(
 		TailscaleAuthKey: provider.NewSecret(in.authKey),
 		ExtraPackages:    in.packages,
 		AllowedSSHCIDRs:  in.allowedSSH,
-	}
-
-	// Only read the private key for providers that escrow it.
-	if e, ok := p.(provider.KeyEscrower); ok && e.EscrowsPrivateKey() {
-		privKeyData, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
-		if err != nil {
-			return provider.Request{}, fmt.Errorf("reading private key for escrow: %w", err)
-		}
-
-		req.SSHPrivateKey = provider.NewSecret(string(privKeyData))
 	}
 
 	st.Network = in.network
@@ -654,24 +650,36 @@ func prepareRecreate(
 // is the one it derives. A rebuilt VM that trusts any other key could not be
 // reached at all.
 func checkKeyPair(sshDir string) error {
-	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
-	if err != nil {
-		return fmt.Errorf("reading the box's private key: %w", err)
-	}
-
-	derived, err := sshkey.DerivePublicKey(privPEM)
-	if err != nil {
-		return fmt.Errorf("the box's private key is not usable: %w", err)
-	}
-
 	pub, err := sshkey.ReadPublicKey(sshDir)
 	if err != nil {
 		return err
 	}
 
-	// The public key file may carry a comment after the key itself.
-	want := strings.TrimSpace(string(derived))
-	if pub != want && !strings.HasPrefix(pub, want+" ") {
+	return checkPrivateKeyFor(sshDir, pub)
+}
+
+// checkPrivateKeyFor verifies that the box's private key, in sshDir, is
+// there, parses, and pairs with pub, the public key a VM created for the box
+// will trust.
+func checkPrivateKeyFor(sshDir, pub string) error {
+	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
+	if err != nil {
+		return fmt.Errorf("reading the box's private key: %w", err)
+	}
+
+	signer, err := ssh.ParsePrivateKey(privPEM)
+	if err != nil {
+		return fmt.Errorf("the box's private key is not usable: %w", err)
+	}
+
+	// The keys themselves are compared, not their text: the public key's
+	// may carry a comment, after a space or a tab.
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pub))
+	if err != nil {
+		return fmt.Errorf("the box's public key is not usable: %w", err)
+	}
+
+	if !bytes.Equal(key.Marshal(), signer.PublicKey().Marshal()) {
 		return fmt.Errorf("the box's public key %s does not match its private key",
 			sshkey.PublicKeyPath(sshDir))
 	}
