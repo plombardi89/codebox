@@ -607,6 +607,7 @@ func prepareRecreate(
 	if destroyErr != nil {
 		st.Network, st.Profile = prevState.Network, prevState.Profile
 		st.SSHAllowCIDR, st.TailscaleHost = prevState.SSHAllowCIDR, prevState.TailscaleHost
+		st.TailscaleSSH, st.SSHPort = prevState.TailscaleSSH, prevState.SSHPort
 	}
 
 	// DestroyVM clears the identifiers of what it deleted, even on failure.
