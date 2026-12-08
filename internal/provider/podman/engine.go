@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -135,6 +136,7 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 	var stdout, stderr bytes.Buffer
 
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: podman, with arguments codebox builds.
+	cmd.Env = podmanEnv(os.Environ())
 	cmd.Stdin = stdin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -148,6 +150,28 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 	}
 
 	return stdout.Bytes(), nil
+}
+
+// credentials are the environment variables holding the credentials codebox
+// and the cloud SDKs it uses read.
+//
+//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
+var credentials = []string{
+	"TAILSCALE_AUTHKEY", "HCLOUD_TOKEN",
+	"AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PASSWORD", "AZURE_PASSWORD",
+}
+
+// podmanEnv returns environ, the environment podman runs in, without the
+// credentials: podman passes its own environment into every container it
+// creates when containers.conf sets env_host, where an agent on the box
+// would read them, and the auth key a box is given only on its standard
+// input.
+func podmanEnv(environ []string) []string {
+	return slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
+		name, _, _ := strings.Cut(kv, "=")
+
+		return slices.Contains(credentials, name)
+	})
 }
 
 // commandError is a podman command that failed.

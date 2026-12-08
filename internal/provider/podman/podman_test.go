@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -168,6 +169,20 @@ func TestCreate_ContainerThatCannotJoinIsRemoved(t *testing.T) {
 
 	if len(e.volumes) != 2 || st.Status != state.StatusUp {
 		t.Errorf("%d volumes, box %q; want the box up with the volumes it had", len(e.volumes), st.Status)
+	}
+}
+
+// TestCreate_AFailedJoinNeverReportsTheKey: what a failed join reports is
+// the box's own, and the key is cut from it, should anything have repeated
+// it.
+func TestCreate_AFailedJoinNeverReportsTheKey(t *testing.T) {
+	p, e := newTestProvider()
+	e.fail["exec"] = fmt.Errorf("podman exec: exit status 1: bad key %s", testAuthKey)
+	e.execOutput = "backend error: invalid key " + testAuthKey + "\n"
+
+	err := p.Up(t.Context(), newRequest(t))
+	if err == nil || strings.Contains(err.Error(), testAuthKey) || !strings.Contains(err.Error(), "invalid key [REDACTED]") {
+		t.Errorf("Up = %v, want the failure without the key", err)
 	}
 }
 

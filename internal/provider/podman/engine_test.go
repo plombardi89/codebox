@@ -311,6 +311,18 @@ func TestRunPodman(t *testing.T) {
 		}
 	})
 
+	t.Run("credentials", func(t *testing.T) {
+		stubPodman(t, `printf '%s|%s|%s' "$TAILSCALE_AUTHKEY" "$HCLOUD_TOKEN" "$CODEBOX_KEPT"`)
+		t.Setenv("TAILSCALE_AUTHKEY", "tskey-auth-secret")
+		t.Setenv("HCLOUD_TOKEN", "hcloud-secret")
+		t.Setenv("CODEBOX_KEPT", "kept")
+
+		out, err := runPodman(t.Context(), nil, "create")
+		if err != nil || string(out) != "||kept" {
+			t.Errorf("podman saw %q (%v), want its environment without the credentials", out, err)
+		}
+	})
+
 	t.Run("not installed", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 

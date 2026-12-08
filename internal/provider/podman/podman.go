@@ -649,8 +649,18 @@ func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname s
 		return nil
 	}
 
-	joinErr := fmt.Errorf("joining box %q to the tailnet: %w", st.Name, err)
-	if text := lastLines(string(out), 5); text != "" {
+	// What failed is reported, but never the key, should anything have
+	// repeated it.
+	redact := func(s string) string {
+		if authKey.IsZero() {
+			return s
+		}
+
+		return strings.ReplaceAll(s, authKey.Reveal(), "[REDACTED]")
+	}
+
+	joinErr := fmt.Errorf("joining box %q to the tailnet: %s", st.Name, redact(err.Error()))
+	if text := lastLines(redact(string(out)), 5); text != "" {
 		joinErr = fmt.Errorf("%w: %s", joinErr, text)
 	}
 
