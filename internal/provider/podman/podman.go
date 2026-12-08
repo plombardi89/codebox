@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,9 +32,31 @@ const (
 	KeyTailscaleVolume = "tailscale_volume"
 	KeyImage           = "image"
 
+	// KeyPreviousImage is the ID of the image a rebuild replaced, until it
+	// is removed: untagged, nothing else would find it.
+	KeyPreviousImage = "previous_image"
+
 	// KeyHost is the name of the machine the box runs on.
 	KeyHost = "host"
 )
+
+// labelKind says what of a box's a resource is. A container has its image's
+// labels, the box's included, so a container made from a box's image by
+// anything else would otherwise pass for the box's own: only one codebox
+// made is labeled a container.
+const (
+	labelKind     = "codebox-kind"
+	kindContainer = "container"
+	kindImage     = "image"
+)
+
+// withKind returns labels, with the kind of resource they label.
+func withKind(labels map[string]string, kind string) map[string]string {
+	out := maps.Clone(labels)
+	out[labelKind] = kind
+
+	return out
+}
 
 // resourceKeys are the ProviderData keys that record a box's resources.
 //
@@ -207,6 +231,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 
 	n := resourceNames(st.Name, key)
 	owned := func(labels map[string]string) bool { return provider.OwnedBy(labels, st.Name, key) }
+	ownedContainer := func(labels map[string]string) bool { return owned(labels) && labels[labelKind] == kindContainer }
 
 	var (
 		res   boxResources
@@ -214,8 +239,10 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 	)
 
 	// recorded reports whether a resource recorded under recordKey that
-	// get found is the box's, refusing it if it is not.
-	recorded := func(recordKey, what string, exists bool, labels map[string]string) (bool, error) {
+	// get found is the box's, by ours, refusing it if it is not.
+	recorded := func(recordKey, what string, exists bool, labels map[string]string,
+		ours func(map[string]string) bool,
+	) (bool, error) {
 		desc := what + " " + st.ProviderData[recordKey]
 		found.recorded = append(found.recorded, desc)
 
@@ -224,7 +251,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 			found.missing = append(found.missing, desc)
 
 			return false, nil
-		case !owned(labels):
+		case !ours(labels):
 			return false, fmt.Errorf("%s, recorded for box %q, is not labeled as the box's: %w",
 				desc, st.Name, provider.ErrNotOwned)
 		}
@@ -238,7 +265,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 			return nil, fmt.Errorf("looking up container %s: %w", ref, err)
 		}
 
-		if ok, err := recorded(KeyContainerID, "container", c != nil, labelsOf(c)); err != nil {
+		if ok, err := recorded(KeyContainerID, "container", c != nil, labelsOf(c), ownedContainer); err != nil {
 			return nil, err
 		} else if ok {
 			res.container = c
@@ -259,7 +286,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 			return nil, fmt.Errorf("looking up volume %s: %w", ref, err)
 		}
 
-		if ok, err := recorded(v.key, "volume", vol != nil, volumeLabels(vol)); err != nil {
+		if ok, err := recorded(v.key, "volume", vol != nil, volumeLabels(vol), owned); err != nil {
 			return nil, err
 		} else if ok {
 			*v.dst = vol
@@ -272,7 +299,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 			return nil, fmt.Errorf("looking up image %s: %w", ref, err)
 		}
 
-		if ok, err := recorded(KeyImage, "image", img != nil, imageLabels(img)); err != nil {
+		if ok, err := recorded(KeyImage, "image", img != nil, imageLabels(img), owned); err != nil {
 			return nil, err
 		} else if ok {
 			res.image = img
@@ -284,7 +311,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 			st.Name, strings.Join(found.recorded, ", "), provider.ErrNothingFound)
 	}
 
-	if err := p.findUnrecorded(ctx, st, n, owned, &res); err != nil {
+	if err := p.findUnrecorded(ctx, st, n, owned, ownedContainer, &res); err != nil {
 		return nil, err
 	}
 
@@ -293,9 +320,12 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 
 // findUnrecorded looks for the box's resources the box's state does not
 // record, by the names the box gives them, and records each one labeled as
-// the box's. One labeled for another box is noted in res, and left alone.
+// the box's. One labeled for another box is noted in res, and left alone, as
+// is a container that holds the name of the box's but is not the box's own,
+// recorded or not: the box's next container needs the name.
 func (p *podmanProvider) findUnrecorded(
-	ctx context.Context, st *state.Box, n names, owned func(map[string]string) bool, res *boxResources,
+	ctx context.Context, st *state.Box, n names, owned, ownedContainer func(map[string]string) bool,
+	res *boxResources,
 ) error {
 	record := func(what, recordKey, ref string) {
 		p.log.Warn("found the box's unrecorded "+what, "name", st.Name, recordKey, ref)
@@ -303,20 +333,19 @@ func (p *podmanProvider) findUnrecorded(
 		st.ProviderData[recordKey] = ref
 	}
 
-	if st.ProviderData[KeyContainerID] == "" {
-		c, err := p.engine.container(ctx, n.container)
-		if err != nil {
-			return fmt.Errorf("looking up container %s: %w", n.container, err)
-		}
+	c, err := p.engine.container(ctx, n.container)
+	if err != nil {
+		return fmt.Errorf("looking up container %s: %w", n.container, err)
+	}
 
-		switch {
-		case c == nil:
-		case owned(c.labels):
-			res.container = c
-			record("container", KeyContainerID, c.id)
-		default:
-			res.foreign = append(res.foreign, "container "+n.container)
-		}
+	switch {
+	case c == nil:
+	case res.container != nil && c.id == res.container.id:
+	case res.container == nil && ownedContainer(c.labels):
+		res.container = c
+		record("container", KeyContainerID, c.id)
+	default:
+		res.foreign = append(res.foreign, "container "+n.container)
 	}
 
 	for _, v := range []struct {
@@ -348,9 +377,13 @@ func (p *podmanProvider) findUnrecorded(
 			return fmt.Errorf("looking up image %s: %w", n.image, err)
 		}
 
-		if img != nil && owned(img.labels) {
+		switch {
+		case img == nil:
+		case owned(img.labels):
 			res.image = img
 			record("image", KeyImage, n.image)
+		default:
+			res.foreign = append(res.foreign, "image "+n.image)
 		}
 	}
 
@@ -455,7 +488,15 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 func (p *podmanProvider) resume(ctx context.Context, st *state.Box, c *container) (bool, error) {
 	st.VMID = c.id
 
-	if !c.running() {
+	switch {
+	case c.paused():
+		p.log.Info("unpausing the box's container", "name", st.Name)
+
+		if err := p.engine.unpause(ctx, c.id); err != nil {
+			return false, fmt.Errorf("unpausing container %s: %w", c.name, err)
+		}
+
+	case !c.running():
 		p.log.Info("starting the box's container", "name", st.Name, "status", c.status)
 
 		if err := p.engine.start(ctx, c.id); err != nil {
@@ -500,13 +541,96 @@ func checkCreate(req provider.Request, res *boxResources) (string, error) {
 	return containerfile(boxsetup.Config{BoxName: req.Box.Name, ExtraPackages: req.ExtraPackages})
 }
 
+// errVolumeInUse reports a box's volume that a container besides the box's
+// own uses.
+var errVolumeInUse = errors.New("a volume of the box's is used by a container that is not the box's")
+
+// checkVolumesFree refuses the box's volumes, in res, if a container besides
+// the box's own uses either: podman would not remove it, and the box's other
+// volume, its home, say, would be gone by then; nor is a new container of the
+// box's to share it.
+func (p *podmanProvider) checkVolumesFree(ctx context.Context, st *state.Box, res *boxResources) error {
+	for _, v := range []*volume{res.homeVolume, res.tailscaleVolume} {
+		if v == nil {
+			continue
+		}
+
+		users, err := p.engine.volumeUsers(ctx, v.name)
+		if err != nil {
+			return fmt.Errorf("finding what uses volume %s: %w", v.name, err)
+		}
+
+		others := slices.DeleteFunc(users, func(id string) bool { return res.container != nil && id == res.container.id })
+		if len(others) > 0 {
+			return fmt.Errorf("volume %s of box %q is used by container %s: %w; remove that container, "+
+				"or stop it using the volume", v.name, st.Name, strings.Join(others, ", "), errVolumeInUse)
+		}
+	}
+
+	return nil
+}
+
+// checkMounts checks, once the box's container id is made, that both
+// volumes it mounts are the box's. podman makes a volume a container mounts
+// that does not exist, unlabeled, and one removed since the create looked
+// would be: the container then goes, before it is started or given a key.
+func (p *podmanProvider) checkMounts(
+	ctx context.Context, st *state.Box, id string, n names, labels map[string]string,
+) error {
+	for _, name := range []string{n.homeVolume, n.tailscaleVolume} {
+		v, err := p.engine.volume(ctx, name)
+		if err != nil {
+			return fmt.Errorf("looking up volume %s: %w", name, err)
+		}
+
+		if v != nil && provider.OwnedBy(v.labels, st.Name, labels[provider.LabelKey]) {
+			continue
+		}
+
+		err = fmt.Errorf("volume %s, which box %q's new container mounts, is not the box's: it was removed "+
+			"while the box was being created, and podman made another; remove the volume, and run "+
+			"'codebox up %s' again", name, st.Name, st.Name)
+
+		if rmErr := p.engine.removeContainer(ctx, id); rmErr != nil {
+			return errors.Join(err, fmt.Errorf("removing the new container: %w", rmErr))
+		}
+
+		delete(st.ProviderData, KeyContainerID)
+		st.VMID = ""
+
+		return err
+	}
+
+	return nil
+}
+
+// CheckRebuild implements provider.Provider. It refuses what the create
+// would, and what would stop the box's container and volumes being removed
+// first, changing nothing in podman or in req.Box.
 func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
+	box := *req.Box
+	box.ProviderData = maps.Clone(req.Box.ProviderData)
+	req.Box = &box
+
 	res, err := p.resolve(ctx, req)
+	if errors.Is(err, provider.ErrNothingFound) {
+		// The box is created afresh, as Up creates it.
+		for _, k := range resourceKeys {
+			delete(box.ProviderData, k)
+		}
+
+		res, err = p.resolve(ctx, req)
+	}
+
 	if err != nil {
 		return err
 	}
 
 	if _, err := checkCreate(req, res); err != nil {
+		return err
+	}
+
+	if err := p.checkVolumesFree(ctx, req.Box, res); err != nil {
 		return err
 	}
 
@@ -526,6 +650,10 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 
 	file, err := checkCreate(req, res)
 	if err != nil {
+		return err
+	}
+
+	if err := p.checkVolumesFree(ctx, st, res); err != nil {
 		return err
 	}
 
@@ -555,7 +683,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return err
 	}
 
-	if err := p.buildImage(ctx, st, n.image, labels, file, res.image); err != nil {
+	if err := p.buildImage(ctx, req, n.image, withKind(labels, kindImage), file, res.image); err != nil {
 		return err
 	}
 
@@ -587,7 +715,8 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	p.log.Info("creating the box's container", "name", st.Name, "container", n.container)
 
 	id, err := p.engine.createContainer(ctx, containerSpec{
-		name: n.container, hostname: n.hostname, image: n.image, network: networkName, labels: labels,
+		name: n.container, hostname: n.hostname, image: n.image, network: networkName,
+		labels: withKind(labels, kindContainer),
 		mounts: []mount{{n.homeVolume, homePath}, {n.tailscaleVolume, tailscalePath}},
 	})
 	if err != nil {
@@ -598,6 +727,10 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	st.VMID = id
 
 	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
+
+	if err := p.checkMounts(ctx, st, id, n, labels); err != nil {
 		return err
 	}
 
@@ -617,11 +750,25 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 
 // buildImage builds the box's image, as tag, from file, and removes the one
 // it replaces, was, if any: the image is built afresh with each new
-// container, and the old one, untagged, would otherwise be left behind.
+// container, and the old one, untagged, would otherwise be left behind. Its
+// ID is recorded until it is removed, so that a rebuild cut short, or a
+// removal that failed, leaves it for the next rebuild, or 'rm', to remove.
 // What every box has is built once, and reused.
 func (p *podmanProvider) buildImage(
-	ctx context.Context, st *state.Box, tag string, labels map[string]string, file string, was *image,
+	ctx context.Context, req provider.Request, tag string, labels map[string]string, file string, was *image,
 ) error {
+	st := req.Box
+
+	p.removePreviousImage(ctx, st, req.KeyID)
+
+	if was != nil {
+		st.ProviderData[KeyPreviousImage] = was.id
+
+		if err := req.SaveCheckpoint(); err != nil {
+			return err
+		}
+	}
+
 	p.log.Info("building the box's image; the first build on this machine takes some minutes",
 		"name", st.Name, "image", tag)
 
@@ -629,22 +776,48 @@ func (p *podmanProvider) buildImage(
 		return fmt.Errorf("building the box's image: %w", err)
 	}
 
-	if was == nil {
-		return nil
+	p.removePreviousImage(ctx, st, req.KeyID)
+
+	return nil
+}
+
+// removePreviousImage removes the image a rebuild replaced, if one is
+// recorded, it is the box's, and nothing uses it -- the box's image itself,
+// should the build have made the same one -- and clears its record. One that
+// cannot be removed now is kept recorded, for the next try.
+func (p *podmanProvider) removePreviousImage(ctx context.Context, st *state.Box, key string) {
+	id := st.ProviderData[KeyPreviousImage]
+	if id == "" {
+		return
 	}
 
-	built, err := p.engine.image(ctx, tag)
+	err := p.dropPreviousImage(ctx, st, key, id)
 	if err != nil {
-		return fmt.Errorf("looking up image %s: %w", tag, err)
+		p.log.Warn("could not remove the image the box's was rebuilt from; codebox tries again later",
+			"name", st.Name, "image", id, "error", err)
+
+		return
 	}
 
-	if built != nil && built.id != was.id {
-		if err := p.engine.removeImage(ctx, was.id); err != nil {
-			p.log.Warn("could not remove the box's previous image", "name", st.Name, "image", was.id, "error", err)
+	delete(st.ProviderData, KeyPreviousImage)
+}
+
+// dropPreviousImage removes the image id a rebuild replaced, unless it is
+// gone, not the box's, or the box's image still.
+func (p *podmanProvider) dropPreviousImage(ctx context.Context, st *state.Box, key, id string) error {
+	img, err := p.engine.image(ctx, id)
+	if err != nil || img == nil || !provider.OwnedBy(img.labels, st.Name, key) {
+		return err
+	}
+
+	if tag := st.ProviderData[KeyImage]; tag != "" {
+		current, err := p.engine.image(ctx, tag)
+		if err != nil || (current != nil && current.id == img.id) {
+			return err
 		}
 	}
 
-	return nil
+	return p.engine.removeImage(ctx, id)
 }
 
 // authKeyPath is where the box's Tailscale auth key is put, for 'tailscale
@@ -739,9 +912,16 @@ func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 	switch {
 	case c == nil:
 		p.log.Info("the box has no container, so there is nothing to stop", "name", st.Name)
-	case !c.running():
+	case c.stopped():
 		p.log.Info("the box's container is already stopped", "name", st.Name)
 	default:
+		// podman stops no paused container.
+		if c.paused() {
+			if err := p.engine.unpause(ctx, c.id); err != nil {
+				return fmt.Errorf("unpausing container %s, to stop it: %w", c.name, err)
+			}
+		}
+
 		p.log.Info("stopping the box's container", "name", st.Name)
 
 		if err := p.engine.stop(ctx, c.id); err != nil {
@@ -768,6 +948,10 @@ func (p *podmanProvider) DestroyVM(ctx context.Context, req provider.Request) er
 // and clears their records. A running box leaves the tailnet first, so that
 // its name there is free for the container that replaces it.
 func (p *podmanProvider) destroyContainer(ctx context.Context, st *state.Box, res *boxResources) error {
+	if err := p.checkVolumesFree(ctx, st, res); err != nil {
+		return err
+	}
+
 	if c := res.container; c != nil {
 		if c.running() {
 			if _, err := p.engine.exec(ctx, c.id, nil, "tailscale", "logout"); err != nil {
@@ -812,6 +996,14 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 
 	if err := p.destroyContainer(ctx, st, res); err != nil {
 		return err
+	}
+
+	if id := st.ProviderData[KeyPreviousImage]; id != "" {
+		if err := p.dropPreviousImage(ctx, st, req.KeyID, id); err != nil {
+			return fmt.Errorf("removing image %s, which the box's was rebuilt from: %w", id, err)
+		}
+
+		delete(st.ProviderData, KeyPreviousImage)
 	}
 
 	if res.image != nil {

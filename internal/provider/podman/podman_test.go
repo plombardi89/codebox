@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -554,5 +555,223 @@ func TestCreate_OnlyWithRootlessPodmanHere(t *testing.T) {
 
 	if err := p.Up(t.Context(), newRequest(t)); !errors.Is(err, errFake) {
 		t.Errorf("Up with podman not saying how it runs containers = %v, want the failure", err)
+	}
+}
+
+// TestRebuild_RefusesWhatWouldStopIt: a rebuild removes the box's container
+// and volumes before it creates the new ones, so what would make the create
+// fail -- another container holding the name the box's needs, a volume a
+// container besides the box's uses -- is refused first, by CheckRebuild,
+// with nothing removed, and by DestroyVM and Delete themselves.
+func TestRebuild_RefusesWhatWouldStopIt(t *testing.T) {
+	for name, tt := range map[string]struct {
+		setup func(t *testing.T, e *fakeEngine, st *state.Box)
+		want  error
+		// destroys is set when DestroyVM and Delete refuse too.
+		destroys bool
+	}{
+		"another container holds the box's name": {
+			setup: func(t *testing.T, e *fakeEngine, st *state.Box) {
+				t.Helper()
+
+				e.containers[st.VMID].name = "renamed"
+				e.containers["intruder"] = &container{id: "intruder", name: "codebox-mybox", status: "running"}
+			},
+		},
+		"another container uses the box's volume": {
+			setup: func(t *testing.T, e *fakeEngine, st *state.Box) {
+				t.Helper()
+
+				e.uses["intruder"] = containerSpec{mounts: []mount{{st.ProviderData[KeyTailscaleVolume], "/x"}}}
+			},
+			want:     errVolumeInUse,
+			destroys: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := newRequest(t)
+			p, e := created(t, req)
+			tt.setup(t, e, req.Box)
+
+			writes := e.writeCount()
+
+			err := p.CheckRebuild(t.Context(), req)
+			if err == nil || (tt.want != nil && !errors.Is(err, tt.want)) {
+				t.Errorf("CheckRebuild = %v, want it refused", err)
+			}
+
+			if tt.destroys {
+				if err := p.DestroyVM(t.Context(), existing(req)); !errors.Is(err, tt.want) {
+					t.Errorf("DestroyVM = %v, want %v", err, tt.want)
+				}
+
+				if err := p.Delete(t.Context(), existing(req)); !errors.Is(err, tt.want) {
+					t.Errorf("Delete = %v, want %v", err, tt.want)
+				}
+			}
+
+			if e.writeCount() != writes || len(e.volumes) != 2 {
+				t.Errorf("%d changes, %d volumes left; want nothing removed", e.writeCount()-writes, len(e.volumes))
+			}
+		})
+	}
+}
+
+// TestCheckRebuild_ABoxWithNothingLeft: a rebuild of a box none of whose
+// resources exist creates it afresh, as 'up --recreate' promises, and
+// CheckRebuild says so; it changes nothing of the box's state.
+func TestCheckRebuild_ABoxWithNothingLeft(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+
+	clear(e.containers)
+	clear(e.uses)
+	clear(e.volumes)
+	clear(e.images)
+
+	before := maps.Clone(req.Box.ProviderData)
+
+	if err := p.CheckRebuild(t.Context(), req); err != nil {
+		t.Errorf("CheckRebuild = %v, want the box created afresh", err)
+	}
+
+	if !maps.Equal(req.Box.ProviderData, before) {
+		t.Errorf("CheckRebuild changed the box's records to %v, from %v", req.Box.ProviderData, before)
+	}
+}
+
+// TestOwnership_OnlyWhatCodeboxMadeIsTheBoxs: a container made from the
+// box's image by anything else has the box's labels, its image's, but is
+// not the box's: it is neither recorded nor removed, and holds the name the
+// box's container needs. An image of the box's tag that is not the box's is
+// not replaced.
+func TestOwnership_OnlyWhatCodeboxMadeIsTheBoxs(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	st := req.Box
+
+	img := e.imageLocked(st.ProviderData[KeyImage])
+
+	if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 'podman run --name codebox-mybox <the box's image>'.
+	e.containers["lookalike"] = &container{
+		id: "lookalike", name: "codebox-mybox", status: "running", labels: maps.Clone(img.labels),
+	}
+
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Errorf("resuming Up = %v, want ErrNeedsCreate: the look-alike is not the box's", err)
+	}
+
+	if err := p.Up(t.Context(), req); err == nil || !strings.Contains(err.Error(), "container codebox-mybox") {
+		t.Errorf("creating Up = %v, want the name refused", err)
+	}
+
+	if err := p.Delete(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := e.containers["lookalike"]; !ok || st.ProviderData[KeyContainerID] != "" {
+		t.Error("the look-alike was taken for the box's, or removed")
+	}
+
+	other := newRequest(t)
+	other.Box.Name = "other"
+	tag := resourceNames("other", other.KeyID).image
+	e.images["stranger"] = &fakeImage{image: image{id: "stranger"}, tags: []string{tag}}
+
+	if err := p.Up(t.Context(), other); err == nil || !strings.Contains(err.Error(), "image "+tag) {
+		t.Errorf("creating Up over another image of the box's tag = %v, want it refused", err)
+	}
+}
+
+// TestCreate_AVolumeRemovedMeanwhileIsNotMounted: podman makes a volume a
+// container mounts that does not exist, unlabeled. One removed while the
+// box is created would be: the new container goes, before it is started or
+// given a key, and the box is not left on a volume that is not its own.
+func TestCreate_AVolumeRemovedMeanwhileIsNotMounted(t *testing.T) {
+	p, e := newTestProvider()
+	req := newRequest(t)
+	home := resourceNames("mybox", req.KeyID).homeVolume
+
+	e.onWrite = func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+
+		// As the container is created, after both volumes.
+		if len(e.volumes) == 2 && len(e.containers) == 0 {
+			delete(e.volumes, home)
+		}
+	}
+
+	err := p.Up(t.Context(), req)
+	if err == nil || !strings.Contains(err.Error(), home) {
+		t.Fatalf("Up = %v, want the volume named", err)
+	}
+
+	if len(e.containers) != 0 || len(e.execs) != 0 || req.Box.ProviderData[KeyContainerID] != "" {
+		t.Error("the container was kept, or given the key")
+	}
+}
+
+// TestRebuild_ThePreviousImageIsRemovedLater: an image a rebuild replaced
+// that could not be removed then is recorded, and removed by the next try,
+// 'rm' at the latest.
+func TestRebuild_ThePreviousImageIsRemovedLater(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	first := e.imageLocked(req.Box.ProviderData[KeyImage]).id
+
+	if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	e.fail["removeImage"] = errFake
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("rebuilding Up: %v", err)
+	}
+
+	if got := req.Box.ProviderData[KeyPreviousImage]; got != first {
+		t.Fatalf("previous image recorded as %q, want %q", got, first)
+	}
+
+	delete(e.fail, "removeImage")
+
+	if err := p.Delete(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(e.images) != 0 || req.Box.ProviderData[KeyPreviousImage] != "" {
+		t.Errorf("%d images left, previous recorded %q; want none", len(e.images), req.Box.ProviderData[KeyPreviousImage])
+	}
+}
+
+// TestPaused: podman neither starts nor stops a paused container. 'up'
+// unpauses the box's; 'down' unpauses it, then stops it.
+func TestPaused(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	id := req.Box.VMID
+
+	e.containers[id].status = "paused"
+
+	if err := p.Down(t.Context(), existing(req)); err != nil || e.containers[id].status != "exited" {
+		t.Errorf("Down = %v, container %s; want it stopped", err, e.containers[id].status)
+	}
+
+	e.containers[id].status = "paused"
+
+	if err := p.Up(t.Context(), existing(req)); err != nil || e.containers[id].status != "running" {
+		t.Errorf("Up = %v, container %s; want it running", err, e.containers[id].status)
+	}
+
+	e.containers[id].status = "paused"
+	e.fail["unpause"] = errFake
+
+	if err := p.Down(t.Context(), existing(req)); !errors.Is(err, errFake) || req.Box.Status == state.StatusDown {
+		t.Errorf("Down = %v, box %q; want the failure, and the box not recorded down", err, req.Box.Status)
 	}
 }

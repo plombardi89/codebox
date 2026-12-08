@@ -266,9 +266,10 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 		return "", fmt.Errorf("image %s not known", spec.image)
 	}
 
+	// As podman does, a volume that does not exist is made, unlabeled.
 	for _, m := range spec.mounts {
 		if _, ok := f.volumes[m.volume]; !ok {
-			return "", fmt.Errorf("no such volume %s", m.volume)
+			f.volumes[m.volume] = &volume{name: m.volume}
 		}
 	}
 
@@ -289,7 +290,9 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 	return id, nil
 }
 
-func (f *fakeEngine) setStatus(op, id, status string) error {
+// setStatus counts op, a change, and sets the container's status, unless it
+// is one refused says op cannot be made from.
+func (f *fakeEngine) setStatus(op, id, status string, refused ...string) error {
 	if err := f.write(op); err != nil {
 		return err
 	}
@@ -302,17 +305,41 @@ func (f *fakeEngine) setStatus(op, id, status string) error {
 		return fmt.Errorf("no container with name or ID %q found", id)
 	}
 
+	if slices.Contains(refused, c.status) {
+		return fmt.Errorf("container %s is %s: container state improper", id, c.status)
+	}
+
 	c.status = status
 
 	return nil
 }
 
+// As podman does, a paused container is neither started nor stopped.
 func (f *fakeEngine) start(_ context.Context, id string) error {
-	return f.setStatus("start", id, "running")
+	return f.setStatus("start", id, "running", "paused")
 }
 
 func (f *fakeEngine) stop(_ context.Context, id string) error {
-	return f.setStatus("stop", id, "exited")
+	return f.setStatus("stop", id, "exited", "paused")
+}
+
+func (f *fakeEngine) unpause(_ context.Context, id string) error {
+	return f.setStatus("unpause", id, "running", "created", "exited")
+}
+
+func (f *fakeEngine) volumeUsers(_ context.Context, name string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var users []string
+
+	for id, spec := range f.uses {
+		if slices.ContainsFunc(spec.mounts, func(m mount) bool { return m.volume == name }) {
+			users = append(users, id)
+		}
+	}
+
+	return users, nil
 }
 
 func (f *fakeEngine) exec(_ context.Context, id string, stdin io.Reader, args ...string) ([]byte, error) {

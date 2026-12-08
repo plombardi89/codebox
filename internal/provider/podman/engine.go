@@ -37,6 +37,10 @@ type engine interface {
 	createContainer(ctx context.Context, spec containerSpec) (string, error)
 	start(ctx context.Context, id string) error
 	stop(ctx context.Context, id string) error
+	unpause(ctx context.Context, id string) error
+
+	// volumeUsers returns the IDs of the containers that use the volume.
+	volumeUsers(ctx context.Context, name string) ([]string, error)
 
 	// exec runs args in the running container id, with stdin, if not nil,
 	// as their standard input, and returns their output.
@@ -74,6 +78,15 @@ type container struct {
 
 // running reports whether the container is running.
 func (c *container) running() bool { return c.status == "running" }
+
+// paused reports whether the container is paused: neither running nor
+// stopped, and neither started nor stopped by podman as it is.
+func (c *container) paused() bool { return c.status == "paused" }
+
+// stopped reports whether the container is stopped, or was never started.
+func (c *container) stopped() bool {
+	return slices.Contains([]string{"exited", "stopped", "created", "configured", "initialized"}, c.status)
+}
 
 // volume is a named volume, as an engine reports it.
 type volume struct {
@@ -452,6 +465,21 @@ func (p *podmanCLI) stop(ctx context.Context, id string) error {
 	_, err := p.run(ctx, nil, "stop", "--time", stopTimeout, id)
 
 	return err
+}
+
+func (p *podmanCLI) unpause(ctx context.Context, id string) error {
+	_, err := p.run(ctx, nil, "unpause", id)
+
+	return err
+}
+
+func (p *podmanCLI) volumeUsers(ctx context.Context, name string) ([]string, error) {
+	out, err := p.run(ctx, nil, "ps", "--all", "--no-trunc", "--filter", "volume="+name, "--format", "{{.ID}}")
+	if err != nil {
+		return nil, err
+	}
+
+	return strings.Fields(string(out)), nil
 }
 
 func (p *podmanCLI) exec(ctx context.Context, id string, stdin io.Reader, args ...string) ([]byte, error) {

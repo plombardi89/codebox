@@ -228,6 +228,24 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 }
 
+func TestPodmanCLI_VolumeUsers(t *testing.T) {
+	cli, calls := scripted(map[string]func() ([]byte, error){
+		"ps --all --no-trunc --filter volume=v1 --format {{.ID}}": answer("c1\nc2\n"),
+	})
+
+	if users, err := cli.volumeUsers(t.Context(), "v1"); err != nil || !slices.Equal(users, []string{"c1", "c2"}) {
+		t.Errorf("volumeUsers = %q, %v", users, err)
+	}
+
+	if err := cli.unpause(t.Context(), "c1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if last := (*calls)[len(*calls)-1].args; last != "unpause c1" {
+		t.Errorf("ran %q, want unpause c1", last)
+	}
+}
+
 func TestPodmanCLI_Info(t *testing.T) {
 	cli, _ := scripted(map[string]func() ([]byte, error){
 		"info --format json": answer(`{"host":{"serviceIsRemote":true,"security":{"rootless":true}}}`),
