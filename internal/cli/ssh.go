@@ -100,7 +100,7 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 			}
 		}
 	default:
-		if host, err = connectAddress(cmd, dataDir, st, timeout, route.public, log); err != nil {
+		if host, err = connectAddress(cmd, dataDir, st, timeout, route.public, setUpByCloudInit(reg, st), log); err != nil {
 			return err
 		}
 	}

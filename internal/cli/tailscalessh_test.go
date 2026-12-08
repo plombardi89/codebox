@@ -40,30 +40,39 @@ func startTailscaleSSHServer(t *testing.T, hostKey ssh.Signer, boot func() (stri
 	cfg.AddHostKey(hostKey)
 
 	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
-		if command == bootCheck {
+		switch command {
+		case bootCheck:
 			return boot()
+		case setupCheck:
+			return setUp()
 		}
 
 		return "", 0
 	})
 }
 
+// setUp is cloud-init's answer on a box it has set up.
+func setUp() (string, uint32) {
+	return `{"status": "done", "extended_status": "done", "errors": []}`, 0
+}
+
 // booted is a boot check's answer on a box that has finished booting.
 func booted() (string, uint32) { return "running\n", 0 }
 
 // asReady reports whether got are the commands a box is asked as it becomes
-// ready: the boot check, then each of its services' health, all at once.
+// ready: the boot check, the setup check, then each of its services'
+// health, all at once.
 func asReady(got []string) bool {
 	want := readyChecks()
 
-	return len(got) == len(want) && got[0] == want[0] &&
-		slices.Equal(slices.Sorted(slices.Values(got[1:])), slices.Sorted(slices.Values(want[1:])))
+	return len(got) == len(want) && slices.Equal(got[:2], want[:2]) &&
+		slices.Equal(slices.Sorted(slices.Values(got[2:])), slices.Sorted(slices.Values(want[2:])))
 }
 
-// readyChecks are the commands a ready box is asked: the boot check, then
-// each of its services' health.
+// readyChecks are the commands a ready box is asked: the boot check, the
+// setup check, then each of its services' health.
 func readyChecks() []string {
-	checks := []string{bootCheck}
+	checks := []string{bootCheck, setupCheck}
 
 	for _, svc := range boxsetup.Services() {
 		checks = append(checks, serviceCheck(svc.Health))
@@ -115,7 +124,7 @@ func TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot(t *testing.T) {
 			hostKeys := hostkey.NewVerifier(t.TempDir(), "mybox")
 
 			host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostKeys, tailscaleSSHAccess(srv.port),
-				5*time.Second, discardLog(), at127)
+				true, 5*time.Second, discardLog(), at127)
 			if err != nil {
 				t.Fatalf("waitForSSH: %v", err)
 			}
@@ -175,7 +184,7 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 			srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { return tt.boot(stop) })
 
 			_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-				tailscaleSSHAccess(srv.port), 300*time.Millisecond, discardLog(), at127)
+				tailscaleSSHAccess(srv.port), true, 300*time.Millisecond, discardLog(), at127)
 			if err == nil || !strings.Contains(err.Error(), "SSH not ready after") || !tt.wantErr(err) {
 				t.Errorf("error = %v, want the box reported not ready, and why", err)
 			}
@@ -198,8 +207,11 @@ func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServe
 	cfg.AddHostKey(newHostKey(t))
 
 	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
-		if command == bootCheck {
+		switch command {
+		case bootCheck:
 			return "running\n", 0
+		case setupCheck:
+			return setUp()
 		}
 
 		for _, svc := range blocked {
@@ -231,7 +243,7 @@ func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&logged, nil))
 
 	host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), 300*time.Millisecond, log, at127)
+		tailscaleSSHAccess(srv.port), true, 300*time.Millisecond, log, at127)
 	if err != nil || host != "127.0.0.1" {
 		t.Fatalf("waitForSSH = %q, %v; want the box ready", host, err)
 	}
@@ -265,7 +277,7 @@ func TestWaitForSSH_InterruptedWhileWaitingForServices(t *testing.T) {
 	var logged bytes.Buffer
 
 	_, err := waitForSSH(ctx, io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), time.Minute, slog.New(slog.NewTextHandler(&logged, nil)), at127)
+		tailscaleSSHAccess(srv.port), true, time.Minute, slog.New(slog.NewTextHandler(&logged, nil)), at127)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("waitForSSH = %v, want the interrupt", err)
 	}
@@ -352,7 +364,7 @@ func TestWaitForSSH_AStalledKeyExchangeIsReported(t *testing.T) {
 	portNum, _ := strconv.Atoi(port)
 
 	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(portNum), 500*time.Millisecond, discardLog(),
+		tailscaleSSHAccess(portNum), true, 500*time.Millisecond, discardLog(),
 		func(context.Context) (string, error) { return host, nil })
 	if !errors.Is(err, errKeyExchangeStalled) || connections.Load() < 2 {
 		t.Errorf("waitForSSH = %v after %d connections, want the stall reported after the later failures",
@@ -371,7 +383,7 @@ func TestWaitForSSH_AShortWaitIsShort(t *testing.T) {
 	start := time.Now()
 
 	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), 100*time.Millisecond, discardLog(), at127)
+		tailscaleSSHAccess(srv.port), true, 100*time.Millisecond, discardLog(), at127)
 	if !errors.Is(err, errStillBooting) || time.Since(start) > 2*time.Second {
 		t.Errorf("waitForSSH = %v after %s, want the box still booting, at once", err, time.Since(start))
 	}
@@ -385,7 +397,7 @@ func TestWaitForSSH_KeyAuthChecksNoBoot(t *testing.T) {
 	srv := startSSHServer(t, sshDir)
 
 	if _, err := waitForSSH(t.Context(), io.Discard, sshkey.PrivateKeyPath(sshDir), hostkey.NewVerifier(sshDir, "mybox"),
-		sshconfig.Access{Port: srv.port}, 5*time.Second, discardLog(), at127); err != nil {
+		sshconfig.Access{Port: srv.port}, true, 5*time.Second, discardLog(), at127); err != nil {
 		t.Fatalf("waitForSSH: %v", err)
 	}
 
@@ -993,5 +1005,377 @@ func TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey(t *testing.T) {
 				t.Errorf("logged %q; want a warning about the break-glass path: %v", logged.String(), tt.wantWarning)
 			}
 		})
+	}
+}
+
+// startSetUpServer runs a Tailscale SSH server whose box has booted, and
+// whose cloud-init reports status, exiting with exit, as cloud-init does --
+// 0 when it is done, 1 for an error, 2 for a setup that is done but degraded
+// -- and, asked which steps failed, says failures.
+func startSetUpServer(t *testing.T, hostKey ssh.Signer, status string, exit uint32, failures string) *testSSHServer {
+	t.Helper()
+
+	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(hostKey)
+
+	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
+		switch command {
+		case bootCheck:
+			return "running\n", 0
+		case setupCheck:
+			return status, exit
+		case setupFailures:
+			return failures, 0
+		}
+
+		return "", 0
+	})
+}
+
+// failedSetup is cloud-init's report of a setup a runcmd step failed.
+const failedSetup = `{"status": "error", "extended_status": "error - done", ` +
+	`"errors": ["('scripts_user', RuntimeError('Runparts: 1 failures (runcmd) in 1 attempted commands'))"]}`
+
+// TestWaitForSSH_ASetupThatFailedEndsTheWait: a box that booted, but whose
+// cloud-init reports its setup failed, is up: the wait ends at once, with
+// the box's address, and says which of its steps failed -- or, if the box
+// does not say, what cloud-init does -- with whatever control characters the
+// box sent as escapes. A setup that is done, degraded or not, is ready.
+func TestWaitForSSH_ASetupThatFailedEndsTheWait(t *testing.T) {
+	for name, tt := range map[string]struct {
+		status   string
+		exit     uint32
+		failures string
+		want     string
+	}{
+		"steps that failed": {
+			status: failedSetup, exit: 1,
+			failures: "codebox setup failed: tailscale-join firewalld\x1b[2J; see /var/log/cloud-init-output.log\n",
+			want:     `codebox setup failed: tailscale-join firewalld\x1b[2J`,
+		},
+		"only cloud-init's errors": {status: failedSetup, exit: 1, want: "Runparts: 1 failures"},
+		"done":                     {status: `{"status": "done", "extended_status": "done", "errors": []}`},
+		"done, degraded": {
+			status: `{"status": "done", "extended_status": "degraded done", "errors": [], ` +
+				`"recoverable_errors": {"WARNING": ["deprecated key"]}}`,
+			exit: 2,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startSetUpServer(t, newHostKey(t), tt.status, tt.exit, tt.failures)
+			start := time.Now()
+
+			host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+				tailscaleSSHAccess(srv.port), true, time.Minute, discardLog(), at127)
+
+			if tt.want == "" {
+				if err != nil || host != "127.0.0.1" {
+					t.Errorf("waitForSSH = %q, %v; want the box ready", host, err)
+				}
+
+				return
+			}
+
+			if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), tt.want) ||
+				strings.ContainsRune(err.Error(), 0x1b) || host != "127.0.0.1" || time.Since(start) > 10*time.Second {
+				t.Errorf("waitForSSH = %q, %v after %s; want the box's address, and its setup reported failed "+
+					"with %q, at once", host, err, time.Since(start), tt.want)
+			}
+		})
+	}
+}
+
+// TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady: a box whose cloud-init
+// cannot be heard -- its session ends without an exit status, or it says
+// what cannot be read, or nothing -- or that reports neither done nor an
+// error, or done while failing, is not taken for set up: it is asked again,
+// until the wait ends, which says why.
+func TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady(t *testing.T) {
+	fastPolling(t)
+
+	grace := bootGrace
+	bootGrace = 50 * time.Millisecond
+
+	t.Cleanup(func() { bootGrace = grace })
+
+	for name, tt := range map[string]struct {
+		status string
+		exit   uint32
+		want   string
+	}{
+		"a dropped session":   {status: "", exit: noExitStatus, want: "asking the box how its setup went"},
+		"what cannot be read": {status: "Traceback (most recent call last):", exit: 1, want: "reading cloud-init's status"},
+		"nothing, failing":    {status: "", exit: 1, want: "reading cloud-init's status"},
+		"nothing":             {status: "", exit: 0, want: "reading cloud-init's status"},
+		"disabled":            {status: `{"status": "disabled"}`, exit: 0, want: `"disabled"`},
+		"done, failing":       {status: `{"status": "done"}`, exit: 1, want: `"done", and exits with 1`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startSetUpServer(t, newHostKey(t), tt.status, tt.exit, "")
+
+			_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+				tailscaleSSHAccess(srv.port), true, 300*time.Millisecond, discardLog(), at127)
+			if err == nil || errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "SSH not ready after") ||
+				!strings.Contains(err.Error(), tt.want) {
+				t.Errorf("waitForSSH = %v, want the box not ready, because of %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestUp_ReportsAFailedSetup: 'up' of a box whose setup failed records it
+// as up, where it was reached, and its host key, so that it can be looked
+// into, and then fails, saying how to.
+func TestUp_ReportsAFailedSetup(t *testing.T) {
+	reachAt127(t)
+
+	env := newTestEnv(t)
+	hostKey := newHostKey(t)
+	srv := startSetUpServer(t, hostKey, failedSetup, 1, "codebox setup failed: firewalld\n")
+
+	box := tailscaleSSHBox(srv.port)
+	box.Status = state.StatusDown
+	writeExistingBox(t, env, box)
+
+	err := env.run("up", "mybox", "--wait", "1m")
+	if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "firewalld") ||
+		!strings.Contains(err.Error(), "codebox up mybox --recreate") {
+		t.Errorf("up = %v, want the failed setup reported, with what to do", err)
+	}
+
+	if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
+		t.Errorf("known_hosts = %q, want the box's key pinned: %q", got, want)
+	}
+
+	if st := loadState(t, env, "mybox"); st.Status != state.StatusUp || st.TailscaleHost != "127.0.0.1" {
+		t.Errorf("box recorded as %q, reached at %q; want up, at 127.0.0.1", st.Status, st.TailscaleHost)
+	}
+}
+
+// TestSSH_ConnectsToABoxWhoseSetupFailed: 'codebox ssh --wait' connects to
+// a box whose setup failed all the same: it is up, and connecting to it is
+// how to find out why.
+func TestSSH_ConnectsToABoxWhoseSetupFailed(t *testing.T) {
+	reachAt127(t)
+
+	env := newTestEnv(t)
+	srv := startSetUpServer(t, newHostKey(t), failedSetup, 1, "")
+	writeExistingBox(t, env, tailscaleSSHBox(srv.port))
+
+	var ran []string
+
+	stubExecSSH(t, func(args []string) { ran = args })
+
+	if err := env.run("ssh", "mybox", "--wait", "1m"); err != nil || ran == nil {
+		t.Errorf("ssh --wait = %v, ran %q; want ssh run", err, ran)
+	}
+}
+
+// TestWaitForSSH_ALoginTheTailnetRefuses: a box reached with Tailscale SSH
+// that refuses to log this machine in, as Tailscale does -- saying why in an
+// auth banner, and closing the connection -- is said to have, with its
+// reason, at the end of the wait, whatever the last attempt met. A box
+// reached with its key that refuses it is not taken for one.
+func TestWaitForSSH_ALoginTheTailnetRefuses(t *testing.T) {
+	fastPolling(t)
+
+	const denied = "tailscale: tailnet policy does not permit you to SSH to this node\n"
+
+	var connections atomic.Int32
+
+	cfg := &ssh.ServerConfig{
+		NoClientAuth: true,
+		PreAuthConnCallback: func(conn ssh.ServerPreAuthConn) {
+			// The first connection is refused; the others hang until the
+			// wait ends, as a box gone quiet would.
+			if connections.Add(1) == 1 {
+				_ = conn.SendAuthBanner(denied)
+			}
+		},
+		NoClientAuthCallback: func(ssh.ConnMetadata) (*ssh.Permissions, error) {
+			if connections.Load() == 1 {
+				return nil, &ssh.PartialSuccessError{}
+			}
+
+			<-t.Context().Done()
+
+			return nil, &ssh.PartialSuccessError{}
+		},
+	}
+	cfg.AddHostKey(newHostKey(t))
+
+	srv := serveTestSSH(t, cfg, nil)
+
+	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(srv.port), true, 500*time.Millisecond, discardLog(), at127)
+	if !errors.Is(err, errLoginRefused) || !strings.Contains(err.Error(), "does not permit you to SSH") ||
+		connections.Load() < 2 {
+		t.Errorf("waitForSSH with no key = %v after %d connections; want errLoginRefused, with the box's "+
+			"reason, after a later attempt failed otherwise", err, connections.Load())
+	}
+
+	env := newTestEnvWithBox(t)
+	keyed := startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox"))
+
+	other := t.TempDir()
+	if err := sshkey.Generate(other, discardLog()); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = waitForSSH(t.Context(), io.Discard, sshkey.PrivateKeyPath(other), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		sshconfig.Access{Port: keyed.port}, true, 300*time.Millisecond, discardLog(), at127)
+	if err == nil || errors.Is(err, errLoginRefused) {
+		t.Errorf("waitForSSH with another key = %v, want it refused, but not as by a tailnet policy", err)
+	}
+}
+
+// TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked: a box set up by its
+// provider rather than by cloud-init -- a podman box -- is ready once
+// booted, whatever a cloud-init on it says: a profile may install one, which
+// set nothing up.
+func TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked(t *testing.T) {
+	srv := startSetUpServer(t, newHostKey(t), `{"status": "disabled"}`, 0, "")
+
+	host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(srv.port), false, time.Minute, discardLog(), at127)
+	if err != nil || host != "127.0.0.1" || slices.Contains(srv.Commands(), setupCheck) {
+		t.Errorf("waitForSSH = %q, %v, asking %q; want the box ready, and cloud-init not asked", host, err, srv.Commands())
+	}
+}
+
+// TestSetUpByCloudInit: a box is set up by cloud-init unless its provider
+// sets boxes up itself; a box of a provider not registered is taken for
+// one, so that the wait asks cloud-init rather than take it for ready.
+func TestSetUpByCloudInit(t *testing.T) {
+	fake := &fakeProvider{name: "hetzner"}
+	reg := provider.NewRegistry()
+	reg.MustRegister(fake)
+
+	box := tailscaleSSHBox(state.TailscaleSSHPort)
+	if !setUpByCloudInit(reg, box) {
+		t.Error("a box of a provider that sends cloud-init is not taken for set up by it")
+	}
+
+	fake.selfProvisions = true
+
+	if setUpByCloudInit(reg, box) {
+		t.Error("a box of a provider that sets boxes up itself is taken for set up by cloud-init")
+	}
+
+	box.Provider = "gone"
+	if !setUpByCloudInit(reg, box) {
+		t.Error("a box of a provider not registered is not taken for set up by cloud-init")
+	}
+}
+
+// TestDialSSH_ABannerThenATimeoutIsNoRefusal: a box reached with Tailscale
+// SSH that says something in an auth banner and then holds the connection --
+// Tailscale asking to authenticate again, say -- has not refused the login:
+// what it said is reported, escaped, with the timeout.
+func TestDialSSH_ABannerThenATimeoutIsNoRefusal(t *testing.T) {
+	cfg := &ssh.ServerConfig{
+		NoClientAuth: true,
+		PreAuthConnCallback: func(conn ssh.ServerPreAuthConn) {
+			_ = conn.SendAuthBanner("To authenticate, visit: https://login.tailscale.com/a/xyz\x1b[2J\n")
+		},
+		NoClientAuthCallback: func(ssh.ConnMetadata) (*ssh.Permissions, error) {
+			<-t.Context().Done()
+
+			return nil, &ssh.PartialSuccessError{}
+		},
+	}
+	cfg.AddHostKey(newHostKey(t))
+
+	srv := serveTestSSH(t, cfg, nil)
+
+	_, _, err := dialSSH(t.Context(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.port)), &ssh.ClientConfig{
+		User:            state.DefaultUser,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // G106: a test server's key.
+		Timeout:         300 * time.Millisecond,
+	})
+	if err == nil || errors.Is(err, errLoginRefused) || !strings.Contains(err.Error(), "To authenticate, visit") ||
+		strings.ContainsRune(err.Error(), 0x1b) {
+		t.Errorf("dialSSH = %v; want the timeout, with what the box said, escaped, and no refusal", err)
+	}
+}
+
+// TestWaitForSSH_ARefusalAndAStallAreBothReported: a box that refused the
+// login, and then stalled in the key exchange, is reported to have done
+// both: neither hides the other.
+func TestWaitForSSH_ARefusalAndAStallAreBothReported(t *testing.T) {
+	fastPolling(t)
+
+	timeout := sshHandshakeTimeout
+	sshHandshakeTimeout = 100 * time.Millisecond
+
+	t.Cleanup(func() { sshHandshakeTimeout = timeout })
+
+	refusing := &ssh.ServerConfig{
+		NoClientAuth: true,
+		PreAuthConnCallback: func(conn ssh.ServerPreAuthConn) {
+			_ = conn.SendAuthBanner("tailscale: tailnet policy does not permit you to SSH to this node\n")
+		},
+		NoClientAuthCallback: func(ssh.ConnMetadata) (*ssh.Permissions, error) {
+			return nil, &ssh.PartialSuccessError{}
+		},
+	}
+	refusing.AddHostKey(newHostKey(t))
+
+	stop := make(chan struct{})
+
+	t.Cleanup(func() { close(stop) })
+
+	var connections atomic.Int32
+
+	addr := listenRaw(t, func(conn net.Conn) {
+		// The first connection is refused; the others stall.
+		if connections.Add(1) == 1 {
+			_, _, _, _ = ssh.NewServerConn(conn, refusing)
+
+			return
+		}
+
+		_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.9\r\n")
+
+		<-stop
+
+		_ = conn.Close()
+	})
+
+	host, port, _ := net.SplitHostPort(addr)
+	portNum, _ := strconv.Atoi(port)
+
+	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(portNum), true, 500*time.Millisecond, discardLog(),
+		func(context.Context) (string, error) { return host, nil })
+	if !errors.Is(err, errLoginRefused) || !errors.Is(err, errKeyExchangeStalled) {
+		t.Errorf("waitForSSH = %v, want both the refusal and the stall reported", err)
+	}
+}
+
+// TestLimitedBuffer: what a box sends is kept up to outputLimit bytes, and
+// the rest taken without being kept.
+func TestLimitedBuffer(t *testing.T) {
+	var b limitedBuffer
+
+	for range 3 {
+		if n, err := b.Write(make([]byte, outputLimit/2+1)); err != nil || n != outputLimit/2+1 {
+			t.Fatalf("Write = %d, %v; want all of it taken", n, err)
+		}
+	}
+
+	if b.Len() != outputLimit {
+		t.Errorf("kept %d bytes, want %d", b.Len(), outputLimit)
+	}
+}
+
+// TestSetupCheck_RunsAsRoot: cloud-init on a Fedora 45 VM, run as dev, reads
+// a file only root can, and fails without a word on its standard output, as
+// a trial on a real VM found: the wait would never hear that the box was set
+// up. The setup check runs it as root, which dev may become without a
+// password.
+func TestSetupCheck_RunsAsRoot(t *testing.T) {
+	if !strings.HasPrefix(setupCheck, "sudo -n ") {
+		t.Errorf("setup check %q, want it run as root, without a prompt", setupCheck)
 	}
 }
