@@ -114,6 +114,21 @@ func LockSSHConfig(ctx context.Context, dataDir string) (Unlock, error) {
 	return waitForLock(ctx, "ssh_config", func() (Unlock, error) { return tryLock(dataDir, file, "ssh_config") })
 }
 
+// LockSync takes the lock on a data directory's shared state, waiting while
+// another codebox process holds it, until ctx is done.
+//
+// Commands sync the data directory with the repository it is shared through
+// before and after they run, and git keeps one index: two at once would
+// stage, commit or move the branch under each other. It is taken before any
+// box's lock, never while one is held, so that no two commands wait on each
+// other.
+func LockSync(ctx context.Context, dataDir string) (Unlock, error) {
+	// Box names cannot contain "_", so this cannot collide with a box's lock.
+	const file = "state_sync.lock"
+
+	return waitForLock(ctx, "the shared state", func() (Unlock, error) { return tryLock(dataDir, file, "the shared state") })
+}
+
 // mutagenLockFile is the lock on a data directory's mutagen daemon. Box
 // names cannot contain "_", so it cannot be a box's lock.
 const mutagenLockFile = "mutagen_daemon.lock"

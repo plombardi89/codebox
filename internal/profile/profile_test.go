@@ -3,6 +3,7 @@ package profile_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/profile"
@@ -75,5 +76,23 @@ func TestLoad_EmptyFileIsValid(t *testing.T) {
 
 	if len(p.Packages) != 0 {
 		t.Errorf("Packages = %v, want empty", p.Packages)
+	}
+}
+
+// TestValidateName: a name is one file in the profiles directory, and no
+// other name is the same file.
+func TestValidateName(t *testing.T) {
+	for name, ok := range map[string]bool{
+		"python": true, "py3.12": true, "web_dev-2": true, "Go": true,
+		"": false, "./py": false, "../x": false, "a/b": false, ".hidden": false, "-x": false,
+		"my profile": false, strings.Repeat("a", 64): false,
+	} {
+		if err := profile.ValidateName(name); (err == nil) != ok {
+			t.Errorf("ValidateName(%q) = %v, want ok %v", name, err, ok)
+		}
+	}
+
+	if _, err := profile.Load(t.TempDir(), "../x"); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Errorf("Load(../x) = %v, want the name refused", err)
 	}
 }
