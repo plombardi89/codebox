@@ -253,45 +253,8 @@ type Provider interface {
 	CheckRebuild(ctx context.Context, req Request) error
 }
 
-// Discoverer is implemented by providers that can enumerate a user's existing
-// boxes from the cloud, so they can be adopted on a new machine.
-//
-// It is optional: Hetzner has no equivalent of the Azure resource-group tags
-// and Key Vault escrow this relies on.
-type Discoverer interface {
-	// Discover returns the boxes belonging to the caller.
-	//
-	// It writes nothing locally. Deciding whether a box may be adopted --
-	// and above all never replacing an existing local SSH key -- is the
-	// caller's job, and must happen before anything touches the disk.
-	//
-	// A failure affecting only some boxes is returned alongside the boxes
-	// that were found, joined with errors.Join, one error per box.
-	Discover(ctx context.Context, cfg Config) ([]DiscoveredBox, error)
-}
-
-// DiscoveredBox is a box found by a Discoverer.
-type DiscoveredBox struct {
-	// Box is the reconstructed local state.
-	Box *state.Box
-
-	// PrivateKey is the box's SSH private key in OpenSSH PEM form.
-	PrivateKey Secret
-
-	// KeyID is the key ID the box's cloud resources are marked with (see
-	// OwnerLabels). The caller checks it is the ID of PrivateKey's pair:
-	// with any other key, every command would refuse the box's resources as
-	// not its own.
-	KeyID string
-}
-
 // KeyEscrower is implemented by providers that store a box's SSH private key
-// in a managed secret store, so the box can be adopted from another machine.
-//
-// It is separate from Discoverer: "can enumerate a user's boxes" and "wants
-// the private key" are different capabilities, and using one as a proxy for
-// the other would silently do the wrong thing for a provider that supports
-// only one of them.
+// in a managed secret store.
 type KeyEscrower interface {
 	// EscrowsPrivateKey reports whether Request.SSHPrivateKey must be
 	// populated for this provider.

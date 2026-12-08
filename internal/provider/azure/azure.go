@@ -63,18 +63,10 @@ const resourceName = "codebox"
 // fedoraImage is the community gallery image every box is created from.
 const fedoraImage = "Fedora-Cloud-45-x64"
 
-// Resource group tags codebox reads and writes. Besides these, a box's
-// group carries the labels every provider marks a box's resources with (see
-// provider.OwnerLabels).
-const (
-	tagUserID  = "codebox-user-id"
-	tagNetwork = "codebox-network"
-	tagProfile = "codebox-profile"
-
-	// tagSSHAllowCIDR is the source range a public box was created to
-	// admit, when one was chosen with --ssh-allow-cidr.
-	tagSSHAllowCIDR = "codebox-ssh-allow-cidr"
-)
+// tagUserID is the resource group tag that records who created a box's
+// group. Besides it, a box's group carries the labels every provider marks
+// a box's resources with (see provider.OwnerLabels).
+const tagUserID = "codebox-user-id"
 
 // tagsOf returns a resource's tags as plain strings, as provider.OwnedBy
 // reads them.
@@ -405,8 +397,8 @@ func (a *azureProvider) checkCreate(
 	// its group as this box's, so that 'codebox rm' here would delete it.
 	if b.foreign {
 		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
-			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
-			"or choose another name", b.name, name)
+			"to a box named %q on another machine, which only that machine can use: choose another name",
+			b.name, name)
 	}
 
 	// An existing group's region is the one its resources must use.
@@ -640,28 +632,10 @@ func (a *azureProvider) createNetworkPrereqs(
 		return nil, nil, fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
-	// The tags are what 'codebox sync' rebuilds a box's local state from on
-	// another machine, so everything needed to reach the box is recorded:
-	// without the network mode, an adopted tailnet box would be dialed on
-	// its public IP, which its firewall denies.
-	tags := map[string]*string{
-		tagUserID:  to.Ptr(identity.ObjectID),
-		tagNetwork: to.Ptr(st.Network),
-	}
+	tags := map[string]*string{tagUserID: to.Ptr(identity.ObjectID)}
 
 	for k, v := range provider.OwnerLabels(st.Name, keyID) {
 		tags[k] = to.Ptr(v)
-	}
-
-	if st.Profile != "" {
-		tags[tagProfile] = to.Ptr(st.Profile)
-	}
-
-	// A rebuilt public box admits the range it was created for again, so an
-	// adopted box needs it, or a rebuild there would admit that machine's
-	// address instead.
-	if st.SSHAllowCIDR != "" {
-		tags[tagSSHAllowCIDR] = to.Ptr(st.SSHAllowCIDR)
 	}
 
 	_, err = c.groups.CreateOrUpdate(ctx, rgName, armresources.ResourceGroup{

@@ -501,23 +501,6 @@ func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 
 			return resp, errResp
 		},
-		NewListPager: func(
-			_ *armresources.ResourceGroupsClientListOptions,
-		) (resp azfake.PagerResponder[armresources.ResourceGroupsClientListResponse]) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-
-			var page armresources.ResourceGroupsClientListResponse
-
-			for _, rg := range f.rgs {
-				c := *rg
-				page.Value = append(page.Value, &c)
-			}
-
-			resp.AddPage(http.StatusOK, page, nil)
-
-			return resp
-		},
 	}
 }
 
@@ -782,33 +765,6 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 }
 
 // --- compute ---------------------------------------------------------------
-
-// addVM seeds the box's VM in a power state.
-func (f *fakeAzure) addVM(rg, powerState string) {
-	name := resourceName
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.vms[key(rg, name)] = &fakeVM{
-		vm: armcompute.VirtualMachine{
-			ID:       to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name)),
-			Name:     to.Ptr(name),
-			Location: to.Ptr(DefaultLocation),
-			Properties: &armcompute.VirtualMachineProperties{
-				VMID: to.Ptr("00000000-0000-0000-0000-0000000000ff"),
-				HardwareProfile: &armcompute.HardwareProfile{
-					VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(DefaultVMSize)),
-				},
-				StorageProfile: &armcompute.StorageProfile{
-					OSDisk: &armcompute.OSDisk{Name: to.Ptr(name + "_OsDisk_1")},
-				},
-			},
-		},
-		powerState: powerState,
-	}
-	f.disks[key(rg, name+"_OsDisk_1")] = true
-}
 
 // vm reports whether the box's VM exists and its power state.
 func (f *fakeAzure) vm(rg string) (string, bool) {
@@ -1192,20 +1148,6 @@ func (f *fakeAzure) secret(vault, name string) (string, bool) {
 	v, ok := f.secrets[vault+".vault.azure.net"][name]
 
 	return v, ok
-}
-
-// setEscrowedKey seeds a box's escrowed private key, testPrivateKey, in a
-// vault.
-func (f *fakeAzure) setEscrowedKey(vault string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	host := vault + ".vault.azure.net"
-	if f.secrets[host] == nil {
-		f.secrets[host] = map[string]string{}
-	}
-
-	f.secrets[host][sshPrivateKeySecretName] = testPrivateKey
 }
 
 func (f *fakeAzure) secretsServer() *secretsfake.Server {
