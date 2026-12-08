@@ -67,9 +67,13 @@ Every box joins your tailnet asking for the hostname `codebox-<name>`, and its c
 
 codebox finds a box by asking the local Tailscale client which online machine reports that hostname, and connects to its MagicDNS name. This matters because the name a box asks for is not always the name it gets: a machine that has gone away keeps its name for a while (indefinitely, unless removed), so a box recreated under the same name typically joins as `codebox-<name>-1`. codebox follows it either way, and records the name it was reached at. Any machine can report the hostname, so what identifies the box is its SSH host key, pinned when it is first reached (see [Security notes](#security-notes)).
 
+**Tailscale SSH.** A tailnet box runs Tailscale SSH: it answers SSH on port 22 of its tailnet address, and logs a machine in as `dev` by that machine's identity on the tailnet, as your tailnet policy's `ssh` rules allow, with no key (see [Tailscale keys](#tailscale-keys)). So any machine the policy lets in reaches the box, with a plain `ssh dev@codebox-<name>` too, and codebox offers it no key; its own connections to the box are made over IPv4. A cloud box created by an earlier codebox is reached with its key, by sshd on port 2222, over the tailnet, until a new VM is made for it: by `up --recreate`, or by `up` when its VM was deleted outside codebox.
+
+**Ready once booted.** Tailscale SSH answers as soon as the box joins the tailnet, before it has finished booting, so `up` and `--wait` wait for `systemctl is-system-running --wait` on the box too. On a VM they then ask cloud-init how the box's setup went, once it is done — an answer that cannot be read is not taken for a setup that went well — and a setup that failed ends the wait, and fails `up`, naming the steps that failed, once the box is recorded and its host key pinned, so that you can look into it; `ssh`, `opencode` and `auth github` connect all the same, with a warning. Otherwise `degraded`, a box with a service that failed to start, counts as ready, with a warning. They then wait, while the wait lasts, for OpenCode and Paseo to answer on their health endpoints — Paseo takes some seconds after the box boots — and warn of one that has not, which may still be starting. A cloud box takes a few minutes to set up — two on Hetzner's smallest, `cx23` — so `up` waits for up to 10 by default.
+
 **Without Tailscale.** `codebox up --no-tailscale` creates a box reachable over its public IP. The firewall is then scoped to your machine's detected public IPv4 address, or to `--ssh-allow-cidr` if you pass one. It is never opened to the internet implicitly: an `--ssh-allow-cidr` that covers an entire address family (`0.0.0.0/0`, `::/0`) asks for confirmation whenever a VM is created with it, as `firewall allow` does; pass `--yes` in scripts. A box keeps the network mode it was created with; `--recreate --no-tailscale` changes it.
 
-**Break-glass.** When the tailnet is unavailable, open public SSH, connect to the public IP, and close it again:
+**Break-glass.** When the tailnet is unavailable, open public SSH, connect to the public IP, and close it again. A cloud box reached with Tailscale SSH keeps sshd, behind its cloud firewall, on port 2222, which takes the box's key, and `--public` connects there, with it: so the break-glass path works only from the machine that created the box. sshd presents the same host key as Tailscale SSH, so the key pinned over the tailnet is checked there too.
 
 ```sh
 codebox firewall allow mybox                   # allow this machine's address
@@ -90,15 +94,15 @@ Each `--ttl` grant is recorded with the box, and revoked only while that record 
 Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: the key is only used when a box first joins.
 
 - **Not ephemeral.** Tailscale deletes an ephemeral machine 30–60 minutes after it goes offline. A cloud box stopped with `codebox down` for longer than that comes back logged out of the tailnet, and since its firewall denies public SSH it cannot be reached except through the break-glass path. A local box is joined again by `up`, given `TAILSCALE_AUTHKEY`, with everything on it kept.
-- **Tagged.** A tag (for example `tag:codebox`) disables node-key expiry, which would otherwise drop a long-lived box off the tailnet after 180 days, and lets your tailnet policy grant access to boxes as a group. Cloud boxes are reached on port 2222; local boxes with Tailscale SSH, on port 22, which also needs an `ssh` rule letting your machines in as `dev`:
+- **Tagged.** A tag (for example `tag:codebox`) disables node-key expiry, which would otherwise drop a long-lived box off the tailnet after 180 days, and lets your tailnet policy grant access to boxes as a group. Boxes are reached with Tailscale SSH, on port 22, which needs an `ssh` rule letting you in as `dev`:
 
   ```json
   "tagOwners": { "tag:codebox": ["autogroup:admin"] },
-  "grants": [{ "src": ["autogroup:member"], "dst": ["tag:codebox"], "ip": ["tcp:22", "tcp:2222"] }],
-  "ssh": [{ "action": "accept", "src": ["autogroup:member"], "dst": ["tag:codebox"], "users": ["dev"] }]
+  "grants": [{ "src": ["you@example.com"], "dst": ["tag:codebox"], "ip": ["tcp:22"] }],
+  "ssh": [{ "action": "accept", "src": ["you@example.com"], "dst": ["tag:codebox"], "users": ["dev"] }]
   ```
 
-  Grant boxes no access to anything else: a box runs code an agent writes, and has no business reaching your machines.
+  The policy, not the box's key, decides who logs in to a box: `dev` has passwordless sudo, so whoever an `ssh` rule lets in as `dev` has root on the box. Name yourself, or a group you trust, rather than `autogroup:member`, every user of your tailnet. While you have cloud boxes created by an earlier codebox, which are reached with their key on port 2222, add `tcp:2222` to the grant; it lets whoever it names reach sshd on any box, the newer ones' break-glass sshd included, over the tailnet, with the box's key, so drop it once those boxes are rebuilt. Grant boxes no access to anything else: a box runs code an agent writes, and has no business reaching your machines.
 
 - **Pre-authorized**, so a new box does not wait for approval in the admin console.
 
@@ -112,10 +116,9 @@ A deleted or recreated box's old machine stays in the [admin console](https://lo
 codebox up mybox --provider podman
 ```
 
-A podman box is a rootless container on this machine, with systemd as PID 1: the same Fedora 45, `dev` user, shell, Go, OpenCode, Herdr, Paseo and GitHub CLI as a VM, set up by the same steps. It joins the tailnet as any box does, and `ssh`, `opencode`, `filesync`, `down`, `up`, `ls` and `rm` work on it as on a VM. It differs in a few ways:
+A podman box is a rootless container on this machine, with systemd as PID 1: the same Fedora 45, `dev` user, shell, Go, OpenCode, Herdr, Paseo and GitHub CLI as a VM, set up by the same steps. It joins the tailnet as any box does, is reached with [Tailscale SSH](#networking-model) as a cloud box is, and `ssh`, `opencode`, `filesync`, `down`, `up`, `ls` and `rm` work on it as on a VM. It differs in a few ways:
 
-- **Tailscale SSH, with no key.** The box runs Tailscale SSH on port 22, not sshd: Tailscale logs your machine in as `dev` by its identity on the tailnet, as your tailnet policy allows (see [Tailscale keys](#tailscale-keys)), and codebox offers no key. The box's host key is pinned and checked as any box's is. codebox connects over IPv4: the box runs Tailscale at an MTU of 1200, so that its packets, with WireGuard's overhead, fit a link of 1280 bytes, as WSL 2's is, and IPv6, which needs an MTU of at least 1280, does not work over it. If the box answers but the SSH key exchange stalls, codebox says it is an MTU problem.
-- **Ready once booted.** Tailscale SSH answers as soon as the box joins the tailnet, before it has finished booting, so `up` and `--wait` wait for `systemctl is-system-running --wait` on the box too. `degraded`, a box with a service that failed, counts as ready, with a warning. They then wait, while the wait lasts, for OpenCode and Paseo to answer on their health endpoints — Paseo takes some seconds after the box boots — and warn of one that has not, which may still be starting.
+- **An MTU of 1200.** The box runs Tailscale at an MTU of 1200, so that its packets, with WireGuard's overhead, fit a link of 1280 bytes, as WSL 2's is, and IPv6, which needs an MTU of at least 1280, does not work over it: codebox connects to it over IPv4, as to any box reached with Tailscale SSH. If the box answers but the SSH key exchange stalls, codebox says it is an MTU problem.
 - **Only over the tailnet.** It has no public address, and so no firewall: `--no-tailscale`, `--public` and `codebox firewall` are refused. When the tailnet is unavailable, the way in is podman: `podman exec -it codebox-<name> su - dev`.
 - **On this machine.** Its container, volumes and image are on the machine that created it, which its state records; elsewhere, every command that would act on them refuses, naming that machine. So every command that acts on a box first checks that podman runs containers rootless, and on this machine — on macOS, in a podman machine, whose connection must be podman's default — and refuses a rootful podman, whose containers' root is the machine's, a podman service elsewhere, and podman pointed elsewhere by `CONTAINER_HOST` or `CONTAINER_CONNECTION`.
 - **Userspace networking.** Tailscale runs in userspace mode, which needs nothing from the host: no `/dev/net/tun`, no added capabilities. In that mode Tailscale hands a connection from the tailnet to whatever listens on that port on the box's loopback interface, OpenCode's 4096 and Paseo's 6767 included; your tailnet policy decides which ports other machines may connect to, so grant only `tcp:22`.
@@ -159,7 +162,7 @@ If a box's VM has been deleted outside codebox, but other resources of the box r
 | `--yes`, `-y` | `false` | Skip confirmations: `--recreate`, and SSH open to the entire internet |
 | `--no-tailscale` | `false` | Reach the box over its public IP; creation only |
 | `--ssh-allow-cidr` | | Source range for SSH with `--no-tailscale`; creation only |
-| `--wait` | `5m` | Wait for SSH after the VM is ready (`0` to disable) |
+| `--wait` | `10m` | Wait for the box to be ready once its VM is up (`0` to disable) |
 | `--hetzner-server-type` | `cx33` | Hetzner server type; on a rebuild, an explicit value changes it |
 | `--hetzner-location` | `hel1` | Hetzner datacenter location; on a rebuild, an explicit value moves the box |
 | `--hetzner-image` | `fedora-45` | Hetzner OS image |
@@ -211,7 +214,7 @@ codebox ssh mybox --public                 # connect to the public IP (break-gla
 codebox ssh mybox --user-ssh-config        # through your own ~/.ssh/config, which then includes the box
 ```
 
-ssh reads codebox's own config file, `ssh_config` in the data directory, and no other: codebox runs `ssh -F ~/.codebox/ssh_config -o HostName=<address> codebox-<name>`, so neither your `~/.ssh/config` nor the system's `ssh_config` applies, and codebox leaves both alone. The box's entry in that file holds everything ssh needs to reach the box: its address, port and user, its key, and its pinned host key (see [Data directory](#data-directory)). codebox points the entry at where it has just found the box before running ssh, and passes the address on the command line as well, where it wins: with `--public`, the public IP, while the entry keeps the box's tailnet address, which file sync goes on using.
+ssh reads codebox's own config file, `ssh_config` in the data directory, and no other: codebox runs `ssh -F ~/.codebox/ssh_config -o HostName=<address> codebox-<name>`, so neither your `~/.ssh/config` nor the system's `ssh_config` applies, and codebox leaves both alone. The box's entry in that file holds everything ssh needs to reach the box: its address, port and user, its key, and its pinned host key (see [Data directory](#data-directory)). codebox points the entry at where it has just found the box before running ssh, and passes the address on the command line as well, where it wins: with `--public`, the public IP, while the entry keeps the box's tailnet address, which file sync goes on using. A box reached with Tailscale SSH is reached at its public IP by sshd, on port 2222, with its key, which its entry, for the tailnet, does not offer: those options are on the command line too.
 
 `--user-ssh-config` connects through your own SSH configuration instead. It first adds `Include "<data dir>/ssh_config"` at the top of `~/.ssh/config` if there is none, so that afterward a plain `ssh codebox-<name>` works from anywhere, and then runs ssh without `-F`, to the box's alias `codebox-<name>.<keyid>`, which no box of the same name in another data directory has. Your settings for every host apply to the box, but every option of its entry is passed on the command line as well, where it wins wherever your configuration sets it: your settings can add to how ssh reaches the box, not change where it connects, as whom, or which host key the box must present, and the box's key is the first ssh offers. If several data directories that each have a box of the same name are included, a plain `ssh codebox-<name>` reaches the first one's. `--manual` prints the command either way, and with `--user-ssh-config` adds the Include too.
 
@@ -348,9 +351,9 @@ The profile is recorded with the box and reused on `--recreate` unless a differe
 
 VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`) and are provisioned with cloud-init. What every box has — the `dev` user's shell, prompt and Go, OpenCode, Herdr, Paseo and the GitHub CLI — is defined once, in `internal/boxsetup`, and a [local box](#local-boxes-podman)'s image is built from the same steps; it has none of the SSH, firewall, SELinux and fail2ban setup, which guard a public address it does not have.
 
-- **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterward
+- **Tailscale:** installed and joined first, as `codebox-<name>`, with retries and a timeout, and with Tailscale SSH. The system's SSH host keys are made before it is installed, so that Tailscale SSH presents them, as sshd does, rather than keys of its own. The auth key is written to a root-only file on tmpfs for `tailscale up --auth-key=file:...` and deleted afterward
 - **Packages:** the baseline set is installed after the tailnet join, then the GitHub CLI in a transaction of its own, so that a failure to fetch it cannot hold up the SSH setup. Profile packages are installed last, once SSH, OpenCode, Herdr and Paseo are set up, so a large profile delays none of them; a profile package that is not available is skipped rather than failing the rest
-- **User:** `dev` with passwordless sudo and SSH key auth
+- **User:** `dev` with passwordless sudo, logged in to with Tailscale SSH over the tailnet, and with the box's key by sshd
 - **Shell:** zsh with Oh My Zsh and the Aphrodite theme, with `~/.local/bin` on the PATH of login shells
 - **Prompt:** `[codebox:<name>]` prepended to the zsh prompt
 - **Go:** installed to `/usr/local/go`, for the box's architecture
@@ -358,7 +361,7 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 - **Herdr:** installed to `~/.local/bin`, with its OpenCode integration (see [Herdr and Paseo](#herdr-and-paseo))
 - **Paseo:** Node.js from Fedora, the Paseo CLI in `~/.local/bin`, and its daemon as a systemd user service on `127.0.0.1:6767`, enabled as OpenCode's is (see [Herdr and Paseo](#herdr-and-paseo))
 - **GitHub CLI:** `gh`, installed but not logged in; see [`codebox auth github`](#codebox-auth-github-name)
-- **SSH:** port 2222, root login disabled, password auth disabled
+- **sshd:** port 2222, root login disabled, password auth disabled: the break-glass path of a tailnet box, and the way in to a `--no-tailscale` one
 - **Firewall:** the cloud firewall denies inbound SSH; in-guest firewalld additionally opens 2222/tcp and removes the default ssh service
 - **SELinux:** port 2222 allowed for sshd
 - **fail2ban:** enabled, monitoring sshd on port 2222
@@ -366,11 +369,11 @@ VMs run Fedora 45 (Hetzner image `fedora-45`, Azure image `Fedora-Cloud-45-x64`)
 
 The rendered document is size-checked against the 32 KiB provider limit before any cloud resource is created.
 
-A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the Tailscale install and join, the base packages and the GitHub CLI, the firewalld, SELinux, sshd and fail2ban setup, the OpenCode install and service, the Herdr install and its OpenCode integration, Node.js, the Paseo install and its service, and the lingering of `dev`, which keeps both services running. Starting a service succeeds whether or not its daemon then comes up, so OpenCode and Paseo must also answer on their health endpoints within a minute. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. On the box:
+A failed setup step does not stop the ones after it: the SSH setup on port 2222 still happens if the tailnet join fails. The steps codebox needs are tracked: the SSH host keys, the Tailscale install and join, the base packages and the GitHub CLI, the firewalld, SELinux, sshd and fail2ban setup, the OpenCode install and service, the Herdr install and its OpenCode integration, Node.js, the Paseo install and its service, and the lingering of `dev`, which keeps both services running. Starting a service succeeds whether or not its daemon then comes up, so OpenCode and Paseo must also answer on their health endpoints within a minute. If any of them fails, the setup script names the failed steps on its standard error, for example `codebox setup failed: tailscale-join; see /var/log/cloud-init-output.log`, and exits non-zero, so cloud-init finishes with an error. cloud-init itself names only what ran the script — its `scripts_user` module, with `Runparts: 1 failures (runcmd)` — not codebox's steps: those, and the output of every step, are in `/var/log/cloud-init-output.log`. Go, the zsh setup and profile packages are best effort. `up` asks cloud-init once the box has booted, and fails, naming the failed steps (see [Networking model](#networking-model)). On the box:
 
 ```sh
-cloud-init status --long     # "done", or "error" naming the scripts_user module
-cloud-init status --wait     # wait for setup to finish; non-zero if it failed
+sudo cloud-init status --long     # "done", or "error" naming the scripts_user module
+sudo cloud-init status --wait     # wait for setup to finish; non-zero if it failed
 sudo grep 'codebox setup failed' /var/log/cloud-init-output.log   # the failed steps
 ```
 
@@ -395,7 +398,7 @@ Herdr's OpenCode integration is installed as well, so that Herdr can resume Open
 **Paseo.** The daemon runs as a systemd user service, `paseo`, that starts on every boot and listens on `127.0.0.1:6767` only: the service sets that address, so a `listen` setting in `~/.paseo/config.json` does not apply. Connect to it over SSH, from the desktop app with **Settings → Add host → Remote SSH**, or from the command line:
 
 ```sh
-paseo --host ssh://dev@codebox-mybox:2222 ls
+paseo --host ssh://dev@codebox-mybox:22 ls     # :2222 for a cloud box created by an earlier codebox
 ```
 
 To use the phone app, run `paseo daemon pair` on the box. It turns on Paseo's end-to-end encrypted relay, which the daemon connects out to, so no port needs opening. Paseo's direct Tailscale connection does not work: the box's firewall admits SSH alone.
@@ -462,7 +465,8 @@ Do not run an older codebox against a data directory used by this one: older ver
 - Secrets are typed and cannot be rendered by any formatting verb or log call. The logger additionally redacts attributes whose keys look sensitive.
 - SSH private keys are per-box, ed25519, mode 0600, and never leave the machine that created the box. An Azure box created while codebox kept a copy in a Key Vault of the box's own still has it there, in its resource group, until `codebox rm` deletes the group.
 - Cloud firewalls deny inbound SSH by default on both providers, and `codebox firewall` merges rather than replaces, so rules codebox did not create are left alone.
-- codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent; to a box reached with Tailscale SSH, it offers none.
+- codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent; to a box reached with Tailscale SSH, it offers none, but on the break-glass path.
+- Who can log in to a box reached with Tailscale SSH is your tailnet policy's decision: an `ssh` rule that lets a user in as `dev`, who has passwordless sudo, gives them root on the box, with no key (see [Tailscale keys](#tailscale-keys)). The box's key guards only sshd, on the break-glass path.
 - A box's SSH host key is pinned by codebox the first time it reaches the box, in the box's own `known_hosts` file, under the alias `codebox-<name>` rather than an address: tailnet names and IPs change, and `--public` connects to the public IP. From then on every connection checks it — the readiness probe in `up`, the probes of `ssh --wait` and `opencode --wait`, and ssh as `codebox ssh`, the OpenCode tunnel and file sync run it, and as a plain `ssh codebox-<name>` runs it once `--user-ssh-config` has included codebox's `ssh_config` — and a box presenting a different key is refused. ssh checks the key strictly and pins none itself: codebox pins it before running ssh, so a plain `ssh codebox-<name>` before then fails with `Host key verification failed`. `codebox ssh <name>` or `codebox up <name>` pins it.
 
 **Host keys are trusted on first use.** The first connection to a box is not verified: whatever answers then is pinned. For a tailnet box, that first connection relies on the tailnet. codebox connects to whichever online machine on the tailnet reports the box's hostname, so until a key is pinned, a member of your tailnet could stand in for a box that is offline; once one is, it cannot. For a box created with `--no-tailscale`, the first connection crosses the internet. `codebox up` reaches a new box as soon as it is ready, which keeps the window short; with `--wait 0` the key is pinned by the first `codebox ssh`, `codebox opencode` or file sync instead.

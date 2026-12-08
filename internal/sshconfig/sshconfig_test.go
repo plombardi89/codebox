@@ -804,8 +804,42 @@ func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
 	want["port"] = "2222"
 	want["user"] = "dev"
 	want["identitiesonly"] = "yes"
+	want["pubkeyauthentication"] = "true"
 	want["identityfile"] = filepath.Join(dataDir, "mybox", "ssh", "id_ed25519")
 	want["userknownhostsfile"] = filepath.Join(dataDir, "mybox", "ssh", "known_hosts")
+
+	for keyword, want := range want {
+		if got := config[keyword]; got != want {
+			t.Errorf("ssh -G: %s = %q, want %q", keyword, got, want)
+		}
+	}
+}
+
+// TestFlags_KeyAuthOverAnEntryThatOffersNoKey: a box reached with Tailscale
+// SSH has an entry that offers no key, on port 22, over IPv4; its public
+// address is reached with its key, on sshd, with that route's options on the
+// command line, as 'codebox ssh --public' passes them. They win over the
+// entry: ssh offers the box's key, on the route's port.
+func TestFlags_KeyAuthOverAnEntryThatOffersNoKey(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "it's my data")
+
+	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "codebox-mybox.tail.ts.net",
+		sshconfig.Access{Port: 22, TailscaleSSH: true}); err != nil {
+		t.Fatalf("WriteBoxEntry: %v", err)
+	}
+
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", sshconfig.Access{Port: 2222})
+	if err != nil {
+		t.Fatalf("Options: %v", err)
+	}
+
+	config := sshG(t, slices.Concat([]string{"-F", sshconfig.ConfigPath(dataDir)}, sshconfig.Flags(opts...),
+		[]string{"codebox-mybox"})...)
+
+	want := onlyThePin("192.0.2.1")
+	want["port"] = "2222"
+	want["pubkeyauthentication"] = "true"
+	want["identityfile"] = filepath.Join(dataDir, "mybox", "ssh", "id_ed25519")
 
 	for keyword, want := range want {
 		if got := config[keyword]; got != want {

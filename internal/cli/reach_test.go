@@ -138,6 +138,10 @@ func serveTestSSH(t *testing.T, cfg *ssh.ServerConfig, answer func(command strin
 	return srv
 }
 
+// noExitStatus, as a command's answer's status, ends the command's session
+// without an exit status, as a connection that drops does.
+const noExitStatus = ^uint32(0)
+
 // serve handles one connection: sessions may run one command, or start one
 // subsystem, which always succeeds at once.
 func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
@@ -198,7 +202,11 @@ func (s *testSSHServer) serve(conn net.Conn, cfg *ssh.ServerConfig) {
 				}
 
 				_, _ = io.WriteString(ch, out)
-				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+
+				if status != noExitStatus {
+					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+				}
+
 				_ = ch.Close()
 			}
 		}()
@@ -268,7 +276,7 @@ func TestWaitForSSH_RetriesUntilTheBoxIsFound(t *testing.T) {
 	keyPath := sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, box.Name))
 	hostKeys := hostkey.NewVerifier(datadir.SSHDir(env.dataDir, box.Name), box.Name)
 
-	host, err := waitForSSH(context.Background(), io.Discard, keyPath, hostKeys, sshconfig.BoxAccess(box), 5*time.Second,
+	host, err := waitForSSH(context.Background(), io.Discard, keyPath, hostKeys, sshconfig.BoxAccess(box), true, 5*time.Second,
 		discardLog(), address)
 	if err != nil {
 		t.Fatalf("waitForSSH: %v", err)
@@ -288,7 +296,7 @@ func TestWaitForSSH_StopsOnCancellation(t *testing.T) {
 	start := time.Now()
 
 	_, err := waitForSSH(ctx, io.Discard, sshkey.PrivateKeyPath(sshDir), hostkey.NewVerifier(sshDir, "mybox"),
-		sshconfig.Access{Port: 2222}, time.Hour, discardLog(),
+		sshconfig.Access{Port: 2222}, true, time.Hour, discardLog(),
 		func(context.Context) (string, error) { return "", tailnet.ErrPeerNotOnline })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("error = %v, want the context's", err)
@@ -558,7 +566,7 @@ func TestSSH_PublicWaitsOnTheIP(t *testing.T) {
 	cmd := env.root
 	cmd.SetContext(context.Background())
 
-	host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, true, discardLog())
+	host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, true, true, discardLog())
 	if err != nil {
 		t.Fatalf("connectAddress: %v", err)
 	}

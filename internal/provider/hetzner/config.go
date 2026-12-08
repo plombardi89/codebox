@@ -41,6 +41,11 @@ type Config struct {
 // Name implements provider.Provider.
 func (h *hetznerProvider) Name() string { return Name }
 
+// UsesTailscaleSSH implements provider.TailscaleSSH: a tailnet box's
+// cloud-init enables Tailscale SSH, and keeps sshd behind the server's
+// firewall, for the break-glass path.
+func (h *hetznerProvider) UsesTailscaleSSH() bool { return true }
+
 // RegisterFlags implements provider.Provider.
 func (h *hetznerProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String("hetzner-server-type", DefaultServerType, "Hetzner server type")

@@ -66,7 +66,13 @@ const (
 //
 // Increment this whenever the meaning of a field changes, and teach Load to
 // read the previous version.
-const SchemaVersion = 1
+//
+// Version 2 came with cloud boxes reached with Tailscale SSH, on port 22
+// with no key, as tailscale_ssh records: a codebox that predates it would
+// take such a box for one reached with its key, and fail to reach it, rather
+// than refuse it as written by a newer codebox. Version 1 means the same,
+// and is read unchanged; Save writes it as version 2.
+const SchemaVersion = 2
 
 // filePerm keeps state files owner-only: ProviderData holds cloud resource
 // identifiers.

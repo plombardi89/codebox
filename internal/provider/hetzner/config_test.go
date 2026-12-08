@@ -58,3 +58,12 @@ func TestUp_RequiresAnHCLOUDToken(t *testing.T) {
 		t.Errorf("Up error = %v, want one naming HCLOUD_TOKEN", err)
 	}
 }
+
+// TestUsesTailscaleSSH: a tailnet box is reached with Tailscale SSH.
+func TestUsesTailscaleSSH(t *testing.T) {
+	t.Parallel()
+
+	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.TailscaleSSH); !ok || !p.UsesTailscaleSSH() {
+		t.Error("the provider's tailnet boxes are not reached with Tailscale SSH")
+	}
+}

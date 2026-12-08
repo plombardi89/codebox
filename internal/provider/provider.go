@@ -257,6 +257,11 @@ type Provider interface {
 // Tailscale SSH answers as soon as the box joins the tailnet, which can be
 // long before the box has finished booting, so its answering says less about
 // a box's readiness than sshd's does.
+//
+// A box set up from Request.UserData has its cloud-init enable it, as codebox
+// renders the document for such a box. A box with a public address keeps
+// sshd there, on state.DefaultSSHPort, with the box's key: the break-glass
+// path, which --public takes.
 type TailscaleSSH interface {
 	// UsesTailscaleSSH reports whether the provider's tailnet boxes are
 	// reached with Tailscale SSH rather than with the box's key.
