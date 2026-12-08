@@ -428,11 +428,20 @@ func buildCreateRequest(
 
 	// A VM reached with its key trusts pubKey alone: without the private key
 	// that pairs with it, nothing could log in to it. One reached with
-	// Tailscale SSH is logged in to with no key.
-	if !tailscaleSSH {
-		if err := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey); err != nil {
-			return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, err)
-		}
+	// Tailscale SSH is logged in to with no key -- but for at its public
+	// address, if its provider gives it one: the break-glass path.
+	keyErr := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey)
+
+	_, public := p.(provider.FirewallStore)
+
+	switch {
+	case keyErr == nil:
+	case !tailscaleSSH:
+		return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, keyErr)
+	case public:
+		log.Warn("the box will be reached over the tailnet, but not on its public address, should the tailnet "+
+			"be unavailable: that takes its private key, which this machine does not have",
+			"name", st.Name, "error", keyErr)
 	}
 
 	self, ok := p.(provider.SelfProvisioner)
@@ -442,6 +451,7 @@ func buildCreateRequest(
 		TailScaleAuth: in.authKey,
 		ExtraPackages: in.packages,
 		BoxName:       st.Name,
+		TailscaleSSH:  tailscaleSSH,
 		Unsent:        ok && self.ProvisionsBoxes(),
 	}, log)
 	if err != nil {

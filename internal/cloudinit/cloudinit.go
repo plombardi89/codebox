@@ -24,6 +24,10 @@ type Config struct {
 	ExtraPackages []string // additional OS packages from a box profile
 	BoxName       string   // box name shown in the shell prompt (empty = no prompt customization)
 
+	// TailscaleSSH is set for a box reached with Tailscale SSH over the
+	// tailnet, which then answers SSH there, on port 22, with no key.
+	TailscaleSSH bool
+
 	// Unsent is set when the document goes to no cloud's API, whose limit
 	// on its size, MaxUserDataBytes, then does not apply.
 	Unsent bool
@@ -65,6 +69,13 @@ var vmPackages = []string{"fail2ban", "firewalld", "policycoreutils-python-utils
 //   - The Tailscale auth key is handed over in a root-only file on tmpfs and
 //     deleted once used, keeping it off a command line that every process on
 //     the box could read.
+//   - A box reached with Tailscale SSH has the system's SSH host keys made
+//     before Tailscale is installed. Tailscale SSH, run as root, presents
+//     them, as sshd does, rather than keys of its own: the key codebox pins
+//     over the tailnet is the one sshd presents on the break-glass path.
+//     cloud-init has usually made them already. Should it fail, Tailscale
+//     SSH is enabled all the same, with keys of its own: the tailnet is then
+//     the only way in, since sshd has none.
 //   - What every box has, VM or container, is set up by boxsetup's steps,
 //     after the SSH setup, but for those wanted as soon as the box answers
 //     -- gh, ready to be logged in to GitHub -- which come right after the
@@ -120,10 +131,13 @@ write_files:
 runcmd:
   - codebox_failed=""
 {{- if .TailScaleAuth}}
+{{- if .TailscaleSSH}}
+  - ssh-keygen -A || codebox_failed="$codebox_failed ssh-host-keys"
+{{- end}}
   - curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/tailscale-install.sh https://tailscale.com/install.sh && sh /tmp/tailscale-install.sh || codebox_failed="$codebox_failed tailscale-install"
   - |
     for attempt in 1 2 3 4 5; do
-      tailscale up --auth-key=file:` + authKeyPath + ` --hostname={{.TailscaleHostname}} --ssh=false --timeout=60s && break
+      tailscale up --auth-key=file:` + authKeyPath + ` --hostname={{.TailscaleHostname}} --ssh={{.TailscaleSSH}} --timeout=60s && break
       if [ "$attempt" = 5 ]; then codebox_failed="$codebox_failed tailscale-join"; else sleep 10; fi
     done
   - rm -f ` + authKeyPath + `

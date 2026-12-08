@@ -666,6 +666,12 @@ func TestUp_TailscaleSSHIsChosenWithTheVM(t *testing.T) {
 				t.Errorf("TailscaleSSH = %v on port %d, want %v on %d", st.TailscaleSSH, st.SSHPort, tt.wantTS, tt.wantPort)
 			}
 
+			// The VM's cloud-init enables Tailscale SSH as the box is reached.
+			reqs := env.provider.upRequests
+			if userData := reqs[len(reqs)-1].UserData.Reveal(); strings.Contains(userData, "--ssh=true") != tt.wantTS {
+				t.Errorf("cloud-init enables Tailscale SSH: %v, want %v", !tt.wantTS, tt.wantTS)
+			}
+
 			if !tt.wantTS {
 				return
 			}
@@ -695,6 +701,10 @@ func TestUp_KeyAuthProviderKeepsSSHD(t *testing.T) {
 
 	if st := loadState(t, env, "mybox"); st.TailscaleSSH || st.SSHPort != state.DefaultSSHPort {
 		t.Errorf("TailscaleSSH = %v on port %d, want sshd on %d", st.TailscaleSSH, st.SSHPort, state.DefaultSSHPort)
+	}
+
+	if userData := env.provider.upRequests[0].UserData.Reveal(); !strings.Contains(userData, "--ssh=false") {
+		t.Error("cloud-init enables Tailscale SSH on a box reached with its key")
 	}
 }
 
@@ -934,5 +944,54 @@ func TestRouteAccess(t *testing.T) {
 			t.Errorf("routeAccess(TailscaleSSH %v, public %v) = %+v, want %+v",
 				tt.box.TailscaleSSH, tt.public, got, tt.want)
 		}
+	}
+}
+
+// tailscaleSSHOnly is a provider whose tailnet boxes are reached with
+// Tailscale SSH, and that gives them no public address.
+type tailscaleSSHOnly struct{ provider.Provider }
+
+func (tailscaleSSHOnly) UsesTailscaleSSH() bool { return true }
+
+// TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey: a VM reached
+// with Tailscale SSH is created without the box's private key, which only
+// its break-glass path, at its public address, takes. Where it has one, the
+// user is told that path will not work from here.
+func TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey(t *testing.T) {
+	for name, tt := range map[string]struct {
+		provider    func(f *fakeProvider) provider.Provider
+		wantWarning bool
+	}{
+		"with a public address":    {provider: func(f *fakeProvider) provider.Provider { return f }, wantWarning: true},
+		"without a public address": {provider: func(f *fakeProvider) provider.Provider { return tailscaleSSHOnly{tailnetOnly{f}} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.provider.tailscaleSSH = true
+
+			writeExistingBox(t, env, tailscaleSSHBox(state.TailscaleSSHPort))
+
+			if err := os.Remove(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
+				t.Fatal(err)
+			}
+
+			up, _, err := env.root.Find([]string{"up"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var logged bytes.Buffer
+
+			req, err := buildCreateRequest(up, tt.provider(env.provider), loadState(t, env, "mybox"), env.dataDir,
+				createInputs{network: state.NetworkTailscale, authKey: testAuthKey},
+				slog.New(slog.NewTextHandler(&logged, nil)))
+			if err != nil || !req.Box.TailscaleSSH {
+				t.Fatalf("buildCreateRequest = %v, Tailscale SSH %v; want a VM reached with it", err, req.Box != nil && req.Box.TailscaleSSH)
+			}
+
+			if warned := strings.Contains(logged.String(), "not on its public address"); warned != tt.wantWarning {
+				t.Errorf("logged %q; want a warning about the break-glass path: %v", logged.String(), tt.wantWarning)
+			}
+		})
 	}
 }
