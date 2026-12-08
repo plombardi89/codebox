@@ -31,6 +31,9 @@ type fakeEngine struct {
 	writes  int
 	onWrite func()
 
+	// how is how the engine runs containers.
+	how engineInfo
+
 	// builds are the Containerfiles built, and execs the commands run in
 	// containers, with what they were given on standard input.
 	builds []string
@@ -63,6 +66,7 @@ func newFakeEngine() *fakeEngine {
 		uses:       map[string]containerSpec{},
 		joined:     map[string]bool{},
 		fail:       map[string]error{},
+		how:        engineInfo{rootless: true},
 	}
 }
 
@@ -157,6 +161,13 @@ func (f *fakeEngine) network(_ context.Context, name string) (*network, error) {
 	}
 
 	return nil, nil
+}
+
+func (f *fakeEngine) info(context.Context) (engineInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.how, f.fail["info"]
 }
 
 func (f *fakeEngine) createNetwork(_ context.Context, spec network) error {

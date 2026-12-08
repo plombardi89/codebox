@@ -228,6 +228,28 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 }
 
+func TestPodmanCLI_Info(t *testing.T) {
+	cli, _ := scripted(map[string]func() ([]byte, error){
+		"info --format json": answer(`{"host":{"serviceIsRemote":true,"security":{"rootless":true}}}`),
+	})
+
+	if info, err := cli.info(t.Context()); err != nil || info != (engineInfo{rootless: true, remote: true}) {
+		t.Errorf("info = %+v, %v", info, err)
+	}
+
+	cli, _ = scripted(map[string]func() ([]byte, error){"info --format json": answer("not json")})
+
+	if _, err := cli.info(t.Context()); err == nil {
+		t.Error("unreadable info: want an error")
+	}
+
+	cli, _ = scripted(map[string]func() ([]byte, error){"info --format json": exitWith(125)})
+
+	if _, err := cli.info(t.Context()); exitCode(err) != 125 {
+		t.Errorf("info = %v, want podman's failure", err)
+	}
+}
+
 func TestPodmanCLI_LoginState(t *testing.T) {
 	cli, _ := scripted(map[string]func() ([]byte, error){
 		"exec c1 sh -c " + loginStateScript: answer("NeedsLogin\n"),

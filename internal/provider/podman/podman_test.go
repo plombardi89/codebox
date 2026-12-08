@@ -508,3 +508,51 @@ func TestUp_TailscaleStateUnknown(t *testing.T) {
 		t.Error("the container was removed")
 	}
 }
+
+// TestCreate_OnlyWithRootlessPodmanHere: a box's container is made only by a
+// podman that runs it rootless, as a box needs, and on this machine, which
+// its state records -- but on macOS, where podman runs containers in a VM of
+// its own, and is a client of a service there. Any other is refused, before
+// anything is made, by a create as by CheckRebuild.
+func TestCreate_OnlyWithRootlessPodmanHere(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		how       engineInfo
+		machineVM bool
+		refused   bool
+	}{
+		{"rootless, local", engineInfo{rootless: true}, false, false},
+		{"rootful", engineInfo{rootless: false}, false, true},
+		{"a service elsewhere", engineInfo{rootless: true, remote: true}, false, true},
+		{"a podman machine on macOS", engineInfo{rootless: true, remote: true}, true, false},
+		{"a rootful podman machine", engineInfo{rootless: false, remote: true}, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, e := newTestProvider()
+			p.machineVM = tt.machineVM
+			e.how = tt.how
+
+			req := newRequest(t)
+
+			for op, err := range map[string]error{
+				"CheckRebuild": p.CheckRebuild(t.Context(), req),
+				"creating Up":  p.Up(t.Context(), req),
+			} {
+				if refused := errors.Is(err, errEngine); refused != tt.refused || (!refused && err != nil) {
+					t.Errorf("%s = %v, want refused: %v", op, err, tt.refused)
+				}
+			}
+
+			if tt.refused && e.writeCount() != 0 {
+				t.Errorf("%d changes made by a refused create", e.writeCount())
+			}
+		})
+	}
+
+	p, e := newTestProvider()
+	e.fail["info"] = errFake
+
+	if err := p.Up(t.Context(), newRequest(t)); !errors.Is(err, errFake) {
+		t.Errorf("Up with podman not saying how it runs containers = %v, want the failure", err)
+	}
+}

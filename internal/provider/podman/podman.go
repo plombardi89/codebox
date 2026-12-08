@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -50,7 +51,10 @@ type Config struct{}
 
 // New returns a podman provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
-	return &podmanProvider{log: log, engine: newPodmanCLI(), hostname: os.Hostname}
+	return &podmanProvider{
+		log: log, engine: newPodmanCLI(), hostname: os.Hostname,
+		machineVM: runtime.GOOS == "darwin",
+	}
 }
 
 // podmanProvider runs boxes as rootless podman containers on this machine.
@@ -66,6 +70,39 @@ type podmanProvider struct {
 
 	// hostname returns this machine's name. A variable for tests.
 	hostname func() (string, error)
+
+	// machineVM is set where podman always runs containers in a VM of its
+	// own, a podman machine, which it reaches as a podman service: macOS.
+	machineVM bool
+}
+
+// errEngine reports a podman that does not run containers as a box needs.
+var errEngine = errors.New("podman does not run containers as a box needs")
+
+// checkEngine refuses a podman that does not run containers rootless, on
+// this machine, before a box's container is made. A rootful container's
+// root is the machine's, and may change the routes that keep a box off the
+// machine's networks; and a box's state records this machine as where it
+// runs, which a podman service elsewhere would make untrue -- but on macOS,
+// where podman always runs containers in a VM of its own.
+func (p *podmanProvider) checkEngine(ctx context.Context) error {
+	info, err := p.engine.info(ctx)
+	if err != nil {
+		return fmt.Errorf("asking podman how it runs containers: %w", err)
+	}
+
+	switch {
+	case !info.rootless:
+		return fmt.Errorf("podman runs containers as root here: %w; codebox runs a box only with rootless "+
+			"podman, run as yourself rather than with sudo", errEngine)
+	case info.remote && !p.machineVM:
+		return fmt.Errorf("podman runs containers through a podman service, which may be on another machine: "+
+			"%w; unset CONTAINER_HOST and CONTAINER_CONNECTION, or make a local connection the default "+
+			"('podman system connection'), so that the box runs on this machine, as its state records",
+			errEngine)
+	}
+
+	return nil
 }
 
 var _ provider.TailscaleSSH = (*podmanProvider)(nil)
@@ -473,6 +510,10 @@ func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request)
 		return err
 	}
 
+	if err := p.checkEngine(ctx); err != nil {
+		return err
+	}
+
 	_, err = p.lookUpNetwork(ctx)
 
 	return err
@@ -485,6 +526,10 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 
 	file, err := checkCreate(req, res)
 	if err != nil {
+		return err
+	}
+
+	if err := p.checkEngine(ctx); err != nil {
 		return err
 	}
 

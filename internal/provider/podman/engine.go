@@ -22,6 +22,9 @@ type engine interface {
 	image(ctx context.Context, ref string) (*image, error)
 	network(ctx context.Context, name string) (*network, error)
 
+	// info reports how podman runs containers.
+	info(ctx context.Context) (engineInfo, error)
+
 	createNetwork(ctx context.Context, spec network) error
 
 	// build builds the image tag from containerfile, with no build context,
@@ -48,6 +51,16 @@ type engine interface {
 	removeContainer(ctx context.Context, id string) error
 	removeVolume(ctx context.Context, name string) error
 	removeImage(ctx context.Context, ref string) error
+}
+
+// engineInfo is how podman runs containers.
+type engineInfo struct {
+	// rootless is set when containers run as the user who runs podman.
+	rootless bool
+
+	// remote is set when podman is a client of a podman service, which
+	// runs the containers, rather than running them itself.
+	remote bool
 }
 
 // container is a container, as an engine reports it.
@@ -319,6 +332,28 @@ func (p *podmanCLI) network(ctx context.Context, name string) (*network, error) 
 	}
 
 	return n, nil
+}
+
+func (p *podmanCLI) info(ctx context.Context) (engineInfo, error) {
+	data, err := p.run(ctx, nil, "info", "--format", "json")
+	if err != nil {
+		return engineInfo{}, err
+	}
+
+	var info struct {
+		Host struct {
+			ServiceIsRemote bool `json:"serviceIsRemote"`
+			Security        struct {
+				Rootless bool `json:"rootless"`
+			} `json:"security"`
+		} `json:"host"`
+	}
+
+	if err := json.Unmarshal(data, &info); err != nil {
+		return engineInfo{}, fmt.Errorf("reading 'podman info': %w", err)
+	}
+
+	return engineInfo{rootless: info.Host.Security.Rootless, remote: info.Host.ServiceIsRemote}, nil
 }
 
 func (p *podmanCLI) image(ctx context.Context, ref string) (*image, error) {
