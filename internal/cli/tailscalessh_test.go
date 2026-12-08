@@ -805,3 +805,134 @@ func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 		})
 	}
 }
+
+// breakGlassAt has the break-glass path to a box reached with Tailscale SSH
+// lead to port, where a test sshd listens, for the duration of a test.
+func breakGlassAt(t *testing.T, port int) {
+	t.Helper()
+
+	orig := breakGlassPort
+	breakGlassPort = port
+
+	t.Cleanup(func() { breakGlassPort = orig })
+}
+
+// publicTailscaleSSHBox is a running box reached with Tailscale SSH over the
+// tailnet that has a public address, 127.0.0.1, as a cloud box has.
+func publicTailscaleSSHBox() *state.Box {
+	box := tailscaleSSHBox(state.TailscaleSSHPort)
+	box.IP = "127.0.0.1"
+
+	return box
+}
+
+// TestPublic_ReachesATailscaleSSHBoxOnSSHD: --public reaches a box reached
+// with Tailscale SSH over the tailnet at its public address, by sshd, with
+// its key, on the break-glass port -- with --wait and without, with
+// --manual and with --user-ssh-config -- pinning the key sshd presents if
+// none is pinned, and gives ssh that route on the command line. The box's
+// entry keeps its tailnet route: port 22, and no key.
+func TestPublic_ReachesATailscaleSSHBoxOnSSHD(t *testing.T) {
+	fastPolling(t)
+
+	for name, extra := range map[string][]string{
+		"no wait":           nil,
+		"--wait":            {"--wait", "5s"},
+		"--manual":          {"--manual"},
+		"--user-ssh-config": {"--user-ssh-config"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			writeExistingBox(t, env, publicTailscaleSSHBox())
+
+			hostKey := newHostKey(t)
+			srv := startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, "mybox"), hostKey)
+			breakGlassAt(t, srv.port)
+			stubTailnet(t, func(context.Context, string) (string, error) {
+				t.Error("--public looked the box up on the tailnet")
+
+				return "", tailnet.ErrNotRunning
+			})
+
+			var ran []string
+
+			stubExecSSH(t, func(args []string) { ran = args })
+
+			if err := env.run(append([]string{"ssh", "mybox", "--public"}, extra...)...); err != nil {
+				t.Fatalf("ssh --public %v: %v", extra, err)
+			}
+
+			if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
+				t.Errorf("known_hosts = %q, want sshd's key pinned: %q", got, want)
+			}
+
+			command := strings.Join(ran, " ")
+			if slices.Contains(extra, "--manual") {
+				command = env.out.String()
+			}
+
+			for _, want := range []string{
+				"HostName=127.0.0.1", "Port=" + strconv.Itoa(srv.port), "PubkeyAuthentication=yes", "IdentityFile=",
+			} {
+				if !strings.Contains(command, want) {
+					t.Errorf("ssh command %q, want %q", command, want)
+				}
+			}
+
+			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
+			if err != nil {
+				t.Fatalf("reading ssh_config: %v", err)
+			}
+
+			if !strings.Contains(string(entry), "Port 22\n") || !strings.Contains(string(entry), "PubkeyAuthentication no\n") ||
+				strings.Contains(string(entry), "IdentityFile") {
+				t.Errorf("ssh_config = %q, want the box's tailnet route kept", entry)
+			}
+		})
+	}
+}
+
+// TestPublic_ATailscaleSSHBoxsSSHDMustPresentThePinnedKey: the key sshd
+// presents on the break-glass path is checked against the box's pin, as
+// Tailscale SSH's is: another is refused, and ssh is not run.
+func TestPublic_ATailscaleSSHBoxsSSHDMustPresentThePinnedKey(t *testing.T) {
+	fastPolling(t)
+
+	env := newTestEnv(t)
+	writeExistingBox(t, env, publicTailscaleSSHBox())
+	pin(t, env, newHostKey(t).PublicKey())
+
+	srv := startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, "mybox"), newHostKey(t))
+	breakGlassAt(t, srv.port)
+
+	var ran []string
+
+	stubExecSSH(t, func(args []string) { ran = args })
+
+	if err := env.run("ssh", "mybox", "--public", "--wait", "5s"); !errors.Is(err, hostkey.ErrMismatch) || ran != nil {
+		t.Errorf("ssh --public = %v, ran %q; want the key refused, and ssh not run", err, ran)
+	}
+}
+
+// TestRouteAccess: a box is reached as its state records, but for the public
+// address of one reached with Tailscale SSH, which sshd answers, with the
+// box's key.
+func TestRouteAccess(t *testing.T) {
+	ts, key := tailscaleSSHBox(state.TailscaleSSHPort), tailnetBox(state.StatusUp)
+
+	for _, tt := range []struct {
+		box    *state.Box
+		public bool
+		want   sshconfig.Access
+	}{
+		{ts, false, sshconfig.Access{Port: 22, TailscaleSSH: true}},
+		{ts, true, sshconfig.Access{Port: breakGlassPort}},
+		{key, false, sshconfig.Access{Port: 2222}},
+		{key, true, sshconfig.Access{Port: 2222}},
+	} {
+		if got := routeAccess(tt.box, tt.public); got != tt.want {
+			t.Errorf("routeAccess(TailscaleSSH %v, public %v) = %+v, want %+v",
+				tt.box.TailscaleSSH, tt.public, got, tt.want)
+		}
+	}
+}

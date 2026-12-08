@@ -104,6 +104,24 @@ func explainUnreachable(st *state.Box, err error) error {
 	return fmt.Errorf("%w; %s, and %s", err, hint, breakGlass)
 }
 
+// breakGlassPort is the port sshd answers on, with the box's key, on a box
+// whose tailnet address is reached with Tailscale SSH: its public address,
+// through its cloud firewall, is the break-glass path, should the tailnet be
+// unavailable. A variable for tests.
+var breakGlassPort = state.DefaultSSHPort
+
+// routeAccess returns how the box st is reached over the route public says:
+// its usual one, or, with public, its public address. A box reached with
+// Tailscale SSH over the tailnet is reached there by sshd, with its key,
+// which only the machine that created it has.
+func routeAccess(st *state.Box, public bool) sshconfig.Access {
+	if public && st.TailscaleSSH {
+		return sshconfig.Access{Port: breakGlassPort}
+	}
+
+	return sshconfig.BoxAccess(st)
+}
+
 // connectAddress returns the address to connect to a box at, for ssh to
 // connect to, and makes sure the box's host key is pinned first: ssh checks
 // it strictly, and pins none itself.
@@ -113,11 +131,13 @@ func explainUnreachable(st *state.Box, err error) error {
 // key pinned is reached once to pin it. The box's lock is taken to pin the
 // key, so a command holding the lock must not call this. With public, the
 // box's public IP is used whatever its network mode: the break-glass path for
-// a tailnet box whose firewall has been opened with 'codebox firewall allow'.
+// a tailnet box whose firewall has been opened with 'codebox firewall allow',
+// reached as routeAccess says.
 func connectAddress(
 	cmd *cobra.Command, dataDir string, st *state.Box, wait time.Duration, public bool, log *slog.Logger,
 ) (string, error) {
 	address := func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) }
+	access := routeAccess(st, public)
 
 	if public {
 		host, err := publicAddress(st)
@@ -142,7 +162,7 @@ func connectAddress(
 		hostKeys := hostkey.NewVerifier(sshDir, st.Name)
 
 		host, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
-			sshconfig.BoxAccess(st), wait, log, address)
+			access, wait, log, address)
 		if err != nil {
 			return "", unreachable(err)
 		}
@@ -159,7 +179,7 @@ func connectAddress(
 		return "", explainUnreachable(st, err)
 	}
 
-	if err := pinFirst(cmd.Context(), dataDir, st, host, log); err != nil {
+	if err := pinFirst(cmd.Context(), dataDir, st, host, access, log); err != nil {
 		if errors.Is(err, errNotReachedToPin) {
 			return "", unreachable(err)
 		}
@@ -203,18 +223,18 @@ func checkPublicAddress(reg *provider.Registry, st *state.Box) error {
 var errNotReachedToPin = errors.New("its host key is not pinned yet, and it could not be reached to pin it")
 
 // pinFirst pins the host key of a box with none pinned, before ssh connects
-// to it at host. The box is reached once, without its lock, and the key it
-// presents is pinned under the lock, if the box still has the VM st
-// describes. A box that cannot be reached is an errNotReachedToPin.
-func pinFirst(ctx context.Context, dataDir string, st *state.Box, host string, log *slog.Logger) error {
+// to it at host, as access says. The box is reached once, without its lock,
+// and the key it presents is pinned under the lock, if the box still has the
+// VM st describes. A box that cannot be reached is an errNotReachedToPin.
+func pinFirst(
+	ctx context.Context, dataDir string, st *state.Box, host string, access sshconfig.Access, log *slog.Logger,
+) error {
 	sshDir := datadir.SSHDir(dataDir, st.Name)
 
 	pinned, err := hostkey.Pinned(sshDir, st.Name)
 	if err != nil || pinned {
 		return err
 	}
-
-	access := sshconfig.BoxAccess(st)
 
 	auth, err := sshAuth(sshkey.PrivateKeyPath(sshDir), access)
 	if err != nil {

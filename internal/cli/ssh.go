@@ -106,7 +106,7 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 	}
 
 	if manual {
-		if err := pinForManual(cmd, dataDir, st, host, log); err != nil {
+		if err := pinForManual(cmd, dataDir, st, host, route.public, log); err != nil {
 			return err
 		}
 	}
@@ -141,11 +141,14 @@ var execSSH = syscall.Exec
 
 // pinForManual pins the host key of a box with none pinned before --manual
 // prints the ssh command for it, which checks the key strictly, as 'codebox
-// ssh' does before running it. A box that cannot be reached still has its
-// command printed: it will work once the key is pinned, and the box may be
-// out of reach only for now. That is said, with how to pin the key.
-func pinForManual(cmd *cobra.Command, dataDir string, st *state.Box, host string, log *slog.Logger) error {
-	err := pinFirst(cmd.Context(), dataDir, st, host, log)
+// ssh' does before running it, over the route public says. A box that cannot
+// be reached still has its command printed: it will work once the key is
+// pinned, and the box may be out of reach only for now. That is said, with
+// how to pin the key.
+func pinForManual(
+	cmd *cobra.Command, dataDir string, st *state.Box, host string, public bool, log *slog.Logger,
+) error {
+	err := pinFirst(cmd.Context(), dataDir, st, host, routeAccess(st, public), log)
 	if !errors.Is(err, errNotReachedToPin) {
 		return err
 	}
@@ -201,7 +204,9 @@ type sshRoute struct {
 // sshconfig.Options. host is passed on the command line as well, where it
 // wins over the entry. With route.public, it is the box's public address,
 // which only this command uses: the entry keeps the address the box has over
-// the tailnet, which file sync goes on using.
+// the tailnet, which file sync goes on using. A box reached with Tailscale
+// SSH is reached there otherwise than its entry says -- by sshd, with its key
+// (see routeAccess) -- and every option for that is on the command line too.
 //
 // With route.userConfig, ssh reads the user's configuration, which is made
 // to include codebox's ssh_config first, and connects to the box's internal
@@ -232,9 +237,22 @@ func boxSSHTarget(
 		return sshTarget{}, err
 	}
 
+	access := routeAccess(st, route.public)
+
 	if !route.userConfig {
+		flags := sshconfig.Flags(hostName)
+
+		if access != sshconfig.BoxAccess(st) {
+			opts, err := sshconfig.Options(dataDir, st.Name, host, access)
+			if err != nil {
+				return sshTarget{}, err
+			}
+
+			flags = sshconfig.Flags(opts...)
+		}
+
 		return sshTarget{
-			options:     append([]string{"-F", configFile}, sshconfig.Flags(hostName)...),
+			options:     append([]string{"-F", configFile}, flags...),
 			destination: sshconfig.HostAlias(st.Name),
 		}, nil
 	}
@@ -244,7 +262,7 @@ func boxSSHTarget(
 		return sshTarget{}, fmt.Errorf("adding an Include of %s to ~/.ssh/config: %w", configFile, err)
 	}
 
-	opts, err := sshconfig.Options(dataDir, st.Name, host, sshconfig.BoxAccess(st))
+	opts, err := sshconfig.Options(dataDir, st.Name, host, access)
 	if err != nil {
 		return sshTarget{}, err
 	}
