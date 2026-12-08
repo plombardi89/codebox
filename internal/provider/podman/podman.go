@@ -721,9 +721,16 @@ func (p *podmanProvider) checkMounts(
 			continue
 		}
 
-		err = fmt.Errorf("volume %s, which box %q's new container mounts, is not the box's: it was removed "+
-			"while the box was being created, and podman made another; remove the volume, and run "+
-			"'codebox up %s' again", name, st.Name, st.Name)
+		err = fmt.Errorf("volume %s, which box %q's new container mounts, is not the box's: the box's was "+
+			"removed while the box was being created, and podman, or something else, made this one in its "+
+			"place, which holds nothing of the box's; the new container is removed: remove the volume with "+
+			"'podman volume rm %s', and run 'codebox up %s' again", name, st.Name, name, st.Name)
+
+		if v == nil {
+			err = fmt.Errorf("volume %s, which box %q's new container mounts, is gone: it was removed while "+
+				"the box was being created; the new container is removed: run 'codebox up %s' again",
+				name, st.Name, st.Name)
+		}
 
 		if rmErr := p.engine.removeContainer(ctx, id); rmErr != nil {
 			return errors.Join(err, fmt.Errorf("removing the new container: %w", rmErr))

@@ -104,7 +104,7 @@ Use a **tagged, pre-authorized, non-ephemeral** auth key. Single-use is fine: th
 
 codebox passes the key to `tailscale up` unchanged, without checking its form. A key that is wrong in any way, including an OAuth client secret (`tskey-client-...`), which needs tags codebox does not pass, is only discovered when the box fails to join the tailnet: `codebox up` then reports it unreachable.
 
-A deleted or recreated box's old machine stays in the [admin console](https://login.tailscale.com/admin/machines), keeping its name, until you remove it there; codebox finds the replacement regardless.
+A deleted or recreated box's old machine stays in the [admin console](https://login.tailscale.com/admin/machines), keeping its name, until you remove it there — unless it joined with an ephemeral key, which Tailscale removes once it is logged out, as a local box is when it is deleted or recreated, or 30–60 minutes after it goes offline; codebox finds the replacement regardless, as `codebox-<name>-1` while the old machine keeps the name.
 
 ## Local boxes (podman)
 

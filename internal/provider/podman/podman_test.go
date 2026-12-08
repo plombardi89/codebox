@@ -1,6 +1,7 @@
 package podman
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -816,11 +817,71 @@ func TestCreate_AVolumeRemovedMeanwhileIsNotMounted(t *testing.T) {
 	}
 
 	err := p.Up(t.Context(), req)
-	if err == nil || !strings.Contains(err.Error(), home) {
-		t.Fatalf("Up = %v, want the volume named", err)
+	if err == nil || !strings.Contains(err.Error(), "podman volume rm "+home) {
+		t.Fatalf("Up = %v, want the volume named, and how to remove it", err)
 	}
 
 	if len(e.containers) != 0 || len(e.execs) != 0 || req.Box.ProviderData[KeyContainerID] != "" {
+		t.Error("the container was kept, or given the key")
+	}
+
+	// As the error says: the volume is removed, and 'codebox up' run again,
+	// which finds no container, and creates one.
+	e.onWrite = nil
+
+	if err := e.removeVolume(t.Context(), home); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Fatalf("resuming Up = %v, want ErrNeedsCreate", err)
+	}
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("Up again: %v", err)
+	}
+
+	if v := e.volumes[home]; v == nil || !provider.OwnedBy(v.labels, "mybox", req.KeyID) {
+		t.Errorf("home volume %+v, want the box's", v)
+	}
+}
+
+// goneOnceMounted is an engine on which a volume, name, is gone once a
+// container has been made.
+type goneOnceMounted struct {
+	*fakeEngine
+
+	name string
+}
+
+func (g goneOnceMounted) volume(ctx context.Context, name string) (*volume, error) {
+	g.mu.Lock()
+	made := len(g.containers) > 0
+	g.mu.Unlock()
+
+	if made && name == g.name {
+		return nil, nil
+	}
+
+	return g.fakeEngine.volume(ctx, name)
+}
+
+// TestCreate_AVolumeGoneMeanwhile: a volume the new container mounts that
+// is gone is not the box's either: the container goes, and the error says
+// to run 'codebox up' again, with nothing to remove.
+func TestCreate_AVolumeGoneMeanwhile(t *testing.T) {
+	p, e := newTestProvider()
+	req := newRequest(t)
+	home := resourceNames("mybox", req.KeyID).homeVolume
+	p.engine = goneOnceMounted{fakeEngine: e, name: home}
+
+	err := p.Up(t.Context(), req)
+	if err == nil || !strings.Contains(err.Error(), home+", which box \"mybox\"'s new container mounts, is gone") ||
+		strings.Contains(err.Error(), "podman volume rm") {
+		t.Fatalf("Up = %v, want the volume reported gone, with nothing to remove", err)
+	}
+
+	if len(e.containers) != 0 || len(e.execs) != 0 {
 		t.Error("the container was kept, or given the key")
 	}
 }
