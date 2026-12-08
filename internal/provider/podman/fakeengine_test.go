@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -18,7 +20,7 @@ type fakeEngine struct {
 	containers map[string]*container // by ID
 	volumes    map[string]*volume    // by name
 	images     map[string]*fakeImage // by ID
-	networks   map[string]*network   // by name
+	nets       map[string]*network   // by name
 
 	// mounts are the volumes and image each container uses, by its ID.
 	uses map[string]containerSpec
@@ -33,8 +35,10 @@ type fakeEngine struct {
 	writes  int
 	onWrite func()
 
-	// how is how the engine runs containers.
-	how engineInfo
+	// how is how the engine runs containers, and caps the capabilities a
+	// container is given, but for those its spec drops.
+	how  engineInfo
+	caps []string
 
 	// builds are the Containerfiles built, and execs the commands run in
 	// containers, with what they were given on standard input.
@@ -64,12 +68,16 @@ func newFakeEngine() *fakeEngine {
 		containers: map[string]*container{},
 		volumes:    map[string]*volume{},
 		images:     map[string]*fakeImage{},
-		networks:   map[string]*network{},
+		nets:       map[string]*network{},
 		uses:       map[string]containerSpec{},
 		joined:     map[string]bool{},
 		states:     map[string]string{},
 		fail:       map[string]error{},
 		how:        engineInfo{rootless: true},
+		caps: []string{
+			"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_NET_BIND_SERVICE",
+			"CAP_SETFCAP", "CAP_SETGID", "CAP_SETPCAP", "CAP_SETUID", "CAP_SYS_CHROOT",
+		},
 	}
 }
 
@@ -159,7 +167,7 @@ func (f *fakeEngine) network(_ context.Context, name string) (*network, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if n, ok := f.networks[name]; ok {
+	if n, ok := f.nets[name]; ok {
 		return cloneNetwork(n), nil
 	}
 
@@ -173,6 +181,21 @@ func (f *fakeEngine) info(context.Context) (engineInfo, error) {
 	return f.how, f.fail["info"]
 }
 
+func (f *fakeEngine) networks(context.Context) ([]network, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var all []network
+
+	for _, n := range f.nets {
+		all = append(all, network{name: n.name, subnet: n.subnet})
+	}
+
+	return all, f.fail["networks"]
+}
+
+// createNetwork creates the network as podman does, reporting the range it
+// gives addresses from as podman does.
 func (f *fakeEngine) createNetwork(_ context.Context, spec network) error {
 	if err := f.write("createNetwork"); err != nil {
 		return err
@@ -181,11 +204,45 @@ func (f *fakeEngine) createNetwork(_ context.Context, spec network) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if _, ok := f.networks[spec.name]; ok {
+	if _, ok := f.nets[spec.name]; ok {
 		return fmt.Errorf("network name %s already used", spec.name)
 	}
 
-	f.networks[spec.name] = cloneNetwork(&spec)
+	for _, n := range f.nets {
+		if n.subnet == spec.subnet {
+			return fmt.Errorf("subnet %s is already used on the host or by another config", spec.subnet)
+		}
+	}
+
+	// podman reports the range as from the gateway to the range's last
+	// address.
+	n := cloneNetwork(&spec)
+	ipRange := netip.MustParsePrefix(spec.ipRange)
+	last := ipRange.Addr().As4()
+	last[3] |= byte(1<<(32-ipRange.Bits()) - 1)
+	n.leaseStart, n.leaseEnd = spec.gateway, netip.AddrFrom4(last).String()
+	n.ipRange = ""
+
+	f.nets[spec.name] = n
+
+	return nil
+}
+
+func (f *fakeEngine) removeNetwork(_ context.Context, name string) error {
+	if err := f.write("removeNetwork"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for id, spec := range f.uses {
+		if spec.network == name {
+			return fmt.Errorf("network %s is being used by container %s", name, id)
+		}
+	}
+
+	delete(f.nets, name)
 
 	return nil
 }
@@ -276,7 +333,7 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 		}
 	}
 
-	if _, ok := f.networks[spec.network]; spec.network != "" && !ok {
+	if _, ok := f.nets[spec.network]; spec.network != "" && !ok {
 		return "", fmt.Errorf("unable to find network with name or ID %s", spec.network)
 	}
 
@@ -285,7 +342,12 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 	maps.Copy(labels, spec.labels)
 
 	id := f.newID("c")
-	f.containers[id] = &container{id: id, name: spec.name, status: "created", labels: labels}
+	f.containers[id] = &container{
+		id: id, name: spec.name, status: "created", labels: labels, networks: []string{spec.network},
+		caps: slices.DeleteFunc(slices.Clone(f.caps), func(c string) bool {
+			return slices.Contains(spec.capDrop, strings.TrimPrefix(c, "CAP_"))
+		}),
+	}
 
 	spec.image = img.id
 	f.uses[id] = spec

@@ -115,6 +115,12 @@ func (c *cloud) HasResources(t *testing.T, name, keyID string) bool {
 		}
 	}
 
+	for _, n := range c.e.nets {
+		if ours(n.labels) {
+			return true
+		}
+	}
+
 	return false
 }
 
@@ -175,6 +181,10 @@ func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
 	if img := c.e.imageLocked(box.ProviderData[KeyImage]); img != nil {
 		img.labels = labels
 	}
+
+	if n, ok := c.e.nets[box.ProviderData[KeyNetwork]]; ok {
+		n.labels = labels
+	}
 }
 
 func (c *cloud) DeleteEverything(t *testing.T, _ *state.Box) {
@@ -187,4 +197,5 @@ func (c *cloud) DeleteEverything(t *testing.T, _ *state.Box) {
 	clear(c.e.uses)
 	clear(c.e.volumes)
 	clear(c.e.images)
+	clear(c.e.nets)
 }

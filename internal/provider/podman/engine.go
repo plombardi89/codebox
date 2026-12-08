@@ -23,6 +23,9 @@ type engine interface {
 	image(ctx context.Context, ref string) (*image, error)
 	network(ctx context.Context, name string) (*network, error)
 
+	// networks returns every podman network.
+	networks(ctx context.Context) ([]network, error)
+
 	// info reports how podman runs containers.
 	info(ctx context.Context) (engineInfo, error)
 
@@ -56,6 +59,7 @@ type engine interface {
 	removeContainer(ctx context.Context, id string) error
 	removeVolume(ctx context.Context, name string) error
 	removeImage(ctx context.Context, ref string) error
+	removeNetwork(ctx context.Context, name string) error
 }
 
 // engineInfo is how podman runs containers.
@@ -75,6 +79,10 @@ type container struct {
 	// status is podman's: "running", "exited", "created" and so on.
 	status string
 	labels map[string]string
+
+	// networks are the networks it is on, and caps its effective
+	// capabilities, as "CAP_NET_ADMIN" and so on.
+	networks, caps []string
 }
 
 // running reports whether the container is running.
@@ -104,14 +112,16 @@ type image struct {
 // network is a podman network, as an engine reports it, or as one is
 // created.
 type network struct {
-	name   string
-	labels map[string]string
+	name, driver string
+	labels       map[string]string
 
-	// subnet is its IPv4 subnet, and ipRange the part of it containers are
-	// given addresses from.
-	subnet, ipRange string
-	ipv6            bool
-	routes          []route
+	// subnet is its IPv4 subnet, and gateway its address there. Containers
+	// are given addresses from ipRange, as it is created, which it reports
+	// as from leaseStart to leaseEnd.
+	subnet, gateway, ipRange string
+	leaseStart, leaseEnd     string
+	ipv6                     bool
+	routes                   []route
 }
 
 // route is a network's route: to destination, a CIDR range, through gateway.
@@ -123,6 +133,9 @@ type route struct {
 type containerSpec struct {
 	name, hostname, image, network string
 	labels                         map[string]string
+
+	// capDrop are the capabilities it is created without.
+	capDrop []string
 
 	// mounts are the volumes the container mounts, by name, and where.
 	mounts []mount
@@ -281,6 +294,10 @@ func (p *podmanCLI) container(ctx context.Context, ref string) (*container, erro
 		Config struct {
 			Labels map[string]string
 		}
+		NetworkSettings struct {
+			Networks map[string]json.RawMessage
+		}
+		EffectiveCaps []string
 	}
 
 	if err := p.inspect(ctx, "container", ref, &found); err != nil || len(found) == 0 {
@@ -289,7 +306,10 @@ func (p *podmanCLI) container(ctx context.Context, ref string) (*container, erro
 
 	c := found[0]
 
-	return &container{id: c.ID, name: c.Name, status: c.State.Status, labels: c.Config.Labels}, nil
+	return &container{
+		id: c.ID, name: c.Name, status: c.State.Status, labels: c.Config.Labels,
+		networks: slices.Sorted(maps.Keys(c.NetworkSettings.Networks)), caps: c.EffectiveCaps,
+	}, nil
 }
 
 func (p *podmanCLI) volume(ctx context.Context, name string) (*volume, error) {
@@ -309,43 +329,85 @@ func (p *podmanCLI) volume(ctx context.Context, name string) (*volume, error) {
 	return &volume{name: found[0].Name, labels: found[0].Labels}, nil
 }
 
+// networkJSON is a network as 'podman network inspect' and 'podman network
+// ls' report it.
+type networkJSON struct {
+	Name    string            `json:"name"`
+	Driver  string            `json:"driver"`
+	Labels  map[string]string `json:"labels"`
+	IPv6    bool              `json:"ipv6_enabled"`
+	Subnets []struct {
+		Subnet     string `json:"subnet"`
+		Gateway    string `json:"gateway"`
+		LeaseRange struct {
+			StartIP string `json:"start_ip"`
+			EndIP   string `json:"end_ip"`
+		} `json:"lease_range"`
+	} `json:"subnets"`
+	Routes []struct {
+		Destination string `json:"destination"`
+		Gateway     string `json:"gateway"`
+	} `json:"routes"`
+}
+
+// toNetwork returns the network j reports. One with more than one subnet,
+// which a box's never has, is an error.
+func (j networkJSON) toNetwork() (*network, error) {
+	n := &network{name: j.Name, driver: j.Driver, labels: j.Labels, ipv6: j.IPv6}
+
+	if len(j.Subnets) > 1 {
+		return nil, fmt.Errorf("podman network %s has more than one subnet", j.Name)
+	}
+
+	for _, s := range j.Subnets {
+		n.subnet, n.gateway = s.Subnet, s.Gateway
+		n.leaseStart, n.leaseEnd = s.LeaseRange.StartIP, s.LeaseRange.EndIP
+	}
+
+	for _, r := range j.Routes {
+		n.routes = append(n.routes, route{destination: r.Destination, gateway: r.Gateway})
+	}
+
+	return n, nil
+}
+
 func (p *podmanCLI) network(ctx context.Context, name string) (*network, error) {
 	if ok, err := p.exists(ctx, "network", name); !ok || err != nil {
 		return nil, err
 	}
 
-	var found []struct {
-		Name    string            `json:"name"`
-		Labels  map[string]string `json:"labels"`
-		IPv6    bool              `json:"ipv6_enabled"`
-		Subnets []struct {
-			Subnet string `json:"subnet"`
-		} `json:"subnets"`
-		Routes []struct {
-			Destination string `json:"destination"`
-			Gateway     string `json:"gateway"`
-		} `json:"routes"`
-	}
+	var found []networkJSON
 
 	if err := p.inspect(ctx, "network", name, &found); err != nil || len(found) == 0 {
 		return nil, err
 	}
 
-	n := &network{name: found[0].Name, labels: found[0].Labels, ipv6: found[0].IPv6}
+	return found[0].toNetwork()
+}
 
-	for _, s := range found[0].Subnets {
-		if n.subnet != "" {
-			return nil, fmt.Errorf("podman network %s has more than one subnet", name)
+func (p *podmanCLI) networks(ctx context.Context) ([]network, error) {
+	data, err := p.run(ctx, nil, "network", "ls", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+
+	var found []networkJSON
+
+	if err := json.Unmarshal(data, &found); err != nil {
+		return nil, fmt.Errorf("reading 'podman network ls': %w", err)
+	}
+
+	var all []network
+
+	for _, j := range found {
+		// Only the subnets are asked of these: another network's having
+		// two is not this command's business.
+		for _, s := range j.Subnets {
+			all = append(all, network{name: j.Name, subnet: s.Subnet})
 		}
-
-		n.subnet = s.Subnet
 	}
 
-	for _, r := range found[0].Routes {
-		n.routes = append(n.routes, route{destination: r.Destination, gateway: r.Gateway})
-	}
-
-	return n, nil
+	return all, nil
 }
 
 func (p *podmanCLI) info(ctx context.Context) (engineInfo, error) {
@@ -420,7 +482,7 @@ func (p *podmanCLI) createVolume(ctx context.Context, name string, labels map[st
 
 func (p *podmanCLI) createNetwork(ctx context.Context, spec network) error {
 	args := append([]string{"network", "create"}, labelArgs(spec.labels)...)
-	args = append(args, "--subnet", spec.subnet, "--ip-range", spec.ipRange)
+	args = append(args, "--subnet", spec.subnet, "--gateway", spec.gateway, "--ip-range", spec.ipRange)
 
 	for _, r := range spec.routes {
 		args = append(args, "--route", r.destination+","+r.gateway)
@@ -435,6 +497,10 @@ func (p *podmanCLI) createContainer(ctx context.Context, spec containerSpec) (st
 	args := []string{"create", "--name", spec.name, "--hostname", spec.hostname, "--systemd", "always"}
 	if spec.network != "" {
 		args = append(args, "--network", spec.network)
+	}
+
+	for _, c := range spec.capDrop {
+		args = append(args, "--cap-drop", c)
 	}
 
 	args = append(args, labelArgs(spec.labels)...)
@@ -573,6 +639,12 @@ func (p *podmanCLI) removeContainer(ctx context.Context, id string) error {
 
 func (p *podmanCLI) removeVolume(ctx context.Context, name string) error {
 	_, err := p.run(ctx, nil, "volume", "rm", name)
+
+	return err
+}
+
+func (p *podmanCLI) removeNetwork(ctx context.Context, name string) error {
+	_, err := p.run(ctx, nil, "network", "rm", name)
 
 	return err
 }

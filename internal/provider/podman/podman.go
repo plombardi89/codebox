@@ -31,6 +31,7 @@ const (
 	KeyHomeVolume      = "home_volume"
 	KeyTailscaleVolume = "tailscale_volume"
 	KeyImage           = "image"
+	KeyNetwork         = "network"
 
 	// KeyPreviousImage is the ID of the image a rebuild replaced, until it
 	// is removed: untagged, nothing else would find it.
@@ -53,6 +54,10 @@ const (
 // withKind returns labels, with the kind of resource they label.
 func withKind(labels map[string]string, kind string) map[string]string {
 	out := maps.Clone(labels)
+	if out == nil {
+		out = map[string]string{}
+	}
+
 	out[labelKind] = kind
 
 	return out
@@ -61,7 +66,7 @@ func withKind(labels map[string]string, kind string) map[string]string {
 // resourceKeys are the ProviderData keys that record a box's resources.
 //
 //nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
-var resourceKeys = []string{KeyContainerID, KeyHomeVolume, KeyTailscaleVolume, KeyImage}
+var resourceKeys = []string{KeyContainerID, KeyHomeVolume, KeyTailscaleVolume, KeyImage, KeyNetwork}
 
 // Where a box's volumes are mounted: the dev user's home, and Tailscale's
 // state, which holds the box's identity on the tailnet.
@@ -150,7 +155,7 @@ func (p *podmanProvider) ProvisionsBoxes() bool { return true }
 // volume's, is unique on the machine; its image is named after its key pair
 // too, so that it is a box's own whatever other box has the same name.
 type names struct {
-	container, homeVolume, tailscaleVolume, image, hostname string
+	container, homeVolume, tailscaleVolume, image, network, hostname string
 }
 
 func resourceNames(box, keyID string) names {
@@ -161,6 +166,7 @@ func resourceNames(box, keyID string) names {
 		homeVolume:      base + "-home",
 		tailscaleVolume: base + "-tailscale",
 		image:           "localhost/" + base + ":" + keyID,
+		network:         base,
 		hostname:        cloudinit.TailscaleHostname(box),
 	}
 }
@@ -196,6 +202,7 @@ type boxResources struct {
 	container                   *container
 	homeVolume, tailscaleVolume *volume
 	image                       *image
+	network                     *network
 
 	// foreign names resources named as the box's would be but labeled
 	// for another box, such as one of the same name in another data
@@ -237,6 +244,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 	n := resourceNames(st.Name, key)
 	owned := func(labels map[string]string) bool { return provider.OwnedBy(labels, st.Name, key) }
 	ownedContainer := func(labels map[string]string) bool { return owned(labels) && labels[labelKind] == kindContainer }
+	ownedNetwork := func(labels map[string]string) bool { return owned(labels) && labels[labelKind] == kindNetwork }
 
 	var (
 		res   boxResources
@@ -311,12 +319,25 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 		}
 	}
 
+	if ref := st.ProviderData[KeyNetwork]; ref != "" {
+		nw, err := p.engine.network(ctx, ref)
+		if err != nil {
+			return nil, fmt.Errorf("looking up network %s: %w", ref, err)
+		}
+
+		if ok, err := recorded(KeyNetwork, "network", nw != nil, networkLabels(nw), ownedNetwork); err != nil {
+			return nil, err
+		} else if ok {
+			res.network = nw
+		}
+	}
+
 	if len(found.recorded) > 0 && len(found.missing) == len(found.recorded) {
 		return nil, fmt.Errorf("none of the resources recorded for box %q (%s) exist in podman here: %w",
 			st.Name, strings.Join(found.recorded, ", "), provider.ErrNothingFound)
 	}
 
-	if err := p.findUnrecorded(ctx, st, n, owned, ownedContainer, &res); err != nil {
+	if err := p.findUnrecorded(ctx, st, n, owned, ownedContainer, ownedNetwork, &res); err != nil {
 		return nil, err
 	}
 
@@ -329,7 +350,7 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 // is a container that holds the name of the box's but is not the box's own,
 // recorded or not: the box's next container needs the name.
 func (p *podmanProvider) findUnrecorded(
-	ctx context.Context, st *state.Box, n names, owned, ownedContainer func(map[string]string) bool,
+	ctx context.Context, st *state.Box, n names, owned, ownedContainer, ownedNetwork func(map[string]string) bool,
 	res *boxResources,
 ) error {
 	record := func(what, recordKey, ref string) {
@@ -392,9 +413,25 @@ func (p *podmanProvider) findUnrecorded(
 		}
 	}
 
+	if st.ProviderData[KeyNetwork] == "" {
+		nw, err := p.engine.network(ctx, n.network)
+		if err != nil {
+			return fmt.Errorf("looking up network %s: %w", n.network, err)
+		}
+
+		switch {
+		case nw == nil:
+		case ownedNetwork(nw.labels):
+			res.network = nw
+			record("network", KeyNetwork, nw.name)
+		default:
+			res.foreign = append(res.foreign, "network "+n.network)
+		}
+	}
+
 	// What the box has is here.
 	if st.ProviderData[KeyHost] == "" && (res.container != nil || res.homeVolume != nil ||
-		res.tailscaleVolume != nil || res.image != nil) {
+		res.tailscaleVolume != nil || res.image != nil || res.network != nil) {
 		host, err := p.hostname()
 		if err != nil {
 			return fmt.Errorf("finding this machine's name: %w", err)
@@ -420,6 +457,14 @@ func volumeLabels(v *volume) map[string]string {
 	}
 
 	return v.labels
+}
+
+func networkLabels(n *network) map[string]string {
+	if n == nil {
+		return nil
+	}
+
+	return n.labels
 }
 
 func imageLabels(i *image) map[string]string {
@@ -452,8 +497,8 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	if c := res.container; c != nil {
-		return p.resume(ctx, req, c)
+	if res.container != nil {
+		return p.resume(ctx, req, res)
 	}
 
 	// A container deleted outside codebox must not wedge the box: its
@@ -479,9 +524,20 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 // one's once it has been offline a while. Such a box is joined again, with
 // the request's auth key; without one, Up asks for it, with
 // provider.ErrNeedsJoin. The container, and what is on it, is kept.
-func (p *podmanProvider) resume(ctx context.Context, req provider.Request, c *container) error {
-	st := req.Box
+func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *boxResources) error {
+	st, c := req.Box, res.container
 	st.VMID = c.id
+
+	// It is kept off the networks around it, or not started.
+	if res.network != nil {
+		if err := checkNetwork(res.network); err != nil {
+			return err
+		}
+	}
+
+	if err := checkContainer(c, resourceNames(st.Name, req.KeyID).network); err != nil {
+		return err
+	}
 
 	switch {
 	case c.paused():
@@ -617,6 +673,40 @@ func (p *podmanProvider) checkMounts(
 	return nil
 }
 
+// ensureNetwork makes sure the box has its network, have if it has one,
+// which must keep it off the networks around it, and creates it, and
+// records it, if it has not.
+func (p *podmanProvider) ensureNetwork(
+	ctx context.Context, req provider.Request, n names, labels map[string]string, have *network,
+) error {
+	if have != nil {
+		return checkNetwork(have)
+	}
+
+	if err := p.createNetwork(ctx, n.network, labels); err != nil {
+		return err
+	}
+
+	req.Box.ProviderData[KeyNetwork] = n.network
+
+	return req.SaveCheckpoint()
+}
+
+// checkBoxContainer checks the box's container, id, is kept off the
+// networks around it, before it is started or given the key.
+func (p *podmanProvider) checkBoxContainer(ctx context.Context, id string, n names) error {
+	c, err := p.engine.container(ctx, id)
+	if err != nil {
+		return fmt.Errorf("looking up container %s: %w", id, err)
+	}
+
+	if c == nil {
+		return fmt.Errorf("container %s is gone", id)
+	}
+
+	return checkContainer(c, n.network)
+}
+
 // CheckRebuild implements provider.Provider. It refuses what the create
 // would, and what would stop the box's container and volumes being removed
 // first, changing nothing in podman or in req.Box.
@@ -651,9 +741,11 @@ func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request)
 		return err
 	}
 
-	_, err = p.lookUpNetwork(ctx)
+	if res.network != nil {
+		return checkNetwork(res.network)
+	}
 
-	return err
+	return nil
 }
 
 // create builds the box's image and creates its container, with whatever
@@ -692,7 +784,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return err
 	}
 
-	if err := p.ensureNetwork(ctx); err != nil {
+	if err := p.ensureNetwork(ctx, req, n, labels, res.network); err != nil {
 		return err
 	}
 
@@ -728,8 +820,8 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	p.log.Info("creating the box's container", "name", st.Name, "container", n.container)
 
 	id, err := p.engine.createContainer(ctx, containerSpec{
-		name: n.container, hostname: n.hostname, image: n.image, network: networkName,
-		labels: withKind(labels, kindContainer),
+		name: n.container, hostname: n.hostname, image: n.image, network: n.network,
+		labels: withKind(labels, kindContainer), capDrop: droppedCaps,
 		mounts: []mount{{n.homeVolume, homePath}, {n.tailscaleVolume, tailscalePath}},
 	})
 	if err != nil {
@@ -744,6 +836,10 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	}
 
 	if err := p.checkMounts(ctx, st, id, n, labels); err != nil {
+		return err
+	}
+
+	if err := p.checkBoxContainer(ctx, id, n); err != nil {
 		return err
 	}
 
@@ -1016,6 +1112,14 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 	}
 
 	delete(st.ProviderData, KeyImage)
+
+	if res.network != nil {
+		if err := p.engine.removeNetwork(ctx, res.network.name); err != nil {
+			return fmt.Errorf("removing network %s: %w", res.network.name, err)
+		}
+	}
+
+	delete(st.ProviderData, KeyNetwork)
 
 	return nil
 }

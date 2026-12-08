@@ -65,7 +65,8 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 	cli, _ := scripted(map[string]func() ([]byte, error){
 		"container exists c1": answer(""),
 		"container inspect --format json c1": answer(
-			`[{"Id":"c1id","Name":"codebox-x","State":{"Status":"running"},"Config":{"Labels":{"a":"b"}}}]`),
+			`[{"Id":"c1id","Name":"codebox-x","State":{"Status":"running"},"Config":{"Labels":{"a":"b"}},` +
+				`"NetworkSettings":{"Networks":{"codebox-x":{},"podman":{}}},"EffectiveCaps":["CAP_CHOWN"]}]`),
 		"container exists gone": exitWith(1),
 		"volume exists v1":      answer(""),
 		"volume inspect --format json v1": answer(
@@ -76,16 +77,20 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 			`[{"Id":"i1id","Labels":{"a":"b"}}]`),
 		"image exists gone": exitWith(1),
 		"network exists n1": answer(""),
-		"network inspect --format json n1": answer(`[{"name":"n1","labels":{"a":"b"},"ipv6_enabled":true,` +
-			`"subnets":[{"subnet":"10.89.250.0/24","gateway":"10.89.250.1"}],` +
+		"network inspect --format json n1": answer(`[{"name":"n1","driver":"bridge","labels":{"a":"b"},` +
+			`"ipv6_enabled":true,"subnets":[{"subnet":"10.89.250.0/24","gateway":"10.89.250.1",` +
+			`"lease_range":{"start_ip":"10.89.250.1","end_ip":"10.89.250.127"}}],` +
 			`"routes":[{"destination":"10.0.0.0/8","gateway":"10.89.250.254"}]}]`),
+		"network ls --format json": answer(`[{"name":"podman","subnets":[{"subnet":"10.88.0.0/16"}]},` +
+			`{"name":"dual","subnets":[{"subnet":"10.89.1.0/24"},{"subnet":"fd00::/64"}]},{"name":"none"}]`),
 		"network exists gone": exitWith(1),
 	})
 
 	ctx := t.Context()
 
 	c, err := cli.container(ctx, "c1")
-	if err != nil || c == nil || c.id != "c1id" || c.name != "codebox-x" || !c.running() || c.labels["a"] != "b" {
+	if err != nil || c == nil || c.id != "c1id" || c.name != "codebox-x" || !c.running() || c.labels["a"] != "b" ||
+		!slices.Equal(c.networks, []string{"codebox-x", "podman"}) || !slices.Equal(c.caps, []string{"CAP_CHOWN"}) {
 		t.Errorf("container = %+v, %v", c, err)
 	}
 
@@ -112,9 +117,22 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 	}
 
 	n, err := cli.network(ctx, "n1")
-	if err != nil || n == nil || n.name != "n1" || n.labels["a"] != "b" || !n.ipv6 || n.subnet != "10.89.250.0/24" ||
+	if err != nil || n == nil || n.name != "n1" || n.driver != "bridge" || n.labels["a"] != "b" || !n.ipv6 ||
+		n.subnet != "10.89.250.0/24" || n.gateway != "10.89.250.1" ||
+		n.leaseStart != "10.89.250.1" || n.leaseEnd != "10.89.250.127" ||
 		!slices.Equal(n.routes, []route{{"10.0.0.0/8", "10.89.250.254"}}) {
 		t.Errorf("network = %+v, %v", n, err)
+	}
+
+	all, err := cli.networks(ctx)
+
+	subnets := make([]string, len(all))
+	for i, n := range all {
+		subnets[i] = n.subnet
+	}
+
+	if err != nil || !slices.Equal(subnets, []string{"10.88.0.0/16", "10.89.1.0/24", "fd00::/64"}) {
+		t.Errorf("networks' subnets = %q, %v", subnets, err)
 	}
 
 	if n, err := cli.network(ctx, "gone"); n != nil || err != nil {
@@ -157,7 +175,8 @@ func TestPodmanCLI_LookupFailures(t *testing.T) {
 
 func TestPodmanCLI_Changes(t *testing.T) {
 	cli, calls := scripted(map[string]func() ([]byte, error){
-		"create --name codebox-x --hostname codebox-x --systemd always --network codebox --label a=1 --label b=2 " +
+		"create --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
+			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k": answer(
 			"c1id\n"),
 	})
@@ -174,14 +193,15 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 
 	if err := cli.createNetwork(ctx, network{
-		name: "codebox", labels: map[string]string{"m": "true"}, subnet: "10.89.250.0/24", ipRange: "10.89.250.0/25",
-		routes: []route{{"10.0.0.0/8", "10.89.250.254"}, {"100.64.0.0/10", "10.89.250.254"}},
+		name: "codebox-x", labels: map[string]string{"m": "true"}, subnet: "10.89.250.0/24", gateway: "10.89.250.1",
+		ipRange: "10.89.250.0/25", routes: []route{{"10.0.0.0/8", "10.89.250.254"}, {"100.64.0.0/10", "10.89.250.254"}},
 	}); err != nil {
 		t.Fatalf("createNetwork: %v", err)
 	}
 
 	id, err := cli.createContainer(ctx, containerSpec{
-		name: "codebox-x", hostname: "codebox-x", image: "localhost/codebox-x:k", network: "codebox", labels: labels,
+		name: "codebox-x", hostname: "codebox-x", image: "localhost/codebox-x:k", network: "codebox-x",
+		capDrop: []string{"NET_ADMIN", "NET_RAW"}, labels: labels,
 		mounts: []mount{{"codebox-x-home", "/home/dev"}, {"codebox-x-tailscale", "/var/lib/tailscale"}},
 	})
 	if err != nil || id != "c1id" {
@@ -194,6 +214,7 @@ func TestPodmanCLI_Changes(t *testing.T) {
 		cli.removeContainer(ctx, "c1id"),
 		cli.removeVolume(ctx, "codebox-x-home"),
 		cli.removeImage(ctx, "localhost/codebox-x:k"),
+		cli.removeNetwork(ctx, "codebox-x"),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -211,15 +232,17 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	want := []call{
 		{"build --pull=newer --tag localhost/codebox-x:k --label a=1 --label b=2 -", "FROM scratch\n"},
 		{"volume create --label a=1 --label b=2 codebox-x-home", ""},
-		{"network create --label m=true --subnet 10.89.250.0/24 --ip-range 10.89.250.0/25 " +
-			"--route 10.0.0.0/8,10.89.250.254 --route 100.64.0.0/10,10.89.250.254 codebox", ""},
-		{"create --name codebox-x --hostname codebox-x --systemd always --network codebox --label a=1 --label b=2 " +
+		{"network create --label m=true --subnet 10.89.250.0/24 --gateway 10.89.250.1 --ip-range 10.89.250.0/25 " +
+			"--route 10.0.0.0/8,10.89.250.254 --route 100.64.0.0/10,10.89.250.254 codebox-x", ""},
+		{"create --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
+			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k", ""},
 		{"start c1id", ""},
 		{"stop --time 30 c1id", ""},
 		{"rm --force --time 30 c1id", ""},
 		{"volume rm codebox-x-home", ""},
 		{"image rm localhost/codebox-x:k", ""},
+		{"network rm codebox-x", ""},
 		{"exec --interactive c1id sh -c cat", "secret"},
 		{"exec c1id tailscale logout", ""},
 	}
