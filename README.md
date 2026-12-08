@@ -130,6 +130,44 @@ The image is built from what every box has, then the box's prompt and profile. p
 
 The auth key is handed to the box on standard input, into a root-only file on tmpfs that `tailscale up` reads and that is then deleted: it is in no image, volume or command line. A box that cannot join the tailnet — the key invalid, expired or awaiting approval, say — fails `up` with Tailscale's reason, and keeps its container: once the key is fixed, `codebox up <name>` joins it again. Nothing else of your environment reaches the box: podman is run with only the variables it reads, and gives the box none of them, not even your proxy settings, which may hold a password; a box reaches the internet directly, as a cloud VM does.
 
+## Several machines
+
+The boxes of a data directory can be shared with your other machines through a private git repository: each box's state, the public half of its key pair and its pinned host key, and the profiles. A box's private key never leaves the machine that created it.
+
+```sh
+# On the machine with your boxes: publish them, to an empty repository
+codebox state init git@github.com:you/codebox-state.git
+
+# On each other machine, with no boxes of its own: join
+codebox state init git@github.com:you/codebox-state.git
+```
+
+**Upgrade codebox on every machine first.** A codebox that predates sharing takes a shared data directory for an ordinary one, and syncs nothing: it would act on boxes another machine has changed since. This version writes state as `schema_version` 3, which an older codebox refuses.
+
+**The repository.** Keep it private: a box's state holds no credential, but it does hold the IDs and addresses of its cloud resources. codebox runs `git` with your own git setup, without a prompt, since there is no terminal for one: use an SSH URL whose key is in your ssh-agent, or HTTPS with a credential helper. Any URL git takes works, a bare repository on a drive your machines share included. The data directory becomes the repository's work tree, and a `.gitignore` codebox writes keeps everything but the shared files out of it.
+
+`state init` publishes only to an empty repository — one with no branch or tag at all — and joins one only from a data directory with no boxes of its own — not even a box's key — which it lists if there are any. A data directory with a `.gitignore` of its own is refused. A joining machine's profiles are kept, and shared, unless the repository has a different one of the same name. A `state init` that is refused, or fails, leaves the data directory as it was, not shared, and one cut short is started over by the next.
+
+**Every command syncs.** A command first brings the state up to date: it commits whatever an interrupted command left, merges what the repository has, and sends what this machine has that the repository does not. When it is done, however it ended, it commits what it changed, with a message naming the command, and sends it. That takes a round trip to the repository on every command. Completion and `--help` sync nothing. `ssh` sends before it hands over to ssh, `opencode` before it attaches, and `firewall allow --ttl` as soon as its grant is made.
+
+**When the repository cannot be reached.** `ls`, `ssh`, `opencode`, `filesync` and `firewall ls` warn, and go on with this machine's copy of the state. Commands that change a box — `up`, `down`, `rm`, `firewall allow` and `revoke`, `auth github` — refuse: a copy that is behind another machine's could have them create a second VM for a box, or forget one another machine created. With `--offline` they go on with this machine's copy, and what they change is committed here and sent by the next command that reaches the repository. They refuse the same way when what the repository has would change a box another command on this machine is working on: wait for it, or pass `--offline`. `--offline` never gets past state that is not sound, as below, nor past a repository that no longer has the branch. A command cut short while it brought the state up to date leaves it to the next to finish; until one does, every command refuses, since a box's files may be some from before and some from after. A box a command changed meanwhile is not overwritten: its version is set aside, as below.
+
+**A box changed on two machines.** Changes to different boxes merge, and so do the same changes made to a box on both. A box changed differently on two machines — one stopped it while the other, which could not reach the repository, started it, say — is not merged: the version that reached the repository first stays, the other is set aside with it in `.conflicts/`, every file of the box together, and the box is *blocked* on every machine until you choose one. Other boxes go on syncing. No command changes a blocked box, which is checked again once the command holds the box's lock; `ls` marks it `(blocked)`; `ssh`, `opencode` and `filesync start` connect to it as this machine has it, only if its host key is pinned here, and pin none for it. A `firewall allow --ttl` whose box is blocked while it waits revokes its grant all the same.
+
+```sh
+codebox state status                       # how the state stands, and each blocked box's versions
+codebox state resolve mybox current        # keep the version the box's files hold
+codebox state resolve mybox 3f2a9c1b7d04   # or one set aside, by its ID
+```
+
+`state status` shows each version's status, VM and cloud resources. `state resolve` shows what it keeps and what it discards, on every machine, and asks first; pass `--yes` in scripts. A discarded version's cloud resources are no longer tracked by codebox: if a VM one recorded still exists, remove it by hand. A profile changed differently on two machines is blocked the same way, and resolved as `profile:<name>`.
+
+**A box deleted on another machine** is removed here by the next command: its files, its private key included, its `ssh_config` entry, and its file sync sessions, and its directory, unless that holds files codebox did not make, which are left. A box deleted and created afresh on another machine, under the same name, since this one last synced, has its `ssh_config` entry and file sync sessions removed too, and its private key, if this machine has one, which pairs with the box that was. `rm --forget` forgets a box on every machine, and says so before it does.
+
+**From a machine other than the one that created it,** a box is used as from that one, except for what takes its private key. A box reached with Tailscale SSH — a tailnet box, unless it was created by an earlier codebox — needs none, but the break-glass path, `--public`, does, as does a box created with `--no-tailscale`. `up` of a box with no VM creates one from another machine only if Tailscale SSH reaches it, and keeps the box's public key. A [podman box](#local-boxes-podman) runs on the machine that created it: other machines reach it over the tailnet with `ssh`, `opencode` and `filesync`, `up`, `down` and `rm` refuse, naming that machine, and `ls --refresh` lists it as recorded.
+
+**What is not shared, nor guarded.** Commands on two machines at once are not kept from changing the same box: one's change is then set aside, and the box blocked, for you to choose. codebox refuses to send or take anything but the shared files: a file it does not share, a link, a file over a megabyte, a box's state naming another box, a public key file holding anything but one key, or anything that looks like a private key, in any commit, whether it is the last one or not; and the repository's own files only as codebox writes them. It checks every commit it takes before it changes a file, and every one of its own before it fetches, and one that would change the repository's own files differently on two machines is refused. If codebox refuses the repository's history, or the repository was rewritten, `state status` says how the state stands; with nothing of this machine's left to send, moving the data directory aside and joining afresh starts over.
+
 ## Commands
 
 ### `codebox up <name>`
@@ -265,7 +303,7 @@ codebox ls --refresh    # query each provider for live status
 codebox ls --json       # machine-readable output
 ```
 
-State is read from the local data directory, so it can be stale if a box was changed from the cloud console. `--refresh` queries each provider and persists what it finds; a box another codebox command is working on is shown as `busy` and left alone. A box whose provider cannot be reached, whose resources codebox will not act on, or that has no usable key pair, is shown as `unknown`, with a warning that says why.
+State is read from the local data directory, so it can be stale if a box was changed from the cloud console. `--refresh` queries each provider and persists what it finds; a box another codebox command is working on is shown as `busy` and left alone. A box found as recorded is not saved, and one found changed keeps the time it was last updated, so that machines sharing state do not each record a version of their own. A [blocked](#several-machines) box is not refreshed, nor a podman box on another machine. A box whose provider cannot be reached, whose resources codebox will not act on, or that has no usable key pair, is shown as `unknown`, with a warning that says why.
 
 ### `codebox firewall`
 
@@ -306,11 +344,25 @@ mutagen runs the system's `ssh` and `scp`, with options of its own, and has no w
 
 Once `filesync stop`, `down` or `rm` has ended a box's sessions, codebox stops the daemon if it has none left; `down` and `rm` run no mutagen command at all until file sync has been used from the data directory. Nothing starts the daemon again when your machine restarts: run any `codebox filesync` command, `codebox filesync ls` say, to start it and resume syncing. After upgrading mutagen, stop the daemon — `MUTAGEN_DATA_DIRECTORY=~/.codebox/mutagen mutagen daemon stop` — so that the next command starts the new version, since mutagen refuses a daemon of another version. The daemon's socket is in the data directory, at `mutagen/daemon/daemon.sock`, and a Unix socket's path can have at most 107 bytes on Linux and 103 on macOS: a data directory whose path is too long for it is refused, with a suggestion to choose a shorter one with `--data-dir`.
 
+### `codebox state`
+
+Share the state of this data directory's boxes with other machines, through a git repository; see [Several machines](#several-machines).
+
+```sh
+codebox state init <url>                   # publish to an empty repository, or join one
+codebox state status                       # how the shared state stands, and what is blocked
+codebox state resolve <box> <version>      # unblock a box, keeping one version: current, or an ID
+codebox state resolve profile:<name> <version>
+```
+
+`status` changes nothing: it fetches, and says how this machine's state compares with the repository's, or that the repository cannot be reached, and how it compared when it last could.
+
 ### Global flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--data-dir` | `~/.codebox` | Path to the data directory (or set `CODEBOX_DATA_DIR`) |
+| `--offline` | `false` | With [shared state](#several-machines), go on with this machine's copy when the repository cannot be reached |
 | `--timeout` | `0` | Abort if the command runs longer than this (`0` = no limit) |
 | `-v, --verbose` | `false` | Enable debug logging |
 | `--version` | | Print build metadata |
@@ -343,7 +395,7 @@ packages:
 codebox up mybox --profile python
 ```
 
-Parsing is strict: an unknown key is an error rather than being silently ignored, so a typo such as `packagess:` is reported instead of yielding a box missing every tool you asked for. Package names are validated too — letters, digits and `@._+:-`, not starting with `-` — since they are installed by a command run as root.
+A profile's name is made of letters, digits, `.`, `_` and `-`, starting with a letter or digit. Parsing is strict: an unknown key is an error rather than being silently ignored, so a typo such as `packagess:` is reported instead of yielding a box missing every tool you asked for. Package names are validated too — letters, digits and `@._+:-`, not starting with `-` — since they are installed by a command run as root.
 
 The profile is recorded with the box and reused on `--recreate` unless a different `--profile` is passed.
 
@@ -445,7 +497,13 @@ systemctl --user daemon-reload && systemctl --user enable --now paseo.service
 ├── ssh_config              # 0600, every box's SSH options: Host codebox-<name> codebox-<name>.<keyid>
 ├── mutagen/                # 0700, file sync's own mutagen daemon: its socket, sessions and other data
 │   └── bin/                # 0700, the ssh and scp the daemon runs (0700), which read ssh_config alone
-└── .locks/                 # advisory locks: <box>.lock, ssh_config.lock, mutagen_daemon.lock
+├── .locks/                 # advisory locks: <box>.lock, ssh_config.lock, mutagen_daemon.lock, state_sync.lock
+│
+│   # With shared state (see Several machines):
+├── .git/                   # the repository: state.json, id_ed25519.pub, known_hosts and profiles alone
+├── .gitignore              # written by codebox: everything but the shared files is ignored
+├── .codebox-state          # marks the state as shared, and on which branch
+└── .conflicts/             # 0600 each: the versions set aside of what is blocked
 ```
 
 Box names are restricted to lowercase letters, digits and hyphens, starting and ending with an alphanumeric, up to 55 characters. The name becomes a filesystem path, a cloud resource name, an SSH host alias, and a DNS label, so a single conservative charset is enforced everywhere. `profiles`, `ssh` and `mutagen` are taken by the data directory itself.
@@ -463,7 +521,7 @@ Do not run an older codebox against a data directory used by this one: older ver
 ## Security notes
 
 - Secrets are typed and cannot be rendered by any formatting verb or log call. The logger additionally redacts attributes whose keys look sensitive.
-- SSH private keys are per-box, ed25519, mode 0600, and never leave the machine that created the box. An Azure box created while codebox kept a copy in a Key Vault of the box's own still has it there, in its resource group, until `codebox rm` deletes the group.
+- SSH private keys are per-box, ed25519, mode 0600, and never leave the machine that created the box: [shared state](#several-machines) carries the public key alone, and codebox refuses to send anything that looks like a private key. An Azure box created while codebox kept a copy in a Key Vault of the box's own still has it there, in its resource group, until `codebox rm` deletes the group.
 - Cloud firewalls deny inbound SSH by default on both providers, and `codebox firewall` merges rather than replaces, so rules codebox did not create are left alone.
 - codebox connects with `IdentitiesOnly`, offering only the box's key rather than every key in your agent; to a box reached with Tailscale SSH, it offers none, but on the break-glass path.
 - Who can log in to a box reached with Tailscale SSH is your tailnet policy's decision: an `ssh` rule that lets a user in as `dev`, who has passwordless sudo, gives them root on the box, with no key (see [Tailscale keys](#tailscale-keys)). The box's key guards only sshd, on the break-glass path.

@@ -92,6 +92,40 @@ waiting command cannot read the box's state once this version has saved
 it, and leaves the range open, saying so. If one did, `codebox firewall ls <name>`
 shows the range, and `codebox firewall revoke <name> <range>` closes it.
 
+## State can be shared between machines
+
+`codebox state init <url>` shares a data directory's boxes with your other
+machines, through a private git repository; see the README's
+[Several machines](../README.md#several-machines). Nothing changes until
+you run it: a data directory that is not shared runs no git.
+
+**Upgrade codebox on every machine before you share state.** A codebox
+that predates sharing takes a shared data directory for an ordinary one: it
+neither brings a box's state up to date before acting on it nor sends what
+it changed, and would act on a box another machine has changed since.
+
+### State schema version 3
+
+This version writes each box's state as `schema_version` 3, and reads
+versions 1 and 2 as they are. Once it has saved a box's state, an older
+codebox refuses it, as written by a newer version. As with version 2, let
+any `codebox firewall allow --ttl` that is waiting finish before
+upgrading, or interrupt it.
+
+### Profile names
+
+A profile's name must now be made of letters, digits, `.`, `_` and `-`,
+starting with a letter or digit, up to 63 characters: `--profile` refuses
+any other, and so does `up` when it creates a VM for a box created with
+one. Rename such a profile's file in `profiles/`, and pass its new name
+with `--profile` when that box's VM is next created.
+
+### `ls --refresh`
+
+`ls --refresh` no longer saves a box it finds as recorded, and keeps the
+time a box it finds changed was last updated: `updated_at` in
+`ls --json` is when codebox last changed the box, not when it last looked.
+
 ## Command changes
 
 | Before | Now |
@@ -247,4 +281,7 @@ so that codebox calls it again with the key alone -- and implements
 `provider.SelfProvisioner`, so that the cloud-init document, which only
 tells it a request creates the box, is not held to a cloud's size limit. See `internal/provider/provider.go`,
 `internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
-`internal/provider/providertest`, the suite every provider runs.
+`internal/provider/providertest`, the suite every provider runs. A provider
+whose box's resources are on another machine than this one, as a podman
+box's are, refuses to act on them with `provider.ErrOtherMachine`, which
+`ls --refresh` takes as no news of the box rather than as a failure.
