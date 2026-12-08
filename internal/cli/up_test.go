@@ -141,6 +141,53 @@ func TestUp_FailedResumeKeepsTheStatus(t *testing.T) {
 	}
 }
 
+// TestUp_ResumesAVersion1Box: a box saved as state schema version 1 is
+// resumed as it was recorded -- reached with its key, on port 2222, or with
+// Tailscale SSH, on port 22 -- even by a provider whose new VMs run
+// Tailscale SSH, and saved as version 2.
+func TestUp_ResumesAVersion1Box(t *testing.T) {
+	tailscaleSSH := tailscaleSSHBox(state.TailscaleSSHPort)
+	tailscaleSSH.Status = state.StatusDown
+
+	for name, box := range map[string]*state.Box{
+		"reached with its key":       tailnetBox(state.StatusDown),
+		"reached with Tailscale SSH": tailscaleSSH,
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.provider.tailscaleSSH = true
+
+			writeExistingBox(t, env, box)
+
+			path := state.Path(filepath.Join(env.dataDir, "mybox"))
+
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			v1 := strings.Replace(string(data), `"schema_version": 2`, `"schema_version": 1`, 1)
+			if v1 == string(data) {
+				t.Fatalf("state %s has no schema version 2 to rewrite", data)
+			}
+
+			if err := os.WriteFile(path, []byte(v1), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := env.run("up", "mybox", "--wait", "0"); err != nil {
+				t.Fatalf("up: %v", err)
+			}
+
+			st := loadState(t, env, "mybox")
+			if st.SchemaVersion != state.SchemaVersion || st.TailscaleSSH != box.TailscaleSSH || st.SSHPort != box.SSHPort {
+				t.Errorf("saved as version %d, Tailscale SSH %v, port %d; want version %d, %v, %d",
+					st.SchemaVersion, st.TailscaleSSH, st.SSHPort, state.SchemaVersion, box.TailscaleSSH, box.SSHPort)
+			}
+		})
+	}
+}
+
 // TestUp_ResumeRecreatesAMissingVM covers a VM deleted out of band: the
 // provider asks for a create request, which needs the auth key only then.
 func TestUp_ResumeRecreatesAMissingVM(t *testing.T) {

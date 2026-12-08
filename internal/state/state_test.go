@@ -195,6 +195,38 @@ func TestSave_FilePermissions(t *testing.T) {
 	}
 }
 
+// TestSave_UpgradesVersion1 covers a box written before version 2: it is
+// read as it was, and saved as version 2, with nothing else changed, so that
+// a codebox that predates version 2 refuses it from then on.
+func TestSave_UpgradesVersion1(t *testing.T) {
+	path := state.Path(t.TempDir())
+
+	v1 := `{"schema_version":1,"name":"mybox","provider":"hetzner","status":"up","ssh_port":2222,` +
+		`"network":"tailscale","provider_data":{"server_id":"12345"}}`
+	if err := os.WriteFile(path, []byte(v1), 0o600); err != nil {
+		t.Fatalf("writing state: %v", err)
+	}
+
+	box, err := state.Load(path)
+	if err != nil || box.SchemaVersion != 1 {
+		t.Fatalf("Load = %+v, %v; want version 1 read", box, err)
+	}
+
+	if err := state.Save(path, box, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	saved, err := state.Load(path)
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+
+	box.SchemaVersion = 2
+	if saved.SchemaVersion != 2 || !reflect.DeepEqual(saved, box) {
+		t.Errorf("saved\n%+v\nwant\n%+v", saved, box)
+	}
+}
+
 // TestLoad_RejectsNewerSchema ensures a state file written by a future
 // codebox is refused rather than silently downgraded, which would drop unknown
 // fields on the next Save.
