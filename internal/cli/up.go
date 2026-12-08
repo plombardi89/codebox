@@ -422,11 +422,17 @@ func buildCreateRequest(
 		return provider.Request{}, err
 	}
 
-	// The VM will trust pubKey alone: without the private key that pairs
-	// with it, nothing could log in to the VM with its key -- the
-	// break-glass path, and on a box reached with its key, every path.
-	if err := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey); err != nil {
-		return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, err)
+	// How the new VM is reached over SSH: a tailnet box of a provider that
+	// runs Tailscale SSH with it, and every other with its key, on sshd.
+	tailscaleSSH := in.network == state.NetworkTailscale && usesTailscaleSSH(p)
+
+	// A VM reached with its key trusts pubKey alone: without the private key
+	// that pairs with it, nothing could log in to it. One reached with
+	// Tailscale SSH is logged in to with no key.
+	if !tailscaleSSH {
+		if err := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey); err != nil {
+			return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, err)
+		}
 	}
 
 	self, ok := p.(provider.SelfProvisioner)
@@ -462,10 +468,8 @@ func buildCreateRequest(
 	st.Profile = in.profile
 	st.SSHAllowCIDR = in.sshAllowCIDR
 
-	// How the new VM is reached over SSH: a tailnet box of a provider that
-	// runs Tailscale SSH with it, and every other with its key, on sshd.
 	wasTailscaleSSH := st.TailscaleSSH
-	st.TailscaleSSH = in.network == state.NetworkTailscale && usesTailscaleSSH(p)
+	st.TailscaleSSH = tailscaleSSH
 
 	switch {
 	case st.TailscaleSSH:
@@ -588,11 +592,13 @@ func prepareRecreate(
 	}
 
 	// The rest of what the new VM needs, checked while the old one still
-	// exists: the key pair that will reach it, and whatever the provider can
-	// tell up front about a request it would otherwise refuse only once the
-	// VM is gone.
-	if err := checkKeyPair(datadir.SSHDir(dataDir, st.Name)); err != nil {
-		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
+	// exists: the key pair that will reach it, if it is reached with its
+	// key, and whatever the provider can tell up front about a request it
+	// would otherwise refuse only once the VM is gone.
+	if !st.TailscaleSSH {
+		if err := checkKeyPair(datadir.SSHDir(dataDir, st.Name)); err != nil {
+			return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
+		}
 	}
 
 	if err := p.CheckRebuild(cmd.Context(), req); err != nil {

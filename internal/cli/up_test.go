@@ -166,19 +166,26 @@ func TestUp_ResumeRecreatesAMissingVM(t *testing.T) {
 // box whose VM is gone trusts the box's public key alone. Without the
 // private key that pairs with it, or with another, nothing could log in to
 // it with the box's key, so no VM is created; with the private key alone, the
-// public key it derives is the one the VM trusts.
+// public key it derives is the one the VM trusts. A VM reached with
+// Tailscale SSH is logged in to with no key, and is created without it.
 func TestUp_AMissingVMIsCreatedOnlyWithTheBoxsPrivateKey(t *testing.T) {
-	for name, tt := range map[string]struct {
-		change      func(t *testing.T, sshDir string)
-		wantCreated bool
-	}{
-		"no private key": {change: func(t *testing.T, sshDir string) {
-			t.Helper()
+	removePrivateKey := func(t *testing.T, sshDir string) {
+		t.Helper()
 
-			if err := os.Remove(sshkey.PrivateKeyPath(sshDir)); err != nil {
-				t.Fatal(err)
-			}
-		}},
+		if err := os.Remove(sshkey.PrivateKeyPath(sshDir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for name, tt := range map[string]struct {
+		change       func(t *testing.T, sshDir string)
+		tailscaleSSH bool
+		wantCreated  bool
+	}{
+		"no private key, reached with Tailscale SSH": {
+			change: removePrivateKey, tailscaleSSH: true, wantCreated: true,
+		},
+		"no private key": {change: removePrivateKey},
 		"another private key": {change: func(t *testing.T, sshDir string) {
 			t.Helper()
 
@@ -230,6 +237,7 @@ func TestUp_AMissingVMIsCreatedOnlyWithTheBoxsPrivateKey(t *testing.T) {
 			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 			writeExistingBox(t, env, tailnetBox(state.StatusUp))
 			env.provider.vmMissing = true
+			env.provider.tailscaleSSH = tt.tailscaleSSH
 
 			tt.change(t, datadir.SSHDir(env.dataDir, "mybox"))
 
@@ -428,6 +436,49 @@ func TestUp_SavesWhatTheProviderRecordsAsItCreates(t *testing.T) {
 
 			if onDisk.Status != state.StatusProvisioning {
 				t.Errorf("on disk when the provider saved the box: status %q, want provisioning", onDisk.Status)
+			}
+		})
+	}
+}
+
+// TestUp_RecreateOfATailscaleSSHBoxNeedsNoPrivateKey: a box whose new VM
+// is reached with Tailscale SSH is logged in to with no key, so it is
+// rebuilt without a private key that pairs with its public key, which is all
+// marks its resources as its own.
+func TestUp_RecreateOfATailscaleSSHBoxNeedsNoPrivateKey(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, sshDir string){
+		"missing private key": func(t *testing.T, sshDir string) {
+			t.Helper()
+
+			if err := os.Remove(sshkey.PrivateKeyPath(sshDir)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unreadable private key": func(t *testing.T, sshDir string) {
+			t.Helper()
+
+			if err := os.WriteFile(sshkey.PrivateKeyPath(sshDir), []byte("not a key"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newTestEnv(t)
+			env.provider.tailscaleSSH = true
+
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+			writeExistingBox(t, env, tailscaleSSHBox(state.TailscaleSSHPort))
+
+			change(t, datadir.SSHDir(env.dataDir, "mybox"))
+
+			if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
+				t.Fatalf("up --recreate: %v", err)
+			}
+
+			if len(env.provider.destroyRequests) != 1 || len(env.provider.upRequests) != 1 ||
+				env.provider.upRequests[0].UserData.IsZero() {
+				t.Errorf("destroyed %d, created %d; want the box rebuilt",
+					len(env.provider.destroyRequests), len(env.provider.upRequests))
 			}
 		})
 	}
