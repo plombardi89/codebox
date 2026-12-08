@@ -275,7 +275,7 @@ func (f *fakeEngine) image(_ context.Context, ref string) (*image, error) {
 	defer f.mu.Unlock()
 
 	if img := f.imageLocked(ref); img != nil {
-		return &image{id: img.id, labels: maps.Clone(img.labels)}, nil
+		return &image{id: img.id, labels: maps.Clone(img.labels), tags: slices.Clone(img.tags)}, nil
 	}
 
 	return nil, nil
@@ -354,6 +354,7 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 	id := f.newID("c")
 	f.containers[id] = &container{
 		id: id, name: spec.name, status: "created", labels: labels, networks: []string{cmp.Or(spec.network, "podman")},
+		image: img.id,
 		caps: slices.DeleteFunc(slices.Clone(f.caps), func(c string) bool {
 			return slices.Contains(spec.capDrop, strings.TrimPrefix(c, "CAP_"))
 		}),

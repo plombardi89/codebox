@@ -724,6 +724,7 @@ func TestCheckRebuild_ABoxWithNothingLeft(t *testing.T) {
 	clear(e.uses)
 	clear(e.volumes)
 	clear(e.images)
+	clear(e.nets)
 
 	before := maps.Clone(req.Box.ProviderData)
 
@@ -883,6 +884,159 @@ func TestCreate_AVolumeGoneMeanwhile(t *testing.T) {
 
 	if len(e.containers) != 0 || len(e.execs) != 0 {
 		t.Error("the container was kept, or given the key")
+	}
+}
+
+// TestCreate_FromTheImageBuilt: the box's container is made from the image
+// codebox built, by its ID, though the tag has been moved to another since.
+func TestCreate_FromTheImageBuilt(t *testing.T) {
+	p, e := newTestProvider()
+	req := newRequest(t)
+
+	e.onWrite = func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+
+		// After both volumes, as the container is created.
+		if len(e.volumes) == 2 && len(e.containers) == 0 && e.images["other"] == nil {
+			tag := resourceNames("mybox", req.KeyID).image
+
+			for _, img := range e.images {
+				img.tags = slices.DeleteFunc(img.tags, func(t string) bool { return t == tag })
+			}
+
+			e.images["other"] = &fakeImage{image: image{id: "other"}, tags: []string{tag}}
+		}
+	}
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	if got, want := e.uses[req.Box.VMID].image, req.Box.ProviderData[KeyImageID]; got != want || got == "other" {
+		t.Errorf("container made from image %q, want %q, the one built", got, want)
+	}
+}
+
+// TestStart_TheNetworkIsCheckedAfresh: podman attaches a container to its
+// network by name. One that another took since the box's network was
+// checked -- as the image was built, or while the box was stopped -- is
+// refused before the container is started, whether it is the box's or not.
+func TestStart_TheNetworkIsCheckedAfresh(t *testing.T) {
+	for name, replace := range map[string]func(n *network){
+		"by a plain bridge":           func(n *network) { n.labels, n.routes = nil, nil },
+		"by one of the box's, unsafe": func(n *network) { n.routes = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, e := newTestProvider()
+			req := newRequest(t)
+			netName := resourceNames("mybox", req.KeyID).network
+
+			e.onWrite = func() {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+
+				// As the container is made, long after the network was
+				// checked.
+				if len(e.volumes) == 2 && len(e.containers) == 0 {
+					replace(e.nets[netName])
+				}
+			}
+
+			err := p.Up(t.Context(), req)
+			if !errors.Is(err, provider.ErrNotOwned) && !errors.Is(err, errUnsafeNetwork) {
+				t.Errorf("creating Up = %v, want the network refused", err)
+			}
+
+			for _, c := range e.containers {
+				if c.running() || len(e.execs) != 0 {
+					t.Error("the container was started, or given the key")
+				}
+			}
+		})
+	}
+
+	// A stopped box's network that is gone is not started without it.
+	req := newRequest(t)
+	p, e := created(t, req)
+
+	if err := p.Down(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	delete(e.nets, req.Box.ProviderData[KeyNetwork])
+
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, errUnsafeNetwork) ||
+		e.containers[req.Box.VMID].running() {
+		t.Errorf("resuming Up = %v, want the box refused, the container not started", err)
+	}
+}
+
+// TestOwnership_ACommittedSnapshotIsNotTheBoxs: 'podman commit' of the box's
+// container makes an image with its labels, and a container made from it
+// has them too. One that holds the name once the box's recorded container is
+// gone is not the box's: it is neither resumed nor removed.
+func TestOwnership_ACommittedSnapshotIsNotTheBoxs(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	st := req.Box
+
+	original := e.containers[st.VMID]
+	e.images["snapshot"] = &fakeImage{image: image{id: "snapshot", labels: maps.Clone(original.labels)}}
+
+	// 'podman stop', 'podman rm', and 'podman run --name codebox-mybox snapshot'.
+	if err := e.removeContainer(t.Context(), st.VMID); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := e.createContainer(t.Context(), containerSpec{name: "codebox-mybox", image: "snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 'codebox up': the box's container is gone, and its record dropped;
+	// the create that follows finds the name held.
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Errorf("resuming Up = %v, want ErrNeedsCreate: the snapshot is not the box's", err)
+	}
+
+	if err := p.Up(t.Context(), req); err == nil || !strings.Contains(err.Error(), "container codebox-mybox") {
+		t.Errorf("creating Up = %v, want the name refused", err)
+	}
+
+	if err := p.Delete(t.Context(), existing(req)); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if c, ok := e.containers[snapshot]; !ok || c.running() || st.ProviderData[KeyContainerID] == snapshot {
+		t.Error("the snapshot was taken for the box's: started, recorded or removed")
+	}
+}
+
+// TestRebuild_AReplacedImageTaggedSinceIsKept: an image a rebuild replaced
+// that has a tag of its own -- a backup the user made -- is kept, not
+// removed by its ID, and no longer recorded for removal.
+func TestRebuild_AReplacedImageTaggedSinceIsKept(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+
+	old := e.imageLocked(req.Box.ProviderData[KeyImage])
+	old.tags = append(old.tags, "localhost/backup:1")
+
+	if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("rebuilding Up: %v", err)
+	}
+
+	if e.images[old.id] == nil || !slices.Equal(e.images[old.id].tags, []string{"localhost/backup:1"}) {
+		t.Errorf("the backup was removed, or lost its tag: %+v", e.images[old.id])
+	}
+
+	if got := req.Box.ProviderData[KeyPreviousImages]; got != "" {
+		t.Errorf("previous images recorded as %q, want none", got)
 	}
 }
 

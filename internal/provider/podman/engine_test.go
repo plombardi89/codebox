@@ -66,7 +66,7 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 		"container exists c1": answer(""),
 		"container inspect --format json c1": answer(
 			`[{"Id":"c1id","Name":"codebox-x","State":{"Status":"running"},"Config":{"Labels":{"a":"b"}},` +
-				`"NetworkSettings":{"Networks":{"codebox-x":{},"podman":{}}},"EffectiveCaps":["CAP_CHOWN"]}]`),
+				`"NetworkSettings":{"Networks":{"codebox-x":{},"podman":{}}},"EffectiveCaps":["CAP_CHOWN"],"Image":"i1id"}]`),
 		"container exists gone": exitWith(1),
 		"volume exists v1":      answer(""),
 		"volume inspect --format json v1": answer(
@@ -74,7 +74,7 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 		"volume exists gone": exitWith(1),
 		"image exists i1":    answer(""),
 		"image inspect --format json i1": answer(
-			`[{"Id":"i1id","Labels":{"a":"b"}}]`),
+			`[{"Id":"i1id","Labels":{"a":"b"},"RepoTags":["localhost/codebox-x:k","localhost/backup:1"]}]`),
 		"image exists gone": exitWith(1),
 		"network exists n1": answer(""),
 		"network inspect --format json n1": answer(`[{"name":"n1","driver":"bridge","labels":{"a":"b"},` +
@@ -90,7 +90,8 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 
 	c, err := cli.container(ctx, "c1")
 	if err != nil || c == nil || c.id != "c1id" || c.name != "codebox-x" || !c.running() || c.labels["a"] != "b" ||
-		!slices.Equal(c.networks, []string{"codebox-x", "podman"}) || !slices.Equal(c.caps, []string{"CAP_CHOWN"}) {
+		!slices.Equal(c.networks, []string{"codebox-x", "podman"}) || !slices.Equal(c.caps, []string{"CAP_CHOWN"}) ||
+		c.image != "i1id" {
 		t.Errorf("container = %+v, %v", c, err)
 	}
 
@@ -100,7 +101,8 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 	}
 
 	img, err := cli.image(ctx, "i1")
-	if err != nil || img == nil || img.id != "i1id" || img.labels["a"] != "b" {
+	if err != nil || img == nil || img.id != "i1id" || img.labels["a"] != "b" ||
+		!slices.Equal(img.tags, []string{"localhost/codebox-x:k", "localhost/backup:1"}) {
 		t.Errorf("image = %+v, %v", img, err)
 	}
 
@@ -175,7 +177,7 @@ func TestPodmanCLI_LookupFailures(t *testing.T) {
 
 func TestPodmanCLI_Changes(t *testing.T) {
 	cli, calls := scripted(map[string]func() ([]byte, error){
-		"create --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
+		"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
 			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k": answer(
 			"c1id\n"),
@@ -234,7 +236,7 @@ func TestPodmanCLI_Changes(t *testing.T) {
 		{"volume create --label a=1 --label b=2 codebox-x-home", ""},
 		{"network create --label m=true --subnet 10.89.250.0/24 --gateway 10.89.250.1 --ip-range 10.89.250.0/25 " +
 			"--route 10.0.0.0/8,10.89.250.254 --route 100.64.0.0/10,10.89.250.254 codebox-x", ""},
-		{"create --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
+		{"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
 			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k", ""},
 		{"start c1id", ""},
@@ -375,7 +377,7 @@ func TestPodmanCLI_CreateContainerFailures(t *testing.T) {
 	spec := containerSpec{name: "codebox-x", hostname: "codebox-x", image: "img"}
 
 	cli, _ := scripted(map[string]func() ([]byte, error){
-		"create --name codebox-x --hostname codebox-x --systemd always img": answer("\n"),
+		"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always img": answer("\n"),
 	})
 
 	if _, err := cli.createContainer(t.Context(), spec); err == nil {
@@ -383,7 +385,7 @@ func TestPodmanCLI_CreateContainerFailures(t *testing.T) {
 	}
 
 	cli, _ = scripted(map[string]func() ([]byte, error){
-		"create --name codebox-x --hostname codebox-x --systemd always img": exitWith(125),
+		"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always img": exitWith(125),
 	})
 
 	if _, err := cli.createContainer(t.Context(), spec); exitCode(err) != 125 {
@@ -446,14 +448,21 @@ func TestRunPodman(t *testing.T) {
 		for name, value := range map[string]string{
 			"TAILSCALE_AUTHKEY": "tskey-auth-secret", "HCLOUD_TOKEN": "hcloud-secret", "GH_TOKEN": "ghp-secret",
 			"CONTAINER_HOST": "ssh://elsewhere", "XDG_RUNTIME_DIR": "/run/user/1000",
-			"CONTAINERS_CONF": "/etc/containers/x.conf", "https_proxy": "http://proxy:3128",
+			"CONTAINERS_CONF": "/etc/containers/x.conf", "https_proxy": "http://user:password@proxy:3128",
 		} {
 			t.Setenv(name, value)
 		}
 
-		out, err := runPodman(t.Context(), nil, "create")
-		if want := "||||/run/user/1000|/etc/containers/x.conf|http://proxy:3128"; err != nil || string(out) != want {
-			t.Errorf("podman saw %q (%v), want %q: what it reads, and no credential", out, err, want)
+		// The proxy, which may hold its password, for a build alone.
+		for command, want := range map[string]string{
+			"create": "||||/run/user/1000|/etc/containers/x.conf|",
+			"exec":   "||||/run/user/1000|/etc/containers/x.conf|",
+			"build":  "||||/run/user/1000|/etc/containers/x.conf|http://user:password@proxy:3128",
+		} {
+			out, err := runPodman(t.Context(), nil, command)
+			if err != nil || string(out) != want {
+				t.Errorf("podman %s saw %q (%v), want %q: what it reads, and no credential", command, out, err, want)
+			}
 		}
 	})
 

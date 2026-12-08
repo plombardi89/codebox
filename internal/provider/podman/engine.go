@@ -94,6 +94,9 @@ type container struct {
 	// networks are the networks it is on, and caps its effective
 	// capabilities, as "CAP_NET_ADMIN" and so on.
 	networks, caps []string
+
+	// image is the ID of the image it was made from.
+	image string
 }
 
 // running reports whether the container is running.
@@ -118,6 +121,9 @@ type volume struct {
 type image struct {
 	id     string
 	labels map[string]string
+
+	// tags are the names it has, if any.
+	tags []string
 }
 
 // network is a podman network, as an engine reports it, or as one is
@@ -187,7 +193,7 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 	var stdout, stderr bytes.Buffer
 
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: podman, with arguments codebox builds.
-	cmd.Env = podmanEnv(os.Environ())
+	cmd.Env = podmanEnv(os.Environ(), len(args) > 0 && args[0] == "build")
 	cmd.Stdin = stdin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -205,13 +211,20 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 
 // podmanEnvNames and podmanEnvPrefixes are the environment variables podman
 // is run with: what it, and the tools it runs, read -- where the user's
-// files and sockets are, the locale, its own settings and the registries',
-// proxies -- and nothing else. podman passes its environment into every
-// container it creates when containers.conf sets env_host: the auth key a
-// box is given only on its standard input, and any other credential in
-// codebox's environment, would otherwise be there for an agent on the box
-// to read. CONTAINER_HOST and CONTAINER_CONNECTION, which point podman
-// elsewhere, are not passed either.
+// files and sockets are, the locale, its own settings and the registries'
+// -- and nothing else. podman passes its environment into every container
+// it creates when containers.conf sets env_host: the auth key a box is
+// given only on its standard input, and any other credential in codebox's
+// environment, would otherwise be there for an agent on the box to read.
+// CONTAINER_HOST and CONTAINER_CONNECTION, which point podman elsewhere,
+// are not passed either.
+//
+// proxyEnvNames are passed to a build alone, which fetches what every box
+// has, and which passes them to its steps but keeps them out of the image.
+// podman passes them into a container it creates, too, unless told not to,
+// and they may hold the proxy's password; a box goes without, as a cloud
+// VM does, and its services, which systemd starts with an environment of
+// their own, never had them.
 //
 //nolint:gochecknoglobals // Effectively constants; Go has no const slices.
 var (
@@ -219,19 +232,20 @@ var (
 		"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LANGUAGE", "TZ",
 		"DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "REGISTRY_AUTH_FILE", "STORAGE_DRIVER", "STORAGE_OPTS",
 		"SSL_CERT_FILE", "SSL_CERT_DIR",
-		"http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 	}
 	podmanEnvPrefixes = []string{"XDG_", "LC_", "CONTAINERS_", "BUILDAH_", "PODMAN_"}
+	proxyEnvNames     = []string{"http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"}
 )
 
 // podmanEnv returns of environ, codebox's environment, what podman is run
-// with.
-func podmanEnv(environ []string) []string {
+// with, and, with proxies, for a build, the proxy settings too.
+func podmanEnv(environ []string, proxies bool) []string {
 	return slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
 
 		return !slices.Contains(podmanEnvNames, name) &&
-			!slices.ContainsFunc(podmanEnvPrefixes, func(p string) bool { return strings.HasPrefix(name, p) })
+			!slices.ContainsFunc(podmanEnvPrefixes, func(p string) bool { return strings.HasPrefix(name, p) }) &&
+			(!proxies || !slices.Contains(proxyEnvNames, name))
 	})
 }
 
@@ -319,6 +333,7 @@ func (p *podmanCLI) container(ctx context.Context, ref string) (*container, erro
 			Networks map[string]json.RawMessage
 		}
 		EffectiveCaps []string
+		Image         string
 	}
 
 	if err := p.inspect(ctx, "container", ref, &found); err != nil || len(found) == 0 {
@@ -329,7 +344,7 @@ func (p *podmanCLI) container(ctx context.Context, ref string) (*container, erro
 
 	return &container{
 		id: c.ID, name: c.Name, status: c.State.Status, labels: c.Config.Labels,
-		networks: slices.Sorted(maps.Keys(c.NetworkSettings.Networks)), caps: c.EffectiveCaps,
+		networks: slices.Sorted(maps.Keys(c.NetworkSettings.Networks)), caps: c.EffectiveCaps, image: c.Image,
 	}, nil
 }
 
@@ -483,15 +498,16 @@ func (p *podmanCLI) image(ctx context.Context, ref string) (*image, error) {
 	}
 
 	var found []struct {
-		ID     string `json:"Id"`
-		Labels map[string]string
+		ID       string `json:"Id"`
+		Labels   map[string]string
+		RepoTags []string
 	}
 
 	if err := p.inspect(ctx, "image", ref, &found); err != nil || len(found) == 0 {
 		return nil, err
 	}
 
-	return &image{id: found[0].ID, labels: found[0].Labels}, nil
+	return &image{id: found[0].ID, labels: found[0].Labels, tags: found[0].RepoTags}, nil
 }
 
 // labelArgs returns labels as podman's --label options.
@@ -538,8 +554,14 @@ func (p *podmanCLI) createNetwork(ctx context.Context, spec network) error {
 	return err
 }
 
+// createContainer creates the container from the image codebox has, never
+// one pulled, whatever containers.conf says, and passes it no proxy
+// settings.
 func (p *podmanCLI) createContainer(ctx context.Context, spec containerSpec) (string, error) {
-	args := []string{"create", "--name", spec.name, "--hostname", spec.hostname, "--systemd", "always"}
+	args := []string{
+		"create", "--pull=never", "--http-proxy=false",
+		"--name", spec.name, "--hostname", spec.hostname, "--systemd", "always",
+	}
 	if spec.network != "" {
 		args = append(args, "--network", spec.network)
 	}

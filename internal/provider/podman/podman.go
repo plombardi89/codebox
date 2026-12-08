@@ -414,6 +414,12 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 // the box's. One labeled for another box is noted in res, and left alone, as
 // is a container that holds the name of the box's but is not the box's own,
 // recorded or not: the box's next container needs the name.
+//
+// A container is taken for the box's by its name only if none is recorded,
+// and it was made from the box's image, if it has one: one made by a create
+// cut short before it was recorded. Labels alone do not tell: a 'podman
+// commit' of the box's container makes an image with its labels, and so has
+// a container made from that.
 func (p *podmanProvider) findUnrecorded(
 	ctx context.Context, st *state.Box, n names, owned, ownedContainer, ownedNetwork func(map[string]string) bool,
 	res *boxResources,
@@ -422,21 +428,6 @@ func (p *podmanProvider) findUnrecorded(
 		p.log.Warn("found the box's unrecorded "+what, "name", st.Name, recordKey, ref)
 		st.EnsureProviderData()
 		st.ProviderData[recordKey] = ref
-	}
-
-	c, err := p.engine.container(ctx, n.container)
-	if err != nil {
-		return fmt.Errorf("looking up container %s: %w", n.container, err)
-	}
-
-	switch {
-	case c == nil:
-	case res.container != nil && c.id == res.container.id:
-	case res.container == nil && ownedContainer(c.labels):
-		res.container = c
-		record("container", KeyContainerID, c.id)
-	default:
-		res.foreign = append(res.foreign, "container "+n.container)
 	}
 
 	for _, v := range []struct {
@@ -476,6 +467,28 @@ func (p *podmanProvider) findUnrecorded(
 		default:
 			res.foreign = append(res.foreign, "image "+n.image)
 		}
+	}
+
+	// The image the box's container is made from: the one recorded, or,
+	// with none, the box's image, found by its tag.
+	built := st.ProviderData[KeyImageID]
+	if built == "" && res.image != nil {
+		built = res.image.id
+	}
+
+	c, err := p.engine.container(ctx, n.container)
+	if err != nil {
+		return fmt.Errorf("looking up container %s: %w", n.container, err)
+	}
+
+	switch {
+	case c == nil:
+	case res.container != nil && c.id == res.container.id:
+	case st.ProviderData[KeyContainerID] == "" && ownedContainer(c.labels) && (built == "" || c.image == built):
+		res.container = c
+		record("container", KeyContainerID, c.id)
+	default:
+		res.foreign = append(res.foreign, "container "+n.container)
 	}
 
 	if st.ProviderData[KeyNetwork] == "" {
@@ -594,13 +607,7 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 	st.VMID = c.id
 
 	// It is kept off the networks around it, or not started.
-	if res.network != nil {
-		if err := checkNetwork(res.network); err != nil {
-			return err
-		}
-	}
-
-	if err := checkContainer(c, resourceNames(st.Name, req.KeyID).network); err != nil {
+	if err := p.checkKeptOff(ctx, st, req.KeyID, c, resourceNames(st.Name, req.KeyID)); err != nil {
 		return err
 	}
 
@@ -764,9 +771,9 @@ func (p *podmanProvider) ensureNetwork(
 	return req.SaveCheckpoint()
 }
 
-// checkBoxContainer checks the box's container, id, is kept off the
+// checkBoxContainer checks the box's new container, id, is kept off the
 // networks around it, before it is started or given the key.
-func (p *podmanProvider) checkBoxContainer(ctx context.Context, id string, n names) error {
+func (p *podmanProvider) checkBoxContainer(ctx context.Context, st *state.Box, key, id string, n names) error {
 	c, err := p.engine.container(ctx, id)
 	if err != nil {
 		return fmt.Errorf("looking up container %s: %w", id, err)
@@ -776,7 +783,35 @@ func (p *podmanProvider) checkBoxContainer(ctx context.Context, id string, n nam
 		return fmt.Errorf("container %s is gone", id)
 	}
 
-	return checkContainer(c, n.network)
+	return p.checkKeptOff(ctx, st, key, c, n)
+}
+
+// checkKeptOff checks, just before the box's container c is started, or
+// resumed, that it is kept off the networks around it: that it is on the
+// box's network alone, without the capabilities that would let root on the
+// box change its routes, and that the network, looked up afresh, is the
+// box's, as codebox creates one. podman attaches a container to a network
+// by its name, which another network may have taken since it was checked.
+func (p *podmanProvider) checkKeptOff(ctx context.Context, st *state.Box, key string, c *container, n names) error {
+	if err := checkContainer(c, n.network); err != nil {
+		return err
+	}
+
+	nw, err := p.engine.network(ctx, n.network)
+	if err != nil {
+		return fmt.Errorf("looking up network %s: %w", n.network, err)
+	}
+
+	switch {
+	case nw == nil:
+		return fmt.Errorf("network %s, which box %q's container is on, is gone: %w; 'codebox up %s "+
+			"--recreate' makes the box again", n.network, st.Name, errUnsafeNetwork, st.Name)
+	case !provider.OwnedBy(nw.labels, st.Name, key) || nw.labels[labelKind] != kindNetwork:
+		return fmt.Errorf("network %s, which box %q's container is on, is not labeled as the box's: %w",
+			n.network, st.Name, provider.ErrNotOwned)
+	}
+
+	return checkNetwork(nw)
 }
 
 // CheckRebuild implements provider.Provider. It refuses what the create
@@ -894,8 +929,9 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 
 	p.log.Info("creating the box's container", "name", st.Name, "container", n.container)
 
+	// From the image built, by its ID: the tag may have been moved since.
 	id, err := p.engine.createContainer(ctx, containerSpec{
-		name: n.container, hostname: n.hostname, image: n.image, network: n.network,
+		name: n.container, hostname: n.hostname, image: imageID, network: n.network,
 		labels: withKind(labels, kindContainer), capDrop: droppedCaps,
 		mounts: []mount{{n.homeVolume, homePath}, {n.tailscaleVolume, tailscalePath}},
 	})
@@ -914,7 +950,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return err
 	}
 
-	if err := p.checkBoxContainer(ctx, id, n); err != nil {
+	if err := p.checkBoxContainer(ctx, st, key, id, n); err != nil {
 		return err
 	}
 
@@ -1000,7 +1036,10 @@ func (p *podmanProvider) removePreviousImages(ctx context.Context, st *state.Box
 }
 
 // dropPreviousImage removes the image id a rebuild replaced, unless it is
-// gone, not the box's, or the box's image still.
+// gone, not the box's, or the box's image still -- or has a tag, which only
+// something else can have given it, once the box's moved to the new image:
+// that is kept, as whatever tagged it wants it, and no longer codebox's to
+// remove.
 func (p *podmanProvider) dropPreviousImage(ctx context.Context, st *state.Box, key, id string) error {
 	img, err := p.engine.image(ctx, id)
 	if err != nil || img == nil || !provider.OwnedBy(img.labels, st.Name, key) {
@@ -1012,6 +1051,13 @@ func (p *podmanProvider) dropPreviousImage(ctx context.Context, st *state.Box, k
 		if err != nil || (current != nil && current.id == img.id) {
 			return err
 		}
+	}
+
+	if len(img.tags) > 0 {
+		p.log.Info("keeping an image the box's was rebuilt from, which has been tagged since",
+			"name", st.Name, "image", id, "tags", img.tags)
+
+		return nil
 	}
 
 	return p.engine.removeImage(ctx, id)
