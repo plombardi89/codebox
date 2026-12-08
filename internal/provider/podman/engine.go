@@ -38,6 +38,12 @@ type engine interface {
 	// as their standard input, and returns their output.
 	exec(ctx context.Context, id string, stdin io.Reader, args ...string) ([]byte, error)
 
+	// loginState returns the state of Tailscale in the running container
+	// id, once tailscaled has started and settled: "Running" once it is on
+	// the tailnet, "NeedsLogin" if it has never joined, or its machine was
+	// removed from the tailnet, and so on.
+	loginState(ctx context.Context, id string) (string, error)
+
 	removeContainer(ctx context.Context, id string) error
 	removeVolume(ctx context.Context, name string) error
 	removeImage(ctx context.Context, ref string) error
@@ -396,6 +402,38 @@ func (p *podmanCLI) exec(ctx context.Context, id string, stdin io.Reader, args .
 	}
 
 	return p.run(ctx, stdin, append(append(flags, id), args...)...)
+}
+
+// loginStateScript prints Tailscale's backend state once tailscaled has
+// started, and has left the states it passes through as it starts, or once
+// a minute has passed, whatever the state.
+const loginStateScript = `i=0
+until [ -S /run/tailscale/tailscaled.sock ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 60 ]; then echo "tailscaled did not start" >&2; exit 1; fi
+	sleep 1
+done
+i=0
+while :; do
+	state=$(tailscale status --json --peers=false 2>/dev/null |
+		sed -n 's/^ *"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1)
+	case "$state" in
+	"" | NoState | Starting) ;;
+	*) echo "$state"; exit 0 ;;
+	esac
+	i=$((i + 1))
+	if [ "$i" -gt 60 ]; then echo "${state:-unknown}"; exit 0; fi
+	sleep 1
+done
+`
+
+func (p *podmanCLI) loginState(ctx context.Context, id string) (string, error) {
+	out, err := p.exec(ctx, id, nil, "sh", "-c", loginStateScript)
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (p *podmanCLI) removeContainer(ctx context.Context, id string) error {

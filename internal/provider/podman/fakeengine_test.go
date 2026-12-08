@@ -23,6 +23,10 @@ type fakeEngine struct {
 	// mounts are the volumes and image each container uses, by its ID.
 	uses map[string]containerSpec
 
+	// joined are the containers on the tailnet, by ID: those the join script
+	// ran in, and that have not logged out since.
+	joined map[string]bool
+
 	nextID  int
 	writes  int
 	onWrite func()
@@ -57,6 +61,7 @@ func newFakeEngine() *fakeEngine {
 		images:     map[string]*fakeImage{},
 		networks:   map[string]*network{},
 		uses:       map[string]containerSpec{},
+		joined:     map[string]bool{},
 		fail:       map[string]error{},
 	}
 }
@@ -324,7 +329,33 @@ func (f *fakeEngine) exec(_ context.Context, id string, stdin io.Reader, args ..
 		return []byte(f.execOutput), failed
 	}
 
+	switch {
+	case len(args) > 2 && args[2] == joinScript:
+		f.joined[id] = true
+	case slices.Equal(args, []string{"tailscale", "logout"}):
+		delete(f.joined, id)
+	}
+
 	return nil, nil
+}
+
+func (f *fakeEngine) loginState(_ context.Context, id string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if err := f.fail["loginState"]; err != nil {
+		return "", err
+	}
+
+	if c, ok := f.containers[id]; !ok || !c.running() {
+		return "", fmt.Errorf("container %s is not running", id)
+	}
+
+	if f.joined[id] {
+		return "Running", nil
+	}
+
+	return "NeedsLogin", nil
 }
 
 func (f *fakeEngine) removeContainer(_ context.Context, id string) error {

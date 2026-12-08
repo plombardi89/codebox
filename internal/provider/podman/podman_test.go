@@ -385,3 +385,111 @@ func TestNew(t *testing.T) {
 		t.Errorf("ParseConfig = %v, %v", cfg, err)
 	}
 }
+
+// TestUp_AContainerNotOnTheTailnetIsMadeAfresh: a box resumed is given no
+// auth key, so a container not on the tailnet -- its create stopped before
+// it joined, or Tailscale removed its machine while it was stopped -- could
+// never join. 'up' removes it, keeping the box's volumes, and asks for a
+// create, which makes a new one, with them, and joins it.
+func TestUp_AContainerNotOnTheTailnetIsMadeAfresh(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T, p *podmanProvider, e *fakeEngine, req provider.Request){
+		"its create stopped before it joined": func(t *testing.T, p *podmanProvider, e *fakeEngine, req provider.Request) {
+			t.Helper()
+
+			e.fail["start"] = errFake
+
+			if err := p.Up(t.Context(), req); !errors.Is(err, errFake) {
+				t.Fatalf("creating Up = %v, want the failed start", err)
+			}
+
+			delete(e.fail, "start")
+		},
+		"its machine was removed from the tailnet": func(t *testing.T, p *podmanProvider, e *fakeEngine, req provider.Request) {
+			t.Helper()
+
+			if err := p.Up(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := p.Down(t.Context(), existing(req)); err != nil {
+				t.Fatal(err)
+			}
+
+			clear(e.joined)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, e := newTestProvider()
+			req := newRequest(t)
+			setup(t, p, e, req)
+
+			st := req.Box
+			first := st.ProviderData[KeyContainerID]
+			home := e.volumes[st.ProviderData[KeyHomeVolume]]
+
+			if first == "" || home == nil {
+				t.Fatalf("the box records container %q and home volume %v", first, home)
+			}
+
+			if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
+				t.Fatalf("resuming Up = %v, want ErrNeedsCreate", err)
+			}
+
+			if _, ok := e.containers[first]; ok || st.ProviderData[KeyContainerID] != "" || st.VMID != "" {
+				t.Errorf("the container not on the tailnet is left, or recorded")
+			}
+
+			if err := p.Up(t.Context(), req); err != nil {
+				t.Fatalf("creating Up: %v", err)
+			}
+
+			if id := st.ProviderData[KeyContainerID]; id == first || !e.joined[id] {
+				t.Errorf("container %s, joined %v; want a new one, on the tailnet", id, e.joined[id])
+			}
+
+			if e.volumes[st.ProviderData[KeyHomeVolume]] != home {
+				t.Error("the box's home volume was replaced")
+			}
+		})
+	}
+}
+
+// TestUp_ACreateAgainOfAContainerNotOnTheTailnet: a create request finds
+// such a container too, and makes a new one in its place.
+func TestUp_ACreateAgainOfAContainerNotOnTheTailnet(t *testing.T) {
+	p, e := newTestProvider()
+	req := newRequest(t)
+	e.fail["start"] = errFake
+
+	if err := p.Up(t.Context(), req); !errors.Is(err, errFake) {
+		t.Fatalf("creating Up = %v, want the failed start", err)
+	}
+
+	delete(e.fail, "start")
+
+	first := req.Box.VMID
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("creating Up again: %v", err)
+	}
+
+	if req.Box.VMID == first || !e.joined[req.Box.VMID] || len(e.containers) != 1 {
+		t.Errorf("container %s of %d, joined %v; want a new one, alone, on the tailnet",
+			req.Box.VMID, len(e.containers), e.joined[req.Box.VMID])
+	}
+}
+
+func TestUp_TailscaleStateUnknown(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	e.fail["loginState"] = errFake
+
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, errFake) ||
+		!strings.Contains(err.Error(), "on the tailnet") {
+		t.Errorf("resuming Up = %v, want the failure to find out", err)
+	}
+
+	if len(e.containers) != 1 {
+		t.Error("the container was removed")
+	}
+}

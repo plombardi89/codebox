@@ -228,6 +228,21 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 }
 
+func TestPodmanCLI_LoginState(t *testing.T) {
+	cli, _ := scripted(map[string]func() ([]byte, error){
+		"exec c1 sh -c " + loginStateScript: answer("NeedsLogin\n"),
+		"exec c2 sh -c " + loginStateScript: exitWith(1),
+	})
+
+	if state, err := cli.loginState(t.Context(), "c1"); state != "NeedsLogin" || err != nil {
+		t.Errorf("loginState = %q, %v", state, err)
+	}
+
+	if _, err := cli.loginState(t.Context(), "c2"); exitCode(err) != 1 {
+		t.Errorf("loginState of a box whose tailscaled did not start: %v, want the failure", err)
+	}
+}
+
 func TestPodmanCLI_CreateContainerFailures(t *testing.T) {
 	spec := containerSpec{name: "codebox-x", hostname: "codebox-x", image: "img"}
 

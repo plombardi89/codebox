@@ -377,13 +377,26 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	if res.container != nil {
-		return p.resume(ctx, st, res.container)
-	}
+	if c := res.container; c != nil {
+		joined, err := p.resume(ctx, st, c)
+		if err != nil || joined {
+			return err
+		}
 
-	// A container deleted outside codebox must not wedge the box: its
-	// record is dropped, and a new one is made.
-	if id := st.ProviderData[KeyContainerID]; id != "" {
+		// A box resumed is given no auth key, so this container can never
+		// join: it goes, and a new one is made, with the box's volumes.
+		p.log.Warn("the box's container is not on the tailnet: its create stopped before it joined, or "+
+			"Tailscale removed its machine; making a new container, keeping the box's home",
+			"name", st.Name)
+
+		if err := p.engine.removeContainer(ctx, c.id); err != nil {
+			return fmt.Errorf("removing container %s: %w", c.name, err)
+		}
+
+		delete(st.ProviderData, KeyContainerID)
+	} else if id := st.ProviderData[KeyContainerID]; id != "" {
+		// A container deleted outside codebox must not wedge the box: its
+		// record is dropped, and a new one is made.
 		p.log.Warn("recorded container no longer exists", "name", st.Name, "container_id", id)
 		delete(st.ProviderData, KeyContainerID)
 	}
@@ -397,22 +410,34 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 	return p.create(ctx, req, res)
 }
 
-// resume starts the box's container, if it is not running. Tailscale's state
-// is in a volume of its own, so the box is back on the tailnet as before.
-func (p *podmanProvider) resume(ctx context.Context, st *state.Box, c *container) error {
+// resume starts the box's container, if it is not running, and reports
+// whether it is on the tailnet. Tailscale's state is in a volume of its own,
+// so a box is back on the tailnet as before -- unless it never joined, its
+// create stopped first, or Tailscale removed its machine, as it does an
+// ephemeral one's once it has been offline a while.
+func (p *podmanProvider) resume(ctx context.Context, st *state.Box, c *container) (bool, error) {
 	st.VMID = c.id
 
 	if !c.running() {
 		p.log.Info("starting the box's container", "name", st.Name, "status", c.status)
 
 		if err := p.engine.start(ctx, c.id); err != nil {
-			return fmt.Errorf("starting container %s: %w", c.name, err)
+			return false, fmt.Errorf("starting container %s: %w", c.name, err)
 		}
+	}
+
+	login, err := p.engine.loginState(ctx, c.id)
+	if err != nil {
+		return false, fmt.Errorf("finding whether box %q is on the tailnet: %w", st.Name, err)
+	}
+
+	if login == "NeedsLogin" {
+		return false, nil
 	}
 
 	st.SetUp("")
 
-	return nil
+	return true, nil
 }
 
 // checkCreate refuses to create the box's container, as req asks, among res,
