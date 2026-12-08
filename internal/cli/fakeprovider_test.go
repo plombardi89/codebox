@@ -38,8 +38,11 @@ type fakeProvider struct {
 	idsBeforeFailure map[string]string
 
 	// vmMissing makes Up behave as if the box's VM is gone: it returns
-	// provider.ErrNeedsCreate unless the request can create one.
+	// provider.ErrNeedsCreate unless the request can create one. needsJoin
+	// makes it behave as if the VM is not on the tailnet: it returns
+	// provider.ErrNeedsJoin unless the request has an auth key.
 	vmMissing bool
+	needsJoin bool
 
 	// createErr, when set, is returned by Up for a request that creates
 	// the VM.
@@ -123,6 +126,10 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 
 	if f.vmMissing && req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
+	}
+
+	if f.needsJoin && req.TailscaleAuthKey.IsZero() {
+		return provider.ErrNeedsJoin
 	}
 
 	if f.onCreate != nil && !req.UserData.IsZero() {

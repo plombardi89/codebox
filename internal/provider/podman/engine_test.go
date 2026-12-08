@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // exited is a command that exited with code.
@@ -269,17 +270,60 @@ func TestPodmanCLI_Info(t *testing.T) {
 }
 
 func TestPodmanCLI_LoginState(t *testing.T) {
-	cli, _ := scripted(map[string]func() ([]byte, error){
-		"exec c1 sh -c " + loginStateScript: answer("NeedsLogin\n"),
-		"exec c2 sh -c " + loginStateScript: exitWith(1),
-	})
+	settle, poll := tailscaleSettle, statePoll
+	tailscaleSettle, statePoll = 200*time.Millisecond, time.Millisecond
 
-	if state, err := cli.loginState(t.Context(), "c1"); state != "NeedsLogin" || err != nil {
-		t.Errorf("loginState = %q, %v", state, err)
+	t.Cleanup(func() { tailscaleSettle, statePoll = settle, poll })
+
+	// states answers 'tailscale status --json' with each in turn, the last
+	// for good; a state is reported with a non-zero exit, as tailscale does
+	// in some.
+	states := func(each ...string) func() ([]byte, error) {
+		return func() ([]byte, error) {
+			state := each[0]
+			if len(each) > 1 {
+				each = each[1:]
+			}
+
+			if state == "garbage" {
+				return []byte("not json"), nil
+			}
+
+			return []byte(`{"Version":"1.106.4","BackendState":"` + state + `"}`), exited{1}
+		}
 	}
 
-	if _, err := cli.loginState(t.Context(), "c2"); exitCode(err) != 1 {
-		t.Errorf("loginState of a box whose tailscaled did not start: %v, want the failure", err)
+	status := "tailscale status --json --peers=false"
+
+	cli, _ := scripted(map[string]func() ([]byte, error){
+		"exec settles sh -c " + waitForTailscaled:  answer(""),
+		"exec settles " + status:                   states("NoState", "Starting", "NeedsLogin"),
+		"exec starting sh -c " + waitForTailscaled: answer(""),
+		"exec starting " + status:                  states("Starting"),
+		"exec garbage sh -c " + waitForTailscaled:  answer(""),
+		"exec garbage " + status:                   states("garbage"),
+		"exec nodaemon sh -c " + waitForTailscaled: exitWith(1),
+	})
+
+	for id, want := range map[string]string{"settles": "NeedsLogin", "starting": "Starting"} {
+		if state, err := cli.loginState(t.Context(), id); state != want || err != nil {
+			t.Errorf("%s: loginState = %q, %v; want %q", id, state, err, want)
+		}
+	}
+
+	if _, err := cli.loginState(t.Context(), "garbage"); err == nil {
+		t.Error("unreadable status: want an error")
+	}
+
+	if _, err := cli.loginState(t.Context(), "nodaemon"); exitCode(err) != 1 {
+		t.Errorf("tailscaled never started: %v, want the failure", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := cli.loginState(ctx, "starting"); !errors.Is(err, context.Canceled) {
+		t.Errorf("interrupted: %v, want the interrupt", err)
 	}
 }
 

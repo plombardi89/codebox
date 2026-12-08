@@ -23,6 +23,14 @@ import (
 // again.
 var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created")
 
+// ErrNeedsJoin is returned by Provider.Up when the box's VM exists but is not
+// on the tailnet -- it never joined, or its machine was removed from the
+// tailnet -- and the request carries no auth key to join it with.
+//
+// The caller calls Up again with Request.TailscaleAuthKey set, and nothing
+// else changed: the VM, and everything on it, is kept, and joined again.
+var ErrNeedsJoin = errors.New("the box's VM is not on the tailnet, and must join it again")
+
 // ErrNotOwned is returned when a cloud resource the box's state records
 // exists but is not marked as the box's (see OwnedBy): it belongs to another
 // box, such as one of the same name on another machine that took its name
@@ -158,8 +166,8 @@ type Request struct {
 	// TailscaleAuthKey is the auth key a tailnet box joins the tailnet with,
 	// and ExtraPackages the packages of its profile, for a provider that sets
 	// a box up itself rather than with UserData. They are set with UserData,
-	// and empty when resuming a box; the key is empty too for a box that does
-	// not join the tailnet.
+	// and empty when resuming a box -- but for the key, after ErrNeedsJoin;
+	// the key is empty too for a box that does not join the tailnet.
 	TailscaleAuthKey Secret
 	ExtraPackages    []string
 

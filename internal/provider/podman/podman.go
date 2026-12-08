@@ -453,25 +453,12 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 	}
 
 	if c := res.container; c != nil {
-		joined, err := p.resume(ctx, st, c)
-		if err != nil || joined {
-			return err
-		}
+		return p.resume(ctx, req, c)
+	}
 
-		// A box resumed is given no auth key, so this container can never
-		// join: it goes, and a new one is made, with the box's volumes.
-		p.log.Warn("the box's container is not on the tailnet: its create stopped before it joined, or "+
-			"Tailscale removed its machine; making a new container, keeping the box's home",
-			"name", st.Name)
-
-		if err := p.engine.removeContainer(ctx, c.id); err != nil {
-			return fmt.Errorf("removing container %s: %w", c.name, err)
-		}
-
-		delete(st.ProviderData, KeyContainerID)
-	} else if id := st.ProviderData[KeyContainerID]; id != "" {
-		// A container deleted outside codebox must not wedge the box: its
-		// record is dropped, and a new one is made.
+	// A container deleted outside codebox must not wedge the box: its
+	// record is dropped, and a new one is made.
+	if id := st.ProviderData[KeyContainerID]; id != "" {
 		p.log.Warn("recorded container no longer exists", "name", st.Name, "container_id", id)
 		delete(st.ProviderData, KeyContainerID)
 	}
@@ -485,12 +472,15 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 	return p.create(ctx, req, res)
 }
 
-// resume starts the box's container, if it is not running, and reports
-// whether it is on the tailnet. Tailscale's state is in a volume of its own,
-// so a box is back on the tailnet as before -- unless it never joined, its
-// create stopped first, or Tailscale removed its machine, as it does an
-// ephemeral one's once it has been offline a while.
-func (p *podmanProvider) resume(ctx context.Context, st *state.Box, c *container) (bool, error) {
+// resume starts the box's container, if it is not running, and makes sure
+// it is on the tailnet. Tailscale's state is in a volume of its own, so a
+// box is back on the tailnet as before -- unless it never joined, its create
+// stopped first, or Tailscale removed its machine, as it does an ephemeral
+// one's once it has been offline a while. Such a box is joined again, with
+// the request's auth key; without one, Up asks for it, with
+// provider.ErrNeedsJoin. The container, and what is on it, is kept.
+func (p *podmanProvider) resume(ctx context.Context, req provider.Request, c *container) error {
+	st := req.Box
 	st.VMID = c.id
 
 	switch {
@@ -498,29 +488,47 @@ func (p *podmanProvider) resume(ctx context.Context, st *state.Box, c *container
 		p.log.Info("unpausing the box's container", "name", st.Name)
 
 		if err := p.engine.unpause(ctx, c.id); err != nil {
-			return false, fmt.Errorf("unpausing container %s: %w", c.name, err)
+			return fmt.Errorf("unpausing container %s: %w", c.name, err)
 		}
 
 	case !c.running():
 		p.log.Info("starting the box's container", "name", st.Name, "status", c.status)
 
 		if err := p.engine.start(ctx, c.id); err != nil {
-			return false, fmt.Errorf("starting container %s: %w", c.name, err)
+			return fmt.Errorf("starting container %s: %w", c.name, err)
 		}
 	}
 
 	login, err := p.engine.loginState(ctx, c.id)
 	if err != nil {
-		return false, fmt.Errorf("finding whether box %q is on the tailnet: %w", st.Name, err)
+		return fmt.Errorf("finding whether box %q is on the tailnet: %w", st.Name, err)
 	}
 
-	if login == "NeedsLogin" {
-		return false, nil
+	switch login {
+	case "Running":
+
+	case "NeedsLogin", "Stopped":
+		if req.TailscaleAuthKey.IsZero() {
+			return fmt.Errorf("box %q is not on the tailnet (Tailscale on it reports %s): its create stopped "+
+				"before it joined, or Tailscale removed its machine: %w", st.Name, login, provider.ErrNeedsJoin)
+		}
+
+		if err := p.join(ctx, st, c.id, cloudinit.TailscaleHostname(st.Name), req.TailscaleAuthKey); err != nil {
+			return err
+		}
+
+	case "NeedsMachineAuth":
+		return fmt.Errorf("box %q has joined the tailnet, and is waiting to be approved in the Tailscale admin "+
+			"console", st.Name)
+
+	default:
+		return fmt.Errorf("box %q is not on the tailnet: Tailscale on it reports %s; 'tailscale status' "+
+			"on the box, through 'podman exec', may say why", st.Name, login)
 	}
 
 	st.SetUp("")
 
-	return true, nil
+	return nil
 }
 
 // checkCreate refuses to create the box's container, as req asks, among res,
@@ -856,11 +864,8 @@ exit "$status"
 `
 
 // join joins the box's container, id, to the tailnet as hostname, with
-// authKey.
-//
-// A container that cannot join is removed again: a box resumed is not given
-// an auth key, so it could never join afterward, while one with no
-// container is created afresh by the next 'up'. Its volumes stay.
+// authKey. A container that cannot join is kept, with whatever is on it: the
+// next 'up' finds it not on the tailnet, and joins it again.
 func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname string, authKey provider.Secret) error {
 	p.log.Info("joining the box to the tailnet", "name", st.Name, "hostname", hostname)
 
@@ -890,15 +895,6 @@ func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname s
 	if ctx.Err() != nil {
 		return errors.Join(joinErr, ctx.Err())
 	}
-
-	p.log.Warn("removing the container that could not join the tailnet", "name", st.Name)
-
-	if rmErr := p.engine.removeContainer(ctx, id); rmErr != nil {
-		return errors.Join(joinErr, fmt.Errorf("removing its container: %w", rmErr))
-	}
-
-	delete(st.ProviderData, KeyContainerID)
-	st.VMID = ""
 
 	return fmt.Errorf("%w; the auth key may be invalid, expired or awaiting approval in the Tailscale admin "+
 		"console. 'codebox up %s' tries again", joinErr, st.Name)

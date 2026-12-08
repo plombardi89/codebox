@@ -24,8 +24,10 @@ type fakeEngine struct {
 	uses map[string]containerSpec
 
 	// joined are the containers on the tailnet, by ID: those the join script
-	// ran in, and that have not logged out since.
+	// ran in, and that have not logged out since. states are what Tailscale
+	// in a container reports besides Running or NeedsLogin, by its ID.
 	joined map[string]bool
+	states map[string]string
 
 	nextID  int
 	writes  int
@@ -65,6 +67,7 @@ func newFakeEngine() *fakeEngine {
 		networks:   map[string]*network{},
 		uses:       map[string]containerSpec{},
 		joined:     map[string]bool{},
+		states:     map[string]string{},
 		fail:       map[string]error{},
 		how:        engineInfo{rootless: true},
 	}
@@ -389,11 +392,14 @@ func (f *fakeEngine) loginState(_ context.Context, id string) (string, error) {
 		return "", fmt.Errorf("container %s is not running", id)
 	}
 
-	if f.joined[id] {
+	switch {
+	case f.states[id] != "":
+		return f.states[id], nil
+	case f.joined[id]:
 		return "Running", nil
+	default:
+		return "NeedsLogin", nil
 	}
-
-	return "NeedsLogin", nil
 }
 
 func (f *fakeEngine) removeContainer(_ context.Context, id string) error {

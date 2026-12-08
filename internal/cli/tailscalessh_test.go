@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/hostkey"
+	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -635,5 +637,53 @@ func TestOpenSSH_ReachesATailscaleSSHBox(t *testing.T) {
 
 	if out, err := run(impostor); err == nil || !strings.Contains(out, "Host key verification failed") {
 		t.Errorf("ssh to a server with another host key = %v: %s", err, out)
+	}
+}
+
+// TestUp_ABoxNotOnTheTailnetJoinsAgain: a box whose VM exists but is not on
+// the tailnet is joined again with TAILSCALE_AUTHKEY, the provider asked
+// once more with the key and nothing else: the VM is kept, the box is not
+// taken for one being created, and its pinned host key is kept. Without a
+// key, 'up' says how to give one.
+func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
+	for _, withKey := range []bool{true, false} {
+		t.Run(fmt.Sprintf("key %v", withKey), func(t *testing.T) {
+			env := newTestEnv(t)
+			env.provider.needsJoin = true
+
+			if withKey {
+				t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+			} else {
+				t.Setenv("TAILSCALE_AUTHKEY", "")
+			}
+
+			writeExistingBox(t, env, tailscaleSSHBox(state.TailscaleSSHPort))
+			pin(t, env, newHostKey(t).PublicKey())
+
+			pinned := readKnownHosts(t, env)
+			err := env.run("up", "mybox", "--wait", "0")
+
+			if !withKey {
+				if !errors.Is(err, provider.ErrNeedsJoin) || !strings.Contains(err.Error(), "TAILSCALE_AUTHKEY") {
+					t.Errorf("up = %v, want ErrNeedsJoin, saying how to give a key", err)
+				}
+			} else if err != nil {
+				t.Fatalf("up: %v", err)
+			}
+
+			reqs := env.provider.upRequests
+			if withKey && (len(reqs) != 2 || reqs[1].TailscaleAuthKey.Reveal() != testAuthKey || !reqs[1].UserData.IsZero()) {
+				t.Errorf("the provider was asked %d times, the second with key %v and a create %v; want the key alone",
+					len(reqs), reqs[len(reqs)-1].TailscaleAuthKey.Reveal() == testAuthKey, !reqs[len(reqs)-1].UserData.IsZero())
+			}
+
+			if got := readKnownHosts(t, env); got != pinned {
+				t.Errorf("known_hosts = %q, want the pin kept: %q", got, pinned)
+			}
+
+			if st := loadState(t, env, "mybox"); withKey && st.Status != state.StatusUp {
+				t.Errorf("box recorded as %q, want up", st.Status)
+			}
+		})
 	}
 }

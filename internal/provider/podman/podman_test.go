@@ -132,11 +132,10 @@ func TestJoinScript_KeepsTheKeyOffTheCommandLine(t *testing.T) {
 	}
 }
 
-// TestCreate_ContainerThatCannotJoinIsRemoved: a box resumed is given no auth
-// key, so a container that could not join the tailnet would never join it.
-// It is removed, and the next create makes another, with the volumes and
-// image of the first.
-func TestCreate_ContainerThatCannotJoinIsRemoved(t *testing.T) {
+// TestCreate_AContainerThatCannotJoinIsKept: a container that cannot join the
+// tailnet is kept, with whatever is on it. The next 'up' finds it not on the
+// tailnet, asks for an auth key, and joins the same container with it.
+func TestCreate_AContainerThatCannotJoinIsKept(t *testing.T) {
 	p, e := newTestProvider()
 	e.fail["exec"] = errFake
 	e.execOutput = "backend error: invalid key: unable to validate API key\n"
@@ -149,28 +148,32 @@ func TestCreate_ContainerThatCannotJoinIsRemoved(t *testing.T) {
 		t.Fatalf("Up = %v, want the join's failure, and how to try again", err)
 	}
 
-	if len(e.containers) != 0 || st.ProviderData[KeyContainerID] != "" || st.VMID != "" {
-		t.Errorf("the container is left: %d containers, recorded %q, VMID %q",
-			len(e.containers), st.ProviderData[KeyContainerID], st.VMID)
-	}
-
-	if len(e.volumes) != 2 || len(e.images) != 1 {
-		t.Errorf("%d volumes and %d images left, want the box's two and one", len(e.volumes), len(e.images))
-	}
-
-	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
-		t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
+	id := st.ProviderData[KeyContainerID]
+	if _, ok := e.containers[id]; !ok || st.VMID != id {
+		t.Fatalf("the container is gone, or not recorded (%q)", id)
 	}
 
 	delete(e.fail, "exec")
 
-	if err := p.Up(t.Context(), req); err != nil {
-		t.Fatalf("creating Up again: %v", err)
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsJoin) {
+		t.Fatalf("resuming Up = %v, want ErrNeedsJoin", err)
 	}
 
-	if len(e.volumes) != 2 || st.Status != state.StatusUp {
-		t.Errorf("%d volumes, box %q; want the box up with the volumes it had", len(e.volumes), st.Status)
+	if err := p.Up(t.Context(), withKey(existing(req))); err != nil {
+		t.Fatalf("resuming Up with a key: %v", err)
 	}
+
+	if st.VMID != id || !e.joined[id] || st.Status != state.StatusUp {
+		t.Errorf("container %s, joined %v, box %q; want the same one, on the tailnet, up", st.VMID, e.joined[id], st.Status)
+	}
+}
+
+// withKey returns req with an auth key, as the CLI calls Up again after
+// provider.ErrNeedsJoin.
+func withKey(req provider.Request) provider.Request {
+	req.TailscaleAuthKey = provider.NewSecret(testAuthKey)
+
+	return req
 }
 
 // TestCreate_AFailedJoinNeverReportsTheKey: what a failed join reports is
@@ -402,12 +405,12 @@ func TestNew(t *testing.T) {
 	}
 }
 
-// TestUp_AContainerNotOnTheTailnetIsMadeAfresh: a box resumed is given no
-// auth key, so a container not on the tailnet -- its create stopped before
-// it joined, or Tailscale removed its machine while it was stopped -- could
-// never join. 'up' removes it, keeping the box's volumes, and asks for a
-// create, which makes a new one, with them, and joins it.
-func TestUp_AContainerNotOnTheTailnetIsMadeAfresh(t *testing.T) {
+// TestUp_AContainerNotOnTheTailnetJoinsAgain: a container not on the
+// tailnet -- its create stopped before it joined, or Tailscale removed its
+// machine while it was stopped -- is joined again, with whatever is on it:
+// 'up' asks for an auth key, removing nothing, and joins the same container
+// with it.
+func TestUp_AContainerNotOnTheTailnetJoinsAgain(t *testing.T) {
 	for name, setup := range map[string]func(t *testing.T, p *podmanProvider, e *fakeEngine, req provider.Request){
 		"its create stopped before it joined": func(t *testing.T, p *podmanProvider, e *fakeEngine, req provider.Request) {
 			t.Helper()
@@ -440,38 +443,30 @@ func TestUp_AContainerNotOnTheTailnetIsMadeAfresh(t *testing.T) {
 			setup(t, p, e, req)
 
 			st := req.Box
-			first := st.ProviderData[KeyContainerID]
-			home := e.volumes[st.ProviderData[KeyHomeVolume]]
+			id := st.ProviderData[KeyContainerID]
 
-			if first == "" || home == nil {
-				t.Fatalf("the box records container %q and home volume %v", first, home)
+			if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsJoin) {
+				t.Fatalf("resuming Up = %v, want ErrNeedsJoin", err)
 			}
 
-			if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
-				t.Fatalf("resuming Up = %v, want ErrNeedsCreate", err)
+			if _, ok := e.containers[id]; !ok || st.ProviderData[KeyContainerID] != id {
+				t.Fatal("the container was removed, or forgotten")
 			}
 
-			if _, ok := e.containers[first]; ok || st.ProviderData[KeyContainerID] != "" || st.VMID != "" {
-				t.Errorf("the container not on the tailnet is left, or recorded")
+			if err := p.Up(t.Context(), withKey(existing(req))); err != nil {
+				t.Fatalf("resuming Up with a key: %v", err)
 			}
 
-			if err := p.Up(t.Context(), req); err != nil {
-				t.Fatalf("creating Up: %v", err)
-			}
-
-			if id := st.ProviderData[KeyContainerID]; id == first || !e.joined[id] {
-				t.Errorf("container %s, joined %v; want a new one, on the tailnet", id, e.joined[id])
-			}
-
-			if e.volumes[st.ProviderData[KeyHomeVolume]] != home {
-				t.Error("the box's home volume was replaced")
+			if st.VMID != id || !e.joined[id] || st.Status != state.StatusUp {
+				t.Errorf("container %s, joined %v, box %q; want the same one, on the tailnet, up",
+					st.VMID, e.joined[id], st.Status)
 			}
 		})
 	}
 }
 
 // TestUp_ACreateAgainOfAContainerNotOnTheTailnet: a create request finds
-// such a container too, and makes a new one in its place.
+// such a container too, and joins it with its key.
 func TestUp_ACreateAgainOfAContainerNotOnTheTailnet(t *testing.T) {
 	p, e := newTestProvider()
 	req := newRequest(t)
@@ -489,9 +484,35 @@ func TestUp_ACreateAgainOfAContainerNotOnTheTailnet(t *testing.T) {
 		t.Fatalf("creating Up again: %v", err)
 	}
 
-	if req.Box.VMID == first || !e.joined[req.Box.VMID] || len(e.containers) != 1 {
-		t.Errorf("container %s of %d, joined %v; want a new one, alone, on the tailnet",
-			req.Box.VMID, len(e.containers), e.joined[req.Box.VMID])
+	if req.Box.VMID != first || !e.joined[first] || len(e.containers) != 1 {
+		t.Errorf("container %s of %d, joined %v; want the same one, on the tailnet",
+			req.Box.VMID, len(e.containers), e.joined[first])
+	}
+}
+
+// TestUp_WhatTailscaleReports: a box is up once Tailscale on it is on the
+// tailnet; one stopped is joined again, as one never joined is. One whose
+// machine awaits approval, or whose Tailscale says anything else, is not up,
+// and the error says so; nothing is removed.
+func TestUp_WhatTailscaleReports(t *testing.T) {
+	for login, want := range map[string]string{
+		"Running":          "",
+		"Stopped":          "must join it again",
+		"NeedsMachineAuth": "approved in the Tailscale admin console",
+		"Starting":         "reports Starting",
+	} {
+		req := newRequest(t)
+		p, e := created(t, req)
+		e.states[req.Box.VMID] = login
+
+		err := p.Up(t.Context(), existing(req))
+		if (want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: Up = %v, want %q", login, err, want)
+		}
+
+		if len(e.containers) != 1 {
+			t.Errorf("%s: the container was removed", login)
+		}
 	}
 }
 

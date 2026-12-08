@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 )
 
 // engine is what runs boxes: podman, or a fake in tests. Every method that
@@ -491,36 +492,77 @@ func (p *podmanCLI) exec(ctx context.Context, id string, stdin io.Reader, args .
 	return p.run(ctx, stdin, append(append(flags, id), args...)...)
 }
 
-// loginStateScript prints Tailscale's backend state once tailscaled has
-// started, and has left the states it passes through as it starts, or once
-// a minute has passed, whatever the state.
-const loginStateScript = `i=0
+// waitForTailscaled waits for tailscaled to listen on its socket, as it
+// does once systemd has started it, for a minute at most.
+const waitForTailscaled = `i=0
 until [ -S /run/tailscale/tailscaled.sock ]; do
 	i=$((i + 1))
 	if [ "$i" -gt 60 ]; then echo "tailscaled did not start" >&2; exit 1; fi
 	sleep 1
-done
-i=0
-while :; do
-	state=$(tailscale status --json --peers=false 2>/dev/null |
-		sed -n 's/^ *"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1)
-	case "$state" in
-	"" | NoState | Starting) ;;
-	*) echo "$state"; exit 0 ;;
-	esac
-	i=$((i + 1))
-	if [ "$i" -gt 60 ]; then echo "${state:-unknown}"; exit 0; fi
-	sleep 1
-done
-`
+done`
 
-func (p *podmanCLI) loginState(ctx context.Context, id string) (string, error) {
-	out, err := p.exec(ctx, id, nil, "sh", "-c", loginStateScript)
-	if err != nil {
-		return "", err
+// Tailscale is given tailscaleSettle to start and settle into a state,
+// asked every statePoll. Variables for tests.
+var (
+	tailscaleSettle = time.Minute
+	statePoll       = time.Second
+)
+
+// backendState returns the BackendState 'tailscale status --json' reports.
+func backendState(out []byte) (string, error) {
+	var status struct{ BackendState string }
+
+	if err := json.Unmarshal(out, &status); err != nil {
+		return "", fmt.Errorf("reading 'tailscale status --json': %w", err)
 	}
 
-	return strings.TrimSpace(string(out)), nil
+	if status.BackendState == "" {
+		return "", errors.New("'tailscale status --json' reports no state")
+	}
+
+	return status.BackendState, nil
+}
+
+func (p *podmanCLI) loginState(ctx context.Context, id string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, tailscaleSettle)
+	defer cancel()
+
+	if _, err := p.exec(ctx, id, nil, "sh", "-c", waitForTailscaled); err != nil {
+		return "", fmt.Errorf("waiting for tailscaled to start: %w", err)
+	}
+
+	var last string
+
+	for {
+		// tailscale status exits non-zero in some states, which it
+		// reports all the same.
+		out, err := p.exec(ctx, id, nil, "tailscale", "status", "--json", "--peers=false")
+
+		state, readErr := backendState(out)
+
+		switch {
+		case readErr == nil && state != "NoState" && state != "Starting":
+			return state, nil
+		case readErr == nil:
+			last = state
+		case ctx.Err() == nil && err == nil:
+			return "", readErr
+		}
+
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return "", ctx.Err()
+			}
+
+			if last != "" {
+				return last, nil
+			}
+
+			return "", fmt.Errorf("asking Tailscale its state: %w", errors.Join(err, readErr, ctx.Err()))
+		case <-time.After(statePoll):
+		}
+	}
 }
 
 func (p *podmanCLI) removeContainer(ctx context.Context, id string) error {

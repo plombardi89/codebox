@@ -186,6 +186,10 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	err = p.Up(cmd.Context(), req)
 
+	if errors.Is(err, provider.ErrNeedsJoin) {
+		err = rejoin(cmd.Context(), p, req, name, err, log)
+	}
+
 	if errors.Is(err, provider.ErrNeedsCreate) {
 		log.Warn("the box has no VM to start; creating a new one", "name", name)
 
@@ -224,6 +228,26 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	release()
 
 	return finishUp(cmd, st, dataDir, name, wait, log)
+}
+
+// rejoin calls Up again for a box whose VM is not on the tailnet, as
+// needsJoin, the provider's ErrNeedsJoin, says, with TAILSCALE_AUTHKEY to
+// join it with. Nothing else of the request changes: the VM is kept, and so
+// is its pinned host key.
+func rejoin(
+	ctx context.Context, p provider.Provider, req provider.Request, name string, needsJoin error, log *slog.Logger,
+) error {
+	key := os.Getenv("TAILSCALE_AUTHKEY")
+	if key == "" {
+		return fmt.Errorf("%w; set TAILSCALE_AUTHKEY to a pre-authorized auth key, and run 'codebox up %s' "+
+			"again: the box keeps its VM, and joins the tailnet with the key", needsJoin, name)
+	}
+
+	log.Warn("the box is not on the tailnet; joining it again", "name", name)
+
+	req.TailscaleAuthKey = provider.NewSecret(key)
+
+	return p.Up(ctx, req)
 }
 
 // startCreate records that a box's VM is about to be created, before the
