@@ -19,6 +19,9 @@ type engine interface {
 	container(ctx context.Context, ref string) (*container, error)
 	volume(ctx context.Context, name string) (*volume, error)
 	image(ctx context.Context, ref string) (*image, error)
+	network(ctx context.Context, name string) (*network, error)
+
+	createNetwork(ctx context.Context, spec network) error
 
 	// build builds the image tag from containerfile, with no build context,
 	// labeled with labels.
@@ -64,10 +67,28 @@ type image struct {
 	labels map[string]string
 }
 
+// network is a podman network, as an engine reports it, or as one is
+// created.
+type network struct {
+	name   string
+	labels map[string]string
+
+	// subnet is its IPv4 subnet, and ipRange the part of it containers are
+	// given addresses from.
+	subnet, ipRange string
+	ipv6            bool
+	routes          []route
+}
+
+// route is a network's route: to destination, a CIDR range, through gateway.
+type route struct {
+	destination, gateway string
+}
+
 // containerSpec is how a box's container is created.
 type containerSpec struct {
-	name, hostname, image string
-	labels                map[string]string
+	name, hostname, image, network string
+	labels                         map[string]string
 
 	// mounts are the volumes the container mounts, by name, and where.
 	mounts []mount
@@ -231,6 +252,45 @@ func (p *podmanCLI) volume(ctx context.Context, name string) (*volume, error) {
 	return &volume{name: found[0].Name, labels: found[0].Labels}, nil
 }
 
+func (p *podmanCLI) network(ctx context.Context, name string) (*network, error) {
+	if ok, err := p.exists(ctx, "network", name); !ok || err != nil {
+		return nil, err
+	}
+
+	var found []struct {
+		Name    string            `json:"name"`
+		Labels  map[string]string `json:"labels"`
+		IPv6    bool              `json:"ipv6_enabled"`
+		Subnets []struct {
+			Subnet string `json:"subnet"`
+		} `json:"subnets"`
+		Routes []struct {
+			Destination string `json:"destination"`
+			Gateway     string `json:"gateway"`
+		} `json:"routes"`
+	}
+
+	if err := p.inspect(ctx, "network", name, &found); err != nil || len(found) == 0 {
+		return nil, err
+	}
+
+	n := &network{name: found[0].Name, labels: found[0].Labels, ipv6: found[0].IPv6}
+
+	for _, s := range found[0].Subnets {
+		if n.subnet != "" {
+			return nil, fmt.Errorf("podman network %s has more than one subnet", name)
+		}
+
+		n.subnet = s.Subnet
+	}
+
+	for _, r := range found[0].Routes {
+		n.routes = append(n.routes, route{destination: r.Destination, gateway: r.Gateway})
+	}
+
+	return n, nil
+}
+
 func (p *podmanCLI) image(ctx context.Context, ref string) (*image, error) {
 	if ok, err := p.exists(ctx, "image", ref); !ok || err != nil {
 		return nil, err
@@ -279,8 +339,25 @@ func (p *podmanCLI) createVolume(ctx context.Context, name string, labels map[st
 	return err
 }
 
+func (p *podmanCLI) createNetwork(ctx context.Context, spec network) error {
+	args := append([]string{"network", "create"}, labelArgs(spec.labels)...)
+	args = append(args, "--subnet", spec.subnet, "--ip-range", spec.ipRange)
+
+	for _, r := range spec.routes {
+		args = append(args, "--route", r.destination+","+r.gateway)
+	}
+
+	_, err := p.run(ctx, nil, append(args, spec.name)...)
+
+	return err
+}
+
 func (p *podmanCLI) createContainer(ctx context.Context, spec containerSpec) (string, error) {
 	args := []string{"create", "--name", spec.name, "--hostname", spec.hostname, "--systemd", "always"}
+	if spec.network != "" {
+		args = append(args, "--network", spec.network)
+	}
+
 	args = append(args, labelArgs(spec.labels)...)
 
 	for _, m := range spec.mounts {

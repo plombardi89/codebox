@@ -444,7 +444,11 @@ func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request)
 		return err
 	}
 
-	_, err = checkCreate(req, res)
+	if _, err := checkCreate(req, res); err != nil {
+		return err
+	}
+
+	_, err = p.lookUpNetwork(ctx)
 
 	return err
 }
@@ -474,6 +478,10 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	st.ProviderData[KeyHost] = host
 
 	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
+
+	if err := p.ensureNetwork(ctx); err != nil {
 		return err
 	}
 
@@ -509,7 +517,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	p.log.Info("creating the box's container", "name", st.Name, "container", n.container)
 
 	id, err := p.engine.createContainer(ctx, containerSpec{
-		name: n.container, hostname: n.hostname, image: n.image, labels: labels,
+		name: n.container, hostname: n.hostname, image: n.image, network: networkName, labels: labels,
 		mounts: []mount{{n.homeVolume, homePath}, {n.tailscaleVolume, tailscalePath}},
 	})
 	if err != nil {

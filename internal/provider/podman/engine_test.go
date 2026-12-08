@@ -74,6 +74,11 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 		"image inspect --format json i1": answer(
 			`[{"Id":"i1id","Labels":{"a":"b"}}]`),
 		"image exists gone": exitWith(1),
+		"network exists n1": answer(""),
+		"network inspect --format json n1": answer(`[{"name":"n1","labels":{"a":"b"},"ipv6_enabled":true,` +
+			`"subnets":[{"subnet":"10.89.250.0/24","gateway":"10.89.250.1"}],` +
+			`"routes":[{"destination":"10.0.0.0/8","gateway":"10.89.250.254"}]}]`),
+		"network exists gone": exitWith(1),
 	})
 
 	ctx := t.Context()
@@ -104,6 +109,16 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 	if img, err := cli.image(ctx, "gone"); img != nil || err != nil {
 		t.Errorf("an image that does not exist: %+v, %v; want nil, nil", img, err)
 	}
+
+	n, err := cli.network(ctx, "n1")
+	if err != nil || n == nil || n.name != "n1" || n.labels["a"] != "b" || !n.ipv6 || n.subnet != "10.89.250.0/24" ||
+		!slices.Equal(n.routes, []route{{"10.0.0.0/8", "10.89.250.254"}}) {
+		t.Errorf("network = %+v, %v", n, err)
+	}
+
+	if n, err := cli.network(ctx, "gone"); n != nil || err != nil {
+		t.Errorf("a network that does not exist: %+v, %v; want nil, nil", n, err)
+	}
 }
 
 // TestPodmanCLI_LookupFailures: podman failing, rather than finding nothing,
@@ -115,6 +130,9 @@ func TestPodmanCLI_LookupFailures(t *testing.T) {
 		"volume exists broken":                   exitWith(125),
 		"image exists broken":                    answer(""),
 		"image inspect --format json broken":     exitWith(125),
+		"network exists dual":                    answer(""),
+		"network inspect --format json dual": answer(
+			`[{"name":"dual","subnets":[{"subnet":"10.89.250.0/24"},{"subnet":"fd00::/64"}]}]`),
 	})
 
 	ctx := t.Context()
@@ -130,11 +148,15 @@ func TestPodmanCLI_LookupFailures(t *testing.T) {
 	if _, err := cli.image(ctx, "broken"); exitCode(err) != 125 {
 		t.Errorf("image: error = %v, want podman's failure", err)
 	}
+
+	if _, err := cli.network(ctx, "dual"); err == nil {
+		t.Error("network: two subnets, want an error")
+	}
 }
 
 func TestPodmanCLI_Changes(t *testing.T) {
 	cli, calls := scripted(map[string]func() ([]byte, error){
-		"create --name codebox-x --hostname codebox-x --systemd always --label a=1 --label b=2 " +
+		"create --name codebox-x --hostname codebox-x --systemd always --network codebox --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k": answer(
 			"c1id\n"),
 	})
@@ -150,8 +172,15 @@ func TestPodmanCLI_Changes(t *testing.T) {
 		t.Fatalf("createVolume: %v", err)
 	}
 
+	if err := cli.createNetwork(ctx, network{
+		name: "codebox", labels: map[string]string{"m": "true"}, subnet: "10.89.250.0/24", ipRange: "10.89.250.0/25",
+		routes: []route{{"10.0.0.0/8", "10.89.250.254"}, {"100.64.0.0/10", "10.89.250.254"}},
+	}); err != nil {
+		t.Fatalf("createNetwork: %v", err)
+	}
+
 	id, err := cli.createContainer(ctx, containerSpec{
-		name: "codebox-x", hostname: "codebox-x", image: "localhost/codebox-x:k", labels: labels,
+		name: "codebox-x", hostname: "codebox-x", image: "localhost/codebox-x:k", network: "codebox", labels: labels,
 		mounts: []mount{{"codebox-x-home", "/home/dev"}, {"codebox-x-tailscale", "/var/lib/tailscale"}},
 	})
 	if err != nil || id != "c1id" {
@@ -181,7 +210,9 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	want := []call{
 		{"build --pull=newer --tag localhost/codebox-x:k --label a=1 --label b=2 -", "FROM scratch\n"},
 		{"volume create --label a=1 --label b=2 codebox-x-home", ""},
-		{"create --name codebox-x --hostname codebox-x --systemd always --label a=1 --label b=2 " +
+		{"network create --label m=true --subnet 10.89.250.0/24 --ip-range 10.89.250.0/25 " +
+			"--route 10.0.0.0/8,10.89.250.254 --route 100.64.0.0/10,10.89.250.254 codebox", ""},
+		{"create --name codebox-x --hostname codebox-x --systemd always --network codebox --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k", ""},
 		{"start c1id", ""},
 		{"stop --time 30 c1id", ""},

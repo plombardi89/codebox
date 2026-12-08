@@ -18,6 +18,7 @@ type fakeEngine struct {
 	containers map[string]*container // by ID
 	volumes    map[string]*volume    // by name
 	images     map[string]*fakeImage // by ID
+	networks   map[string]*network   // by name
 
 	// mounts are the volumes and image each container uses, by its ID.
 	uses map[string]containerSpec
@@ -54,6 +55,7 @@ func newFakeEngine() *fakeEngine {
 		containers: map[string]*container{},
 		volumes:    map[string]*volume{},
 		images:     map[string]*fakeImage{},
+		networks:   map[string]*network{},
 		uses:       map[string]containerSpec{},
 		fail:       map[string]error{},
 	}
@@ -131,6 +133,42 @@ func (f *fakeEngine) volume(_ context.Context, name string) (*volume, error) {
 	}
 
 	return nil, nil
+}
+
+func cloneNetwork(n *network) *network {
+	cp := *n
+	cp.labels = maps.Clone(n.labels)
+	cp.routes = slices.Clone(n.routes)
+
+	return &cp
+}
+
+func (f *fakeEngine) network(_ context.Context, name string) (*network, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if n, ok := f.networks[name]; ok {
+		return cloneNetwork(n), nil
+	}
+
+	return nil, nil
+}
+
+func (f *fakeEngine) createNetwork(_ context.Context, spec network) error {
+	if err := f.write("createNetwork"); err != nil {
+		return err
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if _, ok := f.networks[spec.name]; ok {
+		return fmt.Errorf("network name %s already used", spec.name)
+	}
+
+	f.networks[spec.name] = cloneNetwork(&spec)
+
+	return nil
 }
 
 func (f *fakeEngine) imageLocked(ref string) *fakeImage {
@@ -216,6 +254,10 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 		if _, ok := f.volumes[m.volume]; !ok {
 			return "", fmt.Errorf("no such volume %s", m.volume)
 		}
+	}
+
+	if _, ok := f.networks[spec.network]; spec.network != "" && !ok {
+		return "", fmt.Errorf("unable to find network with name or ID %s", spec.network)
 	}
 
 	// A container has its image's labels, and its own over them.
