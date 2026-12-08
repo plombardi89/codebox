@@ -588,19 +588,13 @@ func prepareRecreate(
 
 	req, err := buildCreateRequest(cmd, p, st, dataDir, in, log)
 	if err != nil {
-		return nil, provider.Request{}, err
+		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
 	}
 
 	// The rest of what the new VM needs, checked while the old one still
-	// exists: the key pair that will reach it, if it is reached with its
-	// key, and whatever the provider can tell up front about a request it
+	// exists -- buildCreateRequest has checked the key pair that will reach
+	// it -- is whatever the provider can tell up front about a request it
 	// would otherwise refuse only once the VM is gone.
-	if !st.TailscaleSSH {
-		if err := checkKeyPair(datadir.SSHDir(dataDir, st.Name)); err != nil {
-			return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", err)
-		}
-	}
-
 	if err := p.CheckRebuild(cmd.Context(), req); err != nil {
 		return nil, provider.Request{}, fmt.Errorf("recreate: %w; nothing was destroyed", explainRefusal(st.Name, err))
 	}
@@ -649,19 +643,6 @@ func prepareRecreate(
 	}
 
 	return p, req, nil
-}
-
-// checkKeyPair verifies that a box's key pair can reach a VM created for it:
-// the private key is there and parses, and the public key the VM will trust
-// is the one it derives. A rebuilt VM that trusts any other key could not be
-// reached at all.
-func checkKeyPair(sshDir string) error {
-	pub, err := sshkey.ReadPublicKey(sshDir)
-	if err != nil {
-		return err
-	}
-
-	return checkPrivateKeyFor(sshDir, pub)
 }
 
 // checkPrivateKeyFor verifies that the box's private key, in sshDir, is

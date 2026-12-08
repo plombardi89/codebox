@@ -441,6 +441,32 @@ func TestUp_SavesWhatTheProviderRecordsAsItCreates(t *testing.T) {
 	}
 }
 
+// TestUp_RecreateWithThePrivateKeyAlone: a box reached with its key, whose
+// public key file is gone, is rebuilt with the public key its private key
+// derives, as it is created.
+func TestUp_RecreateWithThePrivateKeyAlone(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+
+	want, _, err := boxKey(env.dataDir, "mybox")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(sshkey.PublicKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
+		t.Fatalf("up --recreate: %v", err)
+	}
+
+	if reqs := env.provider.upRequests; len(reqs) != 1 || reqs[0].SSHPublicKey != strings.TrimSpace(want) {
+		t.Errorf("created %d VMs; want one trusting the box's key", len(reqs))
+	}
+}
+
 // TestUp_RecreateOfATailscaleSSHBoxNeedsNoPrivateKey: a box whose new VM
 // is reached with Tailscale SSH is logged in to with no key, so it is
 // rebuilt without a private key that pairs with its public key, which is all
