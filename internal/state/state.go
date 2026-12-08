@@ -70,9 +70,17 @@ const (
 // Version 2 came with cloud boxes reached with Tailscale SSH, on port 22
 // with no key, as tailscale_ssh records: a codebox that predates it would
 // take such a box for one reached with its key, and fail to reach it, rather
-// than refuse it as written by a newer codebox. Version 1 means the same,
-// and is read unchanged; Save writes it as version 2.
-const SchemaVersion = 2
+// than refuse it as written by a newer codebox.
+//
+// Version 3 came with state shared between machines (see statesync): a
+// codebox that predates it neither brings a box's state up to date before
+// acting on it, nor sends what it changed, and would act on a box another
+// machine has changed since -- creating a second VM for it, say -- rather
+// than refuse it as written by a newer codebox.
+//
+// Versions 1 and 2 mean the same, and are read unchanged; Save writes them
+// as version 3.
+const SchemaVersion = 3
 
 // filePerm keeps state files owner-only: ProviderData holds cloud resource
 // identifiers.

@@ -166,9 +166,10 @@ func TestUp_ResumesAVersion1Box(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			v1 := strings.Replace(string(data), `"schema_version": 2`, `"schema_version": 1`, 1)
+			v1 := strings.Replace(string(data), fmt.Sprintf(`"schema_version": %d`, state.SchemaVersion),
+				`"schema_version": 1`, 1)
 			if v1 == string(data) {
-				t.Fatalf("state %s has no schema version 2 to rewrite", data)
+				t.Fatalf("state %s has no schema version %d to rewrite", data, state.SchemaVersion)
 			}
 
 			if err := os.WriteFile(path, []byte(v1), 0o600); err != nil {

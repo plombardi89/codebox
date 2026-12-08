@@ -97,6 +97,14 @@ func runOpenCode(
 		return err
 	}
 
+	// The session can last hours: what was learned of the box, its pinned
+	// host key say, is sent now.
+	if flushState(cmd.Context()) {
+		if err := checkFlushed(dataDir, st); err != nil {
+			return err
+		}
+	}
+
 	sshArgs := tunnelArgs(target, localPort)
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))

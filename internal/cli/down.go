@@ -33,7 +33,7 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	release, err := lockBox(dataDir, name, log)
+	release, err := lockBoxToChange(dataDir, name, log)
 	if err != nil {
 		return err
 	}

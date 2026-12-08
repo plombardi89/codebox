@@ -131,6 +131,14 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 		return fmt.Errorf("finding ssh binary: %w", err)
 	}
 
+	// ssh replaces this process, which sends nothing of the shared state
+	// after: the host key pinned for the box, say, is sent now.
+	if flushState(cmd.Context()) {
+		if err := checkFlushed(dataDir, st); err != nil {
+			return err
+		}
+	}
+
 	// G204: sshPath comes from exec.LookPath and sshArgs are built from a
 	// validated box name; exec replaces this process without a shell.
 	return execSSH(sshPath, sshArgs, os.Environ())

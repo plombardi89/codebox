@@ -196,8 +196,8 @@ func TestSave_FilePermissions(t *testing.T) {
 }
 
 // TestSave_UpgradesVersion1 covers a box written before version 2: it is
-// read as it was, and saved as version 2, with nothing else changed, so that
-// a codebox that predates version 2 refuses it from then on.
+// read as it was, and saved as the current version, with nothing else
+// changed, so that a codebox that predates it refuses it from then on.
 func TestSave_UpgradesVersion1(t *testing.T) {
 	path := state.Path(t.TempDir())
 
@@ -221,8 +221,8 @@ func TestSave_UpgradesVersion1(t *testing.T) {
 		t.Fatalf("Load after Save: %v", err)
 	}
 
-	box.SchemaVersion = 2
-	if saved.SchemaVersion != 2 || !reflect.DeepEqual(saved, box) {
+	box.SchemaVersion = state.SchemaVersion
+	if saved.SchemaVersion != state.SchemaVersion || !reflect.DeepEqual(saved, box) {
 		t.Errorf("saved\n%+v\nwant\n%+v", saved, box)
 	}
 }

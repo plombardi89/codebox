@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -14,6 +16,7 @@ import (
 	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/statesync"
 )
 
 func newLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -50,18 +53,42 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		}
 	}
 
+	conflicts, err := statesync.Conflicts(dataDir)
+	if err != nil {
+		return fmt.Errorf("listing conflicts: %w", err)
+	}
+
 	if boolFlag(cmd, "json") {
-		return writeBoxJSON(cmd.OutOrStdout(), boxes)
+		return errors.Join(writeBoxJSON(cmd.OutOrStdout(), boxes), reportConflicts(cmd.ErrOrStderr(), conflicts))
 	}
 
 	if len(boxes) == 0 {
 		// Guidance goes to stderr so it never contaminates piped output.
 		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found. Create one with 'codebox up <name>'.")
 
-		return err
+		return errors.Join(err, reportConflicts(cmd.ErrOrStderr(), conflicts))
 	}
 
-	return writeBoxTable(cmd.OutOrStdout(), boxes)
+	return errors.Join(writeBoxTable(cmd.OutOrStdout(), boxes, conflicts), reportConflicts(cmd.ErrOrStderr(), conflicts))
+}
+
+// reportConflicts names the boxes and profiles blocked by a conflict, which
+// a box deleted on one machine and changed on another may be without being
+// listed.
+func reportConflicts(w io.Writer, conflicts []statesync.Conflict) error {
+	if len(conflicts) == 0 {
+		return nil
+	}
+
+	names := make([]string, len(conflicts))
+	for i, c := range conflicts {
+		names[i] = conflictName(c)
+	}
+
+	_, err := fmt.Fprintf(w, "Blocked, changed differently on two machines: %s; 'codebox state status' shows "+
+		"their versions.\n", strings.Join(names, ", "))
+
+	return err
 }
 
 // writeBoxJSON emits the listing as machine-readable JSON.
@@ -79,8 +106,9 @@ func writeBoxJSON(out io.Writer, boxes []*state.Box) error {
 	return enc.Encode(boxes)
 }
 
-// writeBoxTable renders boxes as an aligned table.
-func writeBoxTable(out io.Writer, boxes []*state.Box) error {
+// writeBoxTable renders boxes as an aligned table, marking those conflicts
+// block.
+func writeBoxTable(out io.Writer, boxes []*state.Box, conflicts []statesync.Conflict) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 
 	if _, err := fmt.Fprintln(w, "NAME\tSTATUS\tPROVIDER\tIMAGE\tPROFILE\tHOST\tSSH PORT"); err != nil {
@@ -88,9 +116,14 @@ func writeBoxTable(out io.Writer, boxes []*state.Box) error {
 	}
 
 	for _, b := range boxes {
+		status := dash(b.Status)
+		if slices.ContainsFunc(conflicts, func(c statesync.Conflict) bool { return c.Kind == "box" && c.Name == b.Name }) {
+			status += " (blocked)"
+		}
+
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			dash(b.Name),
-			dash(b.Status),
+			status,
 			dash(b.Provider),
 			dash(b.Image),
 			dash(b.Profile),
@@ -142,11 +175,20 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 			continue
 		}
 
+		// Which version of a blocked box is right is not for a refresh to
+		// decide: one there would only add a third.
+		if blocked, err := statesync.Blocked(dataDir, box.Name); err != nil || blocked {
+			continue
+		}
+
 		refreshed, err := refreshBox(cmd, reg, dataDir, box.Name, log)
 
 		switch {
 		case errors.Is(err, state.ErrLocked):
 			box.Status = statusBusy
+
+		// Blocked since the listing was read.
+		case errors.Is(err, errBlocked):
 
 		// Its provider can look it up only there; what was recorded stands.
 		case errors.Is(err, provider.ErrOtherMachine):
@@ -173,8 +215,10 @@ func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, bo
 //
 // A box found as recorded is not saved, and one found changed keeps the time
 // it was last updated: a refresh records what changed, not when it looked.
+// Otherwise every refresh would be a change to share, and two machines
+// refreshing a box at once would block it, each with a version of its own.
 func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string, log *slog.Logger) (*state.Box, error) {
-	release, err := lockBox(dataDir, name, log)
+	release, err := lockBoxToChange(dataDir, name, log)
 	if err != nil {
 		return nil, err
 	}

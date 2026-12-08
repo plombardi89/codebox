@@ -28,6 +28,7 @@ import (
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/statesync"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
@@ -327,6 +328,17 @@ func checkProbedVM(ctx context.Context, dataDir string, probed *state.Box, key s
 
 	if key == nil {
 		return nil
+	}
+
+	// Which version of a blocked box is right is not known: nor is which
+	// key it should present.
+	blocked, err := statesync.Blocked(dataDir, name)
+	if err != nil {
+		return notPinnedError(dataDir, name, err)
+	}
+
+	if blocked {
+		return blockedError(name, "no host key is pinned for it here to check it by")
 	}
 
 	return pinHostKey(dataDir, name, key, log)

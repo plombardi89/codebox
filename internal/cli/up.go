@@ -25,6 +25,7 @@ import (
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/statesync"
 )
 
 func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -95,7 +96,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// two `up` runs both observe "no state", both create a VM, and the second
 	// Save overwrites the first box's resource IDs, orphaning a billed
 	// instance that codebox can no longer see or delete.
-	release, err := lockBox(dataDir, name, log)
+	release, err := lockBoxToChange(dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -391,6 +392,21 @@ func resolveCreateInputs(
 	}
 
 	if in.profile != "" {
+		// One name, one file: "./py" is not to get past py being blocked.
+		if err := profile.ValidateName(in.profile); err != nil {
+			return in, err
+		}
+
+		blocked, err := statesync.ProfileBlocked(dataDir, in.profile)
+		if err != nil {
+			return in, err
+		}
+
+		if blocked {
+			return in, fmt.Errorf("profile %q is %w: it was changed differently on two machines; 'codebox state "+
+				"resolve profile:%s <version>' chooses one", in.profile, errBlocked, in.profile)
+		}
+
 		prof, err := profile.Load(dataDir, in.profile)
 		if err != nil {
 			return in, fmt.Errorf("loading profile: %w", err)
@@ -436,6 +452,9 @@ func buildCreateRequest(
 
 	switch {
 	case keyErr == nil:
+	case !tailscaleSSH && errors.Is(keyErr, fs.ErrNotExist) && statesync.Shared(dataDir):
+		return provider.Request{}, fmt.Errorf("creating a VM for box %q, which is reached with its key: %w; its "+
+			"private key stays on the machine that created the box, which can create its VM", st.Name, keyErr)
 	case !tailscaleSSH:
 		return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, keyErr)
 	case public:
@@ -547,8 +566,8 @@ func prepareNewBox(
 		return nil, nil, provider.Request{}, fmt.Errorf("creating box directory: %w", err)
 	}
 
-	if err := sshkey.Generate(datadir.SSHDir(dataDir, name), log); err != nil {
-		return nil, nil, provider.Request{}, fmt.Errorf("generating SSH key: %w", err)
+	if err := ensureKeyPair(dataDir, name, log); err != nil {
+		return nil, nil, provider.Request{}, err
 	}
 
 	now := time.Now()
@@ -568,6 +587,35 @@ func prepareNewBox(
 	}
 
 	return p, st, req, nil
+}
+
+// ensureKeyPair makes sure the box name has a key pair, generating one if it
+// has none.
+//
+// The public key of a box whose state is shared is never replaced: another
+// machine's, that created the box, it identifies the box's cloud resources
+// (see provider.KeyID), and pairs with the private key that machine keeps.
+// A box with it alone is created all the same, reached with Tailscale SSH,
+// which takes no key; buildCreateRequest refuses any other.
+func ensureKeyPair(dataDir, name string, log *slog.Logger) error {
+	sshDir := datadir.SSHDir(dataDir, name)
+
+	if statesync.Shared(dataDir) {
+		_, pubErr := os.Stat(sshkey.PublicKeyPath(sshDir))
+		_, privErr := os.Stat(sshkey.PrivateKeyPath(sshDir))
+
+		if pubErr == nil && errors.Is(privErr, fs.ErrNotExist) {
+			log.Debug("keeping the box's shared public key, whose private key is on another machine", "name", name)
+
+			return nil
+		}
+	}
+
+	if err := sshkey.Generate(sshDir, log); err != nil {
+		return fmt.Errorf("generating SSH key: %w", err)
+	}
+
+	return nil
 }
 
 // prepareRecreate validates and builds the request for a new VM, asks for

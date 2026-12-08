@@ -21,6 +21,7 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	var (
 		dataDir string
 		verbose bool
+		offline bool
 		timeout time.Duration
 	)
 
@@ -75,6 +76,9 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
 	rootCmd.PersistentFlags().DurationVar(&timeout, "timeout", 0,
 		"abort if the command runs longer than this duration (0 means no limit)")
+	rootCmd.PersistentFlags().BoolVar(&offline, "offline", false,
+		"with state shared between machines, go on with this machine's copy when the repository cannot be "+
+			"reached; what the command changes is sent by a later one")
 
 	rootCmd.AddCommand(
 		newUpCmd(reg, &dataDir, log),
@@ -86,7 +90,10 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		newFirewallCmd(reg, &dataDir, log),
 		newAuthCmd(reg, &dataDir, log),
 		newLsCmd(reg, &dataDir, log),
+		newStateCmd(&dataDir, &offline, log),
 	)
+
+	withSharedState(rootCmd, &dataDir, &offline, log)
 
 	return rootCmd
 }

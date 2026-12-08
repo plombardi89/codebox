@@ -14,6 +14,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/publicip"
 	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/statesync"
 )
 
 func newFirewallCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -282,7 +283,7 @@ func runFirewallAllow(
 		return fmt.Errorf("invalid --ttl %s: it must not be negative (0 means no time limit)", ttl)
 	}
 
-	release, err := lockBox(dataDir, name, log)
+	release, err := lockBoxToChange(dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -393,6 +394,11 @@ func runFirewallAllow(
 	// other command on the box, including the 'firewall revoke' this command
 	// suggests.
 	release()
+
+	// The grant is sent now, not when it is revoked: another machine that
+	// takes the range over -- revokes it, makes it permanent -- must find
+	// it.
+	flushState(cmd.Context())
 
 	return holdGrant(cmd, p, req, dataDir, name, cidr, grantID, deadline, log)
 }
@@ -547,12 +553,36 @@ func revokeHeldGrant(
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 2*time.Minute)
 	defer cancel()
 
+	// Whether the grant is still this command's to revoke may have been
+	// decided on another machine: a 'firewall revoke' there, say. Before the
+	// box's lock is taken, which bringing the state up to date takes too.
+	pullState(cmd.Context())
+
 	release, err := lockBoxWait(ctx, dataDir, name, log)
 	if err != nil {
 		return stillExposed(name, cidr, err)
 	}
 
 	defer release()
+
+	// A box blocked meanwhile is not known to have the grant, or not: the
+	// grant this command made is revoked, as it was made, which leaves the
+	// range closed whichever version is chosen.
+	blocked, err := statesync.Blocked(dataDir, name)
+	if err != nil {
+		return stillExposed(name, cidr, err)
+	}
+
+	if blocked {
+		if _, err := fmt.Fprintf(out, "%s was changed differently on two machines meanwhile; revoking the "+
+			"allowance from %s this command made.\n", name, cidr); err != nil {
+			return err
+		}
+
+		_, err := revokeGrant(ctx, p, held, name, cidr, out)
+
+		return err
+	}
 
 	// Reload: another command may have changed or removed the box meanwhile.
 	st, err := loadBoxByName(dataDir, name)
@@ -744,7 +774,7 @@ func runFirewallRevoke(
 ) (err error) {
 	name := args[0]
 
-	release, err := lockBox(dataDir, name, log)
+	release, err := lockBoxToChange(dataDir, name, log)
 	if err != nil {
 		return err
 	}

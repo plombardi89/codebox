@@ -19,6 +19,7 @@ import (
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/statesync"
 )
 
 func newRmCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -59,7 +60,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	name := args[0]
 	keepLocal := boolFlag(cmd, "keep-local")
 
-	release, err := lockBox(dataDir, name, log)
+	release, err := lockBoxToChange(dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -205,9 +206,15 @@ func forgetBox(cmd *cobra.Command, dataDir, name string, log *slog.Logger) error
 		return err
 	}
 
-	ok, err := confirm(cmd, fmt.Sprintf(
-		"codebox will stop tracking %q. Any cloud resources listed above will keep running and "+
-			"billing until you remove them yourself. Continue?", name))
+	prompt := fmt.Sprintf("codebox will stop tracking %q. Any cloud resources listed above will keep running and "+
+		"billing until you remove them yourself.", name)
+
+	if statesync.Shared(dataDir) {
+		prompt += " Its state is shared: every machine sharing it forgets the box too, and removes what it has of " +
+			"it, its private key included."
+	}
+
+	ok, err := confirm(cmd, prompt+" Continue?")
 	if err != nil || !ok {
 		return err
 	}
