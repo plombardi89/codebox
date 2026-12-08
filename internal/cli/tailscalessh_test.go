@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,11 +185,12 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 
 // startBootedServer runs a Tailscale SSH server whose box has booted, and
 // whose health checks for the services blocked never answer, until the test
-// ends.
-func startBootedServer(t *testing.T, blocked ...boxsetup.Service) *testSSHServer {
+// ends. Each such check, as it starts, is sent on the channel it returns.
+func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServer, <-chan string) {
 	t.Helper()
 
 	stop := make(chan struct{})
+	started := make(chan string, len(blocked))
 
 	t.Cleanup(func() { close(stop) })
 
@@ -202,12 +204,14 @@ func startBootedServer(t *testing.T, blocked ...boxsetup.Service) *testSSHServer
 
 		for _, svc := range blocked {
 			if command == serviceCheck(svc.Health) {
+				started <- svc.Unit
+
 				<-stop
 			}
 		}
 
 		return "", 0
-	})
+	}), started
 }
 
 // TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf: a box that has booted
@@ -220,7 +224,7 @@ func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
 
 	t.Cleanup(func() { bootGrace = grace })
 
-	srv := startBootedServer(t, boxsetup.OpenCode)
+	srv, _ := startBootedServer(t, boxsetup.OpenCode)
 
 	var logged bytes.Buffer
 
@@ -240,12 +244,23 @@ func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
 
 // TestWaitForSSH_InterruptedWhileWaitingForServices: an interrupt during the
 // wait for the box's services, which is not required, still ends the wait as
-// an interrupt does, and the box is not reported ready.
+// an interrupt does, at once, and the box is not reported ready.
 func TestWaitForSSH_InterruptedWhileWaitingForServices(t *testing.T) {
-	srv := startBootedServer(t, boxsetup.OpenCode, boxsetup.Paseo)
+	srv, started := startBootedServer(t, boxsetup.OpenCode, boxsetup.Paseo)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(200*time.Millisecond, cancel)
+
+	var interrupted time.Time
+
+	// Once both services are being waited for.
+	go func() {
+		<-started
+		<-started
+
+		interrupted = time.Now()
+
+		cancel()
+	}()
 
 	var logged bytes.Buffer
 
@@ -255,8 +270,93 @@ func TestWaitForSSH_InterruptedWhileWaitingForServices(t *testing.T) {
 		t.Errorf("waitForSSH = %v, want the interrupt", err)
 	}
 
+	if interrupted.IsZero() || time.Since(interrupted) > 2*time.Second {
+		t.Errorf("waitForSSH ended %s after the interrupt, want at once, while waiting for the services",
+			time.Since(interrupted))
+	}
+
 	if strings.Contains(logged.String(), "not answering") {
 		t.Errorf("logged %q for an interrupted wait", logged.String())
+	}
+}
+
+// TestAttemptDeadline: an attempt ends as the wait does, unless it starts as
+// the wait ends: it is then given a moment more, but never more than
+// bootGrace, nor than the wait itself, after the wait's end, however late it
+// starts.
+func TestAttemptDeadline(t *testing.T) {
+	now := time.Now()
+
+	for name, tt := range map[string]struct {
+		deadline         time.Time
+		timeout          time.Duration
+		earliest, latest time.Time
+	}{
+		"well before the end": {
+			deadline: now.Add(time.Minute), timeout: time.Minute,
+			earliest: now.Add(time.Minute), latest: now.Add(time.Minute),
+		},
+		"as the wait ends": {
+			deadline: now.Add(time.Second), timeout: time.Minute,
+			earliest: now.Add(bootGrace), latest: now.Add(time.Second + bootGrace),
+		},
+		"long after the end": {
+			deadline: now.Add(-time.Hour), timeout: time.Minute,
+			earliest: now.Add(-time.Hour + bootGrace), latest: now.Add(-time.Hour + bootGrace),
+		},
+		"a wait shorter than the grace": {
+			deadline: now.Add(-time.Hour), timeout: time.Second,
+			earliest: now.Add(-time.Hour + time.Second), latest: now.Add(-time.Hour + time.Second),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := attemptDeadline(tt.deadline, tt.timeout)
+			if got.Before(tt.earliest) || got.After(tt.latest.Add(time.Second)) {
+				t.Errorf("attemptDeadline = now%+v, want between now%+v and now%+v",
+					got.Sub(now), tt.earliest.Sub(now), tt.latest.Sub(now))
+			}
+		})
+	}
+}
+
+// TestWaitForSSH_AStalledKeyExchangeIsReported: a box whose key exchange
+// stalled, which says what is wrong, is reported so even if a later attempt
+// failed otherwise, by the end of the wait.
+func TestWaitForSSH_AStalledKeyExchangeIsReported(t *testing.T) {
+	fastPolling(t)
+
+	timeout := sshHandshakeTimeout
+	sshHandshakeTimeout = 100 * time.Millisecond
+
+	t.Cleanup(func() { sshHandshakeTimeout = timeout })
+
+	stop := make(chan struct{})
+
+	t.Cleanup(func() { close(stop) })
+
+	var connections atomic.Int32
+
+	addr := listenRaw(t, func(conn net.Conn) {
+		// The first answers, and then sends nothing; the others are
+		// closed at once.
+		if connections.Add(1) == 1 {
+			_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.9\r\n")
+
+			<-stop
+		}
+
+		_ = conn.Close()
+	})
+
+	host, port, _ := net.SplitHostPort(addr)
+	portNum, _ := strconv.Atoi(port)
+
+	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
+		tailscaleSSHAccess(portNum), 500*time.Millisecond, discardLog(),
+		func(context.Context) (string, error) { return host, nil })
+	if !errors.Is(err, errKeyExchangeStalled) || connections.Load() < 2 {
+		t.Errorf("waitForSSH = %v after %d connections, want the stall reported after the later failures",
+			err, connections.Load())
 	}
 }
 
@@ -367,32 +467,50 @@ func TestDialSSH_ReportsAStalledKeyExchange(t *testing.T) {
 	}
 	slowLogin.AddHostKey(newHostKey(t))
 
+	stalls := listenRaw(t, func(conn net.Conn) {
+		_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.9\r\n")
+		hold(conn)
+	})
+
 	for name, tt := range map[string]struct {
-		addr      string
-		wantStall bool
+		addr string
+
+		// ctxTimeout, if set, is shorter than the handshake's own.
+		ctxTimeout time.Duration
+		wantStall  bool
+		wantErr    error
 	}{
-		"banner, then nothing": {
-			addr: listenRaw(t, func(conn net.Conn) {
-				_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.9\r\n")
-				hold(conn)
-			}),
-			wantStall: true,
+		"banner, then nothing": {addr: stalls, wantStall: true, wantErr: os.ErrDeadlineExceeded},
+		"banner, then nothing, until the attempt's end": {
+			addr: stalls, ctxTimeout: 100 * time.Millisecond, wantStall: true, wantErr: context.DeadlineExceeded,
 		},
-		"nothing": {addr: listenRaw(t, hold)},
+		"nothing": {addr: listenRaw(t, hold), wantErr: os.ErrDeadlineExceeded},
 		"a slow login": {
 			addr: listenRaw(t, func(conn net.Conn) {
 				_, _, _, _ = ssh.NewServerConn(conn, slowLogin)
 			}),
+			wantErr: os.ErrDeadlineExceeded,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := &ssh.ClientConfig{
 				User:            state.DefaultUser,
 				HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // G106: a test server's key.
-				Timeout:         300 * time.Millisecond,
+				Timeout:         time.Second,
 			}
 
-			_, _, err := dialSSH(t.Context(), "tcp", tt.addr, cfg)
+			ctx := t.Context()
+
+			if tt.ctxTimeout != 0 {
+				var cancel context.CancelFunc
+
+				ctx, cancel = context.WithTimeout(ctx, tt.ctxTimeout)
+				defer cancel()
+			} else {
+				cfg.Timeout = 300 * time.Millisecond
+			}
+
+			_, _, err := dialSSH(ctx, "tcp", tt.addr, cfg)
 			if err == nil {
 				t.Fatal("dialSSH succeeded")
 			}
@@ -401,8 +519,8 @@ func TestDialSSH_ReportsAStalledKeyExchange(t *testing.T) {
 				t.Errorf("error = %v; reported as a stalled key exchange: %v, want %v", err, got, tt.wantStall)
 			}
 
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Errorf("error = %v, want the timeout kept", err)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("error = %v, want %v kept", err, tt.wantErr)
 			}
 		})
 	}

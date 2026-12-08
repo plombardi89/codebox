@@ -362,7 +362,10 @@ func waitForSSH(
 
 	deadline := time.Now().Add(timeout)
 
-	var lastErr error
+	// A key exchange that stalled is reported even if a later attempt
+	// failed otherwise: it says what is wrong, where a refused or timed out
+	// connection does not.
+	var lastErr, stalled error
 
 	writeProgress(progress, "Waiting for SSH to become ready...")
 	defer writeProgress(progress, "\n")
@@ -384,11 +387,19 @@ func waitForSSH(
 
 		lastErr = err
 
+		if errors.Is(err, errKeyExchangeStalled) {
+			stalled = err
+		}
+
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 
 		if time.Now().After(deadline) {
+			if stalled != nil && !errors.Is(lastErr, errKeyExchangeStalled) {
+				lastErr = fmt.Errorf("%w; before that, %w", lastErr, stalled)
+			}
+
 			return "", fmt.Errorf("SSH not ready after %s: %w", timeout, lastErr)
 		}
 
@@ -409,14 +420,20 @@ var bootGrace = 5 * time.Second
 
 // attemptDeadline returns when an attempt to reach a box that starts now
 // must end: as the wait does, at deadline, or, for an attempt that starts
-// as the wait ends, a moment after, no more than bootGrace, nor than the
-// whole wait, timeout.
+// as the wait ends, a moment after -- no more than bootGrace, nor than the
+// whole wait, timeout, after deadline, however late it starts.
 func attemptDeadline(deadline time.Time, timeout time.Duration) time.Time {
-	if grace := time.Now().Add(min(bootGrace, timeout)); grace.After(deadline) {
-		return grace
-	}
+	grace := min(bootGrace, timeout)
+	end := time.Now().Add(grace)
 
-	return deadline
+	switch latest := deadline.Add(grace); {
+	case end.After(latest):
+		return latest
+	case end.After(deadline):
+		return end
+	default:
+		return deadline
+	}
 }
 
 // readyAttempt makes one attempt to reach the box, as access says, at the
@@ -607,9 +624,13 @@ func sshClientConfig(auth []ssh.AuthMethod, hostKeys *hostkey.Verifier) *ssh.Cli
 		Auth:              auth,
 		HostKeyCallback:   hostKeys.Check,
 		HostKeyAlgorithms: hostKeys.HostKeyAlgorithms(),
-		Timeout:           5 * time.Second,
+		Timeout:           sshHandshakeTimeout,
 	}
 }
+
+// sshHandshakeTimeout is how long codebox's own SSH connections are given to
+// connect, and to complete their handshake. A variable for tests.
+var sshHandshakeTimeout = 5 * time.Second
 
 // loadSigner reads the private key at keyPath.
 func loadSigner(keyPath string) (ssh.Signer, error) {
@@ -657,7 +678,8 @@ func (c *heardConn) Read(b []byte) (int, error) {
 // dialSSH opens an SSH client connection on network, "tcp" or "tcp4". Unlike
 // ssh.Dial it honors ctx, so an interrupt does not wait out the dial or the
 // handshake. A handshake that times out after the box has answered, but
-// before it has presented its host key, is an errKeyExchangeStalled.
+// before it has presented its host key, is an errKeyExchangeStalled, whether
+// its own timeout ended it or ctx's deadline did.
 func dialSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) (*ssh.Client, func(), error) {
 	dialer := net.Dialer{Timeout: cfg.Timeout}
 
@@ -692,8 +714,15 @@ func dialSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) (
 	if err != nil {
 		stop()
 
-		if conn.heard.Load() && !exchanged.Load() && errors.Is(err, os.ErrDeadlineExceeded) {
-			err = fmt.Errorf("%w (%w)", errKeyExchangeStalled, err)
+		if conn.heard.Load() && !exchanged.Load() {
+			switch {
+			case errors.Is(err, os.ErrDeadlineExceeded):
+				err = fmt.Errorf("%w (%w)", errKeyExchangeStalled, err)
+
+			// ctx's deadline closed the connection, which is all err says.
+			case errors.Is(ctx.Err(), context.DeadlineExceeded):
+				err = fmt.Errorf("%w (%w)", errKeyExchangeStalled, ctx.Err())
+			}
 		}
 
 		return nil, nil, errors.Join(err, conn.Close())
