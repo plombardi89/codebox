@@ -17,10 +17,8 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
-	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
-	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
@@ -43,10 +41,14 @@ var errVMNotFound = errors.New("VM not found")
 const (
 	KeyResourceGroup  = "resource_group"
 	KeyVMName         = "vm_name"
-	KeyKeyVaultName   = "key_vault_name"
 	KeySubscriptionID = "subscription_id"
 	KeyLocation       = "location"
 	KeyVMSize         = "vm_size"
+
+	// KeyKeyVaultName is the Key Vault a box created before codebox stopped
+	// keeping private keys there holds its key in. Nothing reads it: the
+	// vault is in the box's resource group, and goes with it.
+	KeyKeyVaultName = "key_vault_name"
 )
 
 // Name is the identifier under which this provider is registered and the
@@ -63,18 +65,10 @@ const resourceName = "codebox"
 // fedoraImage is the community gallery image every box is created from.
 const fedoraImage = "Fedora-Cloud-45-x64"
 
-// Resource group tags codebox reads and writes. Besides these, a box's
-// group carries the labels every provider marks a box's resources with (see
-// provider.OwnerLabels).
-const (
-	tagUserID  = "codebox-user-id"
-	tagNetwork = "codebox-network"
-	tagProfile = "codebox-profile"
-
-	// tagSSHAllowCIDR is the source range a public box was created to
-	// admit, when one was chosen with --ssh-allow-cidr.
-	tagSSHAllowCIDR = "codebox-ssh-allow-cidr"
-)
+// tagUserID is the resource group tag that records who created a box's
+// group. Besides it, a box's group carries the labels every provider marks
+// a box's resources with (see provider.OwnerLabels).
+const tagUserID = "codebox-user-id"
 
 // tagsOf returns a resource's tags as plain strings, as provider.OwnedBy
 // reads them.
@@ -105,11 +99,10 @@ type azureProvider struct {
 	// default Azure chain, or a fake in tests.
 	newCredential func() (azcore.TokenCredential, error)
 
-	// clientOptions and secretsOptions are passed to every SDK client. Tests
-	// set them to route requests to in-memory fakes; production leaves them
-	// nil, which selects the SDK defaults.
-	clientOptions  *arm.ClientOptions
-	secretsOptions *azsecrets.ClientOptions
+	// clientOptions are passed to every SDK client. Tests set them to route
+	// requests to in-memory fakes; production leaves them nil, which
+	// selects the SDK defaults.
+	clientOptions *arm.ClientOptions
 
 	// timing overrides polling intervals and deadlines. The zero value
 	// selects the production defaults.
@@ -226,7 +219,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	identity, nsg, err := a.createNetworkPrereqs(ctx, b, st, location, keyID, req.AllowedSSHCIDRs)
+	nsg, err := a.createNetworkPrereqs(ctx, b, st, location, keyID, req.AllowedSSHCIDRs)
 	if err != nil {
 		return err
 	}
@@ -266,21 +259,6 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	nicID, err := a.createNIC(ctx, c, rgName, location, nsgID, subnetID, pipID)
 	if err != nil {
-		return err
-	}
-
-	// The Key Vault comes before the VM: it is the step most likely to fail
-	// (name conflicts, purge refusals, permissions), and failing after the
-	// VM exists would leave the most expensive resource running for a box
-	// that never finished being created.
-	kvName, err := a.createKeyVaultAndStoreKey(ctx, c, identity, rgName, location, req.SSHPrivateKey.Reveal())
-	if err != nil {
-		return err
-	}
-
-	st.ProviderData[KeyKeyVaultName] = kvName
-
-	if err := req.SaveCheckpoint(); err != nil {
 		return err
 	}
 
@@ -401,12 +379,12 @@ func (a *azureProvider) checkCreate(
 ) (string, error) {
 	// The group's name comes from the box's name alone, so another
 	// machine's box of the same name may have it. Creating into it would
-	// overwrite that box's tags, firewall rule and escrowed key, and record
-	// its group as this box's, so that 'codebox rm' here would delete it.
+	// overwrite that box's tags and firewall rule, and record its group as
+	// this box's, so that 'codebox rm' here would delete it.
 	if b.foreign {
 		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
-			"to a box named %q on another machine. Adopt that box with 'codebox sync --provider azure', "+
-			"or choose another name", b.name, name)
+			"to a box named %q on another machine, which only that machine can use: choose another name",
+			b.name, name)
 	}
 
 	// An existing group's region is the one its resources must use.
@@ -628,40 +606,22 @@ func tagValue(tags map[string]*string, key string) string {
 	return ""
 }
 
-// createNetworkPrereqs creates the resource group b names, resolves the user
-// identity, and creates the NSG. It returns the identity info and the NSG.
+// createNetworkPrereqs creates the resource group b names, tagged with the
+// user's identity, and creates the NSG, which it returns.
 func (a *azureProvider) createNetworkPrereqs(
 	ctx context.Context, b *boxGroup, st *state.Box, location, keyID string, allowedSSH []string,
-) (*identityInfo, *armnetwork.SecurityGroup, error) {
+) (*armnetwork.SecurityGroup, error) {
 	c, rgName := b.c, b.name
 
 	identity, err := identityFromCredential(ctx, c.cred)
 	if err != nil {
-		return nil, nil, fmt.Errorf("resolving Azure identity: %w", err)
+		return nil, fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
-	// The tags are what 'codebox sync' rebuilds a box's local state from on
-	// another machine, so everything needed to reach the box is recorded:
-	// without the network mode, an adopted tailnet box would be dialed on
-	// its public IP, which its firewall denies.
-	tags := map[string]*string{
-		tagUserID:  to.Ptr(identity.ObjectID),
-		tagNetwork: to.Ptr(st.Network),
-	}
+	tags := map[string]*string{tagUserID: to.Ptr(identity.ObjectID)}
 
 	for k, v := range provider.OwnerLabels(st.Name, keyID) {
 		tags[k] = to.Ptr(v)
-	}
-
-	if st.Profile != "" {
-		tags[tagProfile] = to.Ptr(st.Profile)
-	}
-
-	// A rebuilt public box admits the range it was created for again, so an
-	// adopted box needs it, or a rebuild there would admit that machine's
-	// address instead.
-	if st.SSHAllowCIDR != "" {
-		tags[tagSSHAllowCIDR] = to.Ptr(st.SSHAllowCIDR)
 	}
 
 	_, err = c.groups.CreateOrUpdate(ctx, rgName, armresources.ResourceGroup{
@@ -669,7 +629,7 @@ func (a *azureProvider) createNetworkPrereqs(
 		Tags:     tags,
 	}, nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("creating resource group: %w", err)
+		return nil, fmt.Errorf("creating resource group: %w", err)
 	}
 
 	// The NSG permits inbound SSH only from allowedSSH, which is empty by
@@ -683,15 +643,15 @@ func (a *azureProvider) createNetworkPrereqs(
 	// whatever else it protects.
 	existing, err := a.unsharedFirewall(ctx, b, st.Name)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	nsg, err := a.writeSSHRules(ctx, c, rgName, to.Ptr(location), existing, allowedSSH)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	return identity, nsg, nil
+	return nsg, nil
 }
 
 // createVNet creates a virtual network with a default subnet and returns the subnet ID.
@@ -871,67 +831,6 @@ func (a *azureProvider) createVM(
 	return nil
 }
 
-// createKeyVaultAndStoreKey creates a Key Vault and stores the SSH private key
-// as a secret. Returns the Key Vault name.
-func (a *azureProvider) createKeyVaultAndStoreKey(
-	ctx context.Context, c *clients,
-	identity *identityInfo, rgName, location, sshPrivKey string,
-) (string, error) {
-	rgID := resourceGroupID(c.subID, rgName)
-	kvName := keyVaultName(rgID)
-	a.log.Info("creating Key Vault", "name", kvName, "resource_group", rgName)
-
-	if err := a.ensureKeyVaultPurged(ctx, c, kvName, location, rgID); err != nil {
-		return "", fmt.Errorf("purging stale Key Vault: %w", err)
-	}
-
-	kvPoller, err := c.vaults.BeginCreateOrUpdate(ctx, rgName, kvName, armkeyvault.VaultCreateOrUpdateParameters{
-		Location: to.Ptr(location),
-		Properties: &armkeyvault.VaultProperties{
-			TenantID: to.Ptr(identity.TenantID),
-			SKU: &armkeyvault.SKU{
-				Family: to.Ptr(armkeyvault.SKUFamilyA),
-				Name:   to.Ptr(armkeyvault.SKUNameStandard),
-			},
-			AccessPolicies: []*armkeyvault.AccessPolicyEntry{
-				{
-					TenantID: to.Ptr(identity.TenantID),
-					ObjectID: to.Ptr(identity.ObjectID),
-					Permissions: &armkeyvault.Permissions{
-						Secrets: []*armkeyvault.SecretPermissions{
-							to.Ptr(armkeyvault.SecretPermissionsGet),
-							to.Ptr(armkeyvault.SecretPermissionsSet),
-							to.Ptr(armkeyvault.SecretPermissionsDelete),
-						},
-					},
-				},
-			},
-		},
-	}, nil)
-	if _, err := await(ctx, a, "creating Key Vault", kvPoller, err); err != nil {
-		return "", err
-	}
-
-	if sshPrivKey != "" {
-		a.log.Info("storing SSH private key in Key Vault", "vault", kvName)
-		kvURL := keyVaultURL(kvName)
-
-		secretClient, err := azsecrets.NewClient(kvURL, c.cred, a.secretsOptions)
-		if err != nil {
-			return "", fmt.Errorf("creating Key Vault secrets client: %w", err)
-		}
-
-		_, err = secretClient.SetSecret(ctx, sshPrivateKeySecretName, azsecrets.SetSecretParameters{
-			Value: to.Ptr(sshPrivKey),
-		}, nil)
-		if err != nil {
-			return "", fmt.Errorf("storing SSH private key in Key Vault: %w", err)
-		}
-	}
-
-	return kvName, nil
-}
-
 func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 	b, err := a.resolve(ctx, req)
 	if err != nil {
@@ -1101,63 +1000,4 @@ func (a *azureProvider) fetchPublicIP(ctx context.Context, c *clients, rg string
 	}
 
 	return *pipResp.Properties.IPAddress, nil
-}
-
-// ensureKeyVaultPurged checks if there is a soft-deleted Key Vault with the
-// given name and purges it so a new vault can be created with the same name.
-//
-// Purging is irreversible and Key Vault names are globally unique across all
-// of Azure, so the soft-deleted vault is first confirmed to have belonged to
-// wantRGID. Without that check a hash collision would make codebox attempt to
-// permanently destroy an unrelated tenant's vault.
-func (a *azureProvider) ensureKeyVaultPurged(
-	ctx context.Context, c *clients, kvName, location, wantRGID string,
-) error {
-	// Check if a soft-deleted vault with this name exists.
-	deleted, err := c.vaults.GetDeleted(ctx, kvName, location, nil)
-	if err != nil {
-		if isNotFound(err) {
-			return nil
-		}
-
-		// Any other error is unexpected and should be surfaced.
-		return fmt.Errorf("checking for soft-deleted Key Vault: %w", err)
-	}
-
-	if err := verifyVaultOwnership(deleted.Properties, kvName, wantRGID); err != nil {
-		return err
-	}
-
-	a.log.Info("purging soft-deleted Key Vault", "name", kvName)
-
-	poller, err := c.vaults.BeginPurgeDeleted(ctx, kvName, location, nil)
-	_, err = await(ctx, a, "purging Key Vault", poller, err)
-
-	return err
-}
-
-// verifyVaultOwnership reports whether a soft-deleted vault originally lived in
-// the expected resource group. It refuses to confirm ownership when the
-// originating resource ID is unavailable, so an ambiguous response never
-// results in a purge.
-func verifyVaultOwnership(props *armkeyvault.DeletedVaultProperties, kvName, wantRGID string) error {
-	if props == nil || props.VaultID == nil {
-		return fmt.Errorf(
-			"refusing to purge soft-deleted Key Vault %q: Azure did not report which resource group it belonged to",
-			kvName,
-		)
-	}
-
-	// VaultID is the full ARM ID of the original vault; the resource group ID
-	// is its prefix. Compare case-insensitively, as ARM IDs are not
-	// case-normalized.
-	if !strings.HasPrefix(strings.ToLower(*props.VaultID), strings.ToLower(wantRGID)+"/") {
-		return fmt.Errorf(
-			"refusing to purge soft-deleted Key Vault %q: it belongs to %q, not to %q "+
-				"(this indicates a Key Vault name collision)",
-			kvName, *props.VaultID, wantRGID,
-		)
-	}
-
-	return nil
 }

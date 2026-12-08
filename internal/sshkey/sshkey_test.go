@@ -224,9 +224,9 @@ func TestGenerate_MissingPrivateKeyRegenerates(t *testing.T) {
 	}
 }
 
-// TestWriteKeyPair_RefusesToReplaceAPrivateKey guards against discovery or
-// any other caller silently replacing a box's key: the VM trusting the old
-// one would be unreachable, permanently on a provider without key escrow.
+// TestWriteKeyPair_RefusesToReplaceAPrivateKey guards against any caller
+// silently replacing a box's key: the VM trusting the old one would be
+// unreachable, permanently, as the key is kept nowhere else.
 func TestWriteKeyPair_RefusesToReplaceAPrivateKey(t *testing.T) {
 	sshDir := t.TempDir()
 	privPath := sshkey.PrivateKeyPath(sshDir)

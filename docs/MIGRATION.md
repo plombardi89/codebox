@@ -2,6 +2,14 @@
 
 This release changes the command surface and the default network posture.
 
+What applies to your boxes depends on the state codebox wrote for them, in
+each box's `state.json`:
+
+- **No `schema_version`**, written by the previous release: retire those
+  boxes before you upgrade, as the next section says.
+- **A `schema_version`**, written by a codebox since: nothing needs to be
+  retired or rebuilt. Read the sections below for what changed.
+
 ## Before you upgrade: retire existing boxes
 
 `state.json` now carries a `schema_version` and snake_case keys, and this
@@ -24,12 +32,29 @@ state, without touching the cloud: a box forgotten that way keeps running
 and billing, and codebox no longer knows it exists. It is meant for a box
 whose cloud resources are already gone or out of reach.
 
-The same goes for adopting a previous release's Azure box with
-`codebox sync`. Its resource group lacks the ownership tags this version
-requires before acting on a box's resources — `codebox-managed`,
-`codebox-box` and `codebox-key` — so `sync` reports it rather than adopting
-it, and every command refuses its resources: delete it with the previous
-release first.
+The same goes for a previous release's Azure box. Its resource group lacks
+the ownership tags this version requires before acting on a box's
+resources — `codebox-managed`, `codebox-box` and `codebox-key` — so every
+command refuses its resources: delete it with the previous release first.
+
+## `codebox sync` and Key Vault are gone
+
+`codebox sync`, which adopted Azure boxes on another machine, is removed,
+and so is the Key Vault each Azure box kept its SSH private key in for it.
+A new box's private key never leaves the machine that created it, as was
+always so for Hetzner: use a box from that machine.
+
+- A box adopted on another machine with `sync` keeps working there: that
+  machine has its key and its state. Each machine still manages it
+  separately: `--ttl` firewall grants are tracked per machine, so one does
+  not see another take a range over, and its waiting command still revokes
+  the range.
+- An Azure box created before this change keeps its Key Vault, with its
+  private key, in its resource group, until `codebox rm` deletes the group;
+  `up --recreate` keeps the group, and the box's key pair. Azure then keeps
+  the vault soft-deleted for its retention period, as before, and purges it.
+- Creating an Azure box no longer needs permission to create Key Vaults or
+  write their secrets.
 
 ## Command changes
 
@@ -163,8 +188,8 @@ If you have written code against `internal/provider`, the interface changed
 substantially: methods take a `provider.Request` instead of loose arguments,
 options are typed per provider rather than a `map[string]string`, secrets are
 wrapped in `provider.Secret`, `Up` returns `provider.ErrNeedsCreate` when a
-resume finds no VM, and `Discoverer.Discover` returns keys instead of writing
-them. Every request carries the box's `KeyID`, which a provider requires;
+resume finds no VM, and the `Discoverer` and `KeyEscrower` interfaces and
+`Request.SSHPrivateKey` are gone. Every request carries the box's `KeyID`, which a provider requires;
 every operation first checks the box's resources, marked with
 `provider.OwnerLabels`, and refuses with `provider.ErrNotOwned` or
 `provider.ErrNothingFound`; and `CheckRebuild` is part of the interface. A

@@ -169,9 +169,9 @@ var ErrKeyExists = errors.New("a different SSH private key already exists")
 // public key with mode 0644.
 //
 // An existing private key is never replaced by a different one: a VM that
-// trusts it would then be unreachable from this machine, permanently on a
-// provider that does not escrow keys. Writing the same key again is allowed,
-// and reapplies the permissions.
+// trusts it would then be unreachable from this machine, permanently, as the
+// key is kept nowhere else. Writing the same key again is allowed, and
+// reapplies the permissions.
 //
 // Both files are written atomically, so an interrupted call cannot leave a
 // truncated key behind.
