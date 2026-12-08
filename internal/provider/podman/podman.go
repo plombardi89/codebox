@@ -1,6 +1,7 @@
 package podman
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,9 +34,15 @@ const (
 	KeyImage           = "image"
 	KeyNetwork         = "network"
 
-	// KeyPreviousImage is the ID of the image a rebuild replaced, until it
-	// is removed: untagged, nothing else would find it.
-	KeyPreviousImage = "previous_image"
+	// KeyImageID is the ID of the image codebox built, which the box's tag
+	// must still name: an image built from it, and tagged as it is, has
+	// its labels too.
+	KeyImageID = "image_id"
+
+	// KeyPreviousImages are the IDs of the images rebuilds replaced, until
+	// they are removed, separated by spaces: untagged, nothing else would
+	// find them.
+	KeyPreviousImages = "previous_images"
 
 	// KeyHost is the name of the machine the box runs on.
 	KeyHost = "host"
@@ -364,9 +371,15 @@ func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*bo
 			return nil, fmt.Errorf("looking up image %s: %w", ref, err)
 		}
 
-		if ok, err := recorded(KeyImage, "image", img != nil, imageLabels(img), owned); err != nil {
+		ok, err := recorded(KeyImage, "image", img != nil, imageLabels(img), owned)
+
+		switch id := st.ProviderData[KeyImageID]; {
+		case err != nil:
 			return nil, err
-		} else if ok {
+		case ok && id != "" && img.id != id:
+			return nil, fmt.Errorf("image %s, recorded for box %q, is not the image codebox built for it (%s), "+
+				"but one tagged as it was: %w", ref, st.Name, id, provider.ErrNotOwned)
+		case ok:
 			res.image = img
 		}
 	}
@@ -832,11 +845,22 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return err
 	}
 
-	if err := p.buildImage(ctx, req, n.image, withKind(labels, kindImage), file, res.image); err != nil {
+	imageID, err := p.buildImage(ctx, req, n.image, withKind(labels, kindImage), file, res.image)
+	if err != nil {
 		return err
 	}
 
 	st.ProviderData[KeyImage] = n.image
+	st.ProviderData[KeyImageID] = imageID
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return err
+	}
+
+	if err := p.removePreviousImages(ctx, st, key); err != nil {
+		p.log.Warn("codebox tries again to remove the image at the box's next rebuild, or 'rm'",
+			"name", st.Name, "error", err)
+	}
 
 	if err := req.SaveCheckpoint(); err != nil {
 		return err
@@ -901,58 +925,71 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	return nil
 }
 
-// buildImage builds the box's image, as tag, from file, and removes the one
-// it replaces, was, if any: the image is built afresh with each new
-// container, and the old one, untagged, would otherwise be left behind. Its
-// ID is recorded until it is removed, so that a rebuild cut short, or a
-// removal that failed, leaves it for the next rebuild, or 'rm', to remove.
-// What every box has is built once, and reused.
+// buildImage builds the box's image, as tag, from file, and returns its ID.
+// The image is built afresh with each new container, and the one it
+// replaces, was, if any, untagged, would be left behind: its ID is recorded
+// first, for the caller, or a later rebuild, or 'rm', should this one be cut
+// short, to remove. What every box has is built once, and reused.
 func (p *podmanProvider) buildImage(
 	ctx context.Context, req provider.Request, tag string, labels map[string]string, file string, was *image,
-) error {
+) (string, error) {
 	st := req.Box
 
-	p.removePreviousImage(ctx, st, req.KeyID)
-
 	if was != nil {
-		st.ProviderData[KeyPreviousImage] = was.id
-
-		if err := req.SaveCheckpoint(); err != nil {
-			return err
+		ids := strings.Fields(st.ProviderData[KeyPreviousImages])
+		if !slices.Contains(ids, was.id) {
+			st.ProviderData[KeyPreviousImages] = strings.Join(append(ids, was.id), " ")
 		}
+	}
+
+	// The tag is to name another image, which a create cut short before
+	// recording it must not have refused as one codebox did not build.
+	delete(st.ProviderData, KeyImageID)
+
+	if err := req.SaveCheckpoint(); err != nil {
+		return "", err
 	}
 
 	p.log.Info("building the box's image; the first build on this machine takes some minutes",
 		"name", st.Name, "image", tag)
 
 	if err := p.engine.build(ctx, tag, labels, file); err != nil {
-		return fmt.Errorf("building the box's image: %w", err)
+		return "", fmt.Errorf("building the box's image: %w", err)
 	}
 
-	p.removePreviousImage(ctx, st, req.KeyID)
+	built, err := p.engine.image(ctx, tag)
+	if err != nil || built == nil {
+		return "", fmt.Errorf("looking up image %s, just built: %w", tag, errors.Join(err, errors.New("not found")))
+	}
 
-	return nil
+	return built.id, nil
 }
 
-// removePreviousImage removes the image a rebuild replaced, if one is
-// recorded, it is the box's, and nothing uses it -- the box's image itself,
-// should the build have made the same one -- and clears its record. One that
-// cannot be removed now is kept recorded, for the next try.
-func (p *podmanProvider) removePreviousImage(ctx context.Context, st *state.Box, key string) {
-	id := st.ProviderData[KeyPreviousImage]
-	if id == "" {
-		return
+// removePreviousImages removes the images rebuilds replaced, which are
+// recorded, that are the box's, and that nothing uses -- the box's image
+// itself, should a build have made the same one -- and clears their record.
+// One that cannot be removed now is kept recorded, for the next try. It
+// returns the first failure.
+func (p *podmanProvider) removePreviousImages(ctx context.Context, st *state.Box, key string) error {
+	var (
+		kept  []string
+		first error
+	)
+
+	for _, id := range strings.Fields(st.ProviderData[KeyPreviousImages]) {
+		if err := p.dropPreviousImage(ctx, st, key, id); err != nil {
+			kept = append(kept, id)
+			first = cmp.Or(first, fmt.Errorf("removing image %s, which the box's was rebuilt from: %w", id, err))
+		}
 	}
 
-	err := p.dropPreviousImage(ctx, st, key, id)
-	if err != nil {
-		p.log.Warn("could not remove the image the box's was rebuilt from; codebox tries again later",
-			"name", st.Name, "image", id, "error", err)
-
-		return
+	if len(kept) == 0 {
+		delete(st.ProviderData, KeyPreviousImages)
+	} else {
+		st.ProviderData[KeyPreviousImages] = strings.Join(kept, " ")
 	}
 
-	delete(st.ProviderData, KeyPreviousImage)
+	return first
 }
 
 // dropPreviousImage removes the image id a rebuild replaced, unless it is
@@ -1142,12 +1179,8 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 		return err
 	}
 
-	if id := st.ProviderData[KeyPreviousImage]; id != "" {
-		if err := p.dropPreviousImage(ctx, st, req.KeyID, id); err != nil {
-			return fmt.Errorf("removing image %s, which the box's was rebuilt from: %w", id, err)
-		}
-
-		delete(st.ProviderData, KeyPreviousImage)
+	if err := p.removePreviousImages(ctx, st, req.KeyID); err != nil {
+		return err
 	}
 
 	if res.image != nil {
@@ -1159,6 +1192,7 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 	}
 
 	delete(st.ProviderData, KeyImage)
+	delete(st.ProviderData, KeyImageID)
 
 	if res.network != nil {
 		if err := p.engine.removeNetwork(ctx, res.network.name); err != nil {

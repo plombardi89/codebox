@@ -738,22 +738,26 @@ func TestCheckRebuild_ABoxWithNothingLeft(t *testing.T) {
 // TestOwnership_OnlyWhatCodeboxMadeIsTheBoxs: a container made from the
 // box's image by anything else has the box's labels, its image's, but is
 // not the box's: it is neither recorded nor removed, and holds the name the
-// box's container needs. An image of the box's tag that is not the box's is
-// not replaced.
+// box's container needs. The image it uses is not removed from under it:
+// 'rm' fails, naming it, until it is gone. An image of the box's tag that
+// is not the box's is not replaced.
 func TestOwnership_OnlyWhatCodeboxMadeIsTheBoxs(t *testing.T) {
 	req := newRequest(t)
 	p, e := created(t, req)
 	st := req.Box
-
-	img := e.imageLocked(st.ProviderData[KeyImage])
 
 	if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
 		t.Fatal(err)
 	}
 
 	// 'podman run --name codebox-mybox <the box's image>'.
-	e.containers["lookalike"] = &container{
-		id: "lookalike", name: "codebox-mybox", status: "running", labels: maps.Clone(img.labels),
+	lookalike, err := e.createContainer(t.Context(), containerSpec{name: "codebox-mybox", image: st.ProviderData[KeyImage]})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.start(t.Context(), lookalike); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
@@ -764,17 +768,27 @@ func TestOwnership_OnlyWhatCodeboxMadeIsTheBoxs(t *testing.T) {
 		t.Errorf("creating Up = %v, want the name refused", err)
 	}
 
-	if err := p.Delete(t.Context(), existing(req)); err != nil {
+	tag := st.ProviderData[KeyImage]
+
+	if err := p.Delete(t.Context(), existing(req)); err == nil || !strings.Contains(err.Error(), "image "+tag) {
+		t.Errorf("Delete = %v, want the image in use named", err)
+	}
+
+	if _, ok := e.containers[lookalike]; !ok || st.ProviderData[KeyContainerID] != "" {
+		t.Error("the look-alike was taken for the box's, or removed")
+	}
+
+	if err := e.removeContainer(t.Context(), lookalike); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, ok := e.containers["lookalike"]; !ok || st.ProviderData[KeyContainerID] != "" {
-		t.Error("the look-alike was taken for the box's, or removed")
+	if err := p.Delete(t.Context(), existing(req)); err != nil || e.imageLocked(tag) != nil {
+		t.Errorf("Delete once the look-alike is gone = %v, image left: %v", err, e.imageLocked(tag) != nil)
 	}
 
 	other := newRequest(t)
 	other.Box.Name = "other"
-	tag := resourceNames("other", other.KeyID).image
+	tag = resourceNames("other", other.KeyID).image
 	e.images["stranger"] = &fakeImage{image: image{id: "stranger"}, tags: []string{tag}}
 
 	if err := p.Up(t.Context(), other); err == nil || !strings.Contains(err.Error(), "image "+tag) {
@@ -811,26 +825,31 @@ func TestCreate_AVolumeRemovedMeanwhileIsNotMounted(t *testing.T) {
 	}
 }
 
-// TestRebuild_ThePreviousImageIsRemovedLater: an image a rebuild replaced
-// that could not be removed then is recorded, and removed by the next try,
-// 'rm' at the latest.
-func TestRebuild_ThePreviousImageIsRemovedLater(t *testing.T) {
+// TestRebuild_ThePreviousImagesAreRemovedLater: an image a rebuild replaced
+// that could not be removed then is recorded, with any another rebuild
+// could not remove, and removed by the next try, 'rm' at the latest.
+func TestRebuild_ThePreviousImagesAreRemovedLater(t *testing.T) {
 	req := newRequest(t)
 	p, e := created(t, req)
-	first := e.imageLocked(req.Box.ProviderData[KeyImage]).id
 
-	if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
-		t.Fatal(err)
-	}
+	var replaced []string
 
 	e.fail["removeImage"] = errFake
 
-	if err := p.Up(t.Context(), req); err != nil {
-		t.Fatalf("rebuilding Up: %v", err)
+	for range 2 {
+		replaced = append(replaced, e.imageLocked(req.Box.ProviderData[KeyImage]).id)
+
+		if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := p.Up(t.Context(), req); err != nil {
+			t.Fatalf("rebuilding Up: %v", err)
+		}
 	}
 
-	if got := req.Box.ProviderData[KeyPreviousImage]; got != first {
-		t.Fatalf("previous image recorded as %q, want %q", got, first)
+	if got := strings.Fields(req.Box.ProviderData[KeyPreviousImages]); !slices.Equal(got, replaced) {
+		t.Fatalf("previous images recorded as %q, want %q", got, replaced)
 	}
 
 	delete(e.fail, "removeImage")
@@ -839,8 +858,89 @@ func TestRebuild_ThePreviousImageIsRemovedLater(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(e.images) != 0 || req.Box.ProviderData[KeyPreviousImage] != "" {
-		t.Errorf("%d images left, previous recorded %q; want none", len(e.images), req.Box.ProviderData[KeyPreviousImage])
+	if len(e.images) != 0 || req.Box.ProviderData[KeyPreviousImages] != "" {
+		t.Errorf("%d images left, previous recorded %q; want none", len(e.images), req.Box.ProviderData[KeyPreviousImages])
+	}
+}
+
+// TestRebuild_CutShortAfterTheBuild: a rebuild killed once the new image
+// is built, before it is recorded, leaves the box with its tag on an image
+// whose ID it has not recorded. That is its own, not refused as one built
+// from it, and the next create replaces it; 'rm' removes every image.
+func TestRebuild_CutShortAfterTheBuild(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+
+	if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	errKilled := errors.New("killed")
+	saved := maps.Clone(req.Box.ProviderData)
+
+	req.Checkpoint = func() error {
+		if len(e.builds) == 2 && req.Box.ProviderData[KeyImageID] != "" {
+			return errKilled
+		}
+
+		saved = maps.Clone(req.Box.ProviderData)
+
+		return nil
+	}
+
+	if err := p.Up(t.Context(), req); !errors.Is(err, errKilled) {
+		t.Fatalf("rebuilding Up = %v, want it killed", err)
+	}
+
+	// What the next command finds: the box as last saved.
+	req.Box.ProviderData, req.Checkpoint = saved, nil
+
+	if err := p.Up(t.Context(), existing(req)); !errors.Is(err, provider.ErrNeedsCreate) {
+		t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
+	}
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatalf("creating Up: %v", err)
+	}
+
+	if err := p.Delete(t.Context(), existing(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(e.images) != 0 {
+		t.Errorf("%d images left; want none", len(e.images))
+	}
+}
+
+// TestImage_OnlyTheOneCodeboxBuilt: an image built from the box's, and
+// tagged as it was, has the box's labels, its parent's, but is not the
+// image codebox built: it is refused, and neither replaced nor removed.
+func TestImage_OnlyTheOneCodeboxBuilt(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+
+	tag := req.Box.ProviderData[KeyImage]
+	built := e.imageLocked(tag)
+
+	if req.Box.ProviderData[KeyImageID] != built.id {
+		t.Fatalf("image ID recorded as %q, want %q", req.Box.ProviderData[KeyImageID], built.id)
+	}
+
+	// 'podman build -t <the box's tag>' of 'FROM <the box's tag>'.
+	built.tags = nil
+	e.images["derived"] = &fakeImage{image: image{id: "derived", labels: maps.Clone(built.labels)}, tags: []string{tag}}
+
+	for name, err := range map[string]error{
+		"resuming Up": p.Up(t.Context(), existing(req)),
+		"Delete":      p.Delete(t.Context(), existing(req)),
+	} {
+		if !errors.Is(err, provider.ErrNotOwned) {
+			t.Errorf("%s = %v, want ErrNotOwned", name, err)
+		}
+	}
+
+	if e.images["derived"] == nil {
+		t.Error("the derived image was removed")
 	}
 }
 

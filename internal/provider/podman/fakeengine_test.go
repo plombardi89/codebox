@@ -1,6 +1,7 @@
 package podman
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -345,13 +346,14 @@ func (f *fakeEngine) createContainer(_ context.Context, spec containerSpec) (str
 		return "", fmt.Errorf("unable to find network with name or ID %s", spec.network)
 	}
 
-	// A container has its image's labels, and its own over them.
+	// A container has its image's labels, and its own over them, and is on
+	// podman's default network unless it is given another.
 	labels := maps.Clone(img.labels)
 	maps.Copy(labels, spec.labels)
 
 	id := f.newID("c")
 	f.containers[id] = &container{
-		id: id, name: spec.name, status: "created", labels: labels, networks: []string{spec.network},
+		id: id, name: spec.name, status: "created", labels: labels, networks: []string{cmp.Or(spec.network, "podman")},
 		caps: slices.DeleteFunc(slices.Clone(f.caps), func(c string) bool {
 			return slices.Contains(spec.capDrop, strings.TrimPrefix(c, "CAP_"))
 		}),
