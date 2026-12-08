@@ -399,11 +399,14 @@ func buildCreateRequest(
 		return provider.Request{}, err
 	}
 
+	self, ok := p.(provider.SelfProvisioner)
+
 	userData, err := cloudinit.Generate(cloudinit.Config{
 		SSHPubKey:     pubKey,
 		TailScaleAuth: in.authKey,
 		ExtraPackages: in.packages,
 		BoxName:       st.Name,
+		Unsent:        ok && self.ProvisionsBoxes(),
 	}, log)
 	if err != nil {
 		return provider.Request{}, fmt.Errorf("generating cloud-init: %w", err)

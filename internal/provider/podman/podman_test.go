@@ -382,7 +382,7 @@ func TestNew(t *testing.T) {
 	p := New(slog.New(slog.DiscardHandler))
 
 	pp, ok := p.(*podmanProvider)
-	if !ok || p.Name() != "podman" || !pp.UsesTailscaleSSH() {
+	if !ok || p.Name() != "podman" || !pp.UsesTailscaleSSH() || !pp.ProvisionsBoxes() {
 		t.Fatalf("New = %T named %q", p, p.Name())
 	}
 

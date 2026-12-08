@@ -77,8 +77,10 @@ type fakeProvider struct {
 	rebuildErr      error
 	rebuildRequests []provider.Request
 
-	// tailscaleSSH is what UsesTailscaleSSH reports.
-	tailscaleSSH bool
+	// tailscaleSSH is what UsesTailscaleSSH reports, and selfProvisions
+	// what ProvisionsBoxes does.
+	tailscaleSSH   bool
+	selfProvisions bool
 }
 
 // fakeConfig is this provider's opaque configuration value.
@@ -87,6 +89,8 @@ type fakeConfig struct{ size string }
 func (f *fakeProvider) Name() string { return f.name }
 
 func (f *fakeProvider) UsesTailscaleSSH() bool { return f.tailscaleSSH }
+
+func (f *fakeProvider) ProvisionsBoxes() bool { return f.selfProvisions }
 
 func (f *fakeProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String(f.name+"-size", "small", "fake size")

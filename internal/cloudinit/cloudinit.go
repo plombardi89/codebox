@@ -23,6 +23,10 @@ type Config struct {
 	TailScaleAuth string   // TailScale auth key (empty = skip TailScale setup)
 	ExtraPackages []string // additional OS packages from a box profile
 	BoxName       string   // box name shown in the shell prompt (empty = no prompt customization)
+
+	// Unsent is set when the document goes to no cloud's API, whose limit
+	// on its size, MaxUserDataBytes, then does not apply.
+	Unsent bool
 }
 
 // TailscaleHostname returns the MagicDNS hostname a box joins the tailnet
@@ -289,7 +293,7 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 	// cloud API, and on Azure that happens only after the resource group,
 	// network, NIC and public IP have already been created and billed. Fail
 	// here instead, before anything exists.
-	if len(out) > MaxUserDataBytes {
+	if len(out) > MaxUserDataBytes && !cfg.Unsent {
 		return "", fmt.Errorf(
 			"cloud-init user-data is %d bytes, which exceeds the %d byte provider limit; "+
 				"reduce the number of packages in the box profile",

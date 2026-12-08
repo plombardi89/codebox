@@ -711,6 +711,34 @@ func TestUp_FailedRecreateOfAMissingVMDoesNotPanic(t *testing.T) {
 	}
 }
 
+// TestUp_AHugeProfileForAProviderThatProvisionsBoxes: a provider that sets a
+// box up itself sends the cloud-init document to no cloud, whose limit on
+// its size does not then apply.
+func TestUp_AHugeProfileForAProviderThatProvisionsBoxes(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.selfProvisions = true
+
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	var profile strings.Builder
+
+	profile.WriteString("packages:\n")
+
+	for i := range cloudinit.MaxUserDataBytes / 16 {
+		fmt.Fprintf(&profile, "  - package-%06d\n", i)
+	}
+
+	writeProfile(t, env, "huge", profile.String())
+
+	if err := env.run("up", "mybox", "--profile", "huge", "--wait", "0"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	if got := len(env.provider.upRequests[0].ExtraPackages); got != cloudinit.MaxUserDataBytes/16 {
+		t.Errorf("the provider was given %d packages", got)
+	}
+}
+
 // TestUp_RetryingAFailedCreateWithTheSameFlags covers the obvious retry after
 // a first create failed partway: re-running the same 'up --no-tailscale
 // --ssh-allow-cidr ...' creates the VM with the range chosen.

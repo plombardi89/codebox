@@ -178,7 +178,9 @@ its firewall scenarios. A provider whose tailnet boxes run Tailscale SSH
 implements `provider.TailscaleSSH`, and codebox reaches them on port 22 with
 no key. A provider that sets a box up itself, rather than with cloud-init,
 reads the auth key and the profile's packages from the request's
-`TailscaleAuthKey` and `ExtraPackages`, and builds the box from
-`internal/boxsetup`, as cloud-init does. See `internal/provider/provider.go`,
+`TailscaleAuthKey` and `ExtraPackages`, builds the box from
+`internal/boxsetup`, as cloud-init does, and implements
+`provider.SelfProvisioner`, so that the cloud-init document, which only
+tells it a request creates the box, is not held to a cloud's size limit. See `internal/provider/provider.go`,
 `internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
 `internal/provider/providertest`, the suite every provider runs.

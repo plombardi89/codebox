@@ -129,7 +129,10 @@ func (p *podmanProvider) checkEngine(ctx context.Context) error {
 	return nil
 }
 
-var _ provider.TailscaleSSH = (*podmanProvider)(nil)
+var (
+	_ provider.TailscaleSSH    = (*podmanProvider)(nil)
+	_ provider.SelfProvisioner = (*podmanProvider)(nil)
+)
 
 func (p *podmanProvider) Name() string { return Name }
 
@@ -140,6 +143,8 @@ func (p *podmanProvider) ParseConfig(*pflag.FlagSet) (provider.Config, error) {
 }
 
 func (p *podmanProvider) UsesTailscaleSSH() bool { return true }
+
+func (p *podmanProvider) ProvisionsBoxes() bool { return true }
 
 // names are the names of a box's resources. A container's name, as a
 // volume's, is unique on the machine; its image is named after its key pair

@@ -354,6 +354,13 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 	if !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("error = %q, want it to explain the size limit", err)
 	}
+
+	// A document that goes to no cloud's API is not held to its limit.
+	cfg.Unsent = true
+
+	if out, err := cloudinit.Generate(cfg, discardLogger()); err != nil || len(out) <= cloudinit.MaxUserDataBytes {
+		t.Errorf("Generate of an unsent document = %d bytes, %v; want it all", len(out), err)
+	}
 }
 
 // TestGenerate_TailscaleRunsBeforeSlowSetup pins the ordering that makes

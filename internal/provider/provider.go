@@ -304,6 +304,15 @@ type TailscaleSSH interface {
 	UsesTailscaleSSH() bool
 }
 
+// SelfProvisioner is implemented by a provider that sets a box up itself,
+// from internal/boxsetup, rather than with Request.UserData, which tells it
+// only that a request creates the box. The document then goes to no cloud's
+// API, whose limit on its size does not apply.
+type SelfProvisioner interface {
+	// ProvisionsBoxes reports whether the provider sets boxes up itself.
+	ProvisionsBoxes() bool
+}
+
 // Registry holds named Provider implementations and allows lookup by name.
 //
 // A Registry is built once during start-up and is read-only thereafter; it is
