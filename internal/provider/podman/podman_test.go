@@ -188,6 +188,18 @@ func TestCreate_AFailedJoinNeverReportsTheKey(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), testAuthKey) || !strings.Contains(err.Error(), "invalid key [REDACTED]") {
 		t.Errorf("Up = %v, want the failure without the key", err)
 	}
+
+	// A key with a newline, as from 'export TAILSCALE_AUTHKEY=$(cat file)',
+	// repeated at the end of what podman reported, which it trims.
+	p, e = newTestProvider()
+	e.fail["exec"] = fmt.Errorf("podman exec: exit status 1: bad key %s", testAuthKey)
+
+	req := newRequest(t)
+	req.TailscaleAuthKey = provider.NewSecret(testAuthKey + "\n")
+
+	if err := p.Up(t.Context(), req); err == nil || strings.Contains(err.Error(), testAuthKey) {
+		t.Errorf("Up = %v, want the failure without the key", err)
+	}
 }
 
 // TestRefusesABoxOnAnotherMachine: a box's container and volumes are on the

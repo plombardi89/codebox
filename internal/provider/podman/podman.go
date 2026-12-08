@@ -1018,13 +1018,16 @@ func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname s
 	}
 
 	// What failed is reported, but never the key, should anything have
-	// repeated it.
+	// repeated it, with whatever space around it trimmed, as podman's own
+	// output is.
 	redact := func(s string) string {
-		if authKey.IsZero() {
-			return s
+		for _, key := range []string{authKey.Reveal(), strings.TrimSpace(authKey.Reveal())} {
+			if key != "" {
+				s = strings.ReplaceAll(s, key, "[REDACTED]")
+			}
 		}
 
-		return strings.ReplaceAll(s, authKey.Reveal(), "[REDACTED]")
+		return s
 	}
 
 	joinErr := fmt.Errorf("joining box %q to the tailnet: %s", st.Name, redact(err.Error()))

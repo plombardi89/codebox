@@ -203,25 +203,35 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 	return stdout.Bytes(), nil
 }
 
-// credentials are the environment variables holding the credentials codebox
-// and the cloud SDKs it uses read.
+// podmanEnvNames and podmanEnvPrefixes are the environment variables podman
+// is run with: what it, and the tools it runs, read -- where the user's
+// files and sockets are, the locale, its own settings and the registries',
+// proxies -- and nothing else. podman passes its environment into every
+// container it creates when containers.conf sets env_host: the auth key a
+// box is given only on its standard input, and any other credential in
+// codebox's environment, would otherwise be there for an agent on the box
+// to read. CONTAINER_HOST and CONTAINER_CONNECTION, which point podman
+// elsewhere, are not passed either.
 //
-//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
-var credentials = []string{
-	"TAILSCALE_AUTHKEY", "HCLOUD_TOKEN",
-	"AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PASSWORD", "AZURE_PASSWORD",
-}
+//nolint:gochecknoglobals // Effectively constants; Go has no const slices.
+var (
+	podmanEnvNames = []string{
+		"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LANGUAGE", "TZ",
+		"DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "REGISTRY_AUTH_FILE", "STORAGE_DRIVER", "STORAGE_OPTS",
+		"SSL_CERT_FILE", "SSL_CERT_DIR",
+		"http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+	}
+	podmanEnvPrefixes = []string{"XDG_", "LC_", "CONTAINERS_", "BUILDAH_", "PODMAN_"}
+)
 
-// podmanEnv returns environ, the environment podman runs in, without the
-// credentials: podman passes its own environment into every container it
-// creates when containers.conf sets env_host, where an agent on the box
-// would read them, and the auth key a box is given only on its standard
-// input.
+// podmanEnv returns of environ, codebox's environment, what podman is run
+// with.
 func podmanEnv(environ []string) []string {
 	return slices.DeleteFunc(slices.Clone(environ), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
 
-		return slices.Contains(credentials, name)
+		return !slices.Contains(podmanEnvNames, name) &&
+			!slices.ContainsFunc(podmanEnvPrefixes, func(p string) bool { return strings.HasPrefix(name, p) })
 	})
 }
 

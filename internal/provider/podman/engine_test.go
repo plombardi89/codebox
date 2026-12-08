@@ -439,15 +439,21 @@ func TestRunPodman(t *testing.T) {
 		}
 	})
 
-	t.Run("credentials", func(t *testing.T) {
-		stubPodman(t, `printf '%s|%s|%s' "$TAILSCALE_AUTHKEY" "$HCLOUD_TOKEN" "$CODEBOX_KEPT"`)
-		t.Setenv("TAILSCALE_AUTHKEY", "tskey-auth-secret")
-		t.Setenv("HCLOUD_TOKEN", "hcloud-secret")
-		t.Setenv("CODEBOX_KEPT", "kept")
+	t.Run("environment", func(t *testing.T) {
+		stubPodman(t, `printf '%s|%s|%s|%s|%s|%s|%s' "$TAILSCALE_AUTHKEY" "$HCLOUD_TOKEN" "$GH_TOKEN" `+
+			`"$CONTAINER_HOST" "$XDG_RUNTIME_DIR" "$CONTAINERS_CONF" "$https_proxy"`)
+
+		for name, value := range map[string]string{
+			"TAILSCALE_AUTHKEY": "tskey-auth-secret", "HCLOUD_TOKEN": "hcloud-secret", "GH_TOKEN": "ghp-secret",
+			"CONTAINER_HOST": "ssh://elsewhere", "XDG_RUNTIME_DIR": "/run/user/1000",
+			"CONTAINERS_CONF": "/etc/containers/x.conf", "https_proxy": "http://proxy:3128",
+		} {
+			t.Setenv(name, value)
+		}
 
 		out, err := runPodman(t.Context(), nil, "create")
-		if err != nil || string(out) != "||kept" {
-			t.Errorf("podman saw %q (%v), want its environment without the credentials", out, err)
+		if want := "||||/run/user/1000|/etc/containers/x.conf|http://proxy:3128"; err != nil || string(out) != want {
+			t.Errorf("podman saw %q (%v), want %q: what it reads, and no credential", out, err, want)
 		}
 	})
 
