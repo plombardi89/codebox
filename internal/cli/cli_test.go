@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -190,8 +189,8 @@ func TestLs_EmptyListingAndJSON(t *testing.T) {
 func TestLs_RendersTable(t *testing.T) {
 	env := newTestEnv(t)
 	env.writeBox(t, &state.Box{
-		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, Network: state.NetworkPublic,
-		IP: "192.0.2.1", SSHPort: 2222, Image: "fedora-43",
+		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, TailscaleHost: "codebox-mybox.tail.ts.net",
+		SSHPort: 22, Image: "fedora-43",
 	})
 
 	if err := env.run("ls"); err != nil {
@@ -200,7 +199,7 @@ func TestLs_RendersTable(t *testing.T) {
 
 	out := env.out.String()
 
-	for _, want := range []string{"NAME", "STATUS", "HOST", "mybox", "hetzner", "up", "192.0.2.1", "2222"} {
+	for _, want := range []string{"NAME", "STATUS", "HOST", "mybox", "hetzner", "up", "codebox-mybox.tail.ts.net", "22"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table output missing %q:\n%s", want, out)
 		}
@@ -420,9 +419,7 @@ func TestRm_DeletesRemoteAndLocal(t *testing.T) {
 func TestRm_KeepLocalRetainsState(t *testing.T) {
 	env := newTestEnv(t)
 
-	box := &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown}
-	box.AddTTLGrant("203.0.113.7/32", time.Now().Add(time.Hour))
-	env.writeBox(t, box)
+	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
 
 	if err := env.run("rm", "mybox", "--yes", "--keep-local"); err != nil {
 		t.Fatalf("rm --keep-local: %v", err)
@@ -437,8 +434,8 @@ func TestRm_KeepLocalRetainsState(t *testing.T) {
 	}
 
 	if st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox"))); err != nil ||
-		st.Status != state.StatusDeleted || len(st.TTLGrants) != 0 {
-		t.Errorf("state = (%+v, %v), want the box marked deleted, with no TTL grants on its firewall", st, err)
+		st.Status != state.StatusDeleted {
+		t.Errorf("state = (%+v, %v), want the box marked deleted", st, err)
 	}
 }
 
@@ -540,7 +537,9 @@ func TestUp_ConcurrentRunsAreRejected(t *testing.T) {
 		}
 	}()
 
-	err = env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24")
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	err = env.run("up", "mybox")
 	if err == nil {
 		t.Fatal("up proceeded while another process held the box lock")
 	}
@@ -580,10 +579,12 @@ func TestUp_PersistsResourceIDsWhenProviderFails(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t)
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
 			env.provider.err = providerErr
 			env.provider.idsBeforeFailure = map[string]string{"server_id": "12345", "firewall_id": "678"}
 
-			if err := env.run("up", "mybox", "--no-tailscale", "--ssh-allow-cidr", "203.0.113.0/24"); err == nil {
+			if err := env.run("up", "mybox"); err == nil {
 				t.Fatal("up returned nil despite the provider failing")
 			}
 
@@ -773,13 +774,9 @@ func TestCommands_RefuseABoxWithoutAUsableKeyPair(t *testing.T) {
 		{"up", "mybox", "--wait", "0"},
 		{"down", "mybox"},
 		{"rm", "mybox", "--yes"},
-		{"firewall", "ls", "mybox"},
-		{"firewall", "allow", "mybox", "203.0.113.7"},
-		{"firewall", "revoke", "mybox", "--all"},
 	} {
 		t.Run(strings.Join(args[:len(args)-1], " "), func(t *testing.T) {
 			env := newTestEnv(t)
-			fw := env.provider
 
 			writeExistingBox(t, env, tailnetBox(state.StatusUp))
 			removeKeyPair(t, env, "mybox")
@@ -790,7 +787,7 @@ func TestCommands_RefuseABoxWithoutAUsableKeyPair(t *testing.T) {
 				t.Fatalf("%v: error = %v, want the box refused for want of its key pair", args, err)
 			}
 
-			if f := env.provider; f.upCalls+f.downCalls+f.deleteCalls+f.statusCalls+len(fw.Requests()) != 0 {
+			if f := env.provider; f.upCalls+f.downCalls+f.deleteCalls+f.statusCalls != 0 {
 				t.Errorf("%v called the provider", args)
 			}
 		})
@@ -886,14 +883,10 @@ func TestCommands_ExplainARefusal(t *testing.T) {
 			{"up", "mybox", "--wait", "0"},
 			{"down", "mybox"},
 			{"rm", "mybox", "--yes"},
-			{"firewall", "ls", "mybox"},
-			{"firewall", "allow", "mybox", "203.0.113.7"},
-			{"firewall", "revoke", "mybox", "203.0.113.7"},
-			{"firewall", "revoke", "mybox", "--all"},
 		} {
 			t.Run(name+"/"+strings.Join(args, " "), func(t *testing.T) {
-				env, fw := newFirewallEnv(t)
-				fw.err = tt.err
+				env := newTestEnvWithBox(t)
+				env.provider.err = tt.err
 
 				before := loadState(t, env, "mybox")
 
@@ -948,4 +941,20 @@ func TestUp_RecreateWhenNothingIsFound(t *testing.T) {
 			}
 		})
 	}
+}
+
+// runInBackground starts a command and returns a cancel function and a
+// channel delivering its result.
+func (e *testEnv) runInBackground(args ...string) (context.CancelFunc, <-chan error) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	e.root.SetArgs(append(args, "--data-dir", e.dataDir))
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- e.root.ExecuteContext(ctx)
+	}()
+
+	return cancel, done
 }

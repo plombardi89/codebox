@@ -58,7 +58,7 @@ const Name = "azure"
 // rgPrefix is prepended to a box name to form its resource group name.
 const rgPrefix = boxname.HostPrefix
 
-// resourceName names each of a box's resources -- its VM, NIC, NSG, VNet and
+// resourceName names each of a box's resources -- its VM, NIC, VNet and
 // public IP -- within the box's resource group.
 const resourceName = "codebox"
 
@@ -219,8 +219,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	a.log.Info("creating resource group", "name", rgName, "location", location)
 
-	nsg, err := a.createNetworkPrereqs(ctx, b, st, location, keyID, req.AllowedSSHCIDRs)
-	if err != nil {
+	if err := a.createGroup(ctx, b, st, location, keyID); err != nil {
 		return err
 	}
 
@@ -243,21 +242,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 		return err
 	}
 
-	// A nil NSG ID would silently produce a NIC with no security group, and
-	// therefore a VM with no SSH firewall rule at all.
-	nsgID, err := requireID(nsg.ID, "network security group")
-	if err != nil {
-		return err
-	}
-
-	// Associating the group with the box's network interface replaces the
-	// one it goes through, which may have changed since the group's rule
-	// was written.
-	if _, err := a.unsharedFirewall(ctx, b, st.Name); err != nil {
-		return err
-	}
-
-	nicID, err := a.createNIC(ctx, c, rgName, location, nsgID, subnetID, pipID)
+	nicID, err := a.createNIC(ctx, c, rgName, location, subnetID, pipID)
 	if err != nil {
 		return err
 	}
@@ -337,9 +322,8 @@ func createSettings(req provider.Request) (cfg *Config, vmSize, location string,
 // CheckRebuild implements provider.Provider. It returns the error Up would
 // return for rebuilding the box's VM with req's settings -- a config of the
 // wrong type, another subscription, another region, an empty size, a size
-// the subscription cannot have in the box's region, a shared security group
-// -- reading what it needs from Azure, and changing nothing there or in
-// req.Box.
+// the subscription cannot have in the box's region -- reading what it needs
+// from Azure, and changing nothing there or in req.Box.
 func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
 	cfg, vmSize, location, err := createSettings(req)
 	if err != nil {
@@ -370,10 +354,9 @@ func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) 
 // checkCreate checks what creating the box's VM in b, the box's resource
 // group as resolve found it, needs before anything is created, and returns
 // the region to create it in: that the group is the box's, that the box is
-// not moved to another region, that the subscription can have a VM of size
-// vmSize there, and that the box's security group is not shared. Up calls it
-// before it creates anything, and CheckRebuild before 'up --recreate'
-// destroys the VM.
+// not moved to another region, and that the subscription can have a VM of
+// size vmSize there. Up calls it before it creates anything, and
+// CheckRebuild before 'up --recreate' destroys the VM.
 func (a *azureProvider) checkCreate(
 	ctx context.Context, cfg *Config, name string, b *boxGroup, vmSize, location string,
 ) (string, error) {
@@ -398,14 +381,6 @@ func (a *azureProvider) checkCreate(
 
 	if err := checkVMSize(ctx, b.c, vmSize, location); err != nil {
 		return "", err
-	}
-
-	// Creating the VM writes codebox's rule in the box's security group, and
-	// attaches the group to the box's network interface.
-	if b.group != nil {
-		if _, err := a.unsharedFirewall(ctx, b, name); err != nil {
-			return "", err
-		}
 	}
 
 	return location, nil
@@ -606,16 +581,19 @@ func tagValue(tags map[string]*string, key string) string {
 	return ""
 }
 
-// createNetworkPrereqs creates the resource group b names, tagged with the
-// user's identity, and creates the NSG, which it returns.
-func (a *azureProvider) createNetworkPrereqs(
-	ctx context.Context, b *boxGroup, st *state.Box, location, keyID string, allowedSSH []string,
-) (*armnetwork.SecurityGroup, error) {
+// createGroup creates the resource group b names, tagged as the box's and
+// with the user's identity.
+//
+// The box has no network security group: its public IP is of the Standard
+// SKU, which admits no inbound traffic without one, so nothing reaches the
+// VM from the internet, and the box is reached over the tailnet alone. The
+// public IP is for the VM's outbound traffic.
+func (a *azureProvider) createGroup(ctx context.Context, b *boxGroup, st *state.Box, location, keyID string) error {
 	c, rgName := b.c, b.name
 
 	identity, err := identityFromCredential(ctx, c.cred)
 	if err != nil {
-		return nil, fmt.Errorf("resolving Azure identity: %w", err)
+		return fmt.Errorf("resolving Azure identity: %w", err)
 	}
 
 	tags := map[string]*string{tagUserID: to.Ptr(identity.ObjectID)}
@@ -629,29 +607,10 @@ func (a *azureProvider) createNetworkPrereqs(
 		Tags:     tags,
 	}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating resource group: %w", err)
+		return fmt.Errorf("creating resource group: %w", err)
 	}
 
-	// The NSG permits inbound SSH only from allowedSSH, which is empty by
-	// default: boxes are reached over Tailscale.
-	a.log.Info("creating NSG", "name", resourceName, "resource_group", rgName, "allowed_ssh", allowedSSH)
-
-	// When the VM is rebuilt inside an existing group, the NSG already
-	// exists, perhaps with rules an operator added. Keep those, and reset
-	// only codebox's own SSH rule to what this box's network mode calls for
-	// -- unless the NSG is shared, when the rule would admit that range to
-	// whatever else it protects.
-	existing, err := a.unsharedFirewall(ctx, b, st.Name)
-	if err != nil {
-		return nil, err
-	}
-
-	nsg, err := a.writeSSHRules(ctx, c, rgName, to.Ptr(location), existing, allowedSSH)
-	if err != nil {
-		return nil, err
-	}
-
-	return nsg, nil
+	return nil
 }
 
 // createVNet creates a virtual network with a default subnet and returns the subnet ID.
@@ -713,17 +672,14 @@ func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, 
 	return requireID(resp.ID, "public IP")
 }
 
-// createNIC creates a network interface attached to the given subnet, public
-// IP, and NSG, and returns its ID.
-func (a *azureProvider) createNIC(
-	ctx context.Context, c *clients, rgName, location, nsgID, subnetID, pipID string,
-) (string, error) {
+// createNIC creates a network interface attached to the given subnet and
+// public IP, and returns its ID.
+func (a *azureProvider) createNIC(ctx context.Context, c *clients, rgName, location, subnetID, pipID string) (string, error) {
 	a.log.Info("creating NIC", "name", resourceName, "resource_group", rgName)
 
 	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.Interface{
 		Location: to.Ptr(location),
 		Properties: &armnetwork.InterfacePropertiesFormat{
-			NetworkSecurityGroup: &armnetwork.SecurityGroup{ID: to.Ptr(nsgID)},
 			IPConfigurations: []*armnetwork.InterfaceIPConfiguration{
 				{
 					Name: to.Ptr("ipconfig1"),

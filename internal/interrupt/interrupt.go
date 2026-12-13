@@ -17,8 +17,8 @@ import (
 // Signals are the signals a codebox command treats as a request to stop.
 //
 // SIGHUP is included because closing the terminal must unwind the same way
-// Ctrl-C does: otherwise an 'up' loses the resource IDs it has not yet saved,
-// and a 'firewall allow --ttl' never revokes its grant.
+// Ctrl-C does: otherwise an 'up' loses the resource IDs it has not yet
+// saved.
 var Signals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
 // SignalError is the cancellation cause recorded when a signal arrives.

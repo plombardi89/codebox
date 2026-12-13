@@ -48,7 +48,6 @@ func newSSHCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra
 	cmd.Flags().Bool("user-ssh-config", false,
 		"include codebox's ssh_config in ~/.ssh/config, if it is not, and connect through your own SSH "+
 			"configuration; 'ssh codebox-<name>' then works too")
-	addPublicFlag(cmd)
 
 	addWaitFlag(cmd, "")
 
@@ -64,13 +63,7 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 	}
 
 	manual := boolFlag(cmd, "manual")
-	route := sshRoute{public: boolFlag(cmd, "public"), userConfig: boolFlag(cmd, "user-ssh-config")}
-
-	if route.public {
-		if err := checkPublicAddress(reg, st); err != nil {
-			return err
-		}
-	}
+	route := sshRoute{userConfig: boolFlag(cmd, "user-ssh-config")}
 
 	// --wait: poll until SSH is reachable before connecting.
 	timeout, err := waitTimeout(cmd)
@@ -87,10 +80,6 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 	var host string
 
 	switch {
-	case manual && route.public:
-		if host, err = publicAddress(st); err != nil {
-			return err
-		}
 	case manual:
 		// Printing a command must not fail just because the box cannot be
 		// looked up right now; the recorded address is the best answer.
@@ -100,13 +89,13 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 			}
 		}
 	default:
-		if host, err = connectAddress(cmd, dataDir, st, timeout, route.public, setUpByCloudInit(reg, st), log); err != nil {
+		if host, err = connectAddress(cmd, dataDir, st, timeout, setUpByCloudInit(reg, st), log); err != nil {
 			return err
 		}
 	}
 
 	if manual {
-		if err := pinForManual(cmd, dataDir, st, host, route.public, log); err != nil {
+		if err := pinForManual(cmd, dataDir, st, host, log); err != nil {
 			return err
 		}
 	}
@@ -141,14 +130,12 @@ var execSSH = syscall.Exec
 
 // pinForManual pins the host key of a box with none pinned before --manual
 // prints the ssh command for it, which checks the key strictly, as 'codebox
-// ssh' does before running it, over the route public says. A box that cannot
+// ssh' does before running it. A box that cannot
 // be reached still has its command printed: it will work once the key is
 // pinned, and the box may be out of reach only for now. That is said, with
 // how to pin the key.
-func pinForManual(
-	cmd *cobra.Command, dataDir string, st *state.Box, host string, public bool, log *slog.Logger,
-) error {
-	err := pinFirst(cmd.Context(), dataDir, st, host, routeAccess(st, public), log)
+func pinForManual(cmd *cobra.Command, dataDir string, st *state.Box, host string, log *slog.Logger) error {
+	err := pinFirst(cmd.Context(), dataDir, st, host, sshconfig.BoxAccess(st), log)
 	if !errors.Is(err, errNotReachedToPin) {
 		return err
 	}
@@ -186,9 +173,6 @@ func (t sshTarget) args(extra ...string) []string {
 
 // sshRoute is how ssh is to reach a box.
 type sshRoute struct {
-	// public is set when ssh connects to the box's public address, the
-	// break-glass path.
-	public bool
 	// userConfig is set when ssh reads the user's own configuration, made
 	// to include codebox's ssh_config, rather than that file alone.
 	userConfig bool
@@ -202,11 +186,7 @@ type sshRoute struct {
 // ssh_config -- so nothing but the box's entry decides how the box is reached,
 // which key it is offered, or which host key it must present; see
 // sshconfig.Options. host is passed on the command line as well, where it
-// wins over the entry. With route.public, it is the box's public address,
-// which only this command uses: the entry keeps the address the box has over
-// the tailnet, which file sync goes on using. A box reached with Tailscale
-// SSH is reached there otherwise than its entry says -- by sshd, with its key
-// (see routeAccess) -- and every option for that is on the command line too.
+// wins over the entry.
 //
 // With route.userConfig, ssh reads the user's configuration, which is made
 // to include codebox's ssh_config first, and connects to the box's internal
@@ -227,32 +207,16 @@ func boxSSHTarget(
 		return sshTarget{}, err
 	}
 
-	entryHost := host
-	if route.public {
-		entryHost = st.Host()
-	}
-
-	keyID, err := pointBoxEntry(ctx, dataDir, st, entryHost, log)
+	keyID, err := pointBoxEntry(ctx, dataDir, st, host, log)
 	if err != nil {
 		return sshTarget{}, err
 	}
 
-	access := routeAccess(st, route.public)
+	access := sshconfig.BoxAccess(st)
 
 	if !route.userConfig {
-		flags := sshconfig.Flags(hostName)
-
-		if access != sshconfig.BoxAccess(st) {
-			opts, err := sshconfig.Options(dataDir, st.Name, host, access)
-			if err != nil {
-				return sshTarget{}, err
-			}
-
-			flags = sshconfig.Flags(opts...)
-		}
-
 		return sshTarget{
-			options:     append([]string{"-F", configFile}, flags...),
+			options:     append([]string{"-F", configFile}, sshconfig.Flags(hostName)...),
 			destination: sshconfig.HostAlias(st.Name),
 		}, nil
 	}

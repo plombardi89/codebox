@@ -506,17 +506,6 @@ func (f *fakeAPI) firewallByName(name string) (schema.Firewall, bool) {
 	return schema.Firewall{}, false
 }
 
-// addRule appends a rule to a stored firewall, as an operator would in the
-// console.
-func (f *fakeAPI) addRule(firewallID int64, rule schema.FirewallRule) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if fw, ok := f.firewalls[firewallID]; ok {
-		fw.Rules = append(fw.Rules, rule)
-	}
-}
-
 func rulesFromRequest(in []schema.FirewallRuleRequest) []schema.FirewallRule {
 	out := make([]schema.FirewallRule, 0, len(in))
 
@@ -1031,15 +1020,5 @@ func (f *fakeAPI) attach(firewallID, serverID int64) {
 
 	if fw, ok := f.firewalls[firewallID]; ok {
 		f.attachLocked(fw, serverID)
-	}
-}
-
-// detach removes a stored firewall from a stored server.
-func (f *fakeAPI) detach(firewallID, serverID int64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if fw, ok := f.firewalls[firewallID]; ok {
-		f.detachLocked(fw, serverID)
 	}
 }

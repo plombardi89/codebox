@@ -85,11 +85,12 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 	}
 }
 
-// TestUsesTailscaleSSH: a tailnet box is reached with Tailscale SSH.
-func TestUsesTailscaleSSH(t *testing.T) {
+// TestNoGuestAgent: Azure has an agent of its own; a box's VM is not given
+// the QEMU guest agent.
+func TestNoGuestAgent(t *testing.T) {
 	t.Parallel()
 
-	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.TailscaleSSH); !ok || !p.UsesTailscaleSSH() {
-		t.Error("the provider's tailnet boxes are not reached with Tailscale SSH")
+	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.GuestAgent); ok && p.UsesGuestAgent() {
+		t.Error("the provider's VMs are given the QEMU guest agent")
 	}
 }

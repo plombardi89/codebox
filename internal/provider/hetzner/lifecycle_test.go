@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/provider"
@@ -316,11 +318,9 @@ func TestDestroyVM_WaitsForServerToDisappear(t *testing.T) {
 	}
 }
 
-// TestUp_RecreatesIntoAnEmptyFirewall is the --recreate path with the default
-// Tailscale configuration: the firewall already exists with no rules, and
-// updating it to "still no rules" must send an empty list rather than
-// "rules": null, which the API rejects.
-func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
+// TestUp_TheFirewallHasNoRules: the box's firewall is created with no rules,
+// so that Hetzner denies all inbound traffic; a rebuild reuses it as it is.
+func TestUp_TheFirewallHasNoRules(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
@@ -328,6 +328,11 @@ func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
+	}
+
+	creates := api.requestsFor("POST /firewalls")
+	if len(creates) != 1 || strings.Contains(string(creates[0].Body), `"direction"`) {
+		t.Fatalf("firewall creates = %q, want one with no rules", creates)
 	}
 
 	if err := p.DestroyVM(context.Background(), req); err != nil {
@@ -338,13 +343,28 @@ func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
 		t.Fatalf("Up after DestroyVM: %v", err)
 	}
 
-	sets := api.requestsFor("POST /firewalls/{id}/actions/set_rules")
-	if len(sets) == 0 {
-		t.Fatal("recreate did not update the existing firewall")
+	if n := len(api.requestsFor("POST /firewalls")) + len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 1 {
+		t.Errorf("firewall writes = %d, want the first create alone", n)
+	}
+}
+
+// TestUp_RefusesAFirewallWithRules: a box's firewall that has rules, which
+// codebox never makes, lets something in: the box's server is not created
+// behind it.
+func TestUp_RefusesAFirewallWithRules(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	req := createRequest(t, "mybox")
+	rule := schema.FirewallRule{Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("22"), SourceIPs: []string{"0.0.0.0/0"}}
+	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", req.KeyID), []schema.FirewallRule{rule})
+
+	if err := p.Up(context.Background(), req); !errors.Is(err, errFirewallChanged) {
+		t.Errorf("Up = %v, want errFirewallChanged", err)
 	}
 
-	if body := string(sets[len(sets)-1].Body); !strings.Contains(body, `"rules":[]`) {
-		t.Errorf("set_rules body = %s, want an empty rule list", body)
+	if n := len(api.requestsFor("POST /servers")); n != 0 {
+		t.Error("a server was created behind a firewall with rules")
 	}
 }
 

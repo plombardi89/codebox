@@ -3,8 +3,8 @@
 //
 // A box's key is kept in a known_hosts file of its own, in its ssh directory,
 // under an alias that does not depend on the address the box is reached at: a
-// tailnet box may be renamed codebox-<name>-1 when it is rebuilt, an IP can
-// change, and the break-glass path connects to the public IP. codebox's own
+// tailnet box may be renamed codebox-<name>-1 when it is rebuilt, and an IP
+// can change. codebox's own
 // connections check the key here; OpenSSH is pointed at the same file and
 // alias with UserKnownHostsFile and HostKeyAlias, and checks it strictly, so
 // codebox is the only writer of the file.

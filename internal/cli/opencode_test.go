@@ -44,17 +44,15 @@ func TestTunnelArgs_FailOnABusyPort(t *testing.T) {
 }
 
 // TestOpenCode_TunnelUsesCodeboxsOwnConfig: the tunnel's ssh reads codebox's
-// ssh_config alone, and is told on the command line where the box is now --
-// its public address with --public -- as 'codebox ssh' is. The box's entry
-// is pointed at where it is reached over the tailnet first.
+// ssh_config alone, and is told on the command line where the box is now, as
+// 'codebox ssh' is. The box's entry is pointed there first.
 func TestOpenCode_TunnelUsesCodeboxsOwnConfig(t *testing.T) {
 	for name, tt := range map[string]struct {
 		args      []string
 		wantHost  string
 		wantEntry string
 	}{
-		"tailnet":  {args: []string{"opencode", "mybox"}, wantHost: tailnetName, wantEntry: tailnetName},
-		"--public": {args: []string{"opencode", "mybox", "--public"}, wantHost: "192.0.2.1", wantEntry: "codebox-mybox"},
+		"tailnet": {args: []string{"opencode", "mybox"}, wantHost: tailnetName, wantEntry: tailnetName},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t)
@@ -112,9 +110,7 @@ func TestOpenCode_TunnelUsesCodeboxsOwnConfig(t *testing.T) {
 func TestOpenCode_RefusesAPortInUse(t *testing.T) {
 	env := newTestEnv(t)
 
-	box := tailnetBox(state.StatusUp)
-	box.Network = state.NetworkPublic
-	writeExistingBox(t, env, box)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
 
 	var lc net.ListenConfig
 
@@ -174,10 +170,9 @@ func TestTailBuffer_KeepsTheEnd(t *testing.T) {
 func TestOpenCode_ReportsWhyTheTunnelFailed(t *testing.T) {
 	env := newTestEnv(t)
 
-	box := tailnetBox(state.StatusUp)
-	box.Network = state.NetworkPublic
-	writeExistingBox(t, env, box)
+	writeExistingBox(t, env, tailnetBox(state.StatusUp))
 	pin(t, env, newHostKey(t).PublicKey())
+	stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
 
 	bin := t.TempDir()
 	fakeSSH := "#!/bin/sh\necho 'bind [127.0.0.1]:4096: Address already in use' >&2\nexit 255\n"

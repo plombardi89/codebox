@@ -38,11 +38,6 @@ type Config struct {
 // Name implements provider.Provider.
 func (a *azureProvider) Name() string { return Name }
 
-// UsesTailscaleSSH implements provider.TailscaleSSH: a tailnet box's
-// cloud-init enables Tailscale SSH, and keeps sshd behind the VM's network
-// security group, for the break-glass path.
-func (a *azureProvider) UsesTailscaleSSH() bool { return true }
-
 // RegisterFlags implements provider.Provider.
 func (a *azureProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String("azure-vm-size", DefaultVMSize, "Azure VM size")
@@ -135,7 +130,6 @@ type clients struct {
 	vms    *armcompute.VirtualMachinesClient
 	disks  *armcompute.DisksClient
 	skus   *armcompute.ResourceSKUsClient
-	nsgs   *armnetwork.SecurityGroupsClient
 	vnets  *armnetwork.VirtualNetworksClient
 	pips   *armnetwork.PublicIPAddressesClient
 	nics   *armnetwork.InterfacesClient
@@ -174,7 +168,6 @@ func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
 		vms:    compute.NewVirtualMachinesClient(),
 		disks:  compute.NewDisksClient(),
 		skus:   compute.NewResourceSKUsClient(),
-		nsgs:   network.NewSecurityGroupsClient(),
 		vnets:  network.NewVirtualNetworksClient(),
 		pips:   network.NewPublicIPAddressesClient(),
 		nics:   network.NewInterfacesClient(),

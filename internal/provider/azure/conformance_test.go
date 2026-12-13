@@ -1,7 +1,6 @@
 package azure
 
 import (
-	"net/http"
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -111,42 +110,6 @@ func (c *cloud) DeleteVM(t *testing.T, box *state.Box) {
 	t.Helper()
 
 	c.f.deleteVM(group(box))
-}
-
-func (c *cloud) DetachFirewall(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.f.detachNSG(group(box))
-}
-
-func (c *cloud) ShareFirewall(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.f.attachNSGTo(group(box), armID("elsewhere", "Microsoft.Network/networkInterfaces", "other"), "")
-}
-
-func (c *cloud) DeleteFirewall(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.f.deleteNSG(group(box))
-}
-
-func (c *cloud) FailFirewallWrites(t *testing.T) {
-	t.Helper()
-
-	c.f.failOn("SecurityGroupsClient.BeginCreateOrUpdate", http.StatusConflict)
-}
-
-func (c *cloud) FailFirewallAttach(t *testing.T) {
-	t.Helper()
-
-	c.f.failOn("InterfacesClient.BeginCreateOrUpdate", http.StatusConflict)
-}
-
-func (c *cloud) RestoreFirewallAttach(t *testing.T) {
-	t.Helper()
-
-	c.f.stopFailing("InterfacesClient.BeginCreateOrUpdate")
 }
 
 func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {

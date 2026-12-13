@@ -44,7 +44,7 @@ func newRequest(t *testing.T) provider.Request {
 	}
 
 	return provider.Request{
-		Box:              &state.Box{Name: "mybox", Provider: Name, Network: state.NetworkTailscale},
+		Box:              &state.Box{Name: "mybox", Provider: Name},
 		Config:           &Config{},
 		SSHPublicKey:     authorized,
 		KeyID:            keyID,
@@ -241,13 +241,12 @@ func TestRefusesABoxOnAnotherMachine(t *testing.T) {
 }
 
 // TestCreate_Refusals: a podman box is reached only over the tailnet, so it
-// cannot be created without an auth key, or for its public address, and its
-// profile packages must be package names. Each is refused before anything
+// cannot be created without an auth key, and its profile packages must be
+// package names. Each is refused before anything
 // is made, by CheckRebuild as by a create.
 func TestCreate_Refusals(t *testing.T) {
 	for name, change := range map[string]func(*provider.Request){
 		"no auth key":         func(r *provider.Request) { r.TailscaleAuthKey = provider.Secret{} },
-		"a public box":        func(r *provider.Request) { r.Box.Network = state.NetworkPublic },
 		"a bad package":       func(r *provider.Request) { r.ExtraPackages = []string{"$(id)"} },
 		"another's settings":  func(r *provider.Request) { r.Config = struct{}{} },
 		"a box of the name's": func(r *provider.Request) {},
@@ -398,7 +397,7 @@ func TestNew(t *testing.T) {
 	p := New(slog.New(slog.DiscardHandler))
 
 	pp, ok := p.(*podmanProvider)
-	if !ok || p.Name() != "podman" || !pp.UsesTailscaleSSH() || !pp.ProvisionsBoxes() || pp.getenv == nil {
+	if !ok || p.Name() != "podman" || !pp.ProvisionsBoxes() || pp.getenv == nil {
 		t.Fatalf("New = %T named %q", p, p.Name())
 	}
 

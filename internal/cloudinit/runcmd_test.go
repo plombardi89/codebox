@@ -24,8 +24,8 @@ import (
 // its exit status, which is what 'cloud-init status' reports. The script runs
 // without -e, so a failed step neither stops it nor, unless it is the last,
 // decides its exit status: each required step has to record its own failure
-// for the last one to report. Whatever fails, the SSH setup -- the way in when
-// the tailnet join fails -- and the upgrade still run.
+// for the last one to report. Whatever fails, the guest agent -- the way in
+// when the tailnet join fails -- and the upgrade still run.
 func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 	shell, err := exec.LookPath("sh")
 	if err != nil || runtime.GOOS == "windows" {
@@ -33,10 +33,10 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 	}
 
 	full := cloudinit.Config{
-		SSHPubKey:     pubKey,
-		TailScaleAuth: "tskey-auth-example",
+		TailScaleAuth: authKey,
 		BoxName:       "mybox",
 		ExtraPackages: []string{"python3"},
+		GuestAgent:    true,
 	}
 
 	for _, tt := range []struct {
@@ -47,7 +47,21 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 		joins  int      // 'tailscale up' attempts
 	}{
 		{name: "everything succeeds", cfg: full, joins: 1},
-		{name: "a minimal config succeeds", cfg: cloudinit.Config{SSHPubKey: pubKey}},
+		{name: "a minimal config succeeds", cfg: cloudinit.Config{TailScaleAuth: authKey}, joins: 1},
+		{
+			name:   "sshd cannot be turned off",
+			cfg:    full,
+			fail:   []string{"systemctl mask sshd.service sshd.socket"},
+			failed: "sshd-off",
+			joins:  1,
+		},
+		{
+			name:   "the guest agent does not start",
+			cfg:    full,
+			fail:   []string{"systemctl enable --now qemu-guest-agent"},
+			failed: "guest-agent",
+			joins:  1,
+		},
 		{
 			name:   "the tailnet join fails",
 			cfg:    full,
@@ -187,16 +201,19 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 				t.Errorf("runcmd exited with %v, want a failure: %t", run.err, tt.failed != "")
 			}
 
-			for _, call := range []string{
-				"firewall-cmd --permanent --add-port=2222/tcp",
-				"firewall-cmd --reload",
-				"semanage port -a -t ssh_port_t -p tcp 2222",
-				"systemctl restart sshd",
+			calls := []string{
+				"systemctl mask sshd.service sshd.socket",
 				"systemd-run --unit=codebox-upgrade --description=codebox deferred package upgrade dnf -y upgrade",
 				// Go for the box's own architecture.
 				"curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +
 					"https://go.dev/dl/go" + boxsetup.GoVersion + ".linux-amd64.tar.gz",
-			} {
+			}
+
+			if tt.cfg.GuestAgent {
+				calls = append(calls, "systemctl enable --now qemu-guest-agent")
+			}
+
+			for _, call := range calls {
 				if !slices.Contains(run.calls, call) {
 					t.Errorf("%q was not run; calls:\n%s", call, strings.Join(run.calls, "\n"))
 				}
@@ -227,7 +244,7 @@ func TestGenerate_RuncmdWaitsForTheServices(t *testing.T) {
 		t.Skip("needs a POSIX sh and scripts that run by their #! line")
 	}
 
-	userData, err := cloudinit.Generate(cloudinit.Config{SSHPubKey: pubKey}, discardLogger())
+	userData, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey}, discardLogger())
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -310,7 +327,7 @@ func runRuncmd(t *testing.T, shell, userData string, fail []string) runcmdRun {
 	bin := filepath.Join(root, "bin")
 
 	for _, name := range []string{
-		"curl", "dnf", "firewall-cmd", "loginctl", "rm", "semanage", "sh", "sleep", "su",
+		"curl", "dnf", "loginctl", "rm", "sh", "sleep", "ssh-keygen", "su",
 		"systemctl", "systemd-run", "tailscale", "tar", "usermod",
 	} {
 		writeFile(t, filepath.Join(bin, name), "#!"+shell+"\n"+stub, 0o755)

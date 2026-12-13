@@ -71,7 +71,6 @@ func newAuthGitHubCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 
 	cmd.Flags().Bool("with-token", false,
 		"log in with a token read from standard input, checked with GitHub first, instead of in the browser")
-	addPublicFlag(cmd)
 
 	addWaitFlag(cmd, "")
 
@@ -112,13 +111,6 @@ func runAuthGitHub(
 		return err
 	}
 
-	public := boolFlag(cmd, "public")
-	if public {
-		if err := checkPublicAddress(reg, st); err != nil {
-			return err
-		}
-	}
-
 	withToken := boolFlag(cmd, "with-token")
 
 	// The token is read and checked before the box is reached, so that a
@@ -149,12 +141,12 @@ func runAuthGitHub(
 		return err
 	}
 
-	host, err := connectAddress(cmd, dataDir, st, timeout, public, setUpByCloudInit(reg, st), log)
+	host, err := connectAddress(cmd, dataDir, st, timeout, setUpByCloudInit(reg, st), log)
 	if err != nil {
 		return err
 	}
 
-	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{public: public}, log)
+	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{}, log)
 	if err != nil {
 		return err
 	}

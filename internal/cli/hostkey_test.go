@@ -120,8 +120,8 @@ func TestUp_RefusesAChangedHostKey(t *testing.T) {
 	}
 
 	// The box is not unreachable: the advice for that does not apply.
-	if strings.Contains(err.Error(), "firewall allow") {
-		t.Errorf("error = %q, suggests the break-glass path", err)
+	if strings.Contains(err.Error(), "not on the tailnet") {
+		t.Errorf("error = %q, suggests the box is not on the tailnet", err)
 	}
 
 	if got := readKnownHosts(t, env); got != before {
@@ -137,25 +137,22 @@ func TestUp_RefusesAChangedHostKey(t *testing.T) {
 	}
 }
 
-// TestUp_RecreateResetsThePinnedHostKey: a rebuilt VM has a key of its own,
-// which is accepted, and pinned in place of its predecessor's.
+// TestUp_RecreateResetsThePinnedHostKey: a rebuilt VM has a key of its own:
+// its predecessor's is forgotten.
 func TestUp_RecreateResetsThePinnedHostKey(t *testing.T) {
-	fastPolling(t)
-	reachAt127(t)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
 	env := newTestEnv(t)
-	newKey := newHostKey(t)
-	newProbeBoxWithHostKey(t, env, newKey)
+	newProbeBoxWithHostKey(t, env, newHostKey(t))
 
 	pin(t, env, newHostKey(t).PublicKey())
 
-	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "5s"); err != nil {
+	if err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0"); err != nil {
 		t.Fatalf("up --recreate: %v", err)
 	}
 
-	if got, want := readKnownHosts(t, env), pinnedLine(newKey.PublicKey()); got != want {
-		t.Errorf("known_hosts = %q, want only the new VM's key: %q", got, want)
+	if got := readKnownHosts(t, env); got != "" {
+		t.Errorf("known_hosts = %q, want the old VM's key forgotten", got)
 	}
 }
 
@@ -232,53 +229,42 @@ func TestRm_KeepLocalResetsThePinnedHostKey(t *testing.T) {
 // is -- with --wait or without, before ssh runs, as ssh checks it strictly
 // and pins nothing itself.
 func TestConnectAddress_PinsTheHostKey(t *testing.T) {
-	for _, public := range []bool{false, true} {
-		for _, wait := range []time.Duration{0, 5 * time.Second} {
-			name := fmt.Sprintf("tailnet, wait %s", wait)
-			if public {
-				name = fmt.Sprintf("--public, wait %s", wait)
+	for _, wait := range []time.Duration{0, 5 * time.Second} {
+		t.Run(fmt.Sprintf("wait %s", wait), func(t *testing.T) {
+			fastPolling(t)
+			reachAt127(t)
+
+			env := newTestEnv(t)
+			hostKey := newHostKey(t)
+			box := newProbeBoxWithHostKey(t, env, hostKey)
+			box.IP = "127.0.0.1"
+			env.writeBox(t, box)
+
+			cmd := env.root
+			cmd.SetContext(context.Background())
+
+			if _, err := connectAddress(cmd, env.dataDir, box, wait, true, discardLog()); err != nil {
+				t.Fatalf("connectAddress: %v", err)
 			}
 
-			t.Run(name, func(t *testing.T) {
-				fastPolling(t)
-				reachAt127(t)
+			if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
+				t.Errorf("known_hosts = %q, want %q", got, want)
+			}
 
-				env := newTestEnv(t)
-				hostKey := newHostKey(t)
-				box := newProbeBoxWithHostKey(t, env, hostKey)
-				box.IP = "127.0.0.1"
-				env.writeBox(t, box)
+			// Once pinned, another key is refused, with the explanation
+			// rather than advice about the network -- when it is probed
+			// for, with --wait.
+			if wait == 0 {
+				return
+			}
 
-				cmd := env.root
-				cmd.SetContext(context.Background())
+			box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox")).port
 
-				if _, err := connectAddress(cmd, env.dataDir, box, wait, public, true, discardLog()); err != nil {
-					t.Fatalf("connectAddress: %v", err)
-				}
-
-				if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
-					t.Errorf("known_hosts = %q, want %q", got, want)
-				}
-
-				// Once pinned, another key is refused, on the break-glass
-				// path too, with the explanation rather than advice about
-				// the network -- when it is probed for, with --wait.
-				if wait == 0 {
-					return
-				}
-
-				box.SSHPort = startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox")).port
-
-				_, err := connectAddress(cmd, env.dataDir, box, wait, public, true, discardLog())
-				if !errors.Is(err, hostkey.ErrMismatch) {
-					t.Fatalf("connectAddress = %v, want ErrMismatch", err)
-				}
-
-				if strings.Contains(err.Error(), "firewall") {
-					t.Errorf("error = %q, blames the firewall", err)
-				}
-			})
-		}
+			_, err := connectAddress(cmd, env.dataDir, box, wait, true, discardLog())
+			if !errors.Is(err, hostkey.ErrMismatch) {
+				t.Fatalf("connectAddress = %v, want ErrMismatch", err)
+			}
+		})
 	}
 }
 
@@ -314,7 +300,7 @@ func TestConnectAddress_DoesNotPinTheKeyOfAChangedBox(t *testing.T) {
 			cmd := env.root
 			cmd.SetContext(context.Background())
 
-			host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, false, true, discardLog())
+			host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, true, discardLog())
 			if !errors.Is(err, errVMChanged) || host != "" {
 				t.Fatalf("connectAddress = (%q, %v), want errVMChanged and no address", host, err)
 			}

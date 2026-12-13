@@ -36,7 +36,6 @@ func newOpenCodeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *
 	cmd.Flags().Int("port", 0, "local port to forward to the remote OpenCode server (default: a free port)")
 	cmd.Flags().String("dir", "", "working directory for the OpenCode TUI on the remote box")
 	cmd.Flags().StringP("session", "s", "", "session ID to continue")
-	addPublicFlag(cmd)
 
 	addWaitFlag(cmd, "")
 
@@ -80,19 +79,12 @@ func runOpenCode(
 		return err
 	}
 
-	public := boolFlag(cmd, "public")
-	if public {
-		if err := checkPublicAddress(reg, st); err != nil {
-			return err
-		}
-	}
-
-	host, err := connectAddress(cmd, dataDir, st, timeout, public, setUpByCloudInit(reg, st), log)
+	host, err := connectAddress(cmd, dataDir, st, timeout, setUpByCloudInit(reg, st), log)
 	if err != nil {
 		return err
 	}
 
-	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{public: public}, log)
+	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{}, log)
 	if err != nil {
 		return err
 	}

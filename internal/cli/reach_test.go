@@ -433,8 +433,7 @@ func TestUp_ReadinessDoesNotUndoAConcurrentChange(t *testing.T) {
 }
 
 // TestUp_InterruptedWaitKeepsTheTailnetName: Ctrl-C during the wait leaves
-// the recorded tailnet name alone. Without it every later command would fall
-// back to the public IP, which the firewall denies.
+// the recorded tailnet name alone.
 func TestUp_InterruptedWaitKeepsTheTailnetName(t *testing.T) {
 	fastPolling(t)
 
@@ -483,7 +482,7 @@ func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
 		t.Fatal("up succeeded although the box could not be reached")
 	}
 
-	for _, want := range []string{"connect this machine to the tailnet", "codebox firewall allow mybox"} {
+	for _, want := range []string{"connect this machine to the tailnet"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to mention %q", err, want)
 		}
@@ -493,18 +492,15 @@ func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
 // TestSSH_Manual prints the ssh command for the address codebox would
 // connect to, through the box's entry in codebox's ssh_config, which offers
 // only the box's key: offering every agent key first can exhaust sshd's
-// MaxAuthTries. --public is the break-glass path, for when the tailnet is
-// unavailable and the firewall has been opened.
+// MaxAuthTries.
 func TestSSH_Manual(t *testing.T) {
 	for name, tt := range map[string]struct {
-		public    bool
 		addr      string
 		lookupErr error
 		want      string
 	}{
-		"resolved on the tailnet":      {addr: "codebox-mybox-1.tail.ts.net", want: "codebox-mybox-1.tail.ts.net"},
-		"recorded when lookup fails":   {lookupErr: tailnet.ErrNotRunning, want: "codebox-mybox"},
-		"public address with --public": {public: true, want: "192.0.2.1"},
+		"resolved on the tailnet":    {addr: "codebox-mybox-1.tail.ts.net", want: "codebox-mybox-1.tail.ts.net"},
+		"recorded when lookup fails": {lookupErr: tailnet.ErrNotRunning, want: "codebox-mybox"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnvWithBox(t)
@@ -512,18 +508,9 @@ func TestSSH_Manual(t *testing.T) {
 			// The key is pinned already: there is no box to pin it from.
 			pin(t, env, newHostKey(t).PublicKey())
 
-			stubTailnet(t, func(context.Context, string) (string, error) {
-				if tt.public {
-					t.Error("--public looked the box up on the tailnet")
-				}
-
-				return tt.addr, tt.lookupErr
-			})
+			stubTailnet(t, func(context.Context, string) (string, error) { return tt.addr, tt.lookupErr })
 
 			args := []string{"ssh", "mybox", "--manual"}
-			if tt.public {
-				args = append(args, "--public")
-			}
 
 			if err := env.run(args...); err != nil {
 				t.Fatalf("%v: %v", args, err)
@@ -552,27 +539,6 @@ func TestSSH_Manual(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestSSH_PublicWaitsOnTheIP(t *testing.T) {
-	fastPolling(t)
-
-	env := newTestEnv(t)
-	box := newProbeBox(t, env)
-	box.IP = "127.0.0.1"
-	env.writeBox(t, box)
-
-	cmd := env.root
-	cmd.SetContext(context.Background())
-
-	host, err := connectAddress(cmd, env.dataDir, box, 5*time.Second, true, true, discardLog())
-	if err != nil {
-		t.Fatalf("connectAddress: %v", err)
-	}
-
-	if host != "127.0.0.1" {
-		t.Errorf("host = %q, want the public IP", host)
 	}
 }
 

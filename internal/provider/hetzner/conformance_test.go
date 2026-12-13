@@ -1,7 +1,6 @@
 package hetzner
 
 import (
-	"net/http"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/provider"
@@ -150,46 +149,6 @@ func (c *cloud) DeleteVM(t *testing.T, box *state.Box) {
 	}
 
 	delete(c.api.servers, id)
-}
-
-func (c *cloud) DetachFirewall(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.api.detach(recorded(t, box, KeyFirewallID), recorded(t, box, KeyServerID))
-}
-
-func (c *cloud) ShareFirewall(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.api.attach(recorded(t, box, KeyFirewallID), c.api.addServer("elsewhere", "running", nil))
-}
-
-func (c *cloud) DeleteFirewall(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
-
-	delete(c.api.firewalls, recorded(t, box, KeyFirewallID))
-}
-
-func (c *cloud) FailFirewallWrites(t *testing.T) {
-	t.Helper()
-
-	c.api.failOn("POST /firewalls/{id}/actions/set_rules", http.StatusConflict, "conflict")
-	c.api.failOn("POST /firewalls", http.StatusConflict, "conflict")
-}
-
-func (c *cloud) FailFirewallAttach(t *testing.T) {
-	t.Helper()
-
-	c.api.failOn("POST /firewalls/{id}/actions/apply_to_resources", http.StatusConflict, "conflict")
-}
-
-func (c *cloud) RestoreFirewallAttach(t *testing.T) {
-	t.Helper()
-
-	c.api.hook("POST /firewalls/{id}/actions/apply_to_resources", nil)
 }
 
 func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {

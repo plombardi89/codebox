@@ -22,21 +22,19 @@ import (
 )
 
 // TestSSH_RunsSSHWithCodeboxsOwnConfig: ssh reads codebox's ssh_config
-// alone, with -F, and is told on the command line where to find the box --
-// its public address with --public. The box's entry is pointed at where it
-// is reached over the tailnet first, and nothing is written in ~/.ssh. None
-// of the entry's other options is repeated on the command line: the entry is
-// the one place they are set. --manual prints the same command.
+// alone, with -F, and is told on the command line where to find the box.
+// The box's entry is pointed at where it is reached over the tailnet first,
+// and nothing is written in ~/.ssh. None of the entry's other options is
+// repeated on the command line: the entry is the one place they are set.
+// --manual prints the same command.
 func TestSSH_RunsSSHWithCodeboxsOwnConfig(t *testing.T) {
 	for name, tt := range map[string]struct {
 		args      []string
 		wantHost  string
 		wantEntry string
 	}{
-		"ssh":                   {args: []string{"ssh", "mybox"}, wantHost: tailnetName, wantEntry: tailnetName},
-		"ssh --public":          {args: []string{"ssh", "mybox", "--public"}, wantHost: "192.0.2.1", wantEntry: "codebox-mybox"},
-		"ssh --manual":          {args: []string{"ssh", "mybox", "--manual"}, wantHost: tailnetName, wantEntry: tailnetName},
-		"ssh --manual --public": {args: []string{"ssh", "mybox", "--manual", "--public"}, wantHost: "192.0.2.1", wantEntry: "codebox-mybox"},
+		"ssh":          {args: []string{"ssh", "mybox"}, wantHost: tailnetName, wantEntry: tailnetName},
+		"ssh --manual": {args: []string{"ssh", "mybox", "--manual"}, wantHost: tailnetName, wantEntry: tailnetName},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := newTestEnv(t)

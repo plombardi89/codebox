@@ -82,7 +82,6 @@ func TestUp_CreatesBox(t *testing.T) {
 
 	p, f := newTestProvider(t)
 	req := createRequest("devbox")
-	req.Box.Network = state.NetworkTailscale
 	req.Box.Profile = "python"
 
 	if err := p.Up(context.Background(), req); err != nil {
@@ -125,13 +124,10 @@ func TestUp_CreatesBox(t *testing.T) {
 		t.Errorf("VM image = %q, recorded as %q; want %q, recorded as %q", got, st.Image, wantImageID, image)
 	}
 
-	nsg, ok := f.nsg(rg)
-	if !ok {
-		t.Fatal("NSG not created")
-	}
-
-	if len(nsg.Properties.SecurityRules) != 0 {
-		t.Errorf("NSG has %d rules, want none (deny all inbound)", len(nsg.Properties.SecurityRules))
+	// The VM's public IP is of the Standard SKU, which admits nothing
+	// inbound without a security group: the box has none.
+	if _, ok := f.nsg(rg); ok {
+		t.Error("an NSG was created")
 	}
 
 	// The key tag is what lets a later create, and the Delete fallback,
@@ -322,7 +318,7 @@ func TestUp_ABoxFromWhenKeysWereInKeyVault(t *testing.T) {
 
 	f.mu.Lock()
 	tags := f.rgs[key(rg)].Tags
-	tags["codebox-network"] = to.Ptr(state.NetworkTailscale)
+	tags["codebox-network"] = to.Ptr("tailscale")
 	tags["codebox-profile"] = to.Ptr("python")
 	f.mu.Unlock()
 

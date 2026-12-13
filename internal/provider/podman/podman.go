@@ -189,10 +189,7 @@ func (p *podmanProvider) checkMachine(ctx context.Context) error {
 		"'podman machine init' and 'podman machine start'", errEngine)
 }
 
-var (
-	_ provider.TailscaleSSH    = (*podmanProvider)(nil)
-	_ provider.SelfProvisioner = (*podmanProvider)(nil)
-)
+var _ provider.SelfProvisioner = (*podmanProvider)(nil)
 
 func (p *podmanProvider) Name() string { return Name }
 
@@ -201,8 +198,6 @@ func (p *podmanProvider) RegisterFlags(*pflag.FlagSet) {}
 func (p *podmanProvider) ParseConfig(*pflag.FlagSet) (provider.Config, error) {
 	return &Config{}, nil
 }
-
-func (p *podmanProvider) UsesTailscaleSSH() bool { return true }
 
 func (p *podmanProvider) ProvisionsBoxes() bool { return true }
 
@@ -674,7 +669,7 @@ func checkCreate(req provider.Request, res *boxResources) (string, error) {
 			strings.Join(res.foreign, " and "), req.Box.Name)
 	}
 
-	if req.Box.Network != state.NetworkTailscale || req.TailscaleAuthKey.IsZero() {
+	if req.TailscaleAuthKey.IsZero() {
 		return "", fmt.Errorf("box %q: a podman box is reached only over the tailnet, and joins it with "+
 			"TAILSCALE_AUTHKEY, which is not set", req.Box.Name)
 	}

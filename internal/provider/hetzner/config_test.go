@@ -59,11 +59,12 @@ func TestUp_RequiresAnHCLOUDToken(t *testing.T) {
 	}
 }
 
-// TestUsesTailscaleSSH: a tailnet box is reached with Tailscale SSH.
-func TestUsesTailscaleSSH(t *testing.T) {
+// TestUsesGuestAgent: Hetzner resets a server's root password, for its web
+// console, through the QEMU guest agent, which a box's VM therefore needs.
+func TestUsesGuestAgent(t *testing.T) {
 	t.Parallel()
 
-	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.TailscaleSSH); !ok || !p.UsesTailscaleSSH() {
-		t.Error("the provider's tailnet boxes are not reached with Tailscale SSH")
+	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.GuestAgent); !ok || !p.UsesGuestAgent() {
+		t.Error("the provider's VMs are not given the guest agent")
 	}
 }

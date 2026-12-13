@@ -221,14 +221,6 @@ func (f *fakeAzure) failOn(apiName string, status int) {
 	f.failures[apiName] = status
 }
 
-// stopFailing undoes failOn.
-func (f *fakeAzure) stopFailing(apiName string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	delete(f.failures, apiName)
-}
-
 // before makes fn run before the named SDK operation is handled.
 func (f *fakeAzure) before(apiName string, fn func()) {
 	f.mu.Lock()
@@ -257,14 +249,6 @@ func (f *fakeAzure) called(apiName string) bool {
 	}
 
 	return false
-}
-
-// callCount returns how many SDK operations have been invoked.
-func (f *fakeAzure) callCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return len(f.calls)
 }
 
 // writeCount returns how many requests that change something were received.
@@ -500,66 +484,6 @@ func deletePrefixed[V any](m map[string]V, prefix string) {
 }
 
 // --- network ---------------------------------------------------------------
-
-// detachNSG removes the box's security group from everything it protects, as
-// someone editing the NIC in the portal would.
-func (f *fakeAzure) detachNSG(rg string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if nsg, ok := f.nsgs[key(rg, resourceName)]; ok && nsg.Properties != nil {
-		nsg.Properties.NetworkInterfaces = nil
-		nsg.Properties.Subnets = nil
-	}
-
-	if nic, ok := f.nics[key(rg, resourceName)]; ok && nic.Properties != nil {
-		nic.Properties.NetworkSecurityGroup = nil
-	}
-}
-
-// deleteNSG removes the box's security group, as someone who first detached
-// it in the portal could; Azure refuses to delete a group still in use.
-func (f *fakeAzure) deleteNSG(rg string) {
-	f.detachNSG(rg)
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	delete(f.nsgs, key(rg, resourceName))
-}
-
-// attachNSGTo attaches the box's security group to something besides the
-// box's network interface, such as another VM's interface or a subnet.
-func (f *fakeAzure) attachNSGTo(rg, nicID, subnetID string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	nsg, ok := f.nsgs[key(rg, resourceName)]
-	if !ok || nsg.Properties == nil {
-		return
-	}
-
-	if nicID != "" {
-		nsg.Properties.NetworkInterfaces = append(nsg.Properties.NetworkInterfaces, &armnetwork.Interface{ID: to.Ptr(nicID)})
-	}
-
-	if subnetID != "" {
-		nsg.Properties.Subnets = append(nsg.Properties.Subnets, &armnetwork.Subnet{ID: to.Ptr(subnetID)})
-	}
-}
-
-// pointNICAt makes the box's network interface go through the security group
-// nsgID instead of the box's own, as someone editing it in the portal could.
-func (f *fakeAzure) pointNICAt(rg, nsgID string) {
-	f.detachNSG(rg)
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if nic, ok := f.nics[key(rg, resourceName)]; ok && nic.Properties != nil {
-		nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: to.Ptr(nsgID)}
-	}
-}
 
 func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {
 	f.mu.Lock()

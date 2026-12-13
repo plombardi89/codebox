@@ -42,14 +42,6 @@ var resolveTailnet = tailnet.Resolve
 // as happens to a recreated box while its predecessor still holds the name.
 // Without the Tailscale CLI the recorded name is used instead.
 func boxAddress(ctx context.Context, st *state.Box, log *slog.Logger) (string, error) {
-	if st.Network != state.NetworkTailscale {
-		if st.IP == "" {
-			return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
-		}
-
-		return st.IP, nil
-	}
-
 	addr, err := resolveTailnet(ctx, cloudinit.TailscaleHostname(st.Name))
 
 	switch {
@@ -67,9 +59,7 @@ func boxAddress(ctx context.Context, st *state.Box, log *slog.Logger) (string, e
 }
 
 // explainUnreachable adds what to do next to an error about reaching a box.
-// For a tailnet box with a public address, that includes the break-glass
-// path; a box with none, such as a local container, has none.
-func explainUnreachable(st *state.Box, err error) error {
+func explainUnreachable(err error) error {
 	// A box that presents another host key was reached, and the advice
 	// about reaching it does not apply: the error explains itself.
 	if errors.Is(err, hostkey.ErrMismatch) {
@@ -89,40 +79,11 @@ func explainUnreachable(st *state.Box, err error) error {
 			"Tailscale admin console"
 	}
 
-	if st.Network != state.NetworkTailscale || st.PublicHost() == "" {
-		if hint == "" {
-			return err
-		}
-
-		return fmt.Errorf("%w; %s", err, hint)
-	}
-
-	breakGlass := fmt.Sprintf("if the tailnet is unavailable, open public SSH with 'codebox firewall allow %s' "+
-		"and connect with 'codebox ssh %s --public'", st.Name, st.Name)
-
 	if hint == "" {
-		return fmt.Errorf("%w; %s", err, breakGlass)
+		return err
 	}
 
-	return fmt.Errorf("%w; %s, and %s", err, hint, breakGlass)
-}
-
-// breakGlassPort is the port sshd answers on, with the box's key, on a box
-// whose tailnet address is reached with Tailscale SSH: its public address,
-// through its cloud firewall, is the break-glass path, should the tailnet be
-// unavailable. A variable for tests.
-var breakGlassPort = state.DefaultSSHPort
-
-// routeAccess returns how the box st is reached over the route public says:
-// its usual one, or, with public, its public address. A box reached with
-// Tailscale SSH over the tailnet is reached there by sshd, with its key,
-// which only the machine that created it has.
-func routeAccess(st *state.Box, public bool) sshconfig.Access {
-	if public && st.TailscaleSSH {
-		return sshconfig.Access{Port: breakGlassPort}
-	}
-
-	return sshconfig.BoxAccess(st)
+	return fmt.Errorf("%w; %s", err, hint)
 }
 
 // setUpByCloudInit reports whether the box st was set up by cloud-init: by a
@@ -147,34 +108,14 @@ func setUpByCloudInit(reg *provider.Registry, st *state.Box) bool {
 // With wait > 0 it first waits for SSH to accept a connection, checking the
 // box's host key, and pins the key if none was pinned. Without, a box with no
 // key pinned is reached once to pin it. The box's lock is taken to pin the
-// key, so a command holding the lock must not call this. With public, the
-// box's public IP is used whatever its network mode: the break-glass path for
-// a tailnet box whose firewall has been opened with 'codebox firewall allow',
-// reached as routeAccess says. cloudInit says whether cloud-init set the box
-// up, for the wait (see waitForSSH).
+// key, so a command holding the lock must not call this. cloudInit says
+// whether cloud-init set the box up, for the wait (see waitForSSH).
 func connectAddress(
-	cmd *cobra.Command, dataDir string, st *state.Box, wait time.Duration, public, cloudInit bool, log *slog.Logger,
+	cmd *cobra.Command, dataDir string, st *state.Box, wait time.Duration, cloudInit bool, log *slog.Logger,
 ) (string, error) {
 	address := func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) }
-	access := routeAccess(st, public)
-
-	if public {
-		host, err := publicAddress(st)
-		if err != nil {
-			return "", err
-		}
-
-		address = func(context.Context) (string, error) { return host, nil }
-	}
-
-	unreachable := func(err error) error {
-		if public && !errors.Is(err, hostkey.ErrMismatch) {
-			return fmt.Errorf("%w; check that the firewall allows this machine with 'codebox firewall ls %s'",
-				err, st.Name)
-		}
-
-		return explainUnreachable(st, err)
-	}
+	access := sshconfig.BoxAccess(st)
+	unreachable := func(err error) error { return explainUnreachable(err) }
 
 	if wait > 0 {
 		sshDir := datadir.SSHDir(dataDir, st.Name)
@@ -204,7 +145,7 @@ func connectAddress(
 
 	host, err := address(cmd.Context())
 	if err != nil {
-		return "", explainUnreachable(st, err)
+		return "", explainUnreachable(err)
 	}
 
 	if err := pinFirst(cmd.Context(), dataDir, st, host, access, log); err != nil {
@@ -216,33 +157,6 @@ func connectAddress(
 	}
 
 	return host, nil
-}
-
-// publicAddress returns the box's public address, for the break-glass path.
-func publicAddress(st *state.Box) (string, error) {
-	if st.PublicHost() == "" {
-		return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
-	}
-
-	return st.PublicHost(), nil
-}
-
-// checkPublicAddress refuses --public for a box whose provider gives it no
-// public address, and so no firewall to open one: a box reached only over
-// the tailnet. A provider not registered here is left for the address
-// lookup that follows to explain.
-func checkPublicAddress(reg *provider.Registry, st *state.Box) error {
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return nil //nolint:nilerr // The lookup of the box's address reports it.
-	}
-
-	if _, ok := p.(provider.FirewallStore); !ok {
-		return fmt.Errorf("codebox %q runs on %s, which gives a box no public address for --public to "+
-			"connect to: %w; the box is reached only over the tailnet", st.Name, p.Name(), errNoFirewall)
-	}
-
-	return nil
 }
 
 // errNotReachedToPin reports that a box with no host key pinned could not be
@@ -376,13 +290,6 @@ func pinHostKey(dataDir, name string, key ssh.PublicKey, log *slog.Logger) error
 // status. A box whose VM is not known is not taken for any.
 func sameVM(st, was *state.Box) bool {
 	return was.VMID != "" && st.VMID == was.VMID && st.Status == was.Status
-}
-
-// addPublicFlag registers --public on a command that connects to a box.
-func addPublicFlag(cmd *cobra.Command) {
-	cmd.Flags().Bool("public", false,
-		"connect to the box's public IP instead of over the tailnet; open the firewall first "+
-			"with 'codebox firewall allow'")
 }
 
 // sshPollInterval is how often waitForSSH retries. A variable for tests.

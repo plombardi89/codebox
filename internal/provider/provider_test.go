@@ -34,10 +34,6 @@ func (f fakeProvider) Status(context.Context, provider.Request) error    { retur
 
 func (f fakeProvider) CheckRebuild(context.Context, provider.Request) error { return nil }
 
-func (f fakeProvider) OpenFirewall(context.Context, provider.Request) (provider.BoxFirewall, error) {
-	return nil, nil
-}
-
 // TestSecret_NeverRendersItsValue checks that a credential cannot be printed
 // by accident, whether through fmt verbs, a struct that carries it, or
 // structured logging.

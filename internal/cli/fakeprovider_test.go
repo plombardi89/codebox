@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"sync"
 
 	"github.com/spf13/pflag"
 
@@ -19,9 +17,6 @@ var errFakeProvider = errors.New("fake provider failure")
 // a cloud, so command wiring can be exercised end to end.
 type fakeProvider struct {
 	name string
-
-	// fakeFirewall is the box's cloud firewall.
-	fakeFirewall
 
 	upCalls        int
 	downCalls      int
@@ -80,9 +75,7 @@ type fakeProvider struct {
 	rebuildErr      error
 	rebuildRequests []provider.Request
 
-	// tailscaleSSH is what UsesTailscaleSSH reports, and selfProvisions
-	// what ProvisionsBoxes does.
-	tailscaleSSH   bool
+	// selfProvisions is what ProvisionsBoxes reports.
 	selfProvisions bool
 }
 
@@ -90,8 +83,6 @@ type fakeProvider struct {
 type fakeConfig struct{ size string }
 
 func (f *fakeProvider) Name() string { return f.name }
-
-func (f *fakeProvider) UsesTailscaleSSH() bool { return f.tailscaleSSH }
 
 func (f *fakeProvider) ProvisionsBoxes() bool { return f.selfProvisions }
 
@@ -241,154 +232,4 @@ func (f *fakeProvider) CheckRebuild(_ context.Context, req provider.Request) err
 	f.rebuildRequests = append(f.rebuildRequests, req)
 
 	return f.rebuildErr
-}
-
-// fakeFirewall is a fakeProvider's in-memory cloud firewall, whose rule set
-// is recorded so command behavior can be asserted without a cloud.
-//
-// Guarded by a mutex: the --ttl path changes the rules from the command
-// goroutine while a test observes them from another.
-type fakeFirewall struct {
-	mu    sync.Mutex
-	rules []string
-
-	// detached, missing and shared set what the firewall is attached to;
-	// by default, the box's VM and nothing else. openWhenUnprotected is
-	// whether the VM accepts all traffic while it is not attached.
-	detached, missing, shared bool
-	openWhenUnprotected       bool
-
-	// openErr fails OpenFirewall, as when the firewall cannot be read.
-	openErr error
-
-	// writeErr fails a change to the rules, which changes nothing;
-	// writeAppliesThenFails makes it change them and then fail, as when
-	// the reply to a request that was carried out is lost.
-	writeErr, writeAppliesThenFails error
-
-	// attachErr fails attaching the firewall.
-	attachErr error
-
-	// recordOnWrite is written into the box's ProviderData by a change to
-	// the rules, as a provider does when it has to create a firewall.
-	recordOnWrite map[string]string
-
-	// requests records every request passed to OpenFirewall.
-	requests []provider.Request
-}
-
-// Requests returns a copy of the requests passed to OpenFirewall.
-func (f *fakeFirewall) Requests() []provider.Request {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.requests)
-}
-
-// Rules returns a copy of the current rule set.
-func (f *fakeFirewall) Rules() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.rules)
-}
-
-// SetRules replaces the rule set.
-func (f *fakeFirewall) SetRules(rules ...string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.rules = rules
-}
-
-// SetOpenErr changes the error OpenFirewall returns, safely while a command
-// runs.
-func (f *fakeFirewall) SetOpenErr(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.openErr = err
-}
-
-func (f *fakeProvider) OpenFirewall(_ context.Context, req provider.Request) (provider.BoxFirewall, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.requests = append(f.requests, req)
-
-	if err := checkKeyID(req); err != nil {
-		return nil, err
-	}
-
-	if f.err != nil {
-		return nil, f.err
-	}
-
-	if f.openErr != nil {
-		return nil, f.openErr
-	}
-
-	st := provider.FirewallState{
-		Name: "fake firewall", Sources: slices.Clone(f.rules),
-		Attachment: provider.FirewallAttached, OpenWhenUnprotected: f.openWhenUnprotected,
-	}
-
-	switch {
-	case f.missing:
-		st.Attachment, st.Sources = provider.FirewallMissing, nil
-	case f.shared:
-		st.Attachment = provider.FirewallShared
-	case f.detached:
-		st.Attachment = provider.FirewallDetached
-	}
-
-	return &fakeBoxFirewall{f: f, req: req, state: st}, nil
-}
-
-// fakeBoxFirewall is a fakeFirewall as OpenFirewall read it.
-type fakeBoxFirewall struct {
-	f     *fakeProvider
-	req   provider.Request
-	state provider.FirewallState
-}
-
-func (b *fakeBoxFirewall) State() provider.FirewallState { return b.state }
-
-func (b *fakeBoxFirewall) WriteSources(_ context.Context, sources []string) error {
-	f := b.f
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.writeErr != nil {
-		return f.writeErr
-	}
-
-	f.rules = slices.Clone(sources)
-
-	if f.missing {
-		f.missing, f.detached = false, true
-	}
-
-	for k, v := range f.recordOnWrite {
-		b.req.Box.EnsureProviderData()
-		b.req.Box.ProviderData[k] = v
-	}
-
-	return f.writeAppliesThenFails
-}
-
-func (b *fakeBoxFirewall) Attach(context.Context) error {
-	f := b.f
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.attachErr != nil {
-		return f.attachErr
-	}
-
-	f.detached = false
-
-	return nil
 }

@@ -94,8 +94,8 @@ func tryLock(dataDir, file, label string) (Unlock, error) {
 // holds it, until ctx is done.
 //
 // LockBox fails fast, which is right for a command the user just typed. This
-// is for work that must happen once the box is free, such as revoking a
-// temporary firewall grant after its time limit.
+// is for work that must happen once the box is free, such as recording what
+// a command learned of the box after a long wait.
 func LockBoxWait(ctx context.Context, dataDir, name string) (Unlock, error) {
 	return waitForLock(ctx, name, func() (Unlock, error) { return LockBox(dataDir, name) })
 }

@@ -37,8 +37,7 @@ var ErrNeedsJoin = errors.New("the box's VM is not on the tailnet, and must join
 // after the box's own was deleted, or carries no marks at all.
 //
 // No operation acts on such a resource, whatever it would do: stopping,
-// starting or deleting it, or changing its firewall, would do so to whoever
-// owns it.
+// starting or deleting it would do so to whoever owns it.
 var ErrNotOwned = errors.New("a cloud resource recorded for the box is not marked as the box's")
 
 // ErrNothingFound is returned when none of the cloud resources the box's
@@ -166,13 +165,6 @@ type Request struct {
 	// the key is empty too for a box that does not join the tailnet.
 	TailscaleAuthKey Secret
 	ExtraPackages    []string
-
-	// AllowedSSHCIDRs lists the source ranges permitted to reach the box's
-	// SSH port from the public internet.
-	//
-	// Empty means deny all, which is the default: boxes are reached over
-	// Tailscale, and public access is a deliberate break-glass action.
-	AllowedSSHCIDRs []string
 }
 
 // SaveCheckpoint persists the box as it is now through r.Checkpoint, if the
@@ -200,7 +192,8 @@ func (r Request) SaveCheckpoint() error {
 // during a create left unrecorded, by the marks that show it is the box's,
 // and records it.
 //
-// A provider whose boxes have a cloud firewall also implements FirewallStore.
+// Every box is reached over the tailnet alone: a box with a public address
+// has a cloud firewall that denies all inbound traffic.
 type Provider interface {
 	// Name returns the identifier this provider is registered under.
 	Name() string
@@ -249,23 +242,13 @@ type Provider interface {
 	CheckRebuild(ctx context.Context, req Request) error
 }
 
-// TailscaleSSH is implemented by a provider whose tailnet boxes run Tailscale
-// SSH: tailscaled answers SSH on the box's tailnet address, on port 22, and
-// logs the connecting tailnet machine in as the tailnet policy allows, with
-// no key. codebox reaches such a box that way, and offers it no key.
-//
-// Tailscale SSH answers as soon as the box joins the tailnet, which can be
-// long before the box has finished booting, so its answering says less about
-// a box's readiness than sshd's does.
-//
-// A box set up from Request.UserData has its cloud-init enable it, as codebox
-// renders the document for such a box. A box with a public address keeps
-// sshd there, on state.DefaultSSHPort, with the box's key: the break-glass
-// path, which --public takes.
-type TailscaleSSH interface {
-	// UsesTailscaleSSH reports whether the provider's tailnet boxes are
-	// reached with Tailscale SSH rather than with the box's key.
-	UsesTailscaleSSH() bool
+// GuestAgent is implemented by a provider whose VMs have their root password
+// reset, for the cloud's web console, through the QEMU guest agent: the way
+// into a VM that cannot join the tailnet, short of rebuilding it. Their
+// cloud-init document installs the agent.
+type GuestAgent interface {
+	// UsesGuestAgent reports whether the provider's VMs need the agent.
+	UsesGuestAgent() bool
 }
 
 // SelfProvisioner is implemented by a provider that sets a box up itself,

@@ -317,10 +317,7 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 
 	// Create the firewall before the server and attach it at creation time,
 	// so there is no window in which the box is reachable without one.
-	// req.AllowedSSHCIDRs is empty by default, which produces a firewall with
-	// no inbound rules: Hetzner then denies all inbound traffic and the box is
-	// reached over Tailscale.
-	fw, err := h.ensureFirewall(ctx, client, req, res.firewall, req.AllowedSSHCIDRs)
+	fw, err := h.ensureFirewall(ctx, client, req, res.firewall)
 	if err != nil {
 		return err
 	}
@@ -399,16 +396,15 @@ func checkCreate(st *state.Box, res *boxResources) error {
 				"if it is unused, or choose a different box name", boxname.HostPrefix+st.Name)
 	}
 
-	// The server is created with the box's firewall attached, and codebox's
-	// rule in it rewritten to admit what the server is created with, which
-	// would change who can reach whatever else the firewall protects.
+	// The server is created with the box's firewall attached, which must
+	// deny everything, and protect nothing else.
 	var serverID int64
 	if res.server != nil {
 		serverID = res.server.ID
 	}
 
 	if res.firewall != nil {
-		return provider.CheckUnshared(firewallState(res.firewall, serverID), st.Name)
+		return checkFirewall(res.firewall, serverID, st.Name)
 	}
 
 	return nil

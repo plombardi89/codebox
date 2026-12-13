@@ -19,14 +19,14 @@ import (
 
 // Config holds the parameters for generating cloud-init user-data.
 type Config struct {
-	SSHPubKey     string   // public key in authorized_keys format
-	TailScaleAuth string   // TailScale auth key (empty = skip TailScale setup)
+	TailScaleAuth string   // Tailscale auth key the box joins the tailnet with
 	ExtraPackages []string // additional OS packages from a box profile
 	BoxName       string   // box name shown in the shell prompt (empty = no prompt customization)
 
-	// TailscaleSSH is set for a box reached with Tailscale SSH over the
-	// tailnet, which then answers SSH there, on port 22, with no key.
-	TailscaleSSH bool
+	// GuestAgent is set for a VM whose cloud resets its root password, for
+	// its web console, through the QEMU guest agent, which is installed
+	// and enabled: Hetzner's.
+	GuestAgent bool
 
 	// Unsent is set when the document goes to no cloud's API, whose limit
 	// on its size, MaxUserDataBytes, then does not apply.
@@ -49,11 +49,10 @@ func TailscaleHostname(boxName string) string {
 // whole user-data, key included, under /var/lib/cloud, readable only by root.
 const authKeyPath = "/run/codebox/ts-authkey"
 
-// vmPackages are installed on every VM, with boxsetup.Packages, which every
-// box has: what guards a VM's public address.
-//
-//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
-var vmPackages = []string{"fail2ban", "firewalld", "policycoreutils-python-utils"}
+// guestAgentPackage is the QEMU guest agent, which lets a cloud reset the
+// root password, for its web console: the way into a VM that cannot join
+// the tailnet, short of rebuilding it.
+const guestAgentPackage = "qemu-guest-agent"
 
 // cloudInitTemplate is the user-data document. It holds no YAML comments:
 // they would ship in every box's user-data and count against
@@ -62,26 +61,29 @@ var vmPackages = []string{"fail2ban", "firewalld", "policycoreutils-python-utils
 //   - Packages are installed from runcmd, not the packages module, which
 //     cloud-init runs before any runcmd: that held the tailnet join behind
 //     every package.
-//   - The tailnet join comes first. The cloud firewall denies public SSH, so
-//     the tailnet is the only way to reach the box and nothing else can be
-//     checked until the join succeeds. Each step retries, because a transient
-//     failure leaves the box unreachable.
+//   - The tailnet join comes first. The cloud firewall denies everything
+//     inbound, so the tailnet is the only way to reach the box and nothing
+//     else can be checked until the join succeeds. Each step retries,
+//     because a transient failure leaves the box unreachable.
 //   - The Tailscale auth key is handed over in a root-only file on tmpfs and
 //     deleted once used, keeping it off a command line that every process on
 //     the box could read.
-//   - A box reached with Tailscale SSH has the system's SSH host keys made
-//     before Tailscale is installed. Tailscale SSH, run as root, presents
-//     them, as sshd does, rather than keys of its own: the key codebox pins
-//     over the tailnet is the one sshd presents on the break-glass path.
-//     cloud-init has usually made them already. Should it fail, Tailscale
-//     SSH is enabled all the same, with keys of its own: the tailnet is then
-//     the only way in, since sshd has none.
+//   - The system's SSH host keys are made before Tailscale is installed, so
+//     that Tailscale SSH, run as root, presents them rather than keys of its
+//     own. cloud-init has usually made them already. Should it fail,
+//     Tailscale SSH is enabled all the same, with keys of its own.
+//   - sshd is stopped, disabled and masked, with its socket: Tailscale SSH
+//     answers on the tailnet, and nothing else is to listen for SSH.
+//   - The guest agent, where there is one, comes before the Tailscale
+//     install, in a transaction of its own: it is the way in when the join
+//     fails, or stalls, and no other package can cost it. It holds the join
+//     up only for as long as the package takes to install: the Tailscale
+//     install, which uses dnf too, would fetch the package metadata anyway.
 //   - What every box has, VM or container, is set up by boxsetup's steps,
-//     after the SSH setup, but for those wanted as soon as the box answers
-//     -- gh, ready to be logged in to GitHub -- which come right after the
-//     base set. Each is in a transaction of its own, so that a failure to
-//     fetch one cannot cost the base set semanage, without which sshd cannot
-//     move to port 2222.
+//     but for those wanted as soon as the box answers -- gh, ready to be
+//     logged in to GitHub -- which come right after the base set. Each is in
+//     a transaction of its own, so that a failure to fetch one cannot cost
+//     the base set.
 //   - A container's image only enables the services boxsetup installs; a VM
 //     starts each right after the step that installs it. The dev user
 //     lingers first, so that its manager runs from boot. Starting a service
@@ -89,12 +91,12 @@ var vmPackages = []string{"fail2ban", "firewalld", "policycoreutils-python-utils
 //     its health until it answers, for a minute at most.
 //   - The box's own steps come last: profile packages, installed apart from
 //     the base set, skipping any that are unavailable. Installed together, a
-//     large profile held up the SSH setup, and one unavailable name failed
-//     the whole transaction -- semanage included.
+//     large profile held up everything else, and one unavailable name failed
+//     the whole transaction.
 //   - cloud-init joins the runcmd entries, one per line, into a single
 //     /bin/sh script that it runs without -e. Every step runs whatever failed
-//     before it -- the SSH setup in particular, which is the way in when the
-//     tailnet join fails -- but the script's exit status is its last
+//     before it -- the guest agent in particular, which is the way in when
+//     the tailnet join fails -- but the script's exit status is its last
 //     command's alone. So each required step adds its name to codebox_failed
 //     when it fails, and the last entry names them on stderr and exits
 //     non-zero, which 'cloud-init status' reports as an error. A step
@@ -113,48 +115,31 @@ users:
     groups: wheel
     sudo: {{yamlString .UserSudo}}
     lock_passwd: true
-    ssh_authorized_keys:
-      - {{yamlString .SSHPubKey}}
 
 write_files:
-{{- if .TailScaleAuth}}
   - path: ` + authKeyPath + `
     permissions: "0600"
     content: {{yamlString .TailScaleAuth}}
-{{- end}}
-  - path: /etc/fail2ban/jail.d/codebox.conf
-    content: |
-      [sshd]
-      enabled = true
-      port = 2222
 
 runcmd:
   - codebox_failed=""
-{{- if .TailScaleAuth}}
-{{- if .TailscaleSSH}}
   - ssh-keygen -A || codebox_failed="$codebox_failed ssh-host-keys"
+{{- if .GuestAgent}}
+  - dnf install -y ` + guestAgentPackage + ` && systemctl enable --now ` + guestAgentPackage + ` || codebox_failed="$codebox_failed guest-agent"
 {{- end}}
   - curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/tailscale-install.sh https://tailscale.com/install.sh && sh /tmp/tailscale-install.sh || codebox_failed="$codebox_failed tailscale-install"
   - |
     for attempt in 1 2 3 4 5; do
-      tailscale up --auth-key=file:` + authKeyPath + ` --hostname={{.TailscaleHostname}} --ssh={{.TailscaleSSH}} --timeout=60s && break
+      tailscale up --auth-key=file:` + authKeyPath + ` --hostname={{.TailscaleHostname}} --ssh --timeout=60s && break
       if [ "$attempt" = 5 ]; then codebox_failed="$codebox_failed tailscale-join"; else sleep 10; fi
     done
   - rm -f ` + authKeyPath + `
-{{- end}}
+  - systemctl disable --now sshd.service sshd.socket && systemctl mask sshd.service sshd.socket || codebox_failed="$codebox_failed sshd-off"
   - dnf install -y{{range .BasePackages}} {{shellQuote .}}{{end}} || codebox_failed="$codebox_failed base-packages"
 {{- range .Early}}
   - {{yamlString .}}
 {{- end}}
   - systemctl mask systemd-binfmt.service
-  - systemctl enable --now firewalld || codebox_failed="$codebox_failed firewalld"
-  - firewall-cmd --permanent --add-port=2222/tcp || codebox_failed="$codebox_failed firewalld-port-2222"
-  - firewall-cmd --permanent --remove-service=ssh || codebox_failed="$codebox_failed firewalld-remove-ssh"
-  - firewall-cmd --reload || codebox_failed="$codebox_failed firewalld-reload"
-  - semanage port -a -t ssh_port_t -p tcp 2222 || codebox_failed="$codebox_failed selinux-port-2222"
-  - printf 'Port 2222\nPermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/99-codebox.conf || codebox_failed="$codebox_failed sshd-config"
-  - systemctl restart sshd || codebox_failed="$codebox_failed sshd-restart"
-  - systemctl enable --now fail2ban || codebox_failed="$codebox_failed fail2ban"
 {{- range .Setup}}
   - {{yamlString .}}
 {{- end}}
@@ -250,11 +235,11 @@ func yamlString(s string) (string, error) {
 const MaxUserDataBytes = 32 * 1024
 
 // Generate renders cloud-init user-data YAML from the given config.
-// It returns an error if SSHPubKey is empty, a profile package is not a
+// It returns an error if TailScaleAuth is empty, a profile package is not a
 // package name, or the rendered output is not valid YAML.
 func Generate(cfg Config, log *slog.Logger) (string, error) {
-	if cfg.SSHPubKey == "" {
-		return "", errors.New("SSHPubKey must not be empty")
+	if cfg.TailScaleAuth == "" {
+		return "", errors.New("a Tailscale auth key is required: the box is reached over the tailnet alone")
 	}
 
 	boxSteps, err := boxsetup.BoxSteps(boxsetup.Config{BoxName: cfg.BoxName, ExtraPackages: cfg.ExtraPackages})
@@ -283,7 +268,7 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 	}{
 		Config:            cfg,
 		TailscaleHostname: TailscaleHostname(cfg.BoxName),
-		BasePackages:      slices.Concat(boxsetup.Packages, vmPackages),
+		BasePackages:      boxsetup.Packages,
 		User:              boxsetup.User,
 		UserSudo:          boxsetup.UserSudo,
 		Early:             setupEntries(early),

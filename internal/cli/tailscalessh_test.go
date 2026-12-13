@@ -615,55 +615,32 @@ func TestSSH_TailscaleSSHBox(t *testing.T) {
 	}
 }
 
-// TestExplainUnreachable_NoBreakGlassWithoutAPublicAddress: the break-glass
-// path opens public SSH to the box's public address, so it is not suggested
-// for a box that has none.
-func TestExplainUnreachable_NoBreakGlassWithoutAPublicAddress(t *testing.T) {
-	err := explainUnreachable(tailscaleSSHBox(22), tailnet.ErrPeerNotOnline)
+// TestExplainUnreachable_SaysWhyTheBoxIsNotOnTheTailnet: a box is reached
+// over the tailnet alone, so that is what an unreachable one's error is
+// about.
+func TestExplainUnreachable_SaysWhyTheBoxIsNotOnTheTailnet(t *testing.T) {
+	err := explainUnreachable(tailnet.ErrPeerNotOnline)
 
-	if !strings.Contains(err.Error(), "not on the tailnet") || strings.Contains(err.Error(), "firewall allow") {
-		t.Errorf("error = %q, want the hint about the tailnet and no break-glass path", err)
-	}
-
-	if err := explainUnreachable(tailnetBox(state.StatusUp), tailnet.ErrPeerNotOnline); !strings.Contains(
-		err.Error(), "codebox firewall allow mybox") {
-		t.Errorf("error = %q for a box with a public address, want the break-glass path", err)
+	if !strings.Contains(err.Error(), "not on the tailnet") || strings.Contains(err.Error(), "firewall") {
+		t.Errorf("error = %q, want the hint about the tailnet alone", err)
 	}
 }
 
-// TestUp_TailscaleSSHIsChosenWithTheVM: a tailnet box of a provider that runs
-// Tailscale SSH is reached with it, on port 22; a box it makes reachable
-// over its public address, with its key, on sshd. A rebuild chooses afresh.
-func TestUp_TailscaleSSHIsChosenWithTheVM(t *testing.T) {
-	const cidr = "203.0.113.0/24"
-
+// TestUp_EveryBoxIsReachedWithTailscaleSSH: a box is reached with Tailscale
+// SSH, on port 22, whether it is new or rebuilt, and its cloud-init enables
+// it.
+func TestUp_EveryBoxIsReachedWithTailscaleSSH(t *testing.T) {
 	for name, tt := range map[string]struct {
 		existing *state.Box
 		args     []string
-		wantTS   bool
-		wantPort int
 	}{
-		"new tailnet box": {
-			args: []string{"up", "mybox"}, wantTS: true, wantPort: state.TailscaleSSHPort,
-		},
-		"new public box": {
-			args: []string{"up", "mybox", "--no-tailscale", "--ssh-allow-cidr", cidr}, wantPort: state.DefaultSSHPort,
-		},
-		"rebuilt on the tailnet": {
-			existing: tailscaleSSHBox(state.TailscaleSSHPort),
-			args:     []string{"up", "mybox", "--recreate", "--yes"}, wantTS: true, wantPort: state.TailscaleSSHPort,
-		},
-		"rebuilt public": {
-			existing: tailscaleSSHBox(state.TailscaleSSHPort),
-			args:     []string{"up", "mybox", "--recreate", "--yes", "--no-tailscale", "--ssh-allow-cidr", cidr},
-			wantPort: state.DefaultSSHPort,
-		},
+		"new":     {args: []string{"up", "mybox"}},
+		"rebuilt": {existing: tailnetBox(state.StatusUp), args: []string{"up", "mybox", "--recreate", "--yes"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
 			env := newTestEnv(t)
-			env.provider.tailscaleSSH = true
 
 			if tt.existing != nil {
 				writeExistingBox(t, env, tt.existing)
@@ -674,18 +651,13 @@ func TestUp_TailscaleSSHIsChosenWithTheVM(t *testing.T) {
 			}
 
 			st := loadState(t, env, "mybox")
-			if st.TailscaleSSH != tt.wantTS || st.SSHPort != tt.wantPort {
-				t.Errorf("TailscaleSSH = %v on port %d, want %v on %d", st.TailscaleSSH, st.SSHPort, tt.wantTS, tt.wantPort)
+			if !st.TailscaleSSH || st.SSHPort != state.TailscaleSSHPort {
+				t.Errorf("TailscaleSSH = %v on port %d, want it on %d", st.TailscaleSSH, st.SSHPort, state.TailscaleSSHPort)
 			}
 
-			// The VM's cloud-init enables Tailscale SSH as the box is reached.
 			reqs := env.provider.upRequests
-			if userData := reqs[len(reqs)-1].UserData.Reveal(); strings.Contains(userData, "--ssh=true") != tt.wantTS {
-				t.Errorf("cloud-init enables Tailscale SSH: %v, want %v", !tt.wantTS, tt.wantTS)
-			}
-
-			if !tt.wantTS {
-				return
+			if userData := reqs[len(reqs)-1].UserData.Reveal(); !strings.Contains(userData, " --ssh ") {
+				t.Error("cloud-init does not enable Tailscale SSH")
 			}
 
 			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
@@ -697,26 +669,6 @@ func TestUp_TailscaleSSHIsChosenWithTheVM(t *testing.T) {
 				t.Errorf("ssh_config = %q, want the box reached with Tailscale SSH", entry)
 			}
 		})
-	}
-}
-
-// TestUp_KeyAuthProviderKeepsSSHD: a provider that does not run Tailscale SSH
-// has its tailnet boxes reached with their key, on sshd.
-func TestUp_KeyAuthProviderKeepsSSHD(t *testing.T) {
-	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
-	env := newTestEnv(t)
-
-	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
-		t.Fatalf("up: %v", err)
-	}
-
-	if st := loadState(t, env, "mybox"); st.TailscaleSSH || st.SSHPort != state.DefaultSSHPort {
-		t.Errorf("TailscaleSSH = %v on port %d, want sshd on %d", st.TailscaleSSH, st.SSHPort, state.DefaultSSHPort)
-	}
-
-	if userData := env.provider.upRequests[0].UserData.Reveal(); !strings.Contains(userData, "--ssh=false") {
-		t.Error("cloud-init enables Tailscale SSH on a box reached with its key")
 	}
 }
 
@@ -823,186 +775,6 @@ func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 
 			if st := loadState(t, env, "mybox"); withKey && st.Status != state.StatusUp {
 				t.Errorf("box recorded as %q, want up", st.Status)
-			}
-		})
-	}
-}
-
-// breakGlassAt has the break-glass path to a box reached with Tailscale SSH
-// lead to port, where a test sshd listens, for the duration of a test.
-func breakGlassAt(t *testing.T, port int) {
-	t.Helper()
-
-	orig := breakGlassPort
-	breakGlassPort = port
-
-	t.Cleanup(func() { breakGlassPort = orig })
-}
-
-// publicTailscaleSSHBox is a running box reached with Tailscale SSH over the
-// tailnet that has a public address, 127.0.0.1, as a cloud box has.
-func publicTailscaleSSHBox() *state.Box {
-	box := tailscaleSSHBox(state.TailscaleSSHPort)
-	box.IP = "127.0.0.1"
-
-	return box
-}
-
-// TestPublic_ReachesATailscaleSSHBoxOnSSHD: --public reaches a box reached
-// with Tailscale SSH over the tailnet at its public address, by sshd, with
-// its key, on the break-glass port -- with --wait and without, with
-// --manual and with --user-ssh-config -- pinning the key sshd presents if
-// none is pinned, and gives ssh that route on the command line. The box's
-// entry keeps its tailnet route: port 22, and no key.
-func TestPublic_ReachesATailscaleSSHBoxOnSSHD(t *testing.T) {
-	fastPolling(t)
-
-	for name, extra := range map[string][]string{
-		"no wait":           nil,
-		"--wait":            {"--wait", "5s"},
-		"--manual":          {"--manual"},
-		"--user-ssh-config": {"--user-ssh-config"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnv(t)
-			writeExistingBox(t, env, publicTailscaleSSHBox())
-
-			hostKey := newHostKey(t)
-			srv := startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, "mybox"), hostKey)
-			breakGlassAt(t, srv.port)
-			stubTailnet(t, func(context.Context, string) (string, error) {
-				t.Error("--public looked the box up on the tailnet")
-
-				return "", tailnet.ErrNotRunning
-			})
-
-			var ran []string
-
-			stubExecSSH(t, func(args []string) { ran = args })
-
-			if err := env.run(append([]string{"ssh", "mybox", "--public"}, extra...)...); err != nil {
-				t.Fatalf("ssh --public %v: %v", extra, err)
-			}
-
-			if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
-				t.Errorf("known_hosts = %q, want sshd's key pinned: %q", got, want)
-			}
-
-			command := strings.Join(ran, " ")
-			if slices.Contains(extra, "--manual") {
-				command = env.out.String()
-			}
-
-			for _, want := range []string{
-				"HostName=127.0.0.1", "Port=" + strconv.Itoa(srv.port), "PubkeyAuthentication=yes", "IdentityFile=",
-			} {
-				if !strings.Contains(command, want) {
-					t.Errorf("ssh command %q, want %q", command, want)
-				}
-			}
-
-			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
-			if err != nil {
-				t.Fatalf("reading ssh_config: %v", err)
-			}
-
-			if !strings.Contains(string(entry), "Port 22\n") || !strings.Contains(string(entry), "PubkeyAuthentication no\n") ||
-				strings.Contains(string(entry), "IdentityFile") {
-				t.Errorf("ssh_config = %q, want the box's tailnet route kept", entry)
-			}
-		})
-	}
-}
-
-// TestPublic_ATailscaleSSHBoxsSSHDMustPresentThePinnedKey: the key sshd
-// presents on the break-glass path is checked against the box's pin, as
-// Tailscale SSH's is: another is refused, and ssh is not run.
-func TestPublic_ATailscaleSSHBoxsSSHDMustPresentThePinnedKey(t *testing.T) {
-	fastPolling(t)
-
-	env := newTestEnv(t)
-	writeExistingBox(t, env, publicTailscaleSSHBox())
-	pin(t, env, newHostKey(t).PublicKey())
-
-	srv := startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, "mybox"), newHostKey(t))
-	breakGlassAt(t, srv.port)
-
-	var ran []string
-
-	stubExecSSH(t, func(args []string) { ran = args })
-
-	if err := env.run("ssh", "mybox", "--public", "--wait", "5s"); !errors.Is(err, hostkey.ErrMismatch) || ran != nil {
-		t.Errorf("ssh --public = %v, ran %q; want the key refused, and ssh not run", err, ran)
-	}
-}
-
-// TestRouteAccess: a box is reached as its state records, but for the public
-// address of one reached with Tailscale SSH, which sshd answers, with the
-// box's key.
-func TestRouteAccess(t *testing.T) {
-	ts, key := tailscaleSSHBox(state.TailscaleSSHPort), tailnetBox(state.StatusUp)
-
-	for _, tt := range []struct {
-		box    *state.Box
-		public bool
-		want   sshconfig.Access
-	}{
-		{ts, false, sshconfig.Access{Port: 22, TailscaleSSH: true}},
-		{ts, true, sshconfig.Access{Port: breakGlassPort}},
-		{key, false, sshconfig.Access{Port: 2222}},
-		{key, true, sshconfig.Access{Port: 2222}},
-	} {
-		if got := routeAccess(tt.box, tt.public); got != tt.want {
-			t.Errorf("routeAccess(TailscaleSSH %v, public %v) = %+v, want %+v",
-				tt.box.TailscaleSSH, tt.public, got, tt.want)
-		}
-	}
-}
-
-// tailscaleSSHOnly is a provider whose tailnet boxes are reached with
-// Tailscale SSH, and that gives them no public address.
-type tailscaleSSHOnly struct{ provider.Provider }
-
-func (tailscaleSSHOnly) UsesTailscaleSSH() bool { return true }
-
-// TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey: a VM reached
-// with Tailscale SSH is created without the box's private key, which only
-// its break-glass path, at its public address, takes. Where it has one, the
-// user is told that path will not work from here.
-func TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey(t *testing.T) {
-	for name, tt := range map[string]struct {
-		provider    func(f *fakeProvider) provider.Provider
-		wantWarning bool
-	}{
-		"with a public address":    {provider: func(f *fakeProvider) provider.Provider { return f }, wantWarning: true},
-		"without a public address": {provider: func(f *fakeProvider) provider.Provider { return tailscaleSSHOnly{tailnetOnly{f}} }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnv(t)
-			env.provider.tailscaleSSH = true
-
-			writeExistingBox(t, env, tailscaleSSHBox(state.TailscaleSSHPort))
-
-			if err := os.Remove(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
-				t.Fatal(err)
-			}
-
-			up, _, err := env.root.Find([]string{"up"})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			var logged bytes.Buffer
-
-			req, err := buildCreateRequest(up, tt.provider(env.provider), loadState(t, env, "mybox"), env.dataDir,
-				createInputs{network: state.NetworkTailscale, authKey: testAuthKey},
-				slog.New(slog.NewTextHandler(&logged, nil)))
-			if err != nil || !req.Box.TailscaleSSH {
-				t.Fatalf("buildCreateRequest = %v, Tailscale SSH %v; want a VM reached with it", err, req.Box != nil && req.Box.TailscaleSSH)
-			}
-
-			if warned := strings.Contains(logged.String(), "not on its public address"); warned != tt.wantWarning {
-				t.Errorf("logged %q; want a warning about the break-glass path: %v", logged.String(), tt.wantWarning)
 			}
 		})
 	}

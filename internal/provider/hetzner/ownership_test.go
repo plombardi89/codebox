@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
-	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/state"
@@ -128,43 +127,6 @@ func TestDelete_LeavesAFirewallSharedWithAnotherServer(t *testing.T) {
 	fw, ok := api.firewall(fwID)
 	if !ok || len(fw.AppliedTo) != 1 {
 		t.Errorf("firewall present=%v applied_to=%v, want it left attached to the other server", ok, fw.AppliedTo)
-	}
-}
-
-// TestFirewallOps_IgnoreAFirewallFoundOnlyByName ensures break-glass changes
-// act only on the firewall recorded for the box, never on another machine's
-// firewall that happens to share the name. Nor does a revoke create a
-// firewall for a box without one, which would start denying traffic the
-// caller did not ask to change.
-func TestFirewallOps_IgnoreAFirewallFoundOnlyByName(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	rule := schema.FirewallRule{
-		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("2222"), SourceIPs: []string{"198.51.100.0/24"},
-		Description: hcloud.Ptr(sshRuleDescription),
-	}
-	api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", "0123456789abcdef"), []schema.FirewallRule{rule})
-
-	req := existingBox(api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID)))
-
-	// The box has no firewall of its own, and must not report another's.
-	if fw, err := provider.ListSSHRules(context.Background(), p, req); err != nil ||
-		fw.Attachment != provider.FirewallMissing || len(fw.Sources) != 0 {
-		t.Errorf("ListSSHRules = (%+v, %v), want the box's firewall missing", fw, err)
-	}
-
-	removed, err := provider.RevokeSSH(context.Background(), p, req, "198.51.100.0/24")
-	if err != nil || removed {
-		t.Fatalf("RevokeSSH = (%v, %v), want nothing removed", removed, err)
-	}
-
-	if n := len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 0 {
-		t.Error("RevokeSSH rewrote another box's firewall")
-	}
-
-	if n := api.firewallCount(); n != 1 {
-		t.Errorf("firewalls = %d after RevokeSSH, want only the other box's", n)
 	}
 }
 

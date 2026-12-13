@@ -7,7 +7,6 @@
 package state
 
 import (
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/plombardi89/codebox/internal/atomicfile"
@@ -39,23 +37,9 @@ const (
 	StatusDeleted = "deleted"
 )
 
-// Network modes record how a box is reached. The mode is chosen when a box is
-// created and never inferred from later flags: resuming a box must not change
-// how it is reached.
-const (
-	// NetworkTailscale boxes join the tailnet and are reached by their
-	// MagicDNS name; their cloud firewall denies public SSH.
-	NetworkTailscale = "tailscale"
-
-	// NetworkPublic boxes are reached on their public IP, with the firewall
-	// scoped to the addresses allowed at creation.
-	NetworkPublic = "public"
-)
-
 // Well-known defaults shared across providers and CLI.
 const (
-	DefaultSSHPort = 2222
-	DefaultUser    = "dev"
+	DefaultUser = "dev"
 
 	// TailscaleSSHPort is the port Tailscale SSH answers on, on a box's
 	// tailnet address.
@@ -107,15 +91,6 @@ type Box struct {
 	// when they delete it. Empty means no VM is known.
 	VMID string `json:"vm_id"`
 
-	// Network is how the box is reached: NetworkTailscale or NetworkPublic.
-	Network string `json:"network"`
-
-	// SSHAllowCIDR is the source range a NetworkPublic box was created to
-	// admit, when one was chosen explicitly with --ssh-allow-cidr. It is
-	// reused when the box's VM is rebuilt. Empty means this machine's
-	// address, detected afresh each time.
-	SSHAllowCIDR string `json:"ssh_allow_cidr"`
-
 	// TailscaleHost is the box's MagicDNS name on the tailnet, as last
 	// resolved. It can differ from the name the box asked for: a recreated
 	// box joins as codebox-<name>-1 while its predecessor still holds the
@@ -128,109 +103,22 @@ type Box struct {
 	// box's VM, by its provider.
 	TailscaleSSH bool `json:"tailscale_ssh"`
 
-	// TTLGrants are the public SSH allowances that 'firewall allow --ttl'
-	// commands are holding open, to revoke when their time is up.
-	TTLGrants []TTLGrant `json:"ttl_grants"`
-
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// TTLGrant records a public SSH allowance that a 'firewall allow --ttl'
-// command holds open, and will revoke when its time is up.
-//
-// The command revokes the allowance only while its record is here. A command
-// that takes the range over -- 'firewall revoke', a permanent 'firewall
-// allow', a rebuilt VM whose firewall starts afresh -- removes the record, and
-// the timer then leaves the range alone, even if it has been granted again.
-type TTLGrant struct {
-	// ID identifies the grant, and so the command holding it.
-	ID string `json:"id"`
-
-	// CIDR is the range allowed, in normalized form.
-	CIDR string `json:"cidr"`
-
-	// Expires is when the holding command is due to revoke it. A record
-	// past its expiry belongs to a command that stopped without revoking.
-	Expires time.Time `json:"expires"`
-}
-
-// AddTTLGrant records a grant of cidr until expires, and returns its ID.
-func (s *Box) AddTTLGrant(cidr string, expires time.Time) string {
-	id := rand.Text()
-
-	s.TTLGrants = append(s.TTLGrants, TTLGrant{ID: id, CIDR: cidr, Expires: expires})
-
-	return id
-}
-
-// HasTTLGrant reports whether the grant with the given ID is still recorded.
-func (s *Box) HasTTLGrant(id string) bool {
-	return slices.ContainsFunc(s.TTLGrants, func(g TTLGrant) bool { return g.ID == id })
-}
-
-// RemoveTTLGrant removes the record of the grant with the given ID.
-func (s *Box) RemoveTTLGrant(id string) {
-	s.TTLGrants = slices.DeleteFunc(s.TTLGrants, func(g TTLGrant) bool { return g.ID == id })
-}
-
-// RemoveTTLGrantsFor removes the records of every grant of cidr, and returns
-// them.
-func (s *Box) RemoveTTLGrantsFor(cidr string) []TTLGrant {
-	var removed []TTLGrant
-
-	s.TTLGrants = slices.DeleteFunc(s.TTLGrants, func(g TTLGrant) bool {
-		if g.CIDR == cidr {
-			removed = append(removed, g)
-
-			return true
-		}
-
-		return false
-	})
-
-	return removed
-}
-
-// TTLGrantFor returns the recorded grant of cidr that runs longest.
-func (s *Box) TTLGrantFor(cidr string) (TTLGrant, bool) {
-	var (
-		found TTLGrant
-		ok    bool
-	)
-
-	for _, g := range s.TTLGrants {
-		if g.CIDR == cidr && (!ok || g.Expires.After(found.Expires)) {
-			found, ok = g, true
-		}
-	}
-
-	return found, ok
-}
-
 // Host returns the address to connect to.
 //
-// A tailnet box is reached only over the tailnet: by its resolved MagicDNS
-// name, or the name it asked for until one has been resolved. It never falls
-// back to the public IP, which its firewall denies -- that fallback made
-// every command hang on a connect that could not succeed. A public box is
-// reached on its IP.
+// A box is reached only over the tailnet: by its resolved MagicDNS name, or
+// the name it asked for until one has been resolved. It never falls back to
+// the public IP, which its firewall denies -- that fallback made every
+// command hang on a connect that could not succeed.
 func (s *Box) Host() string {
-	if s.Network == NetworkTailscale {
-		if s.TailscaleHost != "" {
-			return s.TailscaleHost
-		}
-
-		return boxname.HostPrefix + s.Name
+	if s.TailscaleHost != "" {
+		return s.TailscaleHost
 	}
 
-	return s.IP
-}
-
-// PublicHost returns the box's public address, for break-glass access when
-// the tailnet is unavailable.
-func (s *Box) PublicHost() string {
-	return s.IP
+	return boxname.HostPrefix + s.Name
 }
 
 // HasHost reports whether the box has any reachable address.
@@ -250,9 +138,8 @@ func (s *Box) SetUp(ip string) {
 	s.Status = StatusUp
 	s.IP = ip
 
-	// Preserve a non-default port that was previously discovered or imported.
 	if s.SSHPort == 0 {
-		s.SSHPort = DefaultSSHPort
+		s.SSHPort = TailscaleSSHPort
 	}
 
 	s.UpdatedAt = time.Now()
@@ -264,12 +151,10 @@ func (s *Box) SetDown() {
 	s.UpdatedAt = time.Now()
 }
 
-// SetDeleted marks the box as having no cloud resources left, and so no
-// firewall for a --ttl grant to be open on.
+// SetDeleted marks the box as having no cloud resources left.
 func (s *Box) SetDeleted() {
 	s.Status = StatusDeleted
 	s.IP = ""
-	s.TTLGrants = nil
 	s.UpdatedAt = time.Now()
 }
 
@@ -305,12 +190,6 @@ func Load(stateFile string) (*Box, error) {
 	case s.SchemaVersion < 1:
 		return nil, fmt.Errorf("%w: %s has no schema_version and was not written by this version of codebox",
 			ErrSchemaUnsupported, stateFile)
-	}
-
-	// Pre-release builds did not record the mode and put boxes on the
-	// tailnet by default; a recorded tailnet name is no guide either way.
-	if s.Network == "" {
-		s.Network = NetworkTailscale
 	}
 
 	return &s, nil

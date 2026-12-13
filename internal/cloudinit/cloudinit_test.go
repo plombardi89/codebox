@@ -12,26 +12,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example"
+const authKey = "tskey-auth-example"
 
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // TestGenerate_Order pins the steps that depend on the ones before them.
-// semanage must label port 2222 before sshd is moved there and restarted;
-// OpenCode must be installed, and its binary found, before its unit is
+// The host keys are made before Tailscale SSH presents them, and sshd is
+// turned off once the tailnet join is done; OpenCode must be installed, and its binary found, before its unit is
 // enabled, and the unit enabled before the dev user's manager is started by
 // its lingering, which starts the unit, and before the unit is started;
 // Herdr's OpenCode integration needs OpenCode's config directory, and
 // Paseo's daemon runs OpenCode, so both come after it, each installed and
-// its binary found before it is used; profile packages come after SSH,
-// OpenCode, Herdr and Paseo so that a bad one cannot hold them up; the
+// its binary found before it is used; profile packages come after OpenCode,
+// Herdr and Paseo so that a bad one cannot hold them up; the
 // upgrade starts after the rest, and the failed steps are reported once every
 // step has run. The theme and prompt are set in the .zshrc oh-my-zsh writes,
 // after it is written.
 func TestGenerate_Order(t *testing.T) {
 	cfg := cloudinit.Config{
-		SSHPubKey:     pubKey,
-		TailScaleAuth: "tskey-auth-example",
+		TailScaleAuth: authKey,
 		BoxName:       "mybox",
 		ExtraPackages: []string{"python3"},
 	}
@@ -42,12 +41,12 @@ func TestGenerate_Order(t *testing.T) {
 	}
 
 	assertOrder(t, out,
+		"ssh-keygen -A",
 		"tailscale up",
+		"--ssh ",
+		"systemctl disable --now sshd.service sshd.socket && systemctl mask sshd.service sshd.socket",
 		"dnf install -y '",
 		"dnf install -y gh",
-		"semanage port -a -t ssh_port_t -p tcp 2222",
-		"printf 'Port 2222",
-		"systemctl restart sshd",
 		"opencode.ai/install",
 		"test -x ~/.opencode/bin/opencode",
 		"default.target.wants/opencode-serve.service",
@@ -80,39 +79,56 @@ func TestGenerate_Order(t *testing.T) {
 	)
 }
 
-// TestGenerate_TailscaleSSH: a box reached with Tailscale SSH joins the
-// tailnet with it, once the system's SSH host keys are made, which Tailscale
-// SSH then presents, as sshd does; a failure to make them is reported, and
-// the join goes ahead. sshd is still set up, on port 2222, for the
-// break-glass path. Any other tailnet box joins without Tailscale SSH.
-func TestGenerate_TailscaleSSH(t *testing.T) {
-	const keygen = `ssh-keygen -A || codebox_failed="$codebox_failed ssh-host-keys"`
-
-	for _, tailscaleSSH := range []bool{true, false} {
-		out, err := cloudinit.Generate(cloudinit.Config{
-			SSHPubKey: pubKey, TailScaleAuth: "tskey-auth-example", BoxName: "mybox", TailscaleSSH: tailscaleSSH,
-		}, discardLogger())
+// TestGenerate_GuestAgent: a VM whose cloud resets its root password
+// through the QEMU guest agent gets it, installed and enabled in a step of
+// its own before the Tailscale install, so that neither a join that fails
+// or stalls nor another package keeps it from the VM; any other VM does not.
+func TestGenerate_GuestAgent(t *testing.T) {
+	for _, agent := range []bool{true, false} {
+		out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey, GuestAgent: agent}, discardLogger())
 		if err != nil {
-			t.Fatalf("Generate (Tailscale SSH %v): %v", tailscaleSSH, err)
+			t.Fatalf("Generate (guest agent %v): %v", agent, err)
 		}
 
-		if !tailscaleSSH {
-			if strings.Contains(out, "ssh-keygen") || !strings.Contains(out, "--ssh=false") {
-				t.Errorf("without Tailscale SSH: want no host keys made, and --ssh=false:\n%s", out)
+		if !agent {
+			if strings.Contains(out, "qemu-guest-agent") {
+				t.Errorf("without the guest agent, it is installed:\n%s", out)
 			}
 
 			continue
 		}
 
+		if base := findLine(t, out, "dnf install -y '"); strings.Contains(base, "qemu-guest-agent") {
+			t.Errorf("base packages %q hold the guest agent, which a failure of theirs would cost", base)
+		}
+
 		assertOrder(t, out,
-			keygen,
-			"tailscale-install.sh",
-			"tailscale up",
-			"--ssh=true",
-			"printf 'Port 2222",
-			"systemctl restart sshd",
-			"systemctl enable --now fail2ban",
+			"ssh-keygen -A",
+			`dnf install -y qemu-guest-agent && systemctl enable --now qemu-guest-agent || `+
+				`codebox_failed="$codebox_failed guest-agent"`,
+			"tailscale-install",
+			"tailscale-join",
 		)
+	}
+}
+
+// TestGenerate_NoSSHD: nothing but Tailscale SSH answers SSH on a VM: the
+// document neither sets sshd up nor authorizes a key for it, and turns it
+// off, socket and all, reporting a failure to.
+func TestGenerate_NoSSHD(t *testing.T) {
+	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey}, discardLogger())
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	for _, gone := range []string{"ssh_authorized_keys", "2222", "fail2ban", "firewall-cmd", "semanage", "sshd_config"} {
+		if strings.Contains(out, gone) {
+			t.Errorf("the document has %q:\n%s", gone, out)
+		}
+	}
+
+	if !strings.Contains(out, `systemctl mask sshd.service sshd.socket || codebox_failed="$codebox_failed sshd-off"`) {
+		t.Errorf("sshd is not turned off:\n%s", out)
 	}
 }
 
@@ -156,7 +172,6 @@ func TestGenerate_AuthKeyIsOpaque(t *testing.T) {
 		"tskey-auth-abc?ephemeral=false&preauthorized=true",
 	} {
 		cfg := cloudinit.Config{
-			SSHPubKey:     pubKey,
 			TailScaleAuth: key,
 		}
 
@@ -210,15 +225,17 @@ func TestGenerate_AuthKeyIsOpaque(t *testing.T) {
 	}
 }
 
-func TestGenerate_EmptyPubKey(t *testing.T) {
-	if _, err := cloudinit.Generate(cloudinit.Config{}, discardLogger()); err == nil {
-		t.Fatal("expected an error for empty SSHPubKey, got nil")
+// TestGenerate_NeedsAnAuthKey: a VM is reached over the tailnet alone, so
+// one that would not join it is not set up.
+func TestGenerate_NeedsAnAuthKey(t *testing.T) {
+	if _, err := cloudinit.Generate(cloudinit.Config{BoxName: "mybox"}, discardLogger()); err == nil {
+		t.Fatal("expected an error for no auth key, got nil")
 	}
 }
 
 func TestGenerate_WithExtraPackages(t *testing.T) {
 	cfg := cloudinit.Config{
-		SSHPubKey:     pubKey,
+		TailScaleAuth: authKey,
 		ExtraPackages: []string{"nodejs", "@development-tools", "gcc-c++"},
 	}
 
@@ -227,10 +244,9 @@ func TestGenerate_WithExtraPackages(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Profile packages are installed separately, after SSH is set up, and
-	// an unavailable one is skipped: installed with the base set, one bad
-	// name failed the transaction, semanage with it, and sshd could not
-	// move to port 2222.
+	// Profile packages are installed separately, after the rest is set
+	// up, and an unavailable one is skipped: installed with the base set,
+	// one bad name failed the whole transaction.
 	base := findLine(t, out, "dnf install -y '")
 	profile := findLine(t, out, "dnf install -y --skip-unavailable")
 
@@ -251,7 +267,7 @@ func TestGenerate_WithExtraPackages(t *testing.T) {
 func TestGenerate_RejectsUnsafePackageNames(t *testing.T) {
 	for _, pkg := range []string{"vim; rm -rf /", "$(curl x)", "-y", "two words", "it's", ""} {
 		cfg := cloudinit.Config{
-			SSHPubKey:     pubKey,
+			TailScaleAuth: authKey,
 			ExtraPackages: []string{pkg},
 		}
 
@@ -277,8 +293,8 @@ func findLine(t *testing.T, out, substr string) string {
 
 func TestGenerate_WithBoxName(t *testing.T) {
 	cfg := cloudinit.Config{
-		SSHPubKey: pubKey,
-		BoxName:   "mybox",
+		TailScaleAuth: authKey,
+		BoxName:       "mybox",
 	}
 
 	out, err := cloudinit.Generate(cfg, discardLogger())
@@ -298,7 +314,7 @@ func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
 	box := boxsetup.Config{BoxName: "mybox", ExtraPackages: []string{"python3"}}
 
 	out, err := cloudinit.Generate(cloudinit.Config{
-		SSHPubKey: pubKey, BoxName: box.BoxName, ExtraPackages: box.ExtraPackages,
+		TailScaleAuth: authKey, BoxName: box.BoxName, ExtraPackages: box.ExtraPackages,
 	}, discardLogger())
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -329,15 +345,15 @@ func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
 	}
 }
 
-// TestGenerate_MinimalConfigOmitsOptionalBlocks covers a box with no name,
-// no auth key (--no-tailscale) and no profile.
+// TestGenerate_MinimalConfigOmitsOptionalBlocks covers a box with no name
+// and no profile.
 func TestGenerate_MinimalConfigOmitsOptionalBlocks(t *testing.T) {
-	out, err := cloudinit.Generate(cloudinit.Config{SSHPubKey: pubKey}, discardLogger())
+	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey}, discardLogger())
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
 
-	for _, block := range []string{".codebox-prompt", "tailscale", "ts-authkey", "--skip-unavailable"} {
+	for _, block := range []string{".codebox-prompt", "--skip-unavailable"} {
 		if strings.Contains(out, block) {
 			t.Errorf("%q appears in the document of a minimal config:\n%s", block, out)
 		}
@@ -349,8 +365,7 @@ func TestGenerate_MinimalConfigOmitsOptionalBlocks(t *testing.T) {
 // MaxUserDataBytes.
 func TestGenerate_HasNoComments(t *testing.T) {
 	cfg := cloudinit.Config{
-		SSHPubKey:     pubKey,
-		TailScaleAuth: "tskey-auth-example",
+		TailScaleAuth: authKey,
 		BoxName:       "mybox",
 		ExtraPackages: []string{"python3"},
 	}
@@ -378,7 +393,7 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 	}
 
 	cfg := cloudinit.Config{
-		SSHPubKey:     pubKey,
+		TailScaleAuth: authKey,
 		ExtraPackages: packages,
 	}
 
@@ -400,15 +415,14 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 }
 
 // TestGenerate_TailscaleRunsBeforeSlowSetup pins the ordering that makes
-// `codebox up --wait` viable. The cloud firewall denies public SSH, so the box
+// `codebox up --wait` viable. The cloud firewall denies everything, so the box
 // is unreachable until it joins the tailnet. Package installation is part of
 // the slow setup, and cloud-init runs its package modules to completion before
 // any runcmd, so using them would delay the join whatever runcmd's order.
 func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 	cfg := cloudinit.Config{
-		SSHPubKey:     pubKey,
 		BoxName:       "mybox",
-		TailScaleAuth: "tskey-auth-example",
+		TailScaleAuth: authKey,
 		ExtraPackages: []string{"python3"},
 	}
 

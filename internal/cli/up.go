@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -21,7 +20,6 @@ import (
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
-	"github.com/plombardi89/codebox/internal/publicip"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/sshkey"
 	"github.com/plombardi89/codebox/internal/state"
@@ -33,9 +31,8 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 		Short: "Create or start a codebox",
 		Long: "Create a codebox, or start an existing one.\n\n" +
 			"Starting an existing box needs nothing but the provider's credentials: its\n" +
-			"network mode, profile and settings were recorded when it was created.\n" +
-			"--no-tailscale, --ssh-allow-cidr and --profile apply only when a box is\n" +
-			"created; use --recreate to change them.\n\n" +
+			"profile and settings were recorded when it was created. --profile applies\n" +
+			"only when a box is created; use --recreate to change it.\n\n" +
 			"--recreate destroys the box's VM and boot disk and builds a new one with\n" +
 			"fresh cloud-init configuration. It asks for confirmation; pass --yes in\n" +
 			"scripts.",
@@ -48,12 +45,6 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 
 	cmd.Flags().String("provider", hetzner.Name,
 		fmt.Sprintf("cloud provider to use (one of: %s)", strings.Join(reg.Names(), ", ")))
-	cmd.Flags().Bool("no-tailscale", false,
-		"provision without Tailscale; the box is reached over its public IP and the "+
-			"firewall is scoped to this machine's address")
-	cmd.Flags().String("ssh-allow-cidr", "",
-		"source range permitted to reach SSH when --no-tailscale is used "+
-			"(defaults to this machine's public address)")
 	cmd.Flags().Bool("recreate", false, "destroy the box's VM and disk and recreate it with fresh cloud-init config")
 	cmd.Flags().String("profile", "", "box profile name to load from ~/.codebox/profiles/<name>.yaml")
 
@@ -76,9 +67,8 @@ var errAborted = errors.New("aborted")
 
 // createOnlyFlags configure a box when it is created. Starting an existing
 // box refuses them unless they ask for what it already has: applied to it,
-// they would change only how codebox reaches the box -- probing one created
-// without Tailscale over a tailnet, say -- and not the box itself.
-var createOnlyFlags = []string{"no-tailscale", "ssh-allow-cidr", "profile"}
+// they would change nothing of the box.
+var createOnlyFlags = []string{"profile"}
 
 func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) (err error) {
 	name := args[0]
@@ -194,7 +184,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	if errors.Is(err, provider.ErrNeedsCreate) {
 		log.Warn("the box has no VM to start; creating a new one", "name", name)
 
-		in, inErr := resolveCreateInputs(cmd, p, dataDir, st, log)
+		in, inErr := resolveCreateInputs(cmd, dataDir, st, log)
 		if inErr != nil {
 			return fmt.Errorf("the VM of %s no longer exists and must be recreated: %w", name, inErr)
 		}
@@ -255,15 +245,8 @@ func rejoin(
 // provider is asked to: the box is marked provisioning, so one whose create
 // fails partway is visibly not ready, and the host key pinned for its last
 // VM is forgotten.
-//
-// The box's --ttl grants are cleared too. Creating the VM rewrites codebox's
-// SSH rule to admit only what the VM is created with, which takes over every
-// range a grant holds -- as soon as the create starts, whether or not it
-// then succeeds. A grant's record left behind would have its command revoke
-// what the create made permanent.
 func startCreate(dataDir, stateFile string, st *state.Box, log *slog.Logger) error {
 	st.SetProvisioning()
-	st.TTLGrants = nil
 
 	if err := state.Save(stateFile, st, log); err != nil {
 		return fmt.Errorf("recording provisioning state: %w", err)
@@ -295,94 +278,26 @@ func resetHostKey(dataDir, name string) error {
 
 // createInputs are the settings a box is created with.
 type createInputs struct {
-	network    string
-	authKey    string
-	allowedSSH []string
-	profile    string
-	packages   []string
-
-	// sshAllowCIDR is the range chosen with --ssh-allow-cidr, now or when
-	// the box was created, to be recorded with the box; "" if detected.
-	sshAllowCIDR string
+	authKey  string
+	profile  string
+	packages []string
 }
 
 // resolveCreateInputs determines and validates everything needed to create a
-// box's VM with p, before anything is created or destroyed.
+// box's VM, before anything is created or destroyed.
 //
-// prev is the box's existing state, if any. Its network mode and profile
-// apply unless the flags choose otherwise, so a VM rebuilt without repeating
-// the original flags is the same kind of box.
-func resolveCreateInputs(
-	cmd *cobra.Command, p provider.Provider, dataDir string, prev *state.Box, log *slog.Logger,
-) (createInputs, error) {
+// prev is the box's existing state, if any. Its profile applies unless the
+// flags choose another, so a VM rebuilt without repeating the original flags
+// is the same kind of box.
+func resolveCreateInputs(cmd *cobra.Command, dataDir string, prev *state.Box, log *slog.Logger) (createInputs, error) {
 	var in createInputs
 
-	switch {
-	case cmd.Flags().Changed("no-tailscale"):
-		in.network = state.NetworkTailscale
-		if boolFlag(cmd, "no-tailscale") {
-			in.network = state.NetworkPublic
-		}
-	case prev != nil && prev.Network != "":
-		in.network = prev.Network
-	default:
-		in.network = state.NetworkTailscale
-	}
-
-	switch in.network {
-	case state.NetworkPublic:
-		// A box reached over its public address relies on its firewall
-		// admitting only the chosen source.
-		if _, ok := p.(provider.FirewallStore); !ok {
-			return in, fmt.Errorf("%s gives a box no public address, so it cannot be created with "+
-				"--no-tailscale: %w; its boxes are reached only over the tailnet", p.Name(), errNoFirewall)
-		}
-
-		// Without a tailnet the box is only reachable over its public
-		// address, so the firewall is scoped to a single source rather than
-		// left open.
-		cidr, chosen, err := resolveBootstrapCIDR(cmd, prev)
-		if err != nil {
-			return in, err
-		}
-
-		// The same rule as 'firewall allow': opening a box to an entire
-		// address family is as consequential as deleting one.
-		if provider.CoversEverything(cidr) {
-			ok, err := confirm(cmd, fmt.Sprintf(
-				"Create the VM with SSH open to the entire internet (%s)?", cidr))
-			if err != nil {
-				return in, err
-			}
-
-			if !ok {
-				return in, errAborted
-			}
-		}
-
-		in.allowedSSH = []string{cidr}
-
-		if chosen {
-			in.sshAllowCIDR = cidr
-		}
-
-		log.Warn("provisioning without Tailscale; SSH will be reachable from the public internet",
-			"allowed_from", cidr)
-
-	default:
-		if cmd.Flags().Changed("ssh-allow-cidr") {
-			return in, errors.New("--ssh-allow-cidr applies only to boxes created with --no-tailscale")
-		}
-
-		in.authKey = os.Getenv("TAILSCALE_AUTHKEY")
-		if in.authKey == "" {
-			return in, errors.New(
-				"TAILSCALE_AUTHKEY is not set. Codeboxes join a tailnet so their SSH port " +
-					"never has to be exposed to the internet: set TAILSCALE_AUTHKEY to a " +
-					"pre-authorized auth key, or pass --no-tailscale to create a box " +
-					"reachable over its public address instead",
-			)
-		}
+	in.authKey = os.Getenv("TAILSCALE_AUTHKEY")
+	if in.authKey == "" {
+		return in, errors.New(
+			"TAILSCALE_AUTHKEY is not set. A codebox joins your tailnet, and is reached over it alone: " +
+				"set TAILSCALE_AUTHKEY to a pre-authorized, tagged auth key",
+		)
 	}
 
 	in.profile = stringFlag(cmd, "profile")
@@ -412,8 +327,8 @@ func resolveCreateInputs(
 
 // buildCreateRequest assembles the provider request for creating a box's VM:
 // the rendered cloud-init document, the provider's own typed configuration,
-// and the key material it needs. It records the box's network mode and
-// profile in st.
+// and the box's key, which tells its resources from others'. It records the
+// box's profile, and that it is reached with Tailscale SSH, in st.
 func buildCreateRequest(
 	cmd *cobra.Command, p provider.Provider, st *state.Box, dataDir string, in createInputs, log *slog.Logger,
 ) (provider.Request, error) {
@@ -422,36 +337,14 @@ func buildCreateRequest(
 		return provider.Request{}, err
 	}
 
-	// How the new VM is reached over SSH: a tailnet box of a provider that
-	// runs Tailscale SSH with it, and every other with its key, on sshd.
-	tailscaleSSH := in.network == state.NetworkTailscale && usesTailscaleSSH(p)
-
-	// A VM reached with its key trusts pubKey alone: without the private key
-	// that pairs with it, nothing could log in to it. One reached with
-	// Tailscale SSH is logged in to with no key -- but for at its public
-	// address, if its provider gives it one: the break-glass path.
-	keyErr := checkPrivateKeyFor(datadir.SSHDir(dataDir, st.Name), pubKey)
-
-	_, public := p.(provider.FirewallStore)
-
-	switch {
-	case keyErr == nil:
-	case !tailscaleSSH:
-		return provider.Request{}, fmt.Errorf("creating a VM for box %q: %w", st.Name, keyErr)
-	case public:
-		log.Warn("the box will be reached over the tailnet, but not on its public address, should the tailnet "+
-			"be unavailable: that takes its private key, which this machine does not have",
-			"name", st.Name, "error", keyErr)
-	}
-
 	self, ok := p.(provider.SelfProvisioner)
+	agent, hasAgent := p.(provider.GuestAgent)
 
 	userData, err := cloudinit.Generate(cloudinit.Config{
-		SSHPubKey:     pubKey,
 		TailScaleAuth: in.authKey,
 		ExtraPackages: in.packages,
 		BoxName:       st.Name,
-		TailscaleSSH:  tailscaleSSH,
+		GuestAgent:    hasAgent && agent.UsesGuestAgent(),
 		Unsent:        ok && self.ProvisionsBoxes(),
 	}, log)
 	if err != nil {
@@ -471,36 +364,17 @@ func buildCreateRequest(
 		UserData:         provider.NewSecret(userData),
 		TailscaleAuthKey: provider.NewSecret(in.authKey),
 		ExtraPackages:    in.packages,
-		AllowedSSHCIDRs:  in.allowedSSH,
 	}
 
-	st.Network = in.network
 	st.Profile = in.profile
-	st.SSHAllowCIDR = in.sshAllowCIDR
-
-	wasTailscaleSSH := st.TailscaleSSH
-	st.TailscaleSSH = tailscaleSSH
-
-	switch {
-	case st.TailscaleSSH:
-		st.SSHPort = state.TailscaleSSHPort
-	case wasTailscaleSSH:
-		st.SSHPort = state.DefaultSSHPort
-	}
+	st.TailscaleSSH = true
+	st.SSHPort = state.TailscaleSSHPort
 
 	// A new VM is a new machine on the tailnet, which may be given a
 	// different name than its predecessor; it is resolved afresh.
 	st.TailscaleHost = ""
 
 	return req, nil
-}
-
-// usesTailscaleSSH reports whether the tailnet boxes of p are reached with
-// Tailscale SSH.
-func usesTailscaleSSH(p provider.Provider) bool {
-	t, ok := p.(provider.TailscaleSSH)
-
-	return ok && t.UsesTailscaleSSH()
 }
 
 // prepareNewBox validates everything needed to create a box, then creates
@@ -523,7 +397,7 @@ func prepareNewBox(
 		return nil, nil, provider.Request{}, err
 	}
 
-	in, err := resolveCreateInputs(cmd, p, dataDir, prev, log)
+	in, err := resolveCreateInputs(cmd, dataDir, prev, log)
 	if err != nil {
 		return nil, nil, provider.Request{}, err
 	}
@@ -557,7 +431,7 @@ func prepareNewBox(
 		Name:      name,
 		Provider:  providerName,
 		Status:    state.StatusUnknown,
-		SSHPort:   state.DefaultSSHPort,
+		SSHPort:   state.TailscaleSSHPort,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
@@ -587,7 +461,7 @@ func prepareRecreate(
 		return nil, provider.Request{}, err
 	}
 
-	in, err := resolveCreateInputs(cmd, p, dataDir, st, log)
+	in, err := resolveCreateInputs(cmd, dataDir, st, log)
 	if err != nil {
 		return nil, provider.Request{}, err
 	}
@@ -638,8 +512,7 @@ func prepareRecreate(
 	// what this call changed, only the provider's record of what it deleted
 	// is kept, not the settings meant for the replacement.
 	if destroyErr != nil {
-		st.Network, st.Profile = prevState.Network, prevState.Profile
-		st.SSHAllowCIDR, st.TailscaleHost = prevState.SSHAllowCIDR, prevState.TailscaleHost
+		st.Profile, st.TailscaleHost = prevState.Profile, prevState.TailscaleHost
 		st.TailscaleSSH, st.SSHPort = prevState.TailscaleSSH, prevState.SSHPort
 	}
 
@@ -653,35 +526,6 @@ func prepareRecreate(
 	}
 
 	return p, req, nil
-}
-
-// checkPrivateKeyFor verifies that the box's private key, in sshDir, is
-// there, parses, and pairs with pub, the public key a VM created for the box
-// will trust.
-func checkPrivateKeyFor(sshDir, pub string) error {
-	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
-	if err != nil {
-		return fmt.Errorf("reading the box's private key: %w", err)
-	}
-
-	signer, err := ssh.ParsePrivateKey(privPEM)
-	if err != nil {
-		return fmt.Errorf("the box's private key is not usable: %w", err)
-	}
-
-	// The keys themselves are compared, not their text: the public key's
-	// may carry a comment, after a space or a tab.
-	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pub))
-	if err != nil {
-		return fmt.Errorf("the box's public key is not usable: %w", err)
-	}
-
-	if !bytes.Equal(key.Marshal(), signer.PublicKey().Marshal()) {
-		return fmt.Errorf("the box's public key %s does not match its private key",
-			sshkey.PublicKeyPath(sshDir))
-	}
-
-	return nil
 }
 
 // requireSameProvider rejects an explicit --provider that differs from the
@@ -709,12 +553,7 @@ func prepareResume(
 			continue
 		}
 
-		same, err := matchesCreateSetting(cmd, st, flag)
-		if err != nil {
-			return nil, provider.Request{}, err
-		}
-
-		if !same {
+		if !matchesCreateSetting(cmd, st, flag) {
 			return nil, provider.Request{}, fmt.Errorf(
 				"--%s applies only when a box is created, and %q already exists with a different setting; "+
 					"run 'codebox up %s --recreate --%s ...' to rebuild it with new settings",
@@ -743,23 +582,9 @@ func prepareResume(
 // box was created with.
 //
 // Such a flag changes nothing on an existing box, so it is accepted: the same
-// 'up --no-tailscale' can be re-run after a create that failed partway.
-func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool, error) {
-	switch flag {
-	case "no-tailscale":
-		return boolFlag(cmd, flag) == (st.Network == state.NetworkPublic), nil
-
-	case "ssh-allow-cidr":
-		cidr, err := provider.NormalizeCIDR(stringFlag(cmd, flag))
-		if err != nil {
-			return false, err
-		}
-
-		return st.Network == state.NetworkPublic && cidr == st.SSHAllowCIDR, nil
-
-	default: // "profile"
-		return stringFlag(cmd, flag) == st.Profile, nil
-	}
+// 'up --profile' can be re-run after a create that failed partway.
+func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) bool {
+	return stringFlag(cmd, flag) == st.Profile
 }
 
 // finishUp waits up to timeout for SSH, records where the box was reached and
@@ -767,8 +592,7 @@ func matchesCreateSetting(cmd *cobra.Command, st *state.Box, flag string) (bool,
 // prints a summary.
 //
 // It runs without the box lock: the wait can take minutes, and holding the
-// lock would block every other command on the box -- including 'firewall
-// allow', the way in when the tailnet is the problem. The lock is taken again
+// lock would block every other command on the box. The lock is taken again
 // only to record the result.
 func finishUp(
 	cmd *cobra.Command, st *state.Box, dataDir, name string, timeout time.Duration, cloudInit bool, log *slog.Logger,
@@ -784,11 +608,6 @@ func finishUp(
 	)
 
 	if timeout > 0 {
-		if !st.HasHost() {
-			return fmt.Errorf("box %s is up but has no reachable address: the provider reported no "+
-				"public IP; re-run with --verbose, or pass --wait 0 to skip the readiness check", name)
-		}
-
 		sshDir := datadir.SSHDir(dataDir, name)
 		hostKeys := hostkey.NewVerifier(sshDir, name)
 
@@ -808,7 +627,7 @@ func finishUp(
 		if err != nil {
 			// The recorded tailnet name is kept: without it, later commands
 			// fall back to the public IP, which the box's firewall denies.
-			return explainUnreachable(st, err)
+			return explainUnreachable(err)
 		}
 
 		addr, hostKey = reached, hostKeys.Unpinned()
@@ -832,7 +651,7 @@ func finishUp(
 		log.Warn("could not record where the box was reached", "name", name, "error", err)
 	}
 
-	if addr != "" && st.Network == state.NetworkTailscale {
+	if addr != "" {
 		st.TailscaleHost = addr
 	}
 
@@ -897,7 +716,7 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 		}
 	}
 
-	if addr != "" && st.Network == state.NetworkTailscale && addr != st.TailscaleHost {
+	if addr != "" && addr != st.TailscaleHost {
 		st.TailscaleHost = addr
 
 		if err := state.Save(state.Path(datadir.BoxDir(dataDir, name)), st, log); err != nil {
@@ -921,32 +740,4 @@ func recordReachable(dataDir string, broughtUp *state.Box, addr string, hostKey 
 	}
 
 	return nil
-}
-
-// resolveBootstrapCIDR determines which source range may reach a box created
-// with --no-tailscale.
-//
-// A range chosen with --ssh-allow-cidr, now or when the box was created, is
-// used as is, and reported as chosen so it is recorded; otherwise this
-// machine's address is detected. A rebuilt VM thus keeps the range its box
-// was created for.
-func resolveBootstrapCIDR(cmd *cobra.Command, prev *state.Box) (cidr string, chosen bool, err error) {
-	if explicit := stringFlag(cmd, "ssh-allow-cidr"); explicit != "" {
-		cidr, err = provider.NormalizeCIDR(explicit)
-
-		return cidr, err == nil, err
-	}
-
-	if prev != nil && prev.SSHAllowCIDR != "" {
-		return prev.SSHAllowCIDR, true, nil
-	}
-
-	addr, err := publicip.Detect(cmd.Context())
-	if err != nil {
-		return "", false, fmt.Errorf("%w; pass --ssh-allow-cidr explicitly to choose which range may reach the box", err)
-	}
-
-	cidr, err = provider.NormalizeCIDR(addr.String())
-
-	return cidr, false, err
 }

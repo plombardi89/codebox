@@ -84,15 +84,10 @@ func TestLoad_ReadsEveryField(t *testing.T) {
 		Image:         "fedora-43",
 		Profile:       "python",
 		ProviderData:  map[string]string{"server_id": "12345", "ssh_key_id": "678"},
-		Network:       state.NetworkPublic,
-		SSHAllowCIDR:  "198.51.100.0/24",
 		TailscaleHost: "codebox-mybox-1.tail.ts.net",
 		TailscaleSSH:  true,
-		TTLGrants: []state.TTLGrant{
-			{ID: "grant-1", CIDR: "203.0.113.7/32", Expires: time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)},
-		},
-		CreatedAt: time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC),
-		UpdatedAt: time.Date(2025, 6, 15, 11, 0, 0, 0, time.UTC),
+		CreatedAt:     time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC),
+		UpdatedAt:     time.Date(2025, 6, 15, 11, 0, 0, 0, time.UTC),
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -281,12 +276,12 @@ func TestSetUp_PreservesNonDefaultPort(t *testing.T) {
 	fresh := &state.Box{}
 	fresh.SetUp("1.2.3.4")
 
-	if fresh.SSHPort != state.DefaultSSHPort {
-		t.Errorf("SSHPort = %d, want the default %d applied", fresh.SSHPort, state.DefaultSSHPort)
+	if fresh.SSHPort != state.TailscaleSSHPort {
+		t.Errorf("SSHPort = %d, want the default %d applied", fresh.SSHPort, state.TailscaleSSHPort)
 	}
 }
 
-func TestHost_FollowsTheNetworkMode(t *testing.T) {
+func TestHost_IsOnTheTailnet(t *testing.T) {
 	tests := []struct {
 		name string
 		box  state.Box
@@ -294,20 +289,15 @@ func TestHost_FollowsTheNetworkMode(t *testing.T) {
 	}{
 		{
 			name: "tailnet box uses its resolved name",
-			box:  state.Box{Name: "mybox", Network: state.NetworkTailscale, TailscaleHost: "codebox-mybox-1.tail.ts.net", IP: "192.0.2.1"},
+			box:  state.Box{Name: "mybox", TailscaleHost: "codebox-mybox-1.tail.ts.net", IP: "192.0.2.1"},
 			want: "codebox-mybox-1.tail.ts.net",
 		},
 		{
 			// The public IP is firewalled for a tailnet box, so falling back
 			// to it made every command hang on an impossible connect.
 			name: "tailnet box never falls back to its public IP",
-			box:  state.Box{Name: "mybox", Network: state.NetworkTailscale, IP: "192.0.2.1"},
+			box:  state.Box{Name: "mybox", IP: "192.0.2.1"},
 			want: "codebox-mybox",
-		},
-		{
-			name: "public box uses its IP",
-			box:  state.Box{Name: "mybox", Network: state.NetworkPublic, IP: "192.0.2.1"},
-			want: "192.0.2.1",
 		},
 	}
 
@@ -316,91 +306,7 @@ func TestHost_FollowsTheNetworkMode(t *testing.T) {
 			if got := tt.box.Host(); got != tt.want {
 				t.Errorf("Host() = %q, want %q", got, tt.want)
 			}
-
-			if got := tt.box.PublicHost(); got != tt.box.IP {
-				t.Errorf("PublicHost() = %q, want the IP %q", got, tt.box.IP)
-			}
 		})
-	}
-}
-
-// TestLoad_NetworkMode covers state written before the mode was recorded: such
-// a box is assumed to be on the tailnet, the default. Its tailnet name is no
-// guide -- it was cleared after a failed wait, so a tailnet box without one was
-// taken for a public box and dialed on its firewalled IP. A recorded mode is
-// kept; public is the case that differs from the default.
-func TestLoad_NetworkMode(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		json string
-		want string
-	}{
-		{"unrecorded, with a tailnet name", `{"schema_version":1,"name":"mybox","tailscale_host":"codebox-mybox"}`, state.NetworkTailscale},
-		{"unrecorded, without a tailnet name", `{"schema_version":1,"name":"mybox"}`, state.NetworkTailscale},
-		{"recorded public", `{"schema_version":1,"name":"mybox","network":"public"}`, state.NetworkPublic},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			path := state.Path(t.TempDir())
-			if err := os.WriteFile(path, []byte(tt.json), 0o600); err != nil {
-				t.Fatalf("writing state: %v", err)
-			}
-
-			got, err := state.Load(path)
-			if err != nil {
-				t.Fatalf("Load: %v", err)
-			}
-
-			if got.Network != tt.want {
-				t.Errorf("Network = %q, want %q", got.Network, tt.want)
-			}
-		})
-	}
-}
-
-// TestTTLGrants covers the records of --ttl grants: each has an ID of its own,
-// so a command holding one can tell whether it still does, and they can be
-// removed one at a time, by range, or all at once when the box's cloud
-// resources are deleted.
-func TestTTLGrants(t *testing.T) {
-	var box state.Box
-
-	expires := time.Now().Add(time.Hour)
-
-	a := box.AddTTLGrant("203.0.113.7/32", expires)
-	b := box.AddTTLGrant("198.51.100.0/24", expires)
-	c := box.AddTTLGrant("203.0.113.7/32", expires.Add(time.Hour))
-
-	if a == "" || a == b || a == c || b == c {
-		t.Fatalf("grant IDs %q, %q, %q are not distinct", a, b, c)
-	}
-
-	if !box.HasTTLGrant(a) || box.HasTTLGrant("no-such-grant") {
-		t.Error("HasTTLGrant does not report exactly the recorded grants")
-	}
-
-	if g, ok := box.TTLGrantFor("203.0.113.7/32"); !ok || g.ID != c {
-		t.Errorf("TTLGrantFor = (%+v, %v), want the grant that runs longest", g, ok)
-	}
-
-	if _, ok := box.TTLGrantFor("192.0.2.0/24"); ok {
-		t.Error("TTLGrantFor found a grant for a range that has none")
-	}
-
-	box.RemoveTTLGrant(b)
-
-	if box.HasTTLGrant(b) || !box.HasTTLGrant(a) {
-		t.Error("RemoveTTLGrant did not remove exactly the one grant")
-	}
-
-	if removed := box.RemoveTTLGrantsFor("203.0.113.7/32"); len(removed) != 2 || len(box.TTLGrants) != 0 {
-		t.Errorf("RemoveTTLGrantsFor removed %v, leaving %v; want both grants of the range", removed, box.TTLGrants)
-	}
-
-	box.AddTTLGrant("203.0.113.7/32", expires)
-	box.SetDeleted()
-
-	if len(box.TTLGrants) != 0 {
-		t.Error("a box whose cloud resources were deleted still records grants on them")
 	}
 }
 

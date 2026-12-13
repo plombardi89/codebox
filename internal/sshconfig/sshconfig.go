@@ -138,8 +138,8 @@ func BoxAccess(st *state.Box) Access {
 // IdentitiesOnly matters: without it ssh offers every key in the agent before
 // IdentityFile, and with six or more loaded -- common with 1Password or
 // Secretive -- sshd's MaxAuthTries ends the connection with "Too many
-// authentication failures" before the box's key is tried, and fail2ban on the
-// box may then ban the address. A box reached with Tailscale SSH is offered
+// authentication failures" before the box's key is tried. A box reached with
+// Tailscale SSH is offered
 // no key at all; one reached with its key says so, so that a route given on
 // the command line to a box whose entry offers none offers it.
 //
