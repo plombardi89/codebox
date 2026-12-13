@@ -10,7 +10,6 @@ import (
 
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // sessionAction acts on every mutagen sync session of a box.
@@ -39,7 +38,7 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 			Use:               c.use + " <name>",
 			Short:             c.short,
 			Args:              withBoxName(cobra.ExactArgs(1)),
-			ValidArgsFunction: completeBoxNames(dataDir, log),
+			ValidArgsFunction: completeBoxNames(log),
 			RunE: func(cmd *cobra.Command, args []string) error {
 				return runFileSyncAction(cmd, args[0], *dataDir, c.verb, c.act, log)
 			},
@@ -85,7 +84,7 @@ func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		Use:               "start <name> <local>:<remote> [<local>:<remote> ...]",
 		Short:             "Start file sync sessions between local and remote paths",
 		Args:              withBoxName(cobra.MinimumNArgs(2)),
-		ValidArgsFunction: completeBoxNames(dataDir, log),
+		ValidArgsFunction: completeBoxNames(log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncStart(cmd, args, *dataDir, log)
 		},
@@ -176,34 +175,20 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 	return err
 }
 
-// prepareSyncHost points the box's SSH aliases in codebox's ssh_config,
-// which the ssh file sync runs reads alone, at where the box can be reached
-// now, and returns the alias to connect through.
-//
-// The address is resolved afresh, as 'codebox ssh' does: a tailnet box may
-// have been renamed on the tailnet since its address was recorded. The box's
-// host key is pinned first if it is not, since mutagen's ssh checks it
-// strictly and pins none itself. The alias is the one carrying the box's
-// key, which no other box shares: a session that outlives its box reaches no
-// box, rather than one created since under the same name.
+// prepareSyncHost finds the box's machine on the tailnet, records it in
+// codebox's ssh_config and known_hosts, which the ssh file sync runs reads
+// alone, and returns the alias to connect through: the machine's node
+// alias, which no other machine has. A session that outlives the machine
+// reaches no box, rather than the machine that replaced it, whose keys are
+// recorded under another alias.
 func prepareSyncHost(cmd *cobra.Command, dataDir, name string, log *slog.Logger) (string, error) {
-	st, err := loadRunningBox(dataDir, name)
-	if err != nil {
-		return "", err
-	}
-
 	// Not waited for: how the box was set up does not matter.
-	host, err := connectAddress(cmd, dataDir, st, 0, false, log)
+	peer, err := connectBox(cmd, dataDir, name, 0, log)
 	if err != nil {
 		return "", err
 	}
 
-	keyID, err := pointBoxEntry(cmd.Context(), dataDir, st, host, log)
-	if err != nil {
-		return "", err
-	}
-
-	return sshconfig.InternalAlias(name, keyID), nil
+	return sshconfig.NodeAlias(name, peer.ID), nil
 }
 
 // pathPair is a validated local:remote sync pair.
@@ -246,12 +231,8 @@ func runFileSyncAction(
 		return err
 	}
 
-	// mutagen exits 0 when a label selector matches nothing, so a mistyped
-	// name would otherwise be reported as a success.
-	if _, err := loadBoxByName(dataDir, name); err != nil {
-		return err
-	}
-
+	// The data directory's own daemon is asked, and no provider: a box's
+	// sessions are this machine's, whatever has become of the box.
 	d, err := syncDaemon(cmd, dataDir, log)
 	if err != nil {
 		return err
@@ -272,7 +253,7 @@ func newFileSyncLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		Aliases:           []string{"status"},
 		Short:             "List file sync sessions and their status",
 		Args:              withBoxName(cobra.MaximumNArgs(1)),
-		ValidArgsFunction: completeBoxNames(dataDir, log),
+		ValidArgsFunction: completeBoxNames(log),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runFileSyncLs(cmd, args, *dataDir, log)
 		},
@@ -287,24 +268,8 @@ func runFileSyncLs(cmd *cobra.Command, args []string, dataDir string, log *slog.
 	}
 
 	var box string
-
 	if len(args) > 0 {
 		box = args[0]
-
-		if _, err := loadBoxByName(dataDir, box); err != nil {
-			return err
-		}
-	} else {
-		all, err := state.ListAll(dataDir, log)
-		if err != nil {
-			return fmt.Errorf("listing boxes: %w", err)
-		}
-
-		if len(all) == 0 {
-			_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found, so no file sync sessions.")
-
-			return err
-		}
 	}
 
 	d, err := syncDaemon(cmd, dataDir, log)

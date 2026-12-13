@@ -2,6 +2,7 @@ package hetzner
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -9,7 +10,6 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
@@ -48,14 +48,26 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 	}
 }
 
-func TestUp_RequiresAnHCLOUDToken(t *testing.T) {
+// TestNotConfiguredWithoutAToken: without HCLOUD_TOKEN, this machine has
+// no project to look for boxes in, which is not a failed search; every
+// operation says what is missing.
+func TestNotConfiguredWithoutAToken(t *testing.T) {
 	t.Setenv("HCLOUD_TOKEN", "")
 
-	err := New(slog.New(slog.DiscardHandler)).Up(context.Background(), provider.Request{
-		Box: &state.Box{Name: "mybox"}, KeyID: testBoxKeyID,
-	})
-	if err == nil || !strings.Contains(err.Error(), "HCLOUD_TOKEN") {
-		t.Errorf("Up error = %v, want one naming HCLOUD_TOKEN", err)
+	p := New(slog.New(slog.DiscardHandler))
+	ctx := context.Background()
+
+	if _, err := p.Find(ctx, nil, "mybox"); !errors.Is(err, provider.ErrNotConfigured) {
+		t.Errorf("Find error = %v, want ErrNotConfigured", err)
+	}
+
+	if _, err := p.List(ctx, nil); !errors.Is(err, provider.ErrNotConfigured) {
+		t.Errorf("List error = %v, want ErrNotConfigured", err)
+	}
+
+	err := p.Up(ctx, provider.Request{Box: &provider.Box{Name: "mybox"}})
+	if !errors.Is(err, provider.ErrNotConfigured) || !strings.Contains(err.Error(), "HCLOUD_TOKEN") {
+		t.Errorf("Up error = %v, want ErrNotConfigured, naming HCLOUD_TOKEN", err)
 	}
 }
 

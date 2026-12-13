@@ -3,12 +3,13 @@
 // A box name is not merely a local identifier. It is interpolated, unescaped,
 // into a number of security-sensitive contexts:
 //
-//   - a filesystem path under the data directory, which os.RemoveAll acts on
 //   - a shell command inside the cloud-init runcmd block, which runs as root
 //   - an OpenSSH "Host" alias in codebox's ssh_config, which ssh reads, and
-//     ~/.ssh/config may include
-//   - cloud resource names (Hetzner server, Azure resource group)
+//     ~/.ssh/config may include, and a host in its known_hosts
+//   - cloud resource names and labels (Hetzner server, Azure resource group,
+//     podman container), and the label selectors that find them
 //   - a DNS label, via the Tailscale MagicDNS hostname "codebox-<name>"
+//   - a lock file's name, under the user's cache directory
 //
 // Rather than escaping the name differently for each of those, every name is
 // constrained up front to a conservative character set that is safe in all of

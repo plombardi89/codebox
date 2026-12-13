@@ -1,11 +1,13 @@
 package hetzner
 
 import (
+	"maps"
 	"testing"
+
+	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/providertest"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 func TestConformance(t *testing.T) {
@@ -58,36 +60,56 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 
 func (c *cloud) Writes() int { return c.api.writeCount() }
 
-func (c *cloud) OnWrite(t *testing.T, fn func()) {
-	t.Helper()
-
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
-
-	c.api.onWrite = fn
-}
-
-// recorded returns the ID the box records under key, failing the test if
-// there is none.
-func recorded(t *testing.T, box *state.Box, key string) int64 {
-	t.Helper()
-
-	id, err := recordedID(box, key)
-	if err != nil || id == 0 {
-		t.Fatalf("box records no %s (%v)", key, err)
+// relabelLocked calls fn with the labels of every resource labeled as the
+// box name's, and replaces them with what it returns. c.api.mu must be held.
+func (c *cloud) relabelLocked(name string, fn func(map[string]string) map[string]string) {
+	ours := func(labels map[string]string) bool {
+		return labels[provider.LabelManaged] == "true" && labels[provider.LabelBox] == name
 	}
 
-	return id
+	for _, s := range c.api.servers {
+		if ours(s.Labels) {
+			s.Labels = fn(s.Labels)
+		}
+	}
+
+	for _, k := range c.api.sshKeys {
+		if ours(k.Labels) {
+			k.Labels = fn(k.Labels)
+		}
+	}
+
+	for _, fw := range c.api.firewalls {
+		if ours(fw.Labels) {
+			fw.Labels = fn(fw.Labels)
+		}
+	}
 }
 
-func (c *cloud) VM(t *testing.T, box *state.Box) providertest.VMState {
+// boxServerLocked returns the server labeled as the box name's, failing the test
+// if there is none. c.api.mu must be held.
+func (c *cloud) boxServerLocked(t *testing.T, name string) *schema.Server {
+	t.Helper()
+
+	for _, s := range c.api.servers {
+		if provider.OwnedBy(s.Labels, name) {
+			return s
+		}
+	}
+
+	t.Fatalf("box %s has no server", name)
+
+	return nil
+}
+
+func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
 	t.Helper()
 
 	c.api.mu.Lock()
 	defer c.api.mu.Unlock()
 
 	for _, s := range c.api.servers {
-		if s.Name != box.Name {
+		if !provider.OwnedBy(s.Labels, name) {
 			continue
 		}
 
@@ -101,48 +123,39 @@ func (c *cloud) VM(t *testing.T, box *state.Box) providertest.VMState {
 	return providertest.VMAbsent
 }
 
-func (c *cloud) HasResources(t *testing.T, name, keyID string) bool {
+func (c *cloud) HasResources(t *testing.T, name string) bool {
 	t.Helper()
 
 	c.api.mu.Lock()
 	defer c.api.mu.Unlock()
 
-	ours := func(labels map[string]string) bool { return provider.OwnedBy(labels, name, keyID) }
+	found := false
 
-	for _, s := range c.api.servers {
-		if ours(s.Labels) {
-			return true
-		}
-	}
+	c.relabelLocked(name, func(labels map[string]string) map[string]string {
+		found = true
 
-	for _, k := range c.api.sshKeys {
-		if ours(k.Labels) {
-			return true
-		}
-	}
+		return labels
+	})
 
-	for _, fw := range c.api.firewalls {
-		if ours(fw.Labels) {
-			return true
-		}
-	}
-
-	return false
+	return found
 }
 
-func (c *cloud) StopVM(t *testing.T, box *state.Box) {
+func (c *cloud) StopVM(t *testing.T, name string) {
 	t.Helper()
-
-	c.api.setServerStatus(recorded(t, box, KeyServerID), "off")
-}
-
-func (c *cloud) DeleteVM(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	id := recorded(t, box, KeyServerID)
 
 	c.api.mu.Lock()
 	defer c.api.mu.Unlock()
+
+	c.boxServerLocked(t, name).Status = "off"
+}
+
+func (c *cloud) DeleteVM(t *testing.T, name string) {
+	t.Helper()
+
+	c.api.mu.Lock()
+	defer c.api.mu.Unlock()
+
+	id := c.boxServerLocked(t, name).ID
 
 	for _, fw := range c.api.firewalls {
 		c.api.detachLocked(fw, id)
@@ -151,37 +164,45 @@ func (c *cloud) DeleteVM(t *testing.T, box *state.Box) {
 	delete(c.api.servers, id)
 }
 
-func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
+func (c *cloud) GiveAway(t *testing.T, name string) {
 	t.Helper()
-
-	var labels map[string]string
-	if keyID != "" {
-		labels = provider.OwnerLabels(box.Name, keyID)
-	}
 
 	c.api.mu.Lock()
 	defer c.api.mu.Unlock()
 
-	if s, ok := c.api.servers[recorded(t, box, KeyServerID)]; ok {
-		s.Labels = labels
-	}
+	c.relabelLocked(name, func(labels map[string]string) map[string]string {
+		out := maps.Clone(labels)
+		out[provider.LabelBox] = "someone-else"
 
-	if k, ok := c.api.sshKeys[recorded(t, box, KeySSHKeyID)]; ok {
-		k.Labels = labels
-	}
-
-	if fw, ok := c.api.firewalls[recorded(t, box, KeyFirewallID)]; ok {
-		fw.Labels = labels
-	}
+		return out
+	})
 }
 
-func (c *cloud) DeleteEverything(t *testing.T, _ *state.Box) {
+func (c *cloud) MakeLegacy(t *testing.T, name string) {
 	t.Helper()
 
 	c.api.mu.Lock()
 	defer c.api.mu.Unlock()
 
-	clear(c.api.servers)
-	clear(c.api.sshKeys)
-	clear(c.api.firewalls)
+	c.relabelLocked(name, func(map[string]string) map[string]string {
+		return map[string]string{provider.LabelManaged: "true", provider.LabelBox: name, "codebox-key": "0123456789abcdef"}
+	})
+}
+
+func (c *cloud) Duplicate(t *testing.T, name string) {
+	t.Helper()
+
+	c.api.mu.Lock()
+	defer c.api.mu.Unlock()
+
+	labels := c.boxServerLocked(t, name).Labels
+	c.api.addServerLocked(name+"-copy", "running", maps.Clone(labels))
+}
+
+func (c *cloud) Occupy(t *testing.T, name string) bool {
+	t.Helper()
+
+	c.api.addServer(name, "running", map[string]string{"owner": "someone"})
+
+	return true
 }

@@ -1,8 +1,24 @@
 package provider
 
-// The labels that mark a cloud resource as created by codebox for a box. Each
-// provider applies them in its own form -- Hetzner as labels, Azure as tags
-// -- under these same keys.
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"fmt"
+	"strings"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/plombardi89/codebox/internal/boxname"
+)
+
+// The labels that mark a cloud resource as created by codebox for a box, and
+// record what the box was created with. Each provider applies them in its own
+// form -- Hetzner and podman as labels, Azure as tags -- under these keys.
+//
+// A box has no record but these: every resource codebox creates for it
+// carries all of them, so that whatever survives of the box -- a create cut
+// short, a rebuild after its VM was destroyed -- says what it is, and what
+// it was created with.
 const (
 	// LabelManaged is "true" on every resource codebox creates.
 	LabelManaged = "codebox-managed"
@@ -10,26 +26,82 @@ const (
 	// LabelBox is the name of the box the resource was created for.
 	LabelBox = "codebox-box"
 
-	// LabelKey is the key ID (see KeyID) of that box's key pair, which tells
-	// it apart from a box of the same name on another machine.
-	LabelKey = "codebox-key"
+	// LabelSchema is how codebox marks and finds a box's resources: Schema.
+	// An earlier codebox's resources have no such label, and were found by
+	// what each machine recorded of them.
+	LabelSchema = "codebox-schema"
+
+	// LabelProfile is the profile the box was created with, when it was
+	// created with one.
+	LabelProfile = "codebox-profile"
 )
 
-// OwnerLabels returns the labels that mark a resource as created by codebox
-// for the box called name, whose key pair has the ID keyID.
+// Schema is LabelSchema's value on the resources this codebox creates.
+const Schema = "2"
+
+// Labels returns the labels a resource of the box called name, created with
+// profile ("" for none) and settings, the provider's own labels of what the
+// box was created with, carries.
 //
-// They hold nothing that a provider's label rules could refuse: box names are
-// short DNS labels and key IDs short hex strings. Anything a provider records
-// beyond them, such as a source range, which Hetzner label values cannot
-// hold, is its own business.
-func OwnerLabels(name, keyID string) map[string]string {
-	return map[string]string{LabelManaged: "true", LabelBox: name, LabelKey: keyID}
+// Every value is a name, as label rules take: box names are short DNS
+// labels, profile names letters, digits, '.', '_' and '-', starting and
+// ending with a letter or digit, and settings a provider's names for server
+// types, sizes and regions.
+func Labels(name, profile string, settings map[string]string) map[string]string {
+	labels := map[string]string{LabelManaged: "true", LabelBox: name, LabelSchema: Schema}
+
+	if profile != "" {
+		labels[LabelProfile] = profile
+	}
+
+	for k, v := range settings {
+		if v != "" {
+			labels[k] = v
+		}
+	}
+
+	return labels
 }
 
-// OwnedBy reports whether labels mark a resource as created by codebox for
-// the box called name, whose key pair has the ID keyID. Without a key ID
-// nothing can be shown to be the box's.
-func OwnedBy(labels map[string]string, name, keyID string) bool {
-	return keyID != "" &&
-		labels[LabelManaged] == "true" && labels[LabelBox] == name && labels[LabelKey] == keyID
+// OwnedBy reports whether labels mark a resource as created by this codebox
+// for the box called name.
+func OwnedBy(labels map[string]string, name string) bool {
+	return labels[LabelManaged] == "true" && labels[LabelBox] == name && labels[LabelSchema] == Schema
+}
+
+// IsLegacy reports whether labels mark a resource as created for the box
+// called name by an earlier codebox, whose boxes this one does not act on.
+func IsLegacy(labels map[string]string, name string) bool {
+	return labels[LabelManaged] == "true" && labels[LabelBox] == name && labels[LabelSchema] != Schema
+}
+
+// BoxOf returns the name of the box labels mark a resource as created for,
+// by this codebox or an earlier one, and whether they do.
+func BoxOf(labels map[string]string) (string, bool) {
+	name := labels[LabelBox]
+	if labels[LabelManaged] != "true" || boxname.Validate(name) != nil {
+		return "", false
+	}
+
+	return name, true
+}
+
+// ThrowawayKey returns the public half of a key pair whose private half is
+// thrown away, in authorized_keys format.
+//
+// A cloud that sets a root password on a VM created without a key, or will
+// not create one without, is given it. Nothing logs in to a box with a key:
+// it is reached with Tailscale SSH, and its sshd is off.
+func ThrowawayKey(name string) (string, error) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", fmt.Errorf("generating a key: %w", err)
+	}
+
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return "", fmt.Errorf("encoding a key: %w", err)
+	}
+
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " " + boxname.HostPrefix + name, nil
 }

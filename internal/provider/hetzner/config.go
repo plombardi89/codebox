@@ -31,11 +31,13 @@ type Config struct {
 	Location   string
 	Image      string
 
-	// ServerTypeSet and LocationSet record whether the values were given
-	// explicitly, rather than being defaults: an explicit value replaces
-	// the one a box was created with when its server is rebuilt.
+	// ServerTypeSet, LocationSet and ImageSet record whether the values were
+	// given explicitly, rather than being defaults: an explicit server type
+	// or location replaces the one a box was created with when its server
+	// is rebuilt, and none may differ from the server's when it is started.
 	ServerTypeSet bool
 	LocationSet   bool
+	ImageSet      bool
 }
 
 // Name implements provider.Provider.
@@ -74,6 +76,7 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 
 	cfg.ServerTypeSet = fs.Changed("hetzner-server-type")
 	cfg.LocationSet = fs.Changed("hetzner-location")
+	cfg.ImageSet = fs.Changed("hetzner-image")
 
 	return cfg, nil
 }
@@ -83,7 +86,7 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 func clientFromEnv() (*hcloud.Client, error) {
 	token := os.Getenv("HCLOUD_TOKEN")
 	if token == "" {
-		return nil, fmt.Errorf("HCLOUD_TOKEN environment variable is not set")
+		return nil, fmt.Errorf("HCLOUD_TOKEN is not set: %w", provider.ErrNotConfigured)
 	}
 
 	return hcloud.NewClient(

@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,16 +10,14 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-func newSSHCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ssh <name>",
 		Short: "SSH into a codebox",
@@ -36,11 +32,14 @@ func newSSHCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra
 			"to the box, but cannot change where ssh connects, as whom, or which host key the\n" +
 			"box must present: the box's own options are passed on the command line, where\n" +
 			"they win. If several data directories that each have a box of that name are\n" +
-			"included, a plain 'ssh codebox-<name>' reaches the first one's.",
+			"included, a plain 'ssh codebox-<name>' reaches the first one's.\n\n" +
+			"The box is found on the tailnet: its machine is the online one with its\n" +
+			"hostname, codebox-<name>, and the box tag, and its host key must be one of those\n" +
+			"the tailnet says that machine has.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeBoxNames(dataDir, log),
+		ValidArgsFunction: completeBoxNames(log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSSH(cmd, args, reg, *dataDir, log)
+			return runSSH(cmd, args, *dataDir, log)
 		},
 	}
 
@@ -54,13 +53,8 @@ func newSSHCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra
 	return cmd
 }
 
-func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger) error {
+func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
-
-	st, err := loadRunningBox(dataDir, name)
-	if err != nil {
-		return err
-	}
 
 	manual := boolFlag(cmd, "manual")
 	route := sshRoute{userConfig: boolFlag(cmd, "user-ssh-config")}
@@ -77,30 +71,12 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 		return err
 	}
 
-	var host string
-
-	switch {
-	case manual:
-		// Printing a command must not fail just because the box cannot be
-		// looked up right now; the recorded address is the best answer.
-		if host, err = boxAddress(cmd.Context(), st, log); err != nil {
-			if host = st.Host(); host == "" {
-				return err
-			}
-		}
-	default:
-		if host, err = connectAddress(cmd, dataDir, st, timeout, setUpByCloudInit(reg, st), log); err != nil {
-			return err
-		}
+	peer, err := connectBox(cmd, dataDir, name, timeout, log)
+	if err != nil {
+		return err
 	}
 
-	if manual {
-		if err := pinForManual(cmd, dataDir, st, host, log); err != nil {
-			return err
-		}
-	}
-
-	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, route, log)
+	target, err := boxSSHTarget(dataDir, name, peer, route)
 	if err != nil {
 		return err
 	}
@@ -127,24 +103,6 @@ func runSSH(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir s
 
 // execSSH replaces this process with ssh. A variable for tests.
 var execSSH = syscall.Exec
-
-// pinForManual pins the host key of a box with none pinned before --manual
-// prints the ssh command for it, which checks the key strictly, as 'codebox
-// ssh' does before running it. A box that cannot
-// be reached still has its command printed: it will work once the key is
-// pinned, and the box may be out of reach only for now. That is said, with
-// how to pin the key.
-func pinForManual(cmd *cobra.Command, dataDir string, st *state.Box, host string, log *slog.Logger) error {
-	err := pinFirst(cmd.Context(), dataDir, st, host, sshconfig.BoxAccess(st), log)
-	if !errors.Is(err, errNotReachedToPin) {
-		return err
-	}
-
-	_, err = fmt.Fprintf(cmd.ErrOrStderr(), "%v.\nssh refuses the box until its host key is pinned: once the box "+
-		"can be reached, 'codebox ssh %s' or 'codebox up %s' pins it.\n", err, st.Name, st.Name)
-
-	return err
-}
 
 // sshConfigFile returns the absolute path of codebox's own ssh_config in
 // dataDir, for ssh's -F. A data directory whose paths that file cannot hold
@@ -178,99 +136,61 @@ type sshRoute struct {
 	userConfig bool
 }
 
-// boxSSHTarget points the box's entry in codebox's ssh_config at host, where
-// the box was just found, and returns how ssh reaches it there, by route.
+// boxSSHTarget returns how ssh reaches the box name's machine, peer, by
+// route, once its entry in codebox's ssh_config, and its host keys in
+// codebox's known_hosts, have been written for it (see recordMachine).
+//
+// ssh connects to the machine's node alias, which no other machine has, and
+// is told on its command line where the machine is, and which host keys it
+// may present: the box's entry may be rewritten for another of its machines
+// meanwhile, by a command run in another terminal, and ssh is kept to this
+// one.
 //
 // By default ssh is run with -F and codebox's ssh_config, and reads that file
 // and no other -- neither the user's ~/.ssh/config nor the system's
-// ssh_config -- so nothing but the box's entry decides how the box is reached,
-// which key it is offered, or which host key it must present; see
-// sshconfig.Options. host is passed on the command line as well, where it
-// wins over the entry.
+// ssh_config -- so nothing but the box's entry decides how the box is reached
+// or which host key it must present; see sshconfig.Options.
 //
-// With route.userConfig, ssh reads the user's configuration, which is made
-// to include codebox's ssh_config first, and connects to the box's internal
-// alias, which no box in another data directory that is included too has.
-// Every option of the box's entry, and host, is passed on the command line,
-// where it wins over whatever the user's configuration says, wherever it says
-// it: only what the entry leaves unset is the user's to set.
-func boxSSHTarget(
-	ctx context.Context, dataDir string, st *state.Box, host string, route sshRoute, log *slog.Logger,
-) (sshTarget, error) {
+// With route.userConfig, ssh reads the user's configuration, which is made to
+// include codebox's ssh_config first. Every option of the box's entry is
+// passed on the command line, where it wins over whatever the user's
+// configuration says, wherever it says it: only what the entry leaves unset
+// is the user's to set.
+func boxSSHTarget(dataDir, name string, peer *tailnet.Peer, route sshRoute) (sshTarget, error) {
 	configFile, err := sshConfigFile(dataDir)
 	if err != nil {
 		return sshTarget{}, err
 	}
 
-	hostName, err := sshconfig.HostName(host)
-	if err != nil {
-		return sshTarget{}, err
-	}
-
-	keyID, err := pointBoxEntry(ctx, dataDir, st, host, log)
-	if err != nil {
-		return sshTarget{}, err
-	}
-
-	access := sshconfig.BoxAccess(st)
+	destination := sshconfig.NodeAlias(name, peer.ID)
 
 	if !route.userConfig {
-		return sshTarget{
-			options:     append([]string{"-F", configFile}, sshconfig.Flags(hostName)...),
-			destination: sshconfig.HostAlias(st.Name),
-		}, nil
+		hostName, err := sshconfig.HostName(peer.Address())
+		if err != nil {
+			return sshTarget{}, err
+		}
+
+		pin, err := sshconfig.PinOptions(dataDir, name, peer.ID)
+		if err != nil {
+			return sshTarget{}, err
+		}
+
+		opts := append([]sshconfig.Option{hostName}, pin...)
+
+		return sshTarget{options: append([]string{"-F", configFile}, sshconfig.Flags(opts...)...), destination: destination},
+			nil
 	}
 
-	//nolint:contextcheck // The edit waits for the locks it takes with a deadline of its own.
 	if err := sshconfig.EnsureInclude(dataDir); err != nil {
 		return sshTarget{}, fmt.Errorf("adding an Include of %s to ~/.ssh/config: %w", configFile, err)
 	}
 
-	opts, err := sshconfig.Options(dataDir, st.Name, host, access)
+	opts, err := sshconfig.Options(dataDir, name, peer.Address(), peer.ID)
 	if err != nil {
 		return sshTarget{}, err
 	}
 
-	return sshTarget{options: sshconfig.Flags(opts...), destination: sshconfig.InternalAlias(st.Name, keyID)}, nil
-}
-
-// pointBoxEntry points the box's entry in codebox's ssh_config, which ssh
-// and file sync reach it through, at host, and returns the ID of the box's
-// key pair, which the entry's internal alias carries.
-//
-// The entry is written under the box's lock, waited for a while, and only if
-// the box still has the VM st describes: one deleted, stopped or rebuilt
-// since st was read is not to be pointed at what was found.
-func pointBoxEntry(ctx context.Context, dataDir string, st *state.Box, host string, log *slog.Logger) (string, error) {
-	name := st.Name
-
-	_, keyID, err := boxKey(dataDir, name)
-	if err != nil {
-		return "", err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	release, err := lockBoxWait(ctx, dataDir, name, log)
-	if err != nil {
-		return "", err
-	}
-
-	defer release()
-
-	now, err := loadRunningBox(dataDir, name)
-	if err != nil || !sameVM(now, st) {
-		return "", fmt.Errorf("%s was deleted, stopped or rebuilt meanwhile; run the command again", name)
-	}
-
-	// The edit waits for the lock on ssh_config with a deadline of its own.
-	//nolint:contextcheck // See note above; ctx bounds the wait for the box's lock.
-	if err := sshconfig.WriteBoxEntry(dataDir, name, keyID, host, sshconfig.BoxAccess(now)); err != nil {
-		return "", fmt.Errorf("writing the box's SSH config entry: %w", err)
-	}
-
-	return keyID, nil
+	return sshTarget{options: sshconfig.Flags(opts...), destination: destination}, nil
 }
 
 // shellSafe matches an argument a POSIX shell takes as it is.

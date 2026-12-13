@@ -33,8 +33,8 @@ func run() int {
 
 	log := logging.New(os.Stderr, &levelVar)
 
-	// A signal cancels this context, so in-flight work can unwind and save
-	// the state of anything it created.
+	// A signal cancels this context, so in-flight work can unwind, and say
+	// what it left done.
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 

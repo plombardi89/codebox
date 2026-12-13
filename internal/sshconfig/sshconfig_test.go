@@ -13,21 +13,45 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
-// testKeyID is the ID of a box's key pair, which tells its internal alias
-// apart from that of a box of the same name in another data directory.
-const testKeyID = "0123456789abcdef"
+// testNodeID is the stable node ID of a box's machine on the tailnet, and
+// testAlias the box mybox's node alias for it.
+const (
+	testNodeID = "nTESTNODE1CNTRL"
+	testAlias  = "codebox-mybox.e3adc7bfa333"
+)
 
-func TestWriteBoxEntry_NewFile(t *testing.T) {
+// testKey is a host key of a box's machine.
+var testKey = mustKey("AAAAC3NzaC1lZDI1NTE5AAAAIBgyX/WNfIc+5I4sVfVkdpWBzfOLhjDSxpSm4XSbF/4F")
+
+func mustKey(b64 string) ssh.PublicKey {
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte("ssh-ed25519 " + b64))
+	if err != nil {
+		panic(err)
+	}
+
+	return key
+}
+
+// writeBox writes the entry of the box name, reached at host as the machine
+// testNodeID, with testKey.
+func writeBox(t *testing.T, dataDir, name, host string) {
+	t.Helper()
+
+	if err := sshconfig.WriteBox(dataDir, name, host, testNodeID, []ssh.PublicKey{testKey}); err != nil {
+		t.Fatalf("WriteBox %s: %v", name, err)
+	}
+}
+
+func TestWriteBox_NewFile(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry: %v", err)
-	}
+	writeBox(t, dataDir, "mybox", "1.2.3.4")
 
 	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
 	if err != nil {
@@ -37,23 +61,28 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 	s := string(content)
 
 	for _, want := range []string{
-		"Host codebox-mybox codebox-mybox.0123456789abcdef\n",
+		"Host codebox-mybox " + testAlias + "\n",
 		"HostName 1.2.3.4",
-		"Port 2222",
+		"Port 22\n",
 		"User dev",
-		`IdentityFile "` + filepath.Join(dataDir, "mybox", "ssh", "id_ed25519") + `"`,
+		// Tailscale SSH logs this machine in: no key is offered, and the
+		// box is reached over IPv4.
+		"PubkeyAuthentication no\n",
+		"AddressFamily inet\n",
 		"IdentitiesOnly yes",
-		// The box's pinned key, under its alias rather than the address,
-		// which changes; ssh connects to no box whose key is not pinned,
-		// and records nothing itself.
-		`UserKnownHostsFile "` + filepath.Join(dataDir, "mybox", "ssh", "known_hosts") + `"`,
-		"HostKeyAlias codebox-mybox\n",
+		// The keys of the box's machine, under its node alias rather than
+		// the address, which changes; ssh connects to no box whose keys
+		// are not recorded, and records nothing itself.
+		`UserKnownHostsFile "` + filepath.Join(dataDir, "known_hosts") + `"`,
+		"HostKeyAlias " + testAlias + "\n",
 		"StrictHostKeyChecking yes\n",
 		"CheckHostIP no\n",
 		"UpdateHostKeys no\n",
 		// Nothing else vouches for a key, and no shared connection skips
 		// the check.
 		"GlobalKnownHostsFile /dev/null\n",
+		"VerifyHostKeyDNS no\n",
+		"KnownHostsCommand none\n",
 		"ControlMaster no\n",
 		"ControlPath none\n",
 	} {
@@ -62,28 +91,18 @@ func TestWriteBoxEntry_NewFile(t *testing.T) {
 		}
 	}
 
-	// Nor any keyword an ssh in use may not know: ssh refuses a config file
-	// that has one, in any Host block, and the file is included from
-	// ~/.ssh/config. KnownHostsCommand needs OpenSSH 8.5.
-	for _, unwanted := range []string{"StrictHostKeyChecking no", "UserKnownHostsFile /dev/null", "KnownHostsCommand"} {
+	for _, unwanted := range []string{"StrictHostKeyChecking no", "UserKnownHostsFile /dev/null", "IdentityFile"} {
 		if strings.Contains(s, unwanted) {
 			t.Errorf("config should not contain %q, got:\n%s", unwanted, s)
 		}
 	}
 }
 
-func TestWriteBoxEntry_UpdateExisting(t *testing.T) {
+func TestWriteBox_UpdateExisting(t *testing.T) {
 	dataDir := t.TempDir()
 
-	// Write initial entry.
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "1.2.3.4", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry (initial): %v", err)
-	}
-
-	// Update with new IP.
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "5.6.7.8", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry (update): %v", err)
-	}
+	writeBox(t, dataDir, "mybox", "1.2.3.4")
+	writeBox(t, dataDir, "mybox", "5.6.7.8")
 
 	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
 	if err != nil {
@@ -106,19 +125,18 @@ func TestWriteBoxEntry_UpdateExisting(t *testing.T) {
 	}
 }
 
-func TestRemoveBoxEntry(t *testing.T) {
+func TestRemoveBox(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.1.1.1", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry box1: %v", err)
+	writeBox(t, dataDir, "box1", "1.1.1.1")
+	writeBox(t, dataDir, "box2", "2.2.2.2")
+
+	if err := sshconfig.RemoveBox(dataDir, "box1"); err != nil {
+		t.Fatalf("RemoveBox: %v", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box2", testKeyID, "2.2.2.2", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry box2: %v", err)
-	}
-
-	if err := sshconfig.RemoveBoxEntry(dataDir, "box1"); err != nil {
-		t.Fatalf("RemoveBoxEntry: %v", err)
+	if hosts := knownHosts(t, dataDir); len(hosts) != 1 || !strings.HasPrefix(hosts[0], "codebox-box2.") {
+		t.Errorf("known_hosts = %q, want box2's key alone", hosts)
 	}
 
 	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
@@ -137,12 +155,144 @@ func TestRemoveBoxEntry(t *testing.T) {
 	}
 }
 
-func TestRemoveBoxEntry_NoFile(t *testing.T) {
+func TestRemoveBox_NoFile(t *testing.T) {
 	dataDir := t.TempDir()
 
-	// Should not error when the file doesn't exist.
-	if err := sshconfig.RemoveBoxEntry(dataDir, "nonexistent"); err != nil {
-		t.Fatalf("RemoveBoxEntry on missing file: %v", err)
+	// Should not error when the files don't exist, nor create them.
+	if err := sshconfig.RemoveBox(dataDir, "nonexistent"); err != nil {
+		t.Fatalf("RemoveBox on missing file: %v", err)
+	}
+
+	if _, err := os.Stat(sshconfig.KnownHostsPath(dataDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("known_hosts was created (stat error %v)", err)
+	}
+}
+
+// TestWriteBox_RefusesLinesCodeboxDidNotWrite: known_hosts holds the keys of
+// boxes' machines, as the tailnet lists them, and nothing else. A line that
+// could vouch for a node alias otherwise -- a wildcard, a hashed host, a
+// certificate authority, a bare box alias -- is refused, and the file left
+// as it is; comments are not lines of keys, and are kept.
+func TestWriteBox_RefusesLinesCodeboxDidNotWrite(t *testing.T) {
+	key := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testKey)))
+
+	for _, line := range []string{
+		"codebox-* " + key,
+		"|1|aGFzaA==|aGFzaA== " + key,
+		"@cert-authority codebox-mybox.e3adc7bfa333 " + key,
+		"codebox-mybox " + key,
+		"codebox-mybox.e3adc7bfa333,192.0.2.1 " + key,
+		"codebox--x.e3adc7bfa333 " + key,
+	} {
+		dataDir := t.TempDir()
+		content := "# a comment\n" + line + "\n"
+
+		if err := os.WriteFile(sshconfig.KnownHostsPath(dataDir), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := sshconfig.WriteBox(dataDir, "other", "192.0.2.1", testNodeID, []ssh.PublicKey{testKey}); err == nil {
+			t.Errorf("WriteBox over %q succeeded", line)
+		}
+
+		if got, _ := os.ReadFile(sshconfig.KnownHostsPath(dataDir)); string(got) != content {
+			t.Errorf("known_hosts = %q, want it left as it was", got)
+		}
+	}
+}
+
+// TestRemoveBox_RemovesTheBoxsLinesWhateverElseIsThere: a line codebox did
+// not write keeps no box's keys from being removed, and is kept itself, as
+// is the other boxes'; the box's entry goes too.
+func TestRemoveBox_RemovesTheBoxsLinesWhateverElseIsThere(t *testing.T) {
+	dataDir := t.TempDir()
+
+	for _, name := range []string{"mybox", "other"} {
+		if err := sshconfig.WriteBox(dataDir, name, "192.0.2.1", testNodeID, []ssh.PublicKey{testKey}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	foreign := "codebox-* " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testKey))) + "\n"
+
+	f, err := os.OpenFile(sshconfig.KnownHostsPath(dataDir), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.WriteString(foreign); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sshconfig.RemoveBox(dataDir, "mybox"); err != nil {
+		t.Fatalf("RemoveBox: %v", err)
+	}
+
+	hosts := strings.Join(knownHosts(t, dataDir), "\n")
+	if strings.Contains(hosts, "codebox-mybox.") || !strings.Contains(hosts, "codebox-other.") ||
+		!strings.Contains(hosts, "codebox-* ") {
+		t.Errorf("known_hosts = %q, want mybox's lines gone, and the rest kept", hosts)
+	}
+
+	config, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
+	if err != nil || strings.Contains(string(config), "Host codebox-mybox ") {
+		t.Errorf("ssh_config = %q (%v), want mybox's entry gone", config, err)
+	}
+}
+
+// knownHosts returns the lines of dataDir's known_hosts.
+func knownHosts(t *testing.T, dataDir string) []string {
+	t.Helper()
+
+	content, err := os.ReadFile(sshconfig.KnownHostsPath(dataDir))
+	if err != nil {
+		t.Fatalf("reading known_hosts: %v", err)
+	}
+
+	return strings.Split(strings.TrimSpace(string(content)), "\n")
+}
+
+// TestWriteBox_RecordsTheMachinesKeys: the keys of the box's machine are
+// recorded under its node alias, and replace those of its earlier machines,
+// which ssh then connects to no more; other boxes' keys, and lines codebox
+// does not write, are kept.
+func TestWriteBox_RecordsTheMachinesKeys(t *testing.T) {
+	dataDir := t.TempDir()
+
+	if err := os.WriteFile(sshconfig.KnownHostsPath(dataDir), []byte("# a comment\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeBox(t, dataDir, "mybox-1", "192.0.2.9")
+	writeBox(t, dataDir, "mybox", "192.0.2.1")
+
+	other := mustKey("AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl")
+	if err := sshconfig.WriteBox(dataDir, "mybox", "192.0.2.2", "nOTHERNODECNTRL", []ssh.PublicKey{testKey, other}); err != nil {
+		t.Fatalf("WriteBox: %v", err)
+	}
+
+	alias := sshconfig.NodeAlias("mybox", "nOTHERNODECNTRL")
+	want := []string{
+		"# a comment",
+		"codebox-mybox-1.e3adc7bfa333 " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testKey))),
+		alias + " " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testKey))),
+		alias + " " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(other))),
+	}
+
+	if got := knownHosts(t, dataDir); !slices.Equal(got, want) {
+		t.Errorf("known_hosts = %q, want %q", got, want)
+	}
+
+	if info, err := os.Stat(sshconfig.KnownHostsPath(dataDir)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("known_hosts mode = %v (%v), want 0600", info.Mode(), err)
+	}
+
+	if err := sshconfig.WriteBox(dataDir, "mybox", "192.0.2.2", testNodeID, nil); err == nil {
+		t.Error("WriteBox recorded a machine with no host keys")
 	}
 }
 
@@ -553,14 +703,12 @@ func TestLockUserConfig(t *testing.T) {
 	}
 }
 
-// TestWriteBoxEntry_Permissions checks that the generated config is owner-only.
-// It was previously written 0644, exposing private key paths to other users.
-func TestWriteBoxEntry_Permissions(t *testing.T) {
+// TestWriteBox_Permissions checks that the generated config is owner-only,
+// as OpenSSH requires of a config file.
+func TestWriteBox_Permissions(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "box1", testKeyID, "1.2.3.4", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry: %v", err)
-	}
+	writeBox(t, dataDir, "box1", "1.2.3.4")
 
 	info, err := os.Stat(sshconfig.ConfigPath(dataDir))
 	if err != nil {
@@ -575,7 +723,7 @@ func TestWriteBoxEntry_Permissions(t *testing.T) {
 // TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry covers the shared file
 // that per-box locks did not protect: two commands on different boxes could
 // each read it, add their entry, and the later write drop the earlier one's.
-func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
+func TestWriteBox_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 	dataDir := t.TempDir()
 
 	const boxes = 20
@@ -584,8 +732,9 @@ func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 
 	for i := range boxes {
 		wg.Go(func() {
-			if err := sshconfig.WriteBoxEntry(dataDir, fmt.Sprintf("box%02d", i), testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
-				t.Errorf("WriteBoxEntry: %v", err)
+			if err := sshconfig.WriteBox(dataDir, fmt.Sprintf("box%02d", i), "192.0.2.1", testNodeID,
+				[]ssh.PublicKey{testKey}); err != nil {
+				t.Errorf("WriteBox: %v", err)
 			}
 		})
 	}
@@ -601,6 +750,10 @@ func TestWriteBoxEntry_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 		if alias := fmt.Sprintf("Host codebox-box%02d ", i); !strings.Contains(string(content), alias) {
 			t.Errorf("entry %q was lost to a concurrent write", alias)
 		}
+	}
+
+	if hosts := knownHosts(t, dataDir); len(hosts) != boxes {
+		t.Errorf("known_hosts has %d lines, want one for each box: some were lost to a concurrent write", len(hosts))
 	}
 }
 
@@ -621,9 +774,7 @@ func TestPathsAreQuotedAndAbsolute(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			abs := filepath.Join(base, filepath.Base(dataDir))
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
-				t.Fatalf("WriteBoxEntry: %v", err)
-			}
+			writeBox(t, dataDir, "mybox", "192.0.2.1")
 
 			if err := sshconfig.EnsureInclude(dataDir); err != nil {
 				t.Fatalf("EnsureInclude: %v", err)
@@ -634,11 +785,7 @@ func TestPathsAreQuotedAndAbsolute(t *testing.T) {
 				t.Fatalf("reading ssh_config: %v", err)
 			}
 
-			if want := `IdentityFile "` + filepath.Join(abs, "mybox", "ssh", "id_ed25519") + `"`; !strings.Contains(string(entry), want) {
-				t.Errorf("ssh_config = %q, want it to contain %q", entry, want)
-			}
-
-			if want := `UserKnownHostsFile "` + filepath.Join(abs, "mybox", "ssh", "known_hosts") + `"`; !strings.Contains(string(entry), want) {
+			if want := `UserKnownHostsFile "` + filepath.Join(abs, "known_hosts") + `"`; !strings.Contains(string(entry), want) {
 				t.Errorf("ssh_config = %q, want it to contain %q", entry, want)
 			}
 
@@ -665,8 +812,8 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 		t.Run(bad, func(t *testing.T) {
 			dataDir := filepath.Join(t.TempDir(), bad)
 
-			if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err == nil {
-				t.Error("WriteBoxEntry accepted the path")
+			if err := sshconfig.WriteBox(dataDir, "mybox", "192.0.2.1", testNodeID, []ssh.PublicKey{testKey}); err == nil {
+				t.Error("WriteBox accepted the path")
 			}
 
 			if err := sshconfig.EnsureInclude(dataDir); err == nil {
@@ -680,62 +827,59 @@ func TestPathsOpenSSHWouldReinterpretAreRefused(t *testing.T) {
 	}
 }
 
-func TestInternalAlias(t *testing.T) {
-	if got := sshconfig.InternalAlias("mybox", testKeyID); got != "codebox-mybox.0123456789abcdef" {
-		t.Errorf("InternalAlias = %q", got)
+func TestNodeAlias(t *testing.T) {
+	if got := sshconfig.NodeAlias("mybox", testNodeID); got != testAlias {
+		t.Errorf("NodeAlias = %q, want %q", got, testAlias)
+	}
+
+	if sshconfig.NodeAlias("mybox", "nOTHERNODECNTRL") == testAlias {
+		t.Error("two machines have the same node alias")
 	}
 }
 
-// TestInternalAlias_IsNoBoxsAlias covers a box named after another box and
-// its key ID: the box dev-<keyid> has the alias codebox-dev-<keyid>, which
-// was also dev's internal alias.
-func TestInternalAlias_IsNoBoxsAlias(t *testing.T) {
+// TestNodeAlias_IsNoBoxsAlias covers a box named after another box and its
+// node alias's hash: the box dev-<hash> has the alias codebox-dev-<hash>,
+// which must not be dev's node alias.
+func TestNodeAlias_IsNoBoxsAlias(t *testing.T) {
 	for _, name := range []string{"dev", "a", "my-box-2", strings.Repeat("x", boxname.MaxLen)} {
-		internal := sshconfig.InternalAlias(name, testKeyID)
+		alias := sshconfig.NodeAlias(name, testNodeID)
 
-		if other, ok := strings.CutPrefix(internal, boxname.HostPrefix); ok && boxname.Validate(other) == nil {
-			t.Errorf("InternalAlias(%q) = %q, which is the alias of the box %q", name, internal, other)
+		if other, ok := strings.CutPrefix(alias, boxname.HostPrefix); ok && boxname.Validate(other) == nil {
+			t.Errorf("NodeAlias(%q) = %q, which is the alias of the box %q", name, alias, other)
 		}
 	}
 }
 
-// TestInternalAlias_ReachesItsOwnBox runs ssh -G where the box
-// dev-<keyid>'s entry comes before dev's, as it would from a data directory
-// included first: ssh, and so file sync, must still reach dev through its
-// internal alias, and dev-<keyid> through its own alias.
-func TestInternalAlias_ReachesItsOwnBox(t *testing.T) {
+// TestNodeAlias_ReachesItsOwnBox runs ssh -G where the box dev-<hash>'s
+// entry comes before dev's: ssh, and so file sync, must still reach dev
+// through its node alias, and dev-<hash> through its own alias.
+func TestNodeAlias_ReachesItsOwnBox(t *testing.T) {
 	dataDir := t.TempDir()
+	hash := strings.TrimPrefix(sshconfig.NodeAlias("dev", testNodeID), "codebox-dev.")
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "dev-"+testKeyID, "fedcba9876543210", "192.0.2.2", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry dev-%s: %v", testKeyID, err)
+	writeBox(t, dataDir, "dev-"+hash, "192.0.2.2")
+	writeBox(t, dataDir, "dev", "192.0.2.1")
+
+	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.NodeAlias("dev", testNodeID))["hostname"]; got != "192.0.2.1" {
+		t.Errorf("dev's node alias leads to %s, want dev's address 192.0.2.1", got)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "dev", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry dev: %v", err)
-	}
-
-	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.InternalAlias("dev", testKeyID))["hostname"]; got != "192.0.2.1" {
-		t.Errorf("dev's internal alias leads to %s, want dev's address 192.0.2.1", got)
-	}
-
-	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+testKeyID))["hostname"]; got != "192.0.2.2" {
-		t.Errorf("dev-%s's alias leads to %s, want its address 192.0.2.2", testKeyID, got)
+	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+hash))["hostname"]; got != "192.0.2.2" {
+		t.Errorf("dev-%s's alias leads to %s, want its address 192.0.2.2", hash, got)
 	}
 }
 
-// TestWriteBoxEntry_OnlyThePinVouchesForTheBox runs ssh -G with the box's
+// TestWriteBox_OnlyThePinVouchesForTheBox runs ssh -G with the box's
 // entry followed by settings of the user's or the system's own that would
 // otherwise apply to every host: a global known_hosts file, which could hold
 // another key under the box's alias, connection sharing, where a session
 // over an existing connection makes no host key check of its own, and host
 // key checking that accepts or records keys of ssh's own accord. None of
 // them may apply to the box.
-func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
+func TestWriteBox_OnlyThePinVouchesForTheBox(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry: %v", err)
-	}
+	writeBox(t, dataDir, "mybox", "192.0.2.1")
 
 	entry, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
 	if err != nil {
@@ -747,7 +891,7 @@ func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 		t.Fatalf("writing config: %v", err)
 	}
 
-	for _, alias := range []string{sshconfig.HostAlias("mybox"), sshconfig.InternalAlias("mybox", testKeyID)} {
+	for _, alias := range []string{sshconfig.HostAlias("mybox"), testAlias} {
 		config := sshG(t, "-F", path, alias)
 
 		for keyword, want := range onlyThePin("192.0.2.1") {
@@ -763,21 +907,23 @@ func TestWriteBoxEntry_OnlyThePinVouchesForTheBox(t *testing.T) {
 // skip the check, or have ssh record keys itself.
 const ambientConfig = "Host *\n    GlobalKnownHostsFile /etc/ssh/ssh_known_hosts\n" +
 	"    ControlMaster auto\n    ControlPath ~/.ssh/cm-%r@%h:%p\n    ControlPersist 10m\n" +
-	"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n" +
-	"    HostName 203.0.113.66\n"
+	"    StrictHostKeyChecking accept-new\n    CheckHostIP yes\n    UpdateHostKeys yes\n    VerifyHostKeyDNS yes\n" +
+	"    KnownHostsCommand /bin/echo someone-else\n    HostName 203.0.113.66\n"
 
 // onlyThePin is the configuration, as 'ssh -G' prints it, that leaves only
 // a box's pin to vouch for it, with ssh connecting to host.
 func onlyThePin(host string) map[string]string {
 	return map[string]string{
 		"hostname":              host,
-		"hostkeyalias":          "codebox-mybox",
+		"hostkeyalias":          testAlias,
 		"globalknownhostsfile":  "/dev/null",
 		"controlmaster":         "false",
 		"controlpath":           "",
 		"stricthostkeychecking": "true",
 		"checkhostip":           "no",
 		"updatehostkeys":        "false",
+		"verifyhostkeydns":      "false",
+		"knownhostscommand":     "",
 	}
 }
 
@@ -788,7 +934,7 @@ func onlyThePin(host string) map[string]string {
 func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "it's my data")
 
-	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", sshconfig.Access{Port: 2222})
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", testNodeID)
 	if err != nil {
 		t.Fatalf("Options: %v", err)
 	}
@@ -801,12 +947,11 @@ func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
 	config := sshG(t, slices.Concat([]string{"-F", path}, sshconfig.Flags(opts...), []string{"codebox-mybox"})...)
 
 	want := onlyThePin("192.0.2.1")
-	want["port"] = "2222"
+	want["port"] = "22"
 	want["user"] = "dev"
 	want["identitiesonly"] = "yes"
-	want["pubkeyauthentication"] = "true"
-	want["identityfile"] = filepath.Join(dataDir, "mybox", "ssh", "id_ed25519")
-	want["userknownhostsfile"] = filepath.Join(dataDir, "mybox", "ssh", "known_hosts")
+	want["pubkeyauthentication"] = "false"
+	want["userknownhostsfile"] = filepath.Join(dataDir, "known_hosts")
 
 	for keyword, want := range want {
 		if got := config[keyword]; got != want {
@@ -815,47 +960,13 @@ func TestFlags_OnlyThePinVouchesForTheBox(t *testing.T) {
 	}
 }
 
-// TestFlags_KeyAuthOverAnEntryThatOffersNoKey: a box reached with Tailscale
-// SSH has an entry that offers no key, on port 22, over IPv4; its public
-// address is reached with its key, on sshd, with that route's options on the
-// command line, as 'codebox ssh --public' passes them. They win over the
-// entry: ssh offers the box's key, on the route's port.
-func TestFlags_KeyAuthOverAnEntryThatOffersNoKey(t *testing.T) {
-	dataDir := filepath.Join(t.TempDir(), "it's my data")
-
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "codebox-mybox.tail.ts.net",
-		sshconfig.Access{Port: 22, TailscaleSSH: true}); err != nil {
-		t.Fatalf("WriteBoxEntry: %v", err)
-	}
-
-	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", sshconfig.Access{Port: 2222})
-	if err != nil {
-		t.Fatalf("Options: %v", err)
-	}
-
-	config := sshG(t, slices.Concat([]string{"-F", sshconfig.ConfigPath(dataDir)}, sshconfig.Flags(opts...),
-		[]string{"codebox-mybox"})...)
-
-	want := onlyThePin("192.0.2.1")
-	want["port"] = "2222"
-	want["pubkeyauthentication"] = "true"
-	want["identityfile"] = filepath.Join(dataDir, "mybox", "ssh", "id_ed25519")
-
-	for keyword, want := range want {
-		if got := config[keyword]; got != want {
-			t.Errorf("ssh -G: %s = %q, want %q", keyword, got, want)
-		}
-	}
-}
-
-// TestFlags_TailscaleSSHOffersNoKey: a box reached with Tailscale SSH is
+// TestFlags_TailscaleSSHOffersNoKey: a box, reached with Tailscale SSH, is
 // offered no key, even where a config file has ssh offer one to every host,
 // and is connected to over IPv4 alone. Only the pin vouches for it still.
 func TestFlags_TailscaleSSHOffersNoKey(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "it's my data")
 
-	opts, err := sshconfig.Options(dataDir, "mybox", "codebox-mybox.tail.ts.net",
-		sshconfig.Access{Port: 22, TailscaleSSH: true})
+	opts, err := sshconfig.Options(dataDir, "mybox", "codebox-mybox.tail.ts.net", testNodeID)
 	if err != nil {
 		t.Fatalf("Options: %v", err)
 	}
@@ -881,7 +992,7 @@ func TestFlags_TailscaleSSHOffersNoKey(t *testing.T) {
 	want["pubkeyauthentication"] = "false"
 	want["addressfamily"] = "inet"
 	want["identitiesonly"] = "yes"
-	want["userknownhostsfile"] = filepath.Join(dataDir, "mybox", "ssh", "known_hosts")
+	want["userknownhostsfile"] = filepath.Join(dataDir, "known_hosts")
 
 	for keyword, want := range want {
 		if got := config[keyword]; got != want {
@@ -890,11 +1001,33 @@ func TestFlags_TailscaleSSHOffersNoKey(t *testing.T) {
 	}
 }
 
-// TestBoxAccess: a box is reached as its state records.
-func TestBoxAccess(t *testing.T) {
-	for _, want := range []sshconfig.Access{{Port: 2222}, {Port: 22, TailscaleSSH: true}} {
-		if got := sshconfig.BoxAccess(&state.Box{SSHPort: want.Port, TailscaleSSH: want.TailscaleSSH}); got != want {
-			t.Errorf("BoxAccess = %+v, want %+v", got, want)
+// TestPinOptions_WinOverAnEntryForAnotherMachine: ssh given the PinOptions
+// of the machine it was pointed at, on its command line, checks that
+// machine's keys, even if the box's entry was rewritten meanwhile for
+// another of its machines.
+func TestPinOptions_WinOverAnEntryForAnotherMachine(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "my data")
+
+	if err := sshconfig.WriteBox(dataDir, "mybox", "192.0.2.2", "nOTHERNODECNTRL", []ssh.PublicKey{testKey}); err != nil {
+		t.Fatalf("WriteBox: %v", err)
+	}
+
+	pin, err := sshconfig.PinOptions(dataDir, "mybox", testNodeID)
+	if err != nil {
+		t.Fatalf("PinOptions: %v", err)
+	}
+
+	config := sshG(t, slices.Concat([]string{"-F", sshconfig.ConfigPath(dataDir)}, sshconfig.Flags(pin...),
+		[]string{"codebox-mybox"})...)
+
+	for keyword, want := range map[string]string{
+		"hostkeyalias":          testAlias,
+		"stricthostkeychecking": "true",
+		"userknownhostsfile":    filepath.Join(dataDir, "known_hosts"),
+		"globalknownhostsfile":  "/dev/null",
+	} {
+		if got := config[keyword]; got != want {
+			t.Errorf("ssh -G: %s = %q, want %q", keyword, got, want)
 		}
 	}
 }
@@ -904,21 +1037,19 @@ func TestBoxAccess(t *testing.T) {
 func TestOptions_AreWhatTheEntrySays(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "my data")
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry: %v", err)
-	}
+	writeBox(t, dataDir, "mybox", "192.0.2.1")
 
 	entry, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
 	if err != nil {
 		t.Fatalf("reading ssh_config: %v", err)
 	}
 
-	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", sshconfig.Access{Port: 2222})
+	opts, err := sshconfig.Options(dataDir, "mybox", "192.0.2.1", testNodeID)
 	if err != nil {
 		t.Fatalf("Options: %v", err)
 	}
 
-	want := "Host codebox-mybox codebox-mybox." + testKeyID + "\n"
+	want := "Host codebox-mybox " + testAlias + "\n"
 	for _, o := range opts {
 		want += "    " + o.Keyword + " " + o.Value + "\n"
 	}
@@ -960,17 +1091,20 @@ func TestHostName(t *testing.T) {
 	}
 }
 
-// TestWriteBoxEntry_RefusesAHostSSHWouldMisread: an address with a newline
-// would add options of its own to the box's entry. Nothing is written.
-func TestWriteBoxEntry_RefusesAHostSSHWouldMisread(t *testing.T) {
+// TestWriteBox_RefusesAHostSSHWouldMisread: an address with a newline would
+// add options of its own to the box's entry. Nothing is written.
+func TestWriteBox_RefusesAHostSSHWouldMisread(t *testing.T) {
 	dataDir := t.TempDir()
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1\n    ProxyCommand touch /tmp/x", sshconfig.Access{Port: 2222}); err == nil {
-		t.Error("WriteBoxEntry accepted the address")
+	if err := sshconfig.WriteBox(dataDir, "mybox", "192.0.2.1\n    ProxyCommand touch /tmp/x", testNodeID,
+		[]ssh.PublicKey{testKey}); err == nil {
+		t.Error("WriteBox accepted the address")
 	}
 
-	if _, err := os.Stat(sshconfig.ConfigPath(dataDir)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("ssh_config was written (stat error %v)", err)
+	for _, path := range []string{sshconfig.ConfigPath(dataDir), sshconfig.KnownHostsPath(dataDir)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s was written (stat error %v)", path, err)
+		}
 	}
 }
 
@@ -1020,9 +1154,9 @@ func TestQuotePath(t *testing.T) {
 	}
 }
 
-// TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias covers an entry
-// written before boxes had one: it is replaced, not duplicated.
-func TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias(t *testing.T) {
+// TestWriteBox_ReplacesAnEntryWithoutTheNodeAlias covers an entry written
+// before boxes had one: it is replaced, not duplicated.
+func TestWriteBox_ReplacesAnEntryWithoutTheNodeAlias(t *testing.T) {
 	dataDir := t.TempDir()
 
 	const old = "Host codebox-mybox\n    HostName 1.2.3.4\n\nHost codebox-other\n    HostName 5.6.7.8\n"
@@ -1031,9 +1165,7 @@ func TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias(t *testing.T) {
 		t.Fatalf("seeding: %v", err)
 	}
 
-	if err := sshconfig.WriteBoxEntry(dataDir, "mybox", testKeyID, "192.0.2.1", sshconfig.Access{Port: 2222}); err != nil {
-		t.Fatalf("WriteBoxEntry: %v", err)
-	}
+	writeBox(t, dataDir, "mybox", "192.0.2.1")
 
 	content, err := os.ReadFile(sshconfig.ConfigPath(dataDir))
 	if err != nil {
@@ -1046,8 +1178,8 @@ func TestWriteBoxEntry_ReplacesAnEntryWithoutTheInternalAlias(t *testing.T) {
 		t.Errorf("config = %q, want the old entry replaced and the other kept", s)
 	}
 
-	if err := sshconfig.RemoveBoxEntry(dataDir, "mybox"); err != nil {
-		t.Fatalf("RemoveBoxEntry: %v", err)
+	if err := sshconfig.RemoveBox(dataDir, "mybox"); err != nil {
+		t.Fatalf("RemoveBox: %v", err)
 	}
 
 	if content, _ := os.ReadFile(sshconfig.ConfigPath(dataDir)); strings.Contains(string(content), "codebox-mybox") {

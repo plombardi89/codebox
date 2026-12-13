@@ -1,75 +1,262 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/tailnet"
+)
+
+// The statuses ls gives a box the tailnet has that no provider here does:
+// statusElsewhere once every provider configured here was asked, which is
+// a box of another account, or another machine's podman box, and
+// statusOnTailnet when some could not be.
+const (
+	statusElsewhere = "elsewhere"
+	statusOnTailnet = "on the tailnet"
 )
 
 func newLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ls",
 		Short: "List all codeboxes",
-		Long: "List codeboxes and their last known state.\n\n" +
-			"State is read from the local data directory, so it can be stale if a box was\n" +
-			"changed from the cloud console. Pass --refresh to query each provider.",
+		Long: "List codeboxes: every box each provider configured on this machine has, as it\n" +
+			"is now, and where it is on the tailnet.\n\n" +
+			"A box on the tailnet that no provider here has is listed as \"elsewhere\": a box\n" +
+			"of an account this machine has no credentials for, or another machine's podman\n" +
+			"box. A provider that could not be asked is reported, and a box on the tailnet\n" +
+			"it may have is listed as \"on the tailnet\".",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runLs(cmd, reg, *dataDir, log)
 		},
 	}
 
-	cmd.Flags().Bool("refresh", false, "query each provider for live status instead of using cached state")
 	cmd.Flags().Bool("json", false, "emit JSON instead of a table")
 
-	// --refresh calls into each provider, which reads its own flags.
+	// Each provider reads its own flags, which name the account it lists.
 	registerProviderFlags(cmd, reg)
 
 	return cmd
 }
 
+// listedBox is a box as ls lists it.
+type listedBox struct {
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
+	Status   string `json:"status"`
+	Profile  string `json:"profile"`
+
+	// Tailnet is whether the box's machine on the tailnet is "online" or
+	// "offline", or "" if the tailnet has none; Host is where it is
+	// reached, if it is online.
+	Tailnet string `json:"tailnet"`
+	Host    string `json:"host"`
+}
+
 func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog.Logger) error {
-	boxes, err := state.ListAll(dataDir, log)
+	boxes, failed, err := listProviders(cmd, reg)
 	if err != nil {
-		return fmt.Errorf("listing boxes: %w", err)
+		return err
 	}
 
-	if boolFlag(cmd, "refresh") {
-		if err := refreshBoxes(cmd, reg, dataDir, boxes, log); err != nil {
-			return err
-		}
+	errOut := cmd.ErrOrStderr()
+
+	for _, err := range failed {
+		writeProgress(errOut, "warning: could not list boxes: %v\n", err)
+	}
+
+	st, err := readTailnet(cmd.Context())
+	if err != nil {
+		log.Debug("could not read the tailnet", "error", err)
+		writeProgress(errOut, "warning: could not read the tailnet, so no box's host is shown: %v\n", err)
+
+		st = &tailnet.Status{}
+	}
+
+	listed := joinTailnet(boxes, st, len(failed) == 0)
+
+	for _, dir := range legacyBoxDirs(dataDir) {
+		writeProgress(errOut, "warning: %s was left by an earlier codebox; delete its box with that release, "+
+			"then remove the directory\n", dir)
 	}
 
 	if boolFlag(cmd, "json") {
-		return writeBoxJSON(cmd.OutOrStdout(), boxes)
+		return writeBoxJSON(cmd.OutOrStdout(), listed)
 	}
 
-	if len(boxes) == 0 {
+	if len(listed) == 0 {
 		// Guidance goes to stderr so it never contaminates piped output.
-		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found. Create one with 'codebox up <name>'.")
+		_, err := fmt.Fprintln(errOut, "No codeboxes found. Create one with 'codebox up <name>'.")
 
 		return err
 	}
 
-	return writeBoxTable(cmd.OutOrStdout(), boxes)
+	return writeBoxTable(cmd.OutOrStdout(), listed)
+}
+
+// listProviders asks every provider, at once, for its boxes, and returns
+// them, and why each provider configured here that could not be asked was
+// not.
+func listProviders(cmd *cobra.Command, reg *provider.Registry) ([]*provider.Box, []error, error) {
+	all := reg.All()
+
+	type result struct {
+		boxes []*provider.Box
+		err   error
+	}
+
+	results := make([]result, len(all))
+
+	var wg sync.WaitGroup
+
+	for i, p := range all {
+		cfg, err := p.ParseConfig(cmd.Flags())
+		if err != nil {
+			return nil, nil, err
+		}
+
+		wg.Go(func() { results[i].boxes, results[i].err = p.List(cmd.Context(), cfg) })
+	}
+
+	wg.Wait()
+
+	var (
+		boxes  []*provider.Box
+		failed []error
+	)
+
+	for i, r := range results {
+		switch {
+		case errors.Is(r.err, provider.ErrNotConfigured):
+		case r.err != nil:
+			failed = append(failed, fmt.Errorf("%s: %w", all[i].Name(), r.err))
+		default:
+			boxes = append(boxes, r.boxes...)
+		}
+	}
+
+	return boxes, failed, nil
+}
+
+// joinTailnet returns boxes as ls lists them, with where each is on the
+// tailnet, st, and the boxes st has that none of boxes is, as
+// statusElsewhere if every provider configured here listed its boxes, and
+// otherwise statusOnTailnet. They are sorted by name, then provider.
+//
+// The machines of a name two providers have each have are either's, as far
+// as the tailnet can tell: both are listed with them, and with no host.
+func joinTailnet(boxes []*provider.Box, st *tailnet.Status, everyProviderListed bool) []listedBox {
+	machines := st.Boxes(tailnet.Tag())
+	out := make([]listedBox, 0, len(boxes))
+
+	providers := make(map[string]int)
+	for _, b := range boxes {
+		providers[b.Name]++
+	}
+
+	for _, b := range boxes {
+		lb := listedBox{Name: b.Name, Provider: b.Provider, Status: b.Status, Profile: b.Profile}
+		lb.Tailnet, lb.Host = onTailnet(machines[b.Name])
+
+		if providers[b.Name] > 1 {
+			lb.Host = ""
+		}
+
+		out = append(out, lb)
+	}
+
+	for _, b := range boxes {
+		delete(machines, b.Name)
+	}
+
+	elsewhere := statusOnTailnet
+	if everyProviderListed {
+		elsewhere = statusElsewhere
+	}
+
+	for name, peers := range machines {
+		lb := listedBox{Name: name, Status: elsewhere}
+		lb.Tailnet, lb.Host = onTailnet(peers)
+		out = append(out, lb)
+	}
+
+	slices.SortFunc(out, func(a, b listedBox) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Provider, b.Provider))
+	})
+
+	return out
+}
+
+// onTailnet returns whether a box whose machines on the tailnet are peers is
+// "online", "offline", or not on the tailnet, "", and where it is reached,
+// if exactly one of them is online.
+func onTailnet(peers []*tailnet.Peer) (state, host string) {
+	var online []*tailnet.Peer
+
+	for _, p := range peers {
+		if p.Online {
+			online = append(online, p)
+		}
+	}
+
+	switch {
+	case len(online) == 1:
+		return "online", online[0].Address()
+	case len(online) > 1:
+		return "online", ""
+	case len(peers) > 0:
+		return "offline", ""
+	default:
+		return "", ""
+	}
+}
+
+// legacyBoxDirs returns the directories an earlier codebox kept a box's state
+// in, in dataDir: a directory with a box's name and a state.json.
+func legacyBoxDirs(dataDir string) []string {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return nil
+	}
+
+	var out []string
+
+	for _, e := range entries {
+		if !e.IsDir() || boxname.Validate(e.Name()) != nil {
+			continue
+		}
+
+		dir := filepath.Join(dataDir, e.Name())
+
+		if _, err := os.Stat(filepath.Join(dir, "state.json")); err == nil {
+			out = append(out, dir)
+		}
+	}
+
+	return out
 }
 
 // writeBoxJSON emits the listing as machine-readable JSON.
 //
 // An empty listing is rendered as [] rather than null so consumers can iterate
 // unconditionally.
-func writeBoxJSON(out io.Writer, boxes []*state.Box) error {
+func writeBoxJSON(out io.Writer, boxes []listedBox) error {
 	if boxes == nil {
-		boxes = []*state.Box{}
+		boxes = []listedBox{}
 	}
 
 	enc := json.NewEncoder(out)
@@ -79,22 +266,16 @@ func writeBoxJSON(out io.Writer, boxes []*state.Box) error {
 }
 
 // writeBoxTable renders boxes as an aligned table.
-func writeBoxTable(out io.Writer, boxes []*state.Box) error {
+func writeBoxTable(out io.Writer, boxes []listedBox) error {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 
-	if _, err := fmt.Fprintln(w, "NAME\tSTATUS\tPROVIDER\tIMAGE\tPROFILE\tHOST\tSSH PORT"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tSTATUS\tPROVIDER\tPROFILE\tTAILNET\tHOST"); err != nil {
 		return fmt.Errorf("writing header: %w", err)
 	}
 
 	for _, b := range boxes {
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			dash(b.Name),
-			dash(b.Status),
-			dash(b.Provider),
-			dash(b.Image),
-			dash(b.Profile),
-			dash(b.Host()),
-			port(b.SSHPort),
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			dash(b.Name), dash(b.Status), dash(b.Provider), dash(b.Profile), dash(b.Tailnet), dash(b.Host),
 		); err != nil {
 			return fmt.Errorf("writing row: %w", err)
 		}
@@ -110,92 +291,4 @@ func dash(s string) string {
 	}
 
 	return s
-}
-
-// port renders an unset port as "-" rather than a misleading 0.
-func port(p int) string {
-	if p == 0 {
-		return "-"
-	}
-
-	return fmt.Sprintf("%d", p)
-}
-
-// statusBusy is shown for a box another codebox command is working on.
-const statusBusy = "busy"
-
-// refreshBoxes queries each provider for live status and persists what it
-// learns, such as a box deleted from the cloud console or a changed public
-// IP.
-//
-// A provider error, including a refusal to act on the box's resources, is
-// reported and the box marked unknown rather than failing the whole listing,
-// since one unreachable cloud should not hide the rest.
-func refreshBoxes(cmd *cobra.Command, reg *provider.Registry, dataDir string, boxes []*state.Box, log *slog.Logger) error {
-	for i, box := range boxes {
-		if err := cmd.Context().Err(); err != nil {
-			return err
-		}
-
-		if box.Status == state.StatusDeleted {
-			continue
-		}
-
-		refreshed, err := refreshBox(cmd, reg, dataDir, box.Name, log)
-
-		switch {
-		case errors.Is(err, state.ErrLocked):
-			box.Status = statusBusy
-		case err != nil:
-			log.Warn("cannot refresh box; its status is unknown", "name", box.Name,
-				"error", explainRefusal(box.Name, err))
-			box.Status = state.StatusUnknown
-		default:
-			boxes[i] = refreshed
-		}
-	}
-
-	return nil
-}
-
-// refreshBox queries a box's provider and saves the result, under the box's
-// lock.
-//
-// The box is loaded again once the lock is held, so the save cannot overwrite
-// what a concurrent 'down' or 'up' wrote after the listing was read. A box
-// another command is working on is skipped and shown busy.
-func refreshBox(cmd *cobra.Command, reg *provider.Registry, dataDir, name string, log *slog.Logger) (*state.Box, error) {
-	release, err := lockBox(dataDir, name, log)
-	if err != nil {
-		return nil, err
-	}
-
-	defer release()
-
-	stateFile := state.Path(datadir.BoxDir(dataDir, name))
-
-	st, err := state.LoadBox(dataDir, name)
-	if err != nil {
-		return nil, err
-	}
-
-	p, cfg, err := boxProvider(cmd, reg, st)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := existingBoxRequest(dataDir, st, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := p.Status(cmd.Context(), req); err != nil {
-		return nil, err
-	}
-
-	if err := state.Save(stateFile, st, log); err != nil {
-		log.Warn("could not persist refreshed state", "name", name, "error", err)
-	}
-
-	return st, nil
 }

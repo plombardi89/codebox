@@ -10,9 +10,29 @@ import (
 	"sort"
 
 	"github.com/spf13/pflag"
-
-	"github.com/plombardi89/codebox/internal/state"
 )
+
+// ErrNotConfigured is returned by Find and List when this machine has no
+// way to look for boxes with the provider: no credentials, or no engine.
+// Such a provider is not searched, which is not a failed search.
+var ErrNotConfigured = errors.New("not configured on this machine")
+
+// ErrLegacy is returned by Find for a box whose resources an earlier codebox
+// created, which kept a record of them on the machine that created them.
+// This codebox does not act on them: they are deleted with that release, or
+// in the cloud's console.
+var ErrLegacy = errors.New("the box was created by an earlier codebox")
+
+// ErrConflict is returned by Find for a box that more than one resource of a
+// kind claims -- two VMs, say -- whatever made them: two machines that
+// created the box at once, or a label copied by hand. Which is the box's is
+// not for codebox to guess.
+var ErrConflict = errors.New("more than one resource claims to be the box's")
+
+// ErrForeign is returned by a create that needs a name a resource codebox
+// did not create for the box already has: it is someone else's, and is not
+// touched.
+var ErrForeign = errors.New("a resource the box needs the name of is not the box's")
 
 // ErrNeedsCreate is returned by Provider.Up when it finds no VM to resume and
 // the request carries no cloud-init document to create one with.
@@ -31,28 +51,68 @@ var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created
 // else changed: the VM, and everything on it, is kept, and joined again.
 var ErrNeedsJoin = errors.New("the box's VM is not on the tailnet, and must join it again")
 
-// ErrNotOwned is returned when a cloud resource the box's state records
-// exists but is not marked as the box's (see OwnedBy): it belongs to another
-// box, such as one of the same name on another machine that took its name
-// after the box's own was deleted, or carries no marks at all.
+// ErrNotOwned is returned when a resource Find found for the box is no
+// longer marked as the box's (see OwnedBy) when an operation comes to act on
+// it: its labels were changed since.
 //
 // No operation acts on such a resource, whatever it would do: stopping,
 // starting or deleting it would do so to whoever owns it.
-var ErrNotOwned = errors.New("a cloud resource recorded for the box is not marked as the box's")
+var ErrNotOwned = errors.New("a resource found for the box is no longer marked as the box's")
 
-// ErrNothingFound is returned when none of the cloud resources the box's
-// state records exist.
-//
-// That is what a box looks like when the provider's credentials are for
-// another account -- a Hetzner project or Azure subscription that is not the
-// box's -- as much as when its resources were deleted out of band, and the
-// two cannot be told apart. Taking it as "the box is gone" would have 'up'
-// create a duplicate VM and 'rm' forget one that is still running, so no
-// operation does: it is for the caller to decide, and for the user.
-//
-// A request that creates the box's VM is the exception: it creates whatever
-// of the box is missing, which is how a box is deliberately created afresh.
-var ErrNothingFound = errors.New("none of the box's recorded cloud resources exist")
+// The statuses of a box, as Find and List report them, but for the
+// transitional ones a provider reports as it calls them, such as "starting".
+const (
+	StatusUp   = "up"
+	StatusDown = "down"
+
+	// StatusIncomplete is a box with some of its resources, but no VM: one
+	// whose create was cut short, or whose VM was destroyed to rebuild it.
+	// Creating its VM finishes it.
+	StatusIncomplete = "incomplete"
+
+	// StatusLegacy and StatusConflict are what List reports for a box Find
+	// refuses with ErrLegacy and ErrConflict.
+	StatusLegacy   = "legacy"
+	StatusConflict = "conflict"
+)
+
+// Box is a box as its provider found it, by its resources' labels: there is
+// no other record of it. It lives in memory, for one command.
+type Box struct {
+	Name     string
+	Provider string
+
+	// Status is the box's, as its VM's says: StatusUp, StatusDown,
+	// StatusIncomplete for a box without one, or the VM's own, while it is
+	// changing. List also reports StatusLegacy and StatusConflict.
+	Status string
+
+	// VMID identifies the box's VM, as its provider does: it is the same for
+	// as long as the VM exists, and a VM rebuilt with the same settings gets
+	// a new one. Empty means the box has no VM.
+	VMID string
+
+	// Image is what the box's VM was created from, if it is known.
+	Image string
+
+	// Profile is the profile the box was created with, as its resources'
+	// labels record it; empty for none.
+	Profile string
+
+	// Resources are the provider's own record of the box's resources: what
+	// Find found of them, by kind -- their IDs, or names -- and the settings
+	// their labels record. An operation on the box acts on these, and on
+	// nothing found since: one that has gone since is gone, and is not
+	// looked for again.
+	Resources map[string]string
+}
+
+// EnsureResources initializes the Resources map if it is nil.
+func (b *Box) EnsureResources() {
+	if b.Resources == nil {
+		b.Resources = make(map[string]string)
+	}
+}
 
 // Secret wraps a credential so it cannot be logged by accident.
 //
@@ -111,45 +171,15 @@ type Config any
 
 // Request carries everything a provider needs to act on a box.
 type Request struct {
-	// Box is the box being operated on.
+	// Box is the box being operated on: as Find found it, or, for a box
+	// that does not exist yet, its name and profile alone.
 	//
-	// Providers mutate it in place to record resource identifiers and status,
-	// and record each identifier as soon as the resource exists. That is the
-	// caller's only handle on what was created, so it stays meaningful even
-	// when a method returns an error partway through: the caller persists it
-	// on every path, including cancellation -- and, through Checkpoint,
-	// while the method runs.
-	Box *state.Box
-
-	// Checkpoint, if set, persists Box as it is now. The caller holds the
-	// box's lock throughout the call, so it may save the box's state at any
-	// time.
-	//
-	// The caller's own save, once the method returns, does not happen if the
-	// process is killed (SIGKILL) first. So a create calls it, through
-	// SaveCheckpoint, as soon as it has recorded something a later command
-	// needs to find what it made -- the account it makes it in, a resource's
-	// ID -- and before it changes anything else in the cloud. A later 'rm'
-	// then looks where the box's resources are, not, say, in the account the
-	// environment names, finding nothing and forgetting a billed VM.
-	Checkpoint func() error
+	// A provider records into it what it creates, and the box's status, so
+	// that the caller can tell what the box is once the call returns.
+	Box *Box
 
 	// Config is the provider's own parsed configuration.
 	Config Config
-
-	// SSHPublicKey is installed into the VM's authorized_keys.
-	SSHPublicKey string
-
-	// KeyID identifies the box's key pair (see KeyID), and is how a
-	// provider tells the box's cloud resources from any others: every
-	// resource it creates is marked with it, and it checks the mark before
-	// acting on one. Box names are unique only per data directory, so a box
-	// on another machine can share the name, and its resources the names
-	// derived from it.
-	//
-	// The caller sets it for every request, and a provider refuses one
-	// without a valid ID (see RequireKeyID) rather than guess.
-	KeyID string
 
 	// UserData is the rendered cloud-init document. It embeds bootstrap
 	// credentials, so it is treated as a secret.
@@ -158,39 +188,22 @@ type Request struct {
 	// it must create a VM returns ErrNeedsCreate instead.
 	UserData Secret
 
-	// TailscaleAuthKey is the auth key a tailnet box joins the tailnet with,
-	// and ExtraPackages the packages of its profile, for a provider that sets
-	// a box up itself rather than with UserData. They are set with UserData,
-	// and empty when resuming a box -- but for the key, after ErrNeedsJoin;
-	// the key is empty too for a box that does not join the tailnet.
+	// TailscaleAuthKey is the auth key the box joins the tailnet with, and
+	// ExtraPackages the packages of its profile, for a provider that sets a
+	// box up itself rather than with UserData. They are set with UserData,
+	// and empty when resuming a box -- but for the key, after ErrNeedsJoin.
 	TailscaleAuthKey Secret
 	ExtraPackages    []string
 }
 
-// SaveCheckpoint persists the box as it is now through r.Checkpoint, if the
-// caller set one; a request without one has nothing to call. A provider
-// that gets an error from it stops: going on would change the cloud with
-// the record of what it changed so far unsaved.
-func (r Request) SaveCheckpoint() error {
-	if r.Checkpoint == nil {
-		return nil
-	}
-
-	if err := r.Checkpoint(); err != nil {
-		return fmt.Errorf("saving the state of box %q: %w", r.Box.Name, err)
-	}
-
-	return nil
-}
-
 // Provider manages the lifecycle of a box on one cloud backend.
 //
-// Every operation on a box's resources first checks them, before it acts on
-// any: that the request identifies the box (ErrNoKeyID), that each resource
-// the box's state records is marked as the box's (ErrNotOwned), and that not
-// all of them are gone (ErrNothingFound). It also finds what a forced exit
-// during a create left unrecorded, by the marks that show it is the box's,
-// and records it.
+// A box has no record but its resources: Find finds them, by the labels
+// that mark them as the box's, and every other operation acts on what it
+// found, after checking each resource still is the box's (ErrNotOwned) --
+// never on something found since. Only a create looks for more: for what it
+// is about to create, which another resource may already have the name of
+// (ErrForeign).
 //
 // Every box is reached over the tailnet alone: a box with a public address
 // has a cloud firewall that denies all inbound traffic.
@@ -204,31 +217,40 @@ type Provider interface {
 	RegisterFlags(fs *pflag.FlagSet)
 
 	// ParseConfig reads this provider's flags into a typed configuration.
+	// Flags of the provider's that fs does not have take their defaults.
 	ParseConfig(fs *pflag.FlagSet) (Config, error)
 
-	// Up creates the box if it does not exist, or starts it if it does. It
-	// returns ErrNeedsCreate if a VM must be created but req.UserData is
-	// empty.
+	// Find returns the box called name, in the account cfg names, as its
+	// resources there say, or nil if it has none there. It returns
+	// ErrNotConfigured if this machine cannot look, ErrLegacy for a box an
+	// earlier codebox created, and ErrConflict for one that more than one
+	// resource of a kind claims.
+	Find(ctx context.Context, cfg Config, name string) (*Box, error)
+
+	// List returns every box in the account cfg names, as Find would find
+	// it, with StatusLegacy for a box Find refuses with ErrLegacy, and
+	// StatusConflict for one it refuses with ErrConflict, sorted by name. It
+	// returns ErrNotConfigured if this machine cannot look.
+	List(ctx context.Context, cfg Config) ([]*Box, error)
+
+	// Up starts the box's VM if it has one, or creates it, and whatever
+	// else of the box is missing, if req.UserData is set. It returns
+	// ErrNeedsCreate if a VM must be created but req.UserData is empty.
 	Up(ctx context.Context, req Request) error
 
 	// Down stops the box, leaving its resources in place. It is idempotent:
-	// the CLI calls it whatever the box's recorded status, so stopping a box
-	// that is already stopped, or has no VM, must succeed, and must still
-	// release anything a stopped VM keeps billing for.
+	// stopping a box that is already stopped, or has no VM, succeeds, and
+	// still releases anything a stopped VM keeps billing for.
 	Down(ctx context.Context, req Request) error
 
-	// Delete removes all remote resources belonging to the box, and clears
-	// the record of each one it removes.
+	// Delete removes all of the box's resources, and clears its record of
+	// each one it removes.
 	Delete(ctx context.Context, req Request) error
 
 	// DestroyVM deletes only the VM and its boot disk, leaving networks,
 	// keys and other infrastructure intact so a later Up can recreate the
 	// VM with fresh cloud-init configuration.
 	DestroyVM(ctx context.Context, req Request) error
-
-	// Status refreshes the box's status and network details from the cloud.
-	// For a box with no VM it returns an error wrapping ErrNeedsCreate.
-	Status(ctx context.Context, req Request) error
 
 	// CheckRebuild tells, before a box's VM is destroyed, whether it can be
 	// rebuilt as req, the request the new VM will be created with, asks.
@@ -258,6 +280,15 @@ type GuestAgent interface {
 type SelfProvisioner interface {
 	// ProvisionsBoxes reports whether the provider sets boxes up itself.
 	ProvisionsBoxes() bool
+}
+
+// DeleteWarner is implemented by a provider whose Delete deletes more than
+// what it found of a box -- a container of resources, whatever is in it --
+// to say what, before the user confirms it.
+type DeleteWarner interface {
+	// DeleteWarning says what deleting box deletes besides what was found
+	// of it, or "" if nothing.
+	DeleteWarning(box *Box) string
 }
 
 // Registry holds named Provider implementations and allows lookup by name.

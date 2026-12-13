@@ -1,13 +1,9 @@
 package cli
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,143 +11,16 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/crypto/ssh"
 
-	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/lock"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/sshkey"
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-// testEnv is a temporary data directory plus a root command wired to it.
-type testEnv struct {
-	dataDir  string
-	home     string
-	root     *cobra.Command
-	out      *bytes.Buffer
-	errOut   *bytes.Buffer
-	provider *fakeProvider
-}
-
-// newTestEnv builds a root command with one fake provider, named "hetzner",
-// over an empty temporary data directory.
-func newTestEnv(t *testing.T) *testEnv {
-	t.Helper()
-
-	fake := &fakeProvider{name: "hetzner"}
-
-	env := newTestEnvWith(t, fake)
-	env.provider = fake
-
-	return env
-}
-
-// newTestEnvWith builds a root command with the given providers over an empty
-// temporary data directory, with output captured so assertions can be made on
-// what the user would see. The caller sets env.provider.
-func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
-	t.Helper()
-
-	// Keep tests hermetic: with an empty PATH, mutagen.EnsureInstalled fails
-	// and the best-effort sync cleanup in down/rm is skipped, so running the
-	// suite never starts a mutagen daemon on the developer's machine.
-	t.Setenv("PATH", "")
-
-	// 'ssh --user-ssh-config' adds an Include to ~/.ssh/config: it must be
-	// the test's own, not the developer's.
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-
-	reg := provider.NewRegistry()
-	for _, p := range providers {
-		reg.MustRegister(p)
-	}
-
-	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
-
-	env := &testEnv{
-		dataDir: shortTempDir(t),
-		home:    home,
-		root:    root,
-		out:     &bytes.Buffer{},
-		errOut:  &bytes.Buffer{},
-	}
-
-	root.SetOut(env.out)
-	root.SetErr(env.errOut)
-	// Commands that prompt must see a non-terminal, so they refuse rather
-	// than block.
-	root.SetIn(strings.NewReader(""))
-
-	return env
-}
-
-// shortTempDir returns a temporary directory with a short path. One from
-// t.TempDir, named after the test, can be too long a data directory for file
-// sync's mutagen daemon, whose socket is in it.
-func shortTempDir(t *testing.T) string {
-	t.Helper()
-
-	dir, err := os.MkdirTemp("", "cb")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-
-	t.Cleanup(func() {
-		if err := os.RemoveAll(dir); err != nil {
-			t.Errorf("removing %s: %v", dir, err)
-		}
-	})
-
-	return dir
-}
-
-// run executes the command tree with --data-dir pointed at the test directory.
-func (e *testEnv) run(args ...string) error {
-	e.out.Reset()
-	e.errOut.Reset()
-
-	e.root.SetArgs(append(args, "--data-dir", e.dataDir))
-
-	return e.root.ExecuteContext(context.Background())
-}
-
-// runComplete drives cobra's completion machinery.
-//
-// The final argument is the word being completed, so --data-dir has to be
-// inserted before it rather than appended as run does.
-func (e *testEnv) runComplete(args ...string) error {
-	e.out.Reset()
-	e.errOut.Reset()
-
-	last := args[len(args)-1]
-	head := args[:len(args)-1]
-
-	full := append([]string{"__complete"}, head...)
-	full = append(full, "--data-dir", e.dataDir, last)
-
-	e.root.SetArgs(full)
-
-	return e.root.ExecuteContext(context.Background())
-}
-
-// writeBox seeds a box's state file, and the key pair every box has, unless
-// it has one already.
-func (e *testEnv) writeBox(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	boxDir := filepath.Join(e.dataDir, box.Name)
-	if err := os.MkdirAll(boxDir, 0o700); err != nil {
-		t.Fatalf("creating box dir: %v", err)
-	}
-
-	if err := state.Save(state.Path(boxDir), box, slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatalf("saving box: %v", err)
-	}
-
-	if err := sshkey.Generate(datadir.SSHDir(e.dataDir, box.Name), slog.New(slog.DiscardHandler)); err != nil {
-		t.Fatalf("generating keys: %v", err)
-	}
-}
+// testAuthKey stands in for a Tailscale auth key.
+const testAuthKey = "tskey-auth-ktest123-abcdef"
 
 // TestLs_EmptyListingAndJSON keeps piped output clean: the guidance for an
 // empty listing goes to stderr, and JSON is always an array.
@@ -174,24 +43,30 @@ func TestLs_EmptyListingAndJSON(t *testing.T) {
 		t.Errorf("empty JSON listing = %q, want []", got)
 	}
 
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
+	env.provider.addBox("mybox", provider.StatusUp)
+	env.tailnet.add(boxPeer("mybox", "n1"))
 
 	if err := env.run("ls", "--json"); err != nil {
 		t.Fatalf("ls --json: %v", err)
 	}
 
-	var boxes []state.Box
-	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil || len(boxes) != 1 || boxes[0].Name != "mybox" {
-		t.Errorf("JSON = %s (%v), want one box named mybox", env.out, err)
+	var boxes []listedBox
+	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil || len(boxes) != 1 ||
+		boxes[0] != (listedBox{
+			Name: "mybox", Provider: "hetzner", Status: "up", Tailnet: "online",
+			Host: "codebox-mybox.tail.ts.net",
+		}) {
+		t.Errorf("JSON = %s (%v), want mybox, up, online", env.out, err)
 	}
 }
 
 func TestLs_RendersTable(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{
-		Name: "mybox", Provider: "hetzner", Status: state.StatusUp, TailscaleHost: "codebox-mybox.tail.ts.net",
-		SSHPort: 22, Image: "fedora-43",
-	})
+
+	env.provider.addBox("mybox", provider.StatusUp)
+	env.provider.boxes["mybox"].Profile = "python"
+
+	env.tailnet.add(boxPeer("mybox", "n1"))
 
 	if err := env.run("ls"); err != nil {
 		t.Fatalf("ls: %v", err)
@@ -199,7 +74,10 @@ func TestLs_RendersTable(t *testing.T) {
 
 	out := env.out.String()
 
-	for _, want := range []string{"NAME", "STATUS", "HOST", "mybox", "hetzner", "up", "codebox-mybox.tail.ts.net", "22"} {
+	for _, want := range []string{
+		"NAME", "STATUS", "HOST", "mybox", "hetzner", "up", "python", "online",
+		"codebox-mybox.tail.ts.net",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table output missing %q:\n%s", want, out)
 		}
@@ -209,7 +87,7 @@ func TestLs_RendersTable(t *testing.T) {
 // TestLs_EmptyFieldsRenderAsDash keeps columns unambiguous.
 func TestLs_EmptyFieldsRenderAsDash(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "bare", Provider: "azure", Status: state.StatusDown})
+	env.provider.addBox("bare", provider.StatusDown)
 
 	if err := env.run("ls"); err != nil {
 		t.Fatalf("ls: %v", err)
@@ -232,105 +110,273 @@ func TestLs_EmptyFieldsRenderAsDash(t *testing.T) {
 	}
 }
 
+// lsRow returns the line of ls's table for the box name, or "".
+func lsRow(env *testEnv, name string) string {
+	for _, l := range strings.Split(env.out.String(), "\n") {
+		if strings.HasPrefix(l, name+" ") {
+			return strings.Join(strings.Fields(l), " ")
+		}
+	}
+
+	return ""
+}
+
+// TestLs_JoinsTheTailnet: a box is listed as its provider has it, with
+// whether its machine is on the tailnet; a box the tailnet has that no
+// provider here does is "elsewhere" once every provider was asked, and only
+// "on the tailnet" while one could not be, which may have it.
+func TestLs_JoinsTheTailnet(t *testing.T) {
+	env := newTestEnv(t)
+
+	env.provider.addBox("mine", provider.StatusDown)
+	env.provider.addBox("nowhere", provider.StatusUp)
+
+	offline := boxPeer("mine", "n1")
+	offline.Online = false
+	untagged := boxPeer("theirs", "n3")
+	untagged.Tags = nil
+
+	env.tailnet.add(offline, boxPeer("other", "n2"), untagged)
+
+	if err := env.run("ls"); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+
+	for name, want := range map[string]string{
+		"mine":    "mine down hetzner - offline -",
+		"nowhere": "nowhere up hetzner - - -",
+		"other":   "other elsewhere - - online codebox-other.tail.ts.net",
+		"theirs":  "",
+	} {
+		if got := lsRow(env, name); got != want {
+			t.Errorf("ls row of %s = %q, want %q", name, got, want)
+		}
+	}
+
+	env.provider.findErr = errFakeProvider
+
+	if err := env.run("ls"); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+
+	if got := lsRow(env, "other"); !strings.HasPrefix(got, "other on the tailnet") {
+		t.Errorf("ls row of other = %q, want it on the tailnet, not elsewhere", got)
+	}
+
+	if !strings.Contains(env.errOut.String(), errFakeProvider.Error()) {
+		t.Errorf("stderr = %q, want the provider that could not be asked reported", env.errOut)
+	}
+}
+
+// TestLs_DoesNotGuessWhoseMachineItIs: a name two providers each have a box
+// of has machines on the tailnet that could be either's; both are listed
+// with them, and neither with a host.
+func TestLs_DoesNotGuessWhoseMachineItIs(t *testing.T) {
+	hetzner, podman := newFakeProvider("hetzner"), newFakeProvider("podman")
+	env := newTestEnvWith(t, hetzner, podman)
+
+	hetzner.addBox("mybox", provider.StatusUp)
+	podman.addBox("mybox", provider.StatusUp)
+	env.tailnet.add(boxPeer("mybox", "n1"))
+
+	if err := env.run("ls"); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+
+	var rows []string
+
+	for _, l := range strings.Split(env.out.String(), "\n") {
+		if strings.HasPrefix(l, "mybox ") {
+			rows = append(rows, strings.Join(strings.Fields(l), " "))
+		}
+	}
+
+	if want := []string{"mybox up hetzner - online -", "mybox up podman - online -"}; !slices.Equal(rows, want) {
+		t.Errorf("ls rows = %q, want %q", rows, want)
+	}
+}
+
+// TestLs_PassesOverProvidersNotConfigured: a provider with no credentials
+// here has no boxes to list, which is no failure, and says nothing.
+func TestLs_PassesOverProvidersNotConfigured(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.notConfigured = true
+	env.tailnet.add(boxPeer("other", "n2"))
+
+	if err := env.run("ls"); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+
+	if env.errOut.Len() != 0 || !strings.HasPrefix(lsRow(env, "other"), "other elsewhere") {
+		t.Errorf("stdout = %q, stderr = %q; want other elsewhere, and no warning", env.out, env.errOut)
+	}
+}
+
+// TestLs_ListsWithoutTheTailnet: a tailnet that cannot be read hides no box
+// its providers have; it is said that hosts are not shown.
+func TestLs_ListsWithoutTheTailnet(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.addBox("mybox", provider.StatusUp)
+	env.tailnet.fail(tailnet.ErrNotRunning)
+
+	if err := env.run("ls"); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+
+	if !strings.HasPrefix(lsRow(env, "mybox"), "mybox up") || !strings.Contains(env.errOut.String(), "tailnet") {
+		t.Errorf("stdout = %q, stderr = %q; want mybox listed, and the tailnet reported", env.out, env.errOut)
+	}
+}
+
+// TestLs_ReportsAnEarlierCodebosDirectories: an earlier codebox kept each
+// box's state in a directory of its own, which this one neither reads nor
+// removes, but reports, so that the box it records is deleted with that
+// release.
+func TestLs_ReportsAnEarlierCodebosDirectories(t *testing.T) {
+	env := newTestEnv(t)
+
+	old := filepath.Join(env.dataDir, "oldbox")
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(old, "state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(env.dataDir, "profiles"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.run("ls"); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+
+	if !strings.Contains(env.errOut.String(), old) || strings.Contains(env.errOut.String(), "profiles") {
+		t.Errorf("stderr = %q, want %s reported, and nothing else", env.errOut, old)
+	}
+}
+
+// TestDataDirectoriesSeeTheSameBoxes: a box has no record but its
+// provider's and the tailnet's, so a second data directory, as on another
+// machine, sees the box another created, and reaches it.
+func TestDataDirectoriesSeeTheSameBoxes(t *testing.T) {
+	env := newTestEnv(t)
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	env.joinsOnCreate(t, "n1")
+
+	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
+		t.Fatalf("up: %v", err)
+	}
+
+	first := env.dataDir
+	env.dataDir = shortTempDir(t)
+
+	if err := env.run("ls"); err != nil || !strings.HasPrefix(lsRow(env, "mybox"), "mybox up hetzner") {
+		t.Errorf("ls from another data directory = %v:\n%s", err, env.out)
+	}
+
+	if err := env.run("ssh", "mybox", "--manual"); err != nil {
+		t.Fatalf("ssh --manual from another data directory: %v", err)
+	}
+
+	for _, dir := range []string{first, env.dataDir} {
+		if _, err := os.Stat(filepath.Join(dir, "mybox")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s has a directory of the box's (stat error %v)", dir, err)
+		}
+	}
+}
+
 // TestMissingBoxErrorIsActionable: a mistyped name is reported as a missing
-// box, with a pointer to 'codebox ls'.
+// box, saying where it was looked for, with a pointer to 'codebox ls'.
 func TestMissingBoxErrorIsActionable(t *testing.T) {
 	env := newTestEnv(t)
 
-	err := env.run("ssh", "mybx")
-	if !errors.Is(err, errNoSuchBox) || !strings.Contains(err.Error(), "codebox ls") {
-		t.Errorf("error = %v, want errNoSuchBox suggesting 'codebox ls'", err)
+	for _, args := range [][]string{{"down", "mybx"}, {"rm", "mybx", "--yes"}} {
+		err := env.run(args...)
+		if !errors.Is(err, errNoSuchBox) || !strings.Contains(err.Error(), "codebox ls") ||
+			!strings.Contains(err.Error(), "hetzner") {
+			t.Errorf("%v: error = %v, want errNoSuchBox, naming hetzner, and suggesting 'codebox ls'", args, err)
+		}
 	}
 }
 
-// TestNotRunningErrorNamesStatusAndRemedy: the error says what to do.
-func TestNotRunningErrorNamesStatusAndRemedy(t *testing.T) {
+// TestSSH_ABoxNotOnTheTailnetSaysWhatToDo: a box is reached over the tailnet
+// alone; one not on it -- stopped, say -- is reported so, with how to start
+// it.
+func TestSSH_ABoxNotOnTheTailnetSaysWhatToDo(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "stopped", Provider: "hetzner", Status: state.StatusDown})
+	env.provider.addBox("stopped", provider.StatusDown)
 
 	err := env.run("ssh", "stopped")
-	if err == nil {
-		t.Fatal("ssh to a stopped box returned nil error")
-	}
-
-	msg := err.Error()
-
-	if !strings.Contains(msg, state.StatusDown) {
-		t.Errorf("error = %q, want it to name the actual status", msg)
-	}
-
-	if !strings.Contains(msg, "codebox up stopped") {
-		t.Errorf("error = %q, want it to suggest the command that fixes it", msg)
+	if !errors.Is(err, tailnet.ErrPeerNotOnline) || !strings.Contains(err.Error(), "codebox up stopped") {
+		t.Errorf("error = %v, want ErrPeerNotOnline, suggesting 'codebox up stopped'", err)
 	}
 }
 
-// TestDown always asks the provider to stop the box, whatever its cached
-// status: a box started from the cloud console or another machine must still
-// be stopped, and on Azure a VM that is stopped but still allocated -- and
+// TestDown always asks the provider to stop the box, whatever its status: a
+// box started from the cloud console or another machine must still be
+// stopped, and on Azure a VM that is stopped but still allocated -- and
 // billed -- reads as "down" until it is deallocated.
 func TestDown(t *testing.T) {
-	for name, tt := range map[string]struct {
-		recorded, live string
-	}{
-		"a running box":                     {recorded: state.StatusUp},
-		"a stopped box":                     {recorded: state.StatusDown},
-		"a stopped box started out of band": {recorded: state.StatusDown, live: state.StatusUp},
-	} {
-		t.Run(name, func(t *testing.T) {
+	for _, status := range []string{provider.StatusUp, provider.StatusDown} {
+		t.Run(status, func(t *testing.T) {
 			env := newTestEnv(t)
-			env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: tt.recorded})
-			env.provider.liveStatus = tt.live
+			found := env.provider.addBox("mybox", status)
 
 			if err := env.run("down", "mybox"); err != nil {
 				t.Fatalf("down: %v", err)
 			}
 
-			if env.provider.downCalls != 1 {
-				t.Errorf("provider.Down called %d times, want 1", env.provider.downCalls)
+			if n := len(env.provider.downRequests); n != 1 || env.provider.downRequests[0].Box.VMID != found.VMID {
+				t.Errorf("provider.Down called %d times, want once, on the box as found", n)
 			}
 
-			if st := loadState(t, env, "mybox"); st.Status != state.StatusDown {
-				t.Errorf("persisted status = %q, want %q", st.Status, state.StatusDown)
+			if got := env.provider.box("mybox").Status; got != provider.StatusDown {
+				t.Errorf("status = %q, want %q", got, provider.StatusDown)
 			}
 		})
 	}
 }
 
-// TestDown_ReportsAProviderFailure covers a box recorded as stopped whose
-// provider cannot be reached: that is a failure, not "already stopped".
+// TestDown_ReportsAProviderFailure covers a box whose provider fails to stop
+// it: that is a failure, not "already stopped".
 func TestDown_ReportsAProviderFailure(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+	env.provider.addBox("mybox", provider.StatusDown)
 	env.provider.err = errFakeProvider
 
 	if err := env.run("down", "mybox"); !errors.Is(err, errFakeProvider) {
 		t.Errorf("error = %v, want the provider's failure", err)
 	}
 
-	if strings.Contains(env.errOut.String(), "already stopped") {
-		t.Errorf("stderr = %q, claims the box is stopped although the provider failed", env.errOut)
+	if strings.Contains(env.out.String(), "stopped") {
+		t.Errorf("stdout = %q, claims the box is stopped although the provider failed", env.out)
 	}
 }
 
 // TestRm_RefusesWithoutConfirmation guards an irreversible action. With a
 // non-terminal stdin it fails rather than block on a prompt that nothing can
-// answer.
+// answer, and the prompt lists what would be deleted, with what the provider
+// says it deletes besides.
 func TestRm_RefusesWithoutConfirmation(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
+	env.provider.addBox("mybox", provider.StatusDown)
+	env.provider.deleteWarning = "is deleted with everything in it."
 
 	err := env.run("rm", "mybox")
 	if err == nil {
 		t.Fatal("rm without --yes on a non-terminal returned nil, want a refusal")
 	}
 
-	if !strings.Contains(err.Error(), "--yes") {
-		t.Errorf("error = %q, want it to mention --yes", err)
+	if !strings.Contains(err.Error(), "--yes") || !strings.Contains(err.Error(), "vm vm-1") ||
+		!strings.Contains(err.Error(), "resources? mybox is deleted with everything in it. This cannot be undone.") {
+		t.Errorf("error = %q, want it to mention --yes, the box's resources, and the provider's warning", err)
 	}
 
-	// The box must still exist.
-	if _, statErr := os.Stat(filepath.Join(env.dataDir, "mybox")); statErr != nil {
-		t.Error("rm removed the box despite refusing to confirm")
+	if env.provider.box("mybox") == nil || len(env.provider.deleteRequests) != 0 {
+		t.Error("rm deleted the box despite refusing to confirm")
 	}
 }
 
@@ -397,136 +443,85 @@ func TestParsePathPairs(t *testing.T) {
 	}
 }
 
-// TestRm_DeletesRemoteAndLocal covers the whole irreversible path.
-func TestRm_DeletesRemoteAndLocal(t *testing.T) {
-	env := newTestEnvWithBox(t)
+// TestRm_DeletesTheBox covers the whole irreversible path: the box's
+// resources go, and so do its entry in ssh_config and its machine's keys in
+// known_hosts; the machine itself stays on the tailnet, and the user is told
+// to remove it.
+func TestRm_DeletesTheBox(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.addBox("mybox", provider.StatusUp)
+	env.provider.addBox("other", provider.StatusUp)
+
+	for _, name := range []string{"mybox", "other"} {
+		if err := sshconfig.WriteBox(env.dataDir, name, "codebox-"+name+".tail.ts.net", "n-"+name,
+			[]ssh.PublicKey{testHostKey.PublicKey()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env.tailnet.add(boxPeer("mybox", "n1"))
 
 	if err := env.run("rm", "mybox", "--yes"); err != nil {
 		t.Fatalf("rm: %v", err)
 	}
 
-	if env.provider.deleteCalls != 1 {
-		t.Errorf("provider.Delete called %d times, want 1", env.provider.deleteCalls)
+	if len(env.provider.deleteRequests) != 1 || env.provider.box("mybox") != nil {
+		t.Errorf("provider.Delete called %d times, want once, deleting the box", len(env.provider.deleteRequests))
 	}
 
-	if _, err := os.Stat(filepath.Join(env.dataDir, "mybox")); !os.IsNotExist(err) {
-		t.Error("rm left the local box directory behind")
-	}
-}
-
-// TestRm_KeepLocalRetainsState covers the deliberate exception, which still
-// deletes the cloud resources and marks the box deleted.
-func TestRm_KeepLocalRetainsState(t *testing.T) {
-	env := newTestEnv(t)
-
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDown})
-
-	if err := env.run("rm", "mybox", "--yes", "--keep-local"); err != nil {
-		t.Fatalf("rm --keep-local: %v", err)
+	for _, path := range []string{sshconfig.ConfigPath(env.dataDir), sshconfig.KnownHostsPath(env.dataDir)} {
+		content, err := os.ReadFile(path)
+		if err != nil || strings.Contains(string(content), "codebox-mybox") || !strings.Contains(string(content), "codebox-other") {
+			t.Errorf("%s = %q (%v), want mybox's lines gone, and other's kept", path, content, err)
+		}
 	}
 
-	if env.provider.deleteCalls != 1 {
-		t.Errorf("provider.Delete called %d times, want 1", env.provider.deleteCalls)
-	}
-
-	if _, err := os.Stat(filepath.Join(env.dataDir, "mybox")); err != nil {
-		t.Errorf("--keep-local removed the local directory: %v", err)
-	}
-
-	if st, err := state.Load(state.Path(filepath.Join(env.dataDir, "mybox"))); err != nil ||
-		st.Status != state.StatusDeleted {
-		t.Errorf("state = (%+v, %v), want the box marked deleted", st, err)
+	if !strings.Contains(env.errOut.String(), "admin console") || !strings.Contains(env.errOut.String(), "--new") {
+		t.Errorf("stderr = %q, want the machine left on the tailnet reported, with what to do", env.errOut)
 	}
 }
 
-// TestRm_OfADeletedBoxSkipsTheCloud covers 'rm' after 'rm --keep-local':
-// there is nothing left in the cloud to delete.
-func TestRm_OfADeletedBoxSkipsTheCloud(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
+// TestDescribeResources: what rm asks to delete is listed by kind, with IDs
+// too long to read cut to their first twelve digits.
+func TestDescribeResources(t *testing.T) {
+	id := strings.Repeat("0123456789abcdef", 4)
 
-	if err := env.run("rm", "mybox", "--yes"); err != nil {
-		t.Fatalf("rm: %v", err)
+	got := describeResources(&provider.Box{Resources: map[string]string{
+		"images": id + " " + id, "network": "codebox-mybox", "server_id": "123",
+	}})
+	if want := "images 0123456789ab 0123456789ab, network codebox-mybox, server_id 123"; got != want {
+		t.Errorf("describeResources = %q, want %q", got, want)
 	}
 
-	if env.provider.deleteCalls != 0 {
-		t.Error("the provider was asked to delete a box with no cloud resources")
-	}
-
-	if _, err := os.Stat(filepath.Join(env.dataDir, "mybox")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("local state was not removed (stat error %v)", err)
+	if got := describeResources(&provider.Box{}); got != "none listed" {
+		t.Errorf("describeResources of no resources = %q", got)
 	}
 }
 
-// TestRm_FailedDeleteSavesProgress ensures a retry starts from what is left:
-// IDs cleared for the resources that were deleted must reach the disk.
-func TestRm_FailedDeleteSavesProgress(t *testing.T) {
+// TestRm_ReportsAFailedDelete: a box not wholly deleted is said to be, and
+// 'rm' again is how what is left of it goes.
+func TestRm_ReportsAFailedDelete(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{
-		Name: "mybox", Provider: "hetzner", Status: state.StatusDown,
-		ProviderData: map[string]string{"server_id": "1", "firewall_id": "2"},
-	})
-
+	env.provider.addBox("mybox", provider.StatusUp)
 	env.provider.err = errFakeProvider
-	env.provider.deleteClears = []string{"server_id"}
 
-	if err := env.run("rm", "mybox", "--yes"); err == nil {
-		t.Fatal("rm succeeded although the delete failed")
+	err := env.run("rm", "mybox", "--yes")
+	if !errors.Is(err, errFakeProvider) || !strings.Contains(err.Error(), "running the command again") {
+		t.Errorf("rm = %v, want the failure, and to run the command again", err)
 	}
 
-	st := loadState(t, env, "mybox")
-
-	if _, ok := st.ProviderData["server_id"]; ok {
-		t.Error("the deleted server's ID was not saved as cleared")
-	}
-
-	if st.ProviderData["firewall_id"] != "2" {
-		t.Error("the remaining firewall's ID was lost")
+	if strings.Contains(env.out.String(), "Deleted") {
+		t.Errorf("stdout = %q, claims the box was deleted", env.out)
 	}
 }
 
-// TestLs_RefreshQueriesProvider: --refresh asks the provider instead of
-// trusting the cached state.
-func TestLs_RefreshQueriesProvider(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
-
-	if err := env.run("ls", "--refresh"); err != nil {
-		t.Fatalf("ls --refresh: %v", err)
-	}
-
-	if env.provider.statusCalls != 1 {
-		t.Errorf("provider.Status called %d times, want 1", env.provider.statusCalls)
-	}
-}
-
-// TestLs_RefreshFailureDoesNotHideOtherBoxes keeps one unreachable cloud from
-// breaking the whole listing.
-func TestLs_RefreshFailureDoesNotHideOtherBoxes(t *testing.T) {
-	env := newTestEnv(t)
-	env.provider.err = errFakeProvider
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp})
-
-	if err := env.run("ls", "--refresh"); err != nil {
-		t.Fatalf("ls --refresh returned an error for one failing box: %v", err)
-	}
-
-	if !strings.Contains(env.out.String(), "mybox") {
-		t.Errorf("listing omitted the box whose refresh failed:\n%s", env.out)
-	}
-
-	if !strings.Contains(env.out.String(), state.StatusUnknown) {
-		t.Errorf("box with a failed refresh was not marked unknown:\n%s", env.out)
-	}
-}
-
-// TestUp_ConcurrentRunsAreRejected guards against two 'up' runs each
-// creating a VM and the second orphaning the first. The lock fails fast
-// rather than queueing.
+// TestUp_ConcurrentRunsAreRejected guards against two 'up' runs on this
+// machine each creating a box. The lock is the user's, whichever data
+// directory a command uses, and fails fast rather than queueing.
 func TestUp_ConcurrentRunsAreRejected(t *testing.T) {
 	env := newTestEnv(t)
 
-	unlock, err := state.LockBox(env.dataDir, "mybox")
+	unlock, err := lock.Box("mybox")
 	if err != nil {
 		t.Fatalf("taking the lock: %v", err)
 	}
@@ -539,422 +534,159 @@ func TestUp_ConcurrentRunsAreRejected(t *testing.T) {
 
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
-	err = env.run("up", "mybox")
-	if err == nil {
-		t.Fatal("up proceeded while another process held the box lock")
+	for _, args := range [][]string{{"up", "mybox"}, {"down", "mybox"}, {"rm", "mybox", "--yes"}} {
+		if err := env.run(args...); !errors.Is(err, lock.ErrLocked) {
+			t.Errorf("%v while another process held the box lock = %v, want ErrLocked", args, err)
+		}
 	}
 
-	if env.provider.upCalls != 0 {
-		t.Error("up called the provider despite failing to acquire the lock")
+	if calls := env.provider.findCalls; len(calls) != 0 {
+		t.Errorf("the provider was asked of the box %d times despite the lock", len(calls))
 	}
 }
 
-// TestBoxNameCompletion offers the existing names that match what is typed.
+// TestBoxNameCompletion offers the boxes on the tailnet whose names match
+// what is typed, and suggests nothing when the tailnet cannot be read.
 func TestBoxNameCompletion(t *testing.T) {
 	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "alpha", Provider: "hetzner", Status: state.StatusUp})
-	env.writeBox(t, &state.Box{Name: "beta", Provider: "hetzner", Status: state.StatusDown})
 
-	for typed, want := range map[string][]string{"": {"alpha", "beta"}, "al": {"alpha"}} {
+	offline := boxPeer("beta", "n2")
+	offline.Online = false
+	env.tailnet.add(boxPeer("alpha", "n1"), offline)
+
+	for typed, want := range map[string][]string{"": {"alpha\tonline", "beta\toffline"}, "al": {"alpha\tonline"}} {
 		if err := env.runComplete("ssh", typed); err != nil {
 			t.Fatalf("completion: %v", err)
 		}
 
-		for _, name := range []string{"alpha", "beta"} {
+		for _, name := range []string{"alpha\tonline", "beta\toffline"} {
 			if offered := strings.Contains(env.out.String(), name); offered != slices.Contains(want, name) {
-				t.Errorf("completing %q: %s offered = %v:\n%s", typed, name, offered, env.out)
+				t.Errorf("completing %q: %q offered = %v:\n%s", typed, name, offered, env.out)
 			}
 		}
 	}
-}
 
-// TestUp_PersistsResourceIDsWhenProviderFails guards against a billed
-// orphan. Providers write each resource identifier into Request.Box as soon
-// as that resource exists, so a failure partway through creation -- or an
-// interrupt -- must still leave those identifiers on disk.
-func TestUp_PersistsResourceIDsWhenProviderFails(t *testing.T) {
-	for name, providerErr := range map[string]error{
-		"failure":      errFakeProvider,
-		"cancellation": context.Canceled,
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnv(t)
-			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+	env.tailnet.fail(tailnet.ErrNotRunning)
 
-			env.provider.err = providerErr
-			env.provider.idsBeforeFailure = map[string]string{"server_id": "12345", "firewall_id": "678"}
-
-			if err := env.run("up", "mybox"); err == nil {
-				t.Fatal("up returned nil despite the provider failing")
-			}
-
-			st := loadState(t, env, "mybox")
-
-			if !maps.Equal(st.ProviderData, env.provider.idsBeforeFailure) {
-				t.Errorf("ProviderData = %v, want %v; the VM is running with no local record of it",
-					st.ProviderData, env.provider.idsBeforeFailure)
-			}
-
-			// The box remains flagged as mid-provision so it is visibly not ready.
-			if st.Status != state.StatusProvisioning {
-				t.Errorf("status = %q, want %q", st.Status, state.StatusProvisioning)
-			}
-		})
+	if err := env.runComplete("ssh", ""); err != nil || strings.Contains(env.out.String(), "alpha") {
+		t.Errorf("completion with the tailnet unreadable = %v:\n%s", err, env.out)
 	}
 }
 
-// TestLs_RefreshSkipsABusyBox ensures a refresh never saves over a box that
-// another command is changing.
-func TestLs_RefreshSkipsABusyBox(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
-
-	unlock, err := state.LockBox(env.dataDir, "mybox")
-	if err != nil {
-		t.Fatalf("taking the lock: %v", err)
-	}
-
-	defer func() { _ = unlock() }()
-
-	if err := env.run("ls", "--refresh"); err != nil {
-		t.Fatalf("ls --refresh: %v", err)
-	}
-
-	if env.provider.statusCalls != 0 {
-		t.Error("a locked box was refreshed")
-	}
-
-	if !strings.Contains(env.out.String(), statusBusy) {
-		t.Errorf("listing = %q, want the locked box shown as busy", env.out)
-	}
-}
-
-func TestLs_RefreshStopsWhenInterrupted(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp, SSHPort: 2222})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	env.root.SetArgs([]string{"ls", "--refresh", "--data-dir", env.dataDir})
-
-	if err := env.root.ExecuteContext(ctx); !errors.Is(err, context.Canceled) {
-		t.Errorf("ls --refresh error = %v, want context.Canceled", err)
-	}
-
-	if env.provider.statusCalls != 0 {
-		t.Error("the refresh carried on after the interrupt")
-	}
-}
-
-func TestDown_RefusesADeletedBox(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusDeleted})
-
-	err := env.run("down", "mybox")
-	if err == nil || !strings.Contains(err.Error(), "no cloud resources") {
-		t.Errorf("error = %v, want the deleted box refused", err)
-	}
-
-	if env.provider.downCalls != 0 || env.provider.statusCalls != 0 {
-		t.Error("the provider was called for a box with no cloud resources")
-	}
-}
-
-// TestProviderRequestsCarryThePublicKey: a provider checks an existing box's
-// resources against the box's key before acting on them, and refuses to
-// touch them without it. Every request for an existing box carries the key
-// and its ID, whichever command builds it.
-func TestProviderRequestsCarryThePublicKey(t *testing.T) {
-	for name, tt := range map[string]struct {
-		args     []string
-		requests func(f *fakeProvider) []provider.Request
-	}{
-		"down": {
-			args:     []string{"down", "mybox"},
-			requests: func(f *fakeProvider) []provider.Request { return f.downRequests },
-		},
-		"up resuming a box": {
-			args:     []string{"up", "mybox", "--wait", "0"},
-			requests: func(f *fakeProvider) []provider.Request { return f.upRequests },
-		},
-		"ls --refresh": {
-			args:     []string{"ls", "--refresh"},
-			requests: func(f *fakeProvider) []provider.Request { return f.statusRequests },
-		},
-		"up --recreate": {
-			args: []string{"up", "mybox", "--recreate", "--yes", "--wait", "0"},
-			requests: func(f *fakeProvider) []provider.Request {
-				return slices.Concat(f.destroyRequests, f.upRequests)
-			},
-		},
-		"rm": {
-			args:     []string{"rm", "mybox", "--yes"},
-			requests: func(f *fakeProvider) []provider.Request { return f.deleteRequests },
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnvWithBox(t)
-			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
-			pub, err := sshkey.ReadPublicKey(datadir.SSHDir(env.dataDir, "mybox"))
-			if err != nil {
-				t.Fatalf("reading public key: %v", err)
-			}
-
-			if err := env.run(tt.args...); err != nil {
-				t.Fatalf("%v: %v", tt.args, err)
-			}
-
-			reqs := tt.requests(env.provider)
-			if len(reqs) == 0 {
-				t.Fatalf("%v made no provider request", tt.args)
-			}
-
-			keyID, err := provider.KeyID(pub)
-			if err != nil {
-				t.Fatalf("KeyID: %v", err)
-			}
-
-			for i, req := range reqs {
-				if req.SSHPublicKey != pub || req.KeyID != keyID {
-					t.Errorf("request %d carries public key %q, key ID %q, want the box's: %q, %q",
-						i, req.SSHPublicKey, req.KeyID, pub, keyID)
-				}
-			}
-		})
-	}
-}
-
-// TestProviderRequests_DeriveAMissingPublicKey: a box is identified by its
-// key pair, and a public key file that is missing or does not parse is no
-// reason to lose track of it. The key is derived from the private key.
-func TestProviderRequests_DeriveAMissingPublicKey(t *testing.T) {
-	for name, damage := range map[string]func(path string) error{
-		"missing":    os.Remove,
-		"unreadable": func(path string) error { return os.WriteFile(path, []byte("not a key"), 0o600) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnvWithBox(t)
-			sshDir := datadir.SSHDir(env.dataDir, "mybox")
-
-			pub, err := sshkey.ReadPublicKey(sshDir)
-			if err != nil {
-				t.Fatalf("reading public key: %v", err)
-			}
-
-			keyID, err := provider.KeyID(pub)
-			if err != nil {
-				t.Fatalf("KeyID: %v", err)
-			}
-
-			if err := damage(sshkey.PublicKeyPath(sshDir)); err != nil {
-				t.Fatalf("damaging the public key: %v", err)
-			}
-
-			if err := env.run("down", "mybox"); err != nil {
-				t.Fatalf("down: %v", err)
-			}
-
-			if req := env.provider.downRequests[0]; req.SSHPublicKey != pub || req.KeyID != keyID {
-				t.Errorf("request carries public key %q, key ID %q, want the box's: %q, %q",
-					req.SSHPublicKey, req.KeyID, pub, keyID)
-			}
-		})
-	}
-}
-
-// TestCommands_RefuseABoxWithoutAUsableKeyPair: without its key pair,
-// codebox cannot tell the box's cloud resources from those of a box of the
-// same name on another machine, so no command acts on them. The error says
-// so, and how to drop the local record; 'ls --refresh' shows the box's status
-// as unknown instead.
-func TestCommands_RefuseABoxWithoutAUsableKeyPair(t *testing.T) {
+// TestCommands_ExplainARefusal: a provider refuses to act on a resource that
+// is no longer the box's when it comes to. Every command that acts on a box
+// reports it the same way, with what can be done about it.
+func TestCommands_ExplainARefusal(t *testing.T) {
 	for _, args := range [][]string{
 		{"up", "mybox", "--wait", "0"},
 		{"down", "mybox"},
 		{"rm", "mybox", "--yes"},
 	} {
-		t.Run(strings.Join(args[:len(args)-1], " "), func(t *testing.T) {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			env := newTestEnv(t)
-
-			writeExistingBox(t, env, tailnetBox(state.StatusUp))
-			removeKeyPair(t, env, "mybox")
+			env.provider.addBox("mybox", provider.StatusUp)
+			env.provider.err = fmt.Errorf("server 1: %w", provider.ErrNotOwned)
 
 			err := env.run(args...)
-			if err == nil || !strings.Contains(err.Error(), "no usable key pair") ||
-				!strings.Contains(err.Error(), "codebox rm mybox --forget") {
-				t.Fatalf("%v: error = %v, want the box refused for want of its key pair", args, err)
-			}
-
-			if f := env.provider; f.upCalls+f.downCalls+f.deleteCalls+f.statusCalls != 0 {
-				t.Errorf("%v called the provider", args)
+			if !errors.Is(err, provider.ErrNotOwned) || !strings.Contains(err.Error(), "codebox ls") {
+				t.Fatalf("%v: error = %v, want the provider's refusal, explained", args, err)
 			}
 		})
 	}
+}
 
-	t.Run("ls --refresh", func(t *testing.T) {
-		env := newTestEnvWithBox(t)
-		removeKeyPair(t, env, "mybox")
+// TestFindBox covers how a box is found among providers: in the one that
+// has it; in none, saying which were searched; refused if two have it, or
+// one does while another could not be searched -- unless --provider names
+// the one that does; and refused if it is an earlier codebox's, or two
+// resources of a kind claim it.
+func TestFindBox(t *testing.T) {
+	setUp := func(t *testing.T) (*testEnv, *fakeProvider, *fakeProvider) {
+		t.Helper()
 
-		if err := env.run("ls", "--refresh"); err != nil {
-			t.Fatalf("ls --refresh: %v", err)
+		hetzner, podman := newFakeProvider("hetzner"), newFakeProvider("podman")
+		env := newTestEnvWith(t, hetzner, podman)
+		env.provider = hetzner
+
+		return env, hetzner, podman
+	}
+
+	t.Run("found in one", func(t *testing.T) {
+		env, _, podman := setUp(t)
+		podman.addBox("mybox", provider.StatusUp)
+
+		if err := env.run("down", "mybox"); err != nil || len(podman.downRequests) != 1 {
+			t.Errorf("down = %v, with %d podman calls; want podman's box stopped", err, len(podman.downRequests))
 		}
 
-		if env.provider.statusCalls != 0 || !strings.Contains(env.out.String(), state.StatusUnknown) {
-			t.Errorf("status calls = %d, listing:\n%s\nwant the box shown unknown without asking the provider",
-				env.provider.statusCalls, env.out)
+		if err := env.run("down", "mybox", "--provider", "hetzner"); err == nil ||
+			!strings.Contains(err.Error(), "podman box, not hetzner") {
+			t.Errorf("down --provider hetzner = %v, want the box's provider named", err)
 		}
 	})
-}
 
-// removeKeyPair deletes a box's key pair.
-func removeKeyPair(t *testing.T, env *testEnv, name string) {
-	t.Helper()
+	t.Run("found in two", func(t *testing.T) {
+		env, hetzner, podman := setUp(t)
+		hetzner.addBox("mybox", provider.StatusUp)
+		podman.addBox("mybox", provider.StatusUp)
 
-	sshDir := datadir.SSHDir(env.dataDir, name)
-
-	for _, path := range []string{sshkey.PrivateKeyPath(sshDir), sshkey.PublicKeyPath(sshDir)} {
-		if err := os.Remove(path); err != nil {
-			t.Fatalf("removing %s: %v", path, err)
+		if err := env.run("down", "mybox"); err == nil || !strings.Contains(err.Error(), "hetzner and podman") {
+			t.Errorf("down = %v, want both providers named", err)
 		}
-	}
-}
+	})
 
-// TestCommands_RefuseAStateNamingAnotherBox covers a box directory holding a
-// state file copied from another box: acting on it would read and write the
-// other box's keys and state, which paths built from the recorded name lead
-// to.
-func TestCommands_RefuseAStateNamingAnotherBox(t *testing.T) {
-	env := newTestEnv(t)
-	env.writeBox(t, &state.Box{Name: "mybox", Provider: "hetzner", Status: state.StatusUp})
+	t.Run("found in one while another failed", func(t *testing.T) {
+		env, hetzner, podman := setUp(t)
+		hetzner.findErr = errFakeProvider
 
-	copied := filepath.Join(env.dataDir, "copy")
-	if err := os.MkdirAll(copied, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
+		podman.addBox("mybox", provider.StatusUp)
 
-	data, err := os.ReadFile(state.Path(filepath.Join(env.dataDir, "mybox")))
-	if err != nil {
-		t.Fatalf("reading state: %v", err)
-	}
-
-	if err := os.WriteFile(state.Path(copied), data, 0o600); err != nil {
-		t.Fatalf("writing state: %v", err)
-	}
-
-	if err := env.run("down", "copy"); err == nil || !strings.Contains(err.Error(), `"mybox"`) {
-		t.Errorf("error = %v, want the mismatched name reported", err)
-	}
-
-	if env.provider.downCalls != 0 {
-		t.Error("the provider was called for a box whose state names another")
-	}
-
-	// The way out the error points to, which leaves the other box alone.
-	if err := env.run("rm", "copy", "--forget", "--yes"); err != nil {
-		t.Fatalf("rm --forget: %v", err)
-	}
-
-	if st := loadState(t, env, "mybox"); st.Name != "mybox" {
-		t.Errorf("the original box's state = %+v, want it untouched", st)
-	}
-}
-
-// TestCommands_ExplainARefusal: a provider refuses to act on a box whose
-// recorded resources are another box's, or of which none exist. Every
-// command that acts on them reports it the same way, with what can be done
-// about it, and changes nothing locally.
-func TestCommands_ExplainARefusal(t *testing.T) {
-	for name, tt := range map[string]struct {
-		err  error
-		want []string
-	}{
-		"not owned": {
-			err:  fmt.Errorf("server 1: %w", provider.ErrNotOwned),
-			want: []string{"marked as the box's own", "codebox rm mybox --forget"},
-		},
-		"nothing found": {
-			err:  fmt.Errorf("server 1, firewall 2: %w", provider.ErrNothingFound),
-			want: []string{"credentials", "codebox up mybox --recreate", "codebox rm mybox --forget"},
-		},
-	} {
-		for _, args := range [][]string{
-			{"up", "mybox", "--wait", "0"},
-			{"down", "mybox"},
-			{"rm", "mybox", "--yes"},
-		} {
-			t.Run(name+"/"+strings.Join(args, " "), func(t *testing.T) {
-				env := newTestEnvWithBox(t)
-				env.provider.err = tt.err
-
-				before := loadState(t, env, "mybox")
-
-				err := env.run(args...)
-				if !errors.Is(err, tt.err) {
-					t.Fatalf("%v: error = %v, want the provider's refusal", args, err)
-				}
-
-				for _, want := range tt.want {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("%v: error = %v, want it to mention %q", args, err, want)
-					}
-				}
-
-				if after := loadState(t, env, "mybox"); after.Status != before.Status {
-					t.Errorf("%v: status = %q, want %q kept", args, after.Status, before.Status)
-				}
-			})
+		if err := env.run("down", "mybox"); !errors.Is(err, errNotSearched) || !strings.Contains(err.Error(), "--provider podman") {
+			t.Errorf("down = %v, want it refused, suggesting --provider podman", err)
 		}
-	}
-}
 
-// TestUp_RecreateWhenNothingIsFound: '--recreate' is how a box none of whose
-// recorded resources exist is created afresh, so DestroyVM finding nothing
-// is no reason to stop. A VM that is another box's is, and it is said why.
-func TestUp_RecreateWhenNothingIsFound(t *testing.T) {
-	for name, tt := range map[string]struct {
-		destroyErr  error
-		wantCreated bool
-	}{
-		"nothing found": {destroyErr: fmt.Errorf("server 1: %w", provider.ErrNothingFound), wantCreated: true},
-		"not owned":     {destroyErr: fmt.Errorf("server 1: %w", provider.ErrNotOwned)},
+		if err := env.run("down", "mybox", "--provider", "podman"); err != nil || len(podman.downRequests) != 1 {
+			t.Errorf("down --provider podman = %v, want podman's box stopped", err)
+		}
+	})
+
+	t.Run("not found while another failed", func(t *testing.T) {
+		env, hetzner, _ := setUp(t)
+		hetzner.findErr = errFakeProvider
+
+		err := env.run("down", "mybox")
+		if !errors.Is(err, errNoSuchBox) || !errors.Is(err, errNotSearched) || !strings.Contains(err.Error(), "podman") {
+			t.Errorf("down = %v, want no box, naming podman searched, and hetzner not", err)
+		}
+	})
+
+	t.Run("not configured", func(t *testing.T) {
+		env, hetzner, podman := setUp(t)
+		hetzner.notConfigured = true
+
+		podman.addBox("mybox", provider.StatusUp)
+
+		if err := env.run("down", "mybox"); err != nil {
+			t.Errorf("down = %v; a provider not configured here is not searched, and no failure", err)
+		}
+	})
+
+	for status, want := range map[string]error{
+		provider.StatusLegacy: provider.ErrLegacy, provider.StatusConflict: provider.ErrConflict,
 	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnvWithBox(t)
-			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+		t.Run(status, func(t *testing.T) {
+			env, hetzner, _ := setUp(t)
+			hetzner.addBox("mybox", status)
 
-			env.provider.destroyErr = tt.destroyErr
-
-			err := env.run("up", "mybox", "--recreate", "--yes", "--wait", "0")
-
-			if created := env.provider.upCalls == 1; created != tt.wantCreated {
-				t.Fatalf("up --recreate: error = %v, VM created = %v, want %v", err, created, tt.wantCreated)
+			for _, args := range [][]string{{"up", "mybox"}, {"down", "mybox"}, {"rm", "mybox", "--yes"}} {
+				if err := env.run(args...); !errors.Is(err, want) {
+					t.Errorf("%v = %v, want %v", args, err, want)
+				}
 			}
 
-			if !tt.wantCreated && (err == nil || !strings.Contains(err.Error(), "codebox rm mybox --forget")) {
-				t.Errorf("error = %v, want the refusal explained", err)
-			}
-
-			if tt.wantCreated && err != nil {
-				t.Errorf("up --recreate: %v", err)
+			if hetzner.calls() != "up=0 down=0 delete=0 destroy=0" {
+				t.Errorf("provider calls: %s, want none", hetzner.calls())
 			}
 		})
 	}
-}
-
-// runInBackground starts a command and returns a cancel function and a
-// channel delivering its result.
-func (e *testEnv) runInBackground(args ...string) (context.CancelFunc, <-chan error) {
-	ctx, cancel := context.WithCancel(context.Background())
-
-	e.root.SetArgs(append(args, "--data-dir", e.dataDir))
-
-	done := make(chan error, 1)
-
-	go func() {
-		done <- e.root.ExecuteContext(ctx)
-	}()
-
-	return cancel, done
 }

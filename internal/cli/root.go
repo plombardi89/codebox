@@ -32,9 +32,12 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	rootCmd := &cobra.Command{
 		Use:   "codebox",
 		Short: "Manage remote development environments",
-		Long: "codebox manages remote development VMs on Hetzner Cloud or Azure.\n\n" +
-			"Each box is a Fedora VM provisioned with cloud-init and reachable over SSH,\n" +
-			"with its own key pair and local state under the data directory.",
+		Long: "codebox manages development boxes: Fedora VMs on Hetzner Cloud or Azure, or\n" +
+			"podman containers on this machine.\n\n" +
+			"Each box joins your tailnet, and is reached there alone, with Tailscale SSH.\n" +
+			"codebox keeps no record of a box: its provider's labels on its resources, and\n" +
+			"the tailnet, say what it is, so every machine with the same credentials sees\n" +
+			"the same boxes.",
 		Version: version.Get().String(),
 		// Runtime failures are reported by the caller. Without these, cobra
 		// prints the error itself and then dumps the full usage block, which
@@ -80,21 +83,21 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		newUpCmd(reg, &dataDir, log),
 		newDownCmd(reg, &dataDir, log),
 		newRmCmd(reg, &dataDir, log),
-		newSSHCmd(reg, &dataDir, log),
-		newOpenCodeCmd(reg, &dataDir, log),
+		newSSHCmd(&dataDir, log),
+		newOpenCodeCmd(&dataDir, log),
 		newFileSyncCmd(&dataDir, log),
-		newAuthCmd(reg, &dataDir, log),
+		newAuthCmd(&dataDir, log),
 		newLsCmd(reg, &dataDir, log),
 	)
 
 	return rootCmd
 }
 
-// defaultDataDirectory resolves the default location for codebox state.
+// defaultDataDirectory resolves the default data directory, which holds
+// codebox's profiles, its ssh_config and known_hosts, and file sync's daemon.
 //
 // It does not fall back to the working directory when $HOME is unset: that
-// would scatter SSH private keys into whatever directory the user is in, and
-// make `codebox ls` list different boxes depending on where it runs.
+// would scatter codebox's files into whatever directory the user is in.
 func defaultDataDirectory() (string, error) {
 	if dir := os.Getenv("CODEBOX_DATA_DIR"); dir != "" {
 		return dir, nil
@@ -104,7 +107,7 @@ func defaultDataDirectory() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf(
 			"cannot determine the home directory (%w); "+
-				"set CODEBOX_DATA_DIR or pass --data-dir to choose where codebox stores state and SSH keys", err,
+				"set CODEBOX_DATA_DIR or pass --data-dir to choose where codebox keeps its files", err,
 		)
 	}
 

@@ -20,11 +20,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
-
-	"github.com/plombardi89/codebox/internal/provider"
 )
 
-func newAuthCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+func newAuthCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "auth",
 		Short: "Log a codebox in to the services its agents use",
@@ -34,12 +32,12 @@ func newAuthCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 		},
 	}
 
-	cmd.AddCommand(newAuthGitHubCmd(reg, dataDir, log))
+	cmd.AddCommand(newAuthGitHubCmd(dataDir, log))
 
 	return cmd
 }
 
-func newAuthGitHubCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+func newAuthGitHubCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "github <name>",
 		Short: "Log the GitHub CLI on a codebox in to GitHub",
@@ -63,9 +61,9 @@ func newAuthGitHubCmd(reg *provider.Registry, dataDir *string, log *slog.Logger)
 			"command line.\n\n" +
 			"Run it again to log in anew, for example with a new token.",
 		Args:              withBoxName(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeBoxNames(dataDir, log),
+		ValidArgsFunction: completeBoxNames(log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runAuthGitHub(cmd, args, reg, *dataDir, log)
+			return runAuthGitHub(cmd, args, *dataDir, log)
 		},
 	}
 
@@ -102,20 +100,18 @@ const ghLoginToken = "gh auth login --hostname github.com --git-protocol https -
 const tokenExpiryWarning = 7 * 24 * time.Hour
 
 func runAuthGitHub(
-	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+	cmd *cobra.Command, args []string, dataDir string, log *slog.Logger,
 ) error {
 	name := args[0]
-
-	st, err := loadRunningBox(dataDir, name)
-	if err != nil {
-		return err
-	}
 
 	withToken := boolFlag(cmd, "with-token")
 
 	// The token is read and checked before the box is reached, so that a
 	// wrong one fails at once rather than after a wait for SSH.
-	var token string
+	var (
+		token string
+		err   error
+	)
 
 	if withToken {
 		if token, err = readGitHubToken(cmd); err != nil {
@@ -141,12 +137,12 @@ func runAuthGitHub(
 		return err
 	}
 
-	host, err := connectAddress(cmd, dataDir, st, timeout, setUpByCloudInit(reg, st), log)
+	peer, err := connectBox(cmd, dataDir, name, timeout, log)
 	if err != nil {
 		return err
 	}
 
-	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{}, log)
+	target, err := boxSSHTarget(dataDir, name, peer, sshRoute{})
 	if err != nil {
 		return err
 	}

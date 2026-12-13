@@ -5,12 +5,12 @@ import (
 )
 
 // TestRequireID guards the VM creation chain. Every ARM response field is a
-// pointer, and a nil NSG ID in particular would produce a NIC with no
-// security group attached -- a VM with no SSH firewall rule at all.
+// pointer, and a public IP or NIC reported as created with no ID must stop
+// the create, rather than panic deep in a later call.
 func TestRequireID(t *testing.T) {
 	t.Parallel()
 
-	if _, err := requireID(nil, "network security group"); err == nil {
+	if _, err := requireID(nil, "network interface"); err == nil {
 		t.Fatal("requireID(nil) = nil error, want an error rather than a later nil-pointer panic")
 	}
 }

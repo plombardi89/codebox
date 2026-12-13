@@ -62,6 +62,16 @@ func addWaitFlag(cmd *cobra.Command, defaultValue string) {
 		`wait for SSH to become ready, e.g. "30s" or "5m"; "0" disables waiting`)
 }
 
+// addProviderFlag registers --provider, which chooses a provider by name,
+// with def as its default, and its completion.
+func addProviderFlag(cmd *cobra.Command, reg *provider.Registry, def, usage string) {
+	cmd.Flags().String("provider", def, fmt.Sprintf("%s (one of: %s)", usage, strings.Join(reg.Names(), ", ")))
+
+	if err := cmd.RegisterFlagCompletionFunc("provider", completeProviderNames(reg)); err != nil {
+		panic(err) // Only fails if the flag is undefined, which is a programming error.
+	}
+}
+
 // registerProviderFlags registers every provider's flags on cmd, so a command
 // that calls a box's provider can parse its configuration.
 func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {

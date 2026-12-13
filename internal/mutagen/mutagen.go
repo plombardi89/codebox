@@ -22,7 +22,7 @@ import (
 	"strings"
 
 	"github.com/plombardi89/codebox/internal/boxname"
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/lock"
 )
 
 // Streams are the destinations for a mutagen child process's output.
@@ -113,7 +113,7 @@ func (d *Daemon) Prepare() error {
 		return err
 	}
 
-	if err := writeWrappers(d.binDir(), d.sshConfig()); err != nil {
+	if err := writeWrappers(d.binDir(), d.dataDir); err != nil {
 		return err
 	}
 
@@ -171,7 +171,7 @@ type CreateOpts struct {
 	Box        string // the box's name
 	LocalPath  string
 	RemotePath string
-	HostAlias  string // SSH config host alias (e.g. "codebox-mybox.<keyid>")
+	HostAlias  string // SSH config host alias (e.g. "codebox-mybox.<node>")
 	SyncMode   string // e.g. "two-way-safe"
 }
 
@@ -220,15 +220,15 @@ func (d *Daemon) StopSessions(ctx context.Context, box string) error {
 // holds it while it creates sessions, which the daemon has none of until
 // then. It waits while another process holds it, until ctx is done.
 func (d *Daemon) Hold(ctx context.Context) (release func() error, err error) {
-	return state.LockMutagenWait(ctx, d.dataDir)
+	return lock.MutagenWait(ctx, d.dataDir)
 }
 
 // stopIfIdle stops the daemon if it has no session at all, unless another
 // codebox process holds it: one creating sessions has none until it has
 // created them.
 func (d *Daemon) stopIfIdle(ctx context.Context) (err error) {
-	unlock, err := state.LockMutagen(d.dataDir)
-	if errors.Is(err, state.ErrLocked) {
+	unlock, err := lock.Mutagen(d.dataDir)
+	if errors.Is(err, lock.ErrLocked) {
 		d.log.Debug("another codebox process is using file sync's mutagen daemon; leaving it running")
 
 		return nil

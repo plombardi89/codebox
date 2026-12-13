@@ -1,6 +1,7 @@
 package podman
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // exited is a command that exited with code.
@@ -31,10 +34,21 @@ type call struct {
 // scripted returns a podman CLI engine whose podman answers each command, by
 // its arguments joined with spaces, as answers says, and the commands it ran.
 // A command without an answer succeeds with no output.
+//
+// The file a build's --iidfile names is recorded as <iidfile>, and a build's
+// answer is written to it, as podman writes the ID of the image it built.
 func scripted(answers map[string]func() ([]byte, error)) (*podmanCLI, *[]call) {
 	var calls []call
 
 	return &podmanCLI{run: func(_ context.Context, stdin io.Reader, args ...string) ([]byte, error) {
+		args = slices.Clone(args)
+
+		var iidfile string
+
+		if i := slices.Index(args, "--iidfile"); i >= 0 && i+1 < len(args) {
+			iidfile, args[i+1] = args[i+1], "<iidfile>"
+		}
+
 		c := call{args: strings.Join(args, " ")}
 
 		if stdin != nil {
@@ -48,11 +62,17 @@ func scripted(answers map[string]func() ([]byte, error)) (*podmanCLI, *[]call) {
 
 		calls = append(calls, c)
 
-		if answer, ok := answers[c.args]; ok {
-			return answer()
+		answer, ok := answers[c.args]
+		if !ok {
+			return nil, nil
 		}
 
-		return nil, nil
+		out, err := answer()
+		if iidfile != "" && err == nil {
+			return nil, os.WriteFile(iidfile, out, 0o600)
+		}
+
+		return out, err
 	}}, &calls
 }
 
@@ -69,7 +89,10 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 		"container exists c1": answer(""),
 		"container inspect --format json c1": answer(
 			`[{"Id":"c1id","Name":"codebox-x","State":{"Status":"running"},"Config":{"Labels":{"a":"b"}},` +
-				`"NetworkSettings":{"Networks":{"codebox-x":{},"podman":{}}},"EffectiveCaps":["CAP_CHOWN"],"Image":"i1id"}]`),
+				`"NetworkSettings":{"Networks":{"codebox-x":{},"podman":{}}},"EffectiveCaps":["CAP_CHOWN"],"Image":"i1id",` +
+				`"Mounts":[{"Type":"volume","Name":"codebox-x-home","Source":"/v/codebox-x-home/_data",` +
+				`"Destination":"/home/dev","Driver":"local","RW":true},` +
+				`{"Type":"bind","Source":"/srv/codebox-x-tailscale","Destination":"/var/lib/tailscale"}]}]`),
 		"container exists gone": exitWith(1),
 		"volume exists v1":      answer(""),
 		"volume inspect --format json v1": answer(
@@ -94,7 +117,8 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 	c, err := cli.container(ctx, "c1")
 	if err != nil || c == nil || c.id != "c1id" || c.name != "codebox-x" || !c.running() || c.labels["a"] != "b" ||
 		!slices.Equal(c.networks, []string{"codebox-x", "podman"}) || !slices.Equal(c.caps, []string{"CAP_CHOWN"}) ||
-		c.image != "i1id" {
+		c.image != "i1id" ||
+		!slices.Equal(c.mounts, []mount{{"codebox-x-home", "/home/dev"}, {"", "/var/lib/tailscale"}}) {
 		t.Errorf("container = %+v, %v", c, err)
 	}
 
@@ -145,6 +169,76 @@ func TestPodmanCLI_LooksUp(t *testing.T) {
 	}
 }
 
+// TestPodmanCLI_Lists: what podman lists is read as it reports it, an image
+// once, with every name it has, however podman reports them; nothing listed
+// is no error.
+func TestPodmanCLI_Lists(t *testing.T) {
+	const (
+		id1 = "1111111111111111111111111111111111111111111111111111111111111111"
+		id2 = "2222222222222222222222222222222222222222222222222222222222222222"
+	)
+
+	cli, _ := scripted(map[string]func() ([]byte, error){
+		"ps --all --filter label=a=b --format json": answer(`[{"Id":"c1id","Names":["codebox-x"],"State":"exited",` +
+			`"Labels":{"a":"b"},"ImageID":"i1id","Networks":["podman","codebox-x"]},{"Id":"c2id","State":"running"}]`),
+		"volume ls --filter label=a=b --format json": answer(`[{"Name":"v1","Driver":"local","Labels":{"a":"b"}}]`),
+		"network ls --filter label=a=b --format json": answer(`[{"name":"n1","driver":"bridge","labels":{"a":"b"},` +
+			`"subnets":[{"subnet":"10.89.250.0/24"}]}]`),
+		"images --filter reference=localhost/codebox-* --format json": answer(`[` +
+			`{"Id":"` + id1 + `","Names":["localhost/codebox-x:111111111111"],"Labels":{"a":"b"},"Created":1700000000},` +
+			`{"Id":"` + id1 + `","Names":["localhost/codebox-x:111111111111","localhost/mine:1"],` +
+			`"RepoTags":["localhost/mine:1"]},` +
+			`{"Id":"` + id2 + `","RepoTags":["<none>:<none>"]}]`),
+		"ps --all --filter label=none --format json":             answer("\n"),
+		"volume ls --filter label=none --format json":            answer("[]"),
+		"network ls --filter label=none --format json":           answer(""),
+		"images --filter reference=localhost/none --format json": answer("[]\n"),
+	})
+
+	ctx := t.Context()
+
+	containers, err := cli.containers(ctx, "a=b")
+	if err != nil || len(containers) != 2 || containers[0].id != "c1id" || containers[0].name != "codebox-x" ||
+		containers[0].status != "exited" || containers[0].labels["a"] != "b" || containers[0].image != "i1id" ||
+		!slices.Equal(containers[0].networks, []string{"codebox-x", "podman"}) || containers[1].name != "" {
+		t.Errorf("containers = %+v, %v", containers, err)
+	}
+
+	volumes, err := cli.volumes(ctx, "a=b")
+	if err != nil || len(volumes) != 1 || volumes[0].name != "v1" || volumes[0].labels["a"] != "b" {
+		t.Errorf("volumes = %+v, %v", volumes, err)
+	}
+
+	networks, err := cli.labeledNetworks(ctx, "a=b")
+	if err != nil || len(networks) != 1 || networks[0].name != "n1" || networks[0].labels["a"] != "b" {
+		t.Errorf("networks = %+v, %v", networks, err)
+	}
+
+	images, err := cli.images(ctx, "localhost/codebox-*")
+	if err != nil || len(images) != 2 || images[0].id != id1 || images[0].labels["a"] != "b" ||
+		!images[0].created.Equal(time.Unix(1700000000, 0)) ||
+		!slices.Equal(images[0].tags, []string{"localhost/codebox-x:111111111111", "localhost/mine:1"}) ||
+		images[1].id != id2 || len(images[1].tags) != 0 {
+		t.Errorf("images = %+v, %v", images, err)
+	}
+
+	if got, err := cli.containers(ctx, "none"); err != nil || len(got) != 0 {
+		t.Errorf("containers, of none: %+v, %v", got, err)
+	}
+
+	if got, err := cli.volumes(ctx, "none"); err != nil || len(got) != 0 {
+		t.Errorf("volumes, of none: %+v, %v", got, err)
+	}
+
+	if got, err := cli.labeledNetworks(ctx, "none"); err != nil || len(got) != 0 {
+		t.Errorf("networks, of none: %+v, %v", got, err)
+	}
+
+	if got, err := cli.images(ctx, "localhost/none"); err != nil || len(got) != 0 {
+		t.Errorf("images, of none: %+v, %v", got, err)
+	}
+}
+
 // TestPodmanCLI_LookupFailures: podman failing, rather than finding nothing,
 // is an error, as is output it cannot read.
 func TestPodmanCLI_LookupFailures(t *testing.T) {
@@ -176,21 +270,71 @@ func TestPodmanCLI_LookupFailures(t *testing.T) {
 	if _, err := cli.network(ctx, "dual"); err == nil {
 		t.Error("network: two subnets, want an error")
 	}
+
+	cli, _ = scripted(map[string]func() ([]byte, error){
+		"ps --all --filter label=a=b --format json":      answer("not json"),
+		"volume ls --filter label=a=b --format json":     exitWith(125),
+		"network ls --filter label=a=b --format json":    answer("{"),
+		"images --filter reference=broken --format json": answer(`[{"Id":1}]`),
+		"network ls --format json":                       exitWith(125),
+		"system connection list --format json":           exitWith(125),
+		"unreadable":                                     answer("["),
+	})
+
+	if _, err := cli.containers(ctx, "a=b"); err == nil || !strings.Contains(err.Error(), "reading 'podman ps'") {
+		t.Errorf("containers: %v, want the output unreadable", err)
+	}
+
+	if _, err := cli.volumes(ctx, "a=b"); exitCode(err) != 125 {
+		t.Errorf("volumes: error = %v, want podman's failure", err)
+	}
+
+	if _, err := cli.labeledNetworks(ctx, "a=b"); err == nil ||
+		!strings.Contains(err.Error(), "reading 'podman network ls'") {
+		t.Errorf("networks: %v, want the output unreadable", err)
+	}
+
+	if _, err := cli.images(ctx, "broken"); err == nil || !strings.Contains(err.Error(), "reading 'podman images'") {
+		t.Errorf("images: %v, want the output unreadable", err)
+	}
+
+	if _, err := cli.networks(ctx); exitCode(err) != 125 {
+		t.Errorf("networks: error = %v, want podman's failure", err)
+	}
+
+	if _, err := cli.connections(ctx); exitCode(err) != 125 {
+		t.Errorf("connections: error = %v, want podman's failure", err)
+	}
+
+	if err := cli.list(ctx, &[]volume{}, "unreadable"); err == nil || !strings.Contains(err.Error(), "'podman unreadable'") {
+		t.Errorf("list: %v, want the output unreadable", err)
+	}
 }
 
 func TestPodmanCLI_Changes(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 	cli, calls := scripted(map[string]func() ([]byte, error){
+		"build --pull=newer --iidfile <iidfile> --label a=1 --label b=2 -": answer("sha256:" + id + "\n"),
 		"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
 			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
-			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k": answer(
+			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale " + id: answer(
 			"c1id\n"),
 	})
 
 	ctx := t.Context()
 	labels := map[string]string{"b": "2", "a": "1"}
 
-	if err := cli.build(ctx, "localhost/codebox-x:k", labels, "FROM scratch\n"); err != nil {
-		t.Fatalf("build: %v", err)
+	if built, err := cli.build(ctx, labels, "FROM scratch\n"); err != nil || built != id {
+		t.Fatalf("build = %q, %v; want %q", built, err, id)
+	}
+
+	if err := cli.tag(ctx, id, "localhost/codebox-x:0123456789ab"); err != nil {
+		t.Fatalf("tag: %v", err)
+	}
+
+	if err := cli.untag(ctx, id, "localhost/codebox-x:0123456789ab"); err != nil {
+		t.Fatalf("untag: %v", err)
 	}
 
 	if err := cli.createVolume(ctx, "codebox-x-home", labels); err != nil {
@@ -204,13 +348,13 @@ func TestPodmanCLI_Changes(t *testing.T) {
 		t.Fatalf("createNetwork: %v", err)
 	}
 
-	id, err := cli.createContainer(ctx, containerSpec{
-		name: "codebox-x", hostname: "codebox-x", image: "localhost/codebox-x:k", network: "codebox-x",
+	cid, err := cli.createContainer(ctx, containerSpec{
+		name: "codebox-x", hostname: "codebox-x", image: id, network: "codebox-x",
 		capDrop: []string{"NET_ADMIN", "NET_RAW"}, labels: labels,
 		mounts: []mount{{"codebox-x-home", "/home/dev"}, {"codebox-x-tailscale", "/var/lib/tailscale"}},
 	})
-	if err != nil || id != "c1id" {
-		t.Fatalf("createContainer = %q, %v", id, err)
+	if err != nil || cid != "c1id" {
+		t.Fatalf("createContainer = %q, %v", cid, err)
 	}
 
 	for _, err := range []error{
@@ -218,7 +362,7 @@ func TestPodmanCLI_Changes(t *testing.T) {
 		cli.stop(ctx, "c1id"),
 		cli.removeContainer(ctx, "c1id"),
 		cli.removeVolume(ctx, "codebox-x-home"),
-		cli.removeImage(ctx, "localhost/codebox-x:k"),
+		cli.removeImage(ctx, "localhost/codebox-x:0123456789ab"),
 		cli.removeNetwork(ctx, "codebox-x"),
 	} {
 		if err != nil {
@@ -235,18 +379,20 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 
 	want := []call{
-		{"build --pull=newer --tag localhost/codebox-x:k --label a=1 --label b=2 -", "FROM scratch\n"},
+		{"build --pull=newer --iidfile <iidfile> --label a=1 --label b=2 -", "FROM scratch\n"},
+		{"tag " + id + " localhost/codebox-x:0123456789ab", ""},
+		{"untag " + id + " localhost/codebox-x:0123456789ab", ""},
 		{"volume create --label a=1 --label b=2 codebox-x-home", ""},
 		{"network create --label m=true --subnet 10.89.250.0/24 --gateway 10.89.250.1 --ip-range 10.89.250.0/25 " +
 			"--route 10.0.0.0/8,10.89.250.254 --route 100.64.0.0/10,10.89.250.254 codebox-x", ""},
 		{"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
 			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
-			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale localhost/codebox-x:k", ""},
+			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale " + id, ""},
 		{"start c1id", ""},
 		{"stop --time 30 c1id", ""},
 		{"rm --force --time 30 c1id", ""},
 		{"volume rm codebox-x-home", ""},
-		{"image rm localhost/codebox-x:k", ""},
+		{"image rm localhost/codebox-x:0123456789ab", ""},
 		{"network rm codebox-x", ""},
 		{"exec --interactive c1id sh -c cat", "secret"},
 		{"exec c1id tailscale logout", ""},
@@ -254,6 +400,41 @@ func TestPodmanCLI_Changes(t *testing.T) {
 
 	if !slices.Equal(*calls, want) {
 		t.Errorf("podman ran\n%q\nwant\n%q", *calls, want)
+	}
+}
+
+// TestPodmanCLI_BuildFailures: a build that fails, or reports no image ID,
+// is an error, and leaves nothing of codebox's behind.
+func TestPodmanCLI_BuildFailures(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+
+	const build = "build --pull=newer --iidfile <iidfile> -"
+
+	for name, tt := range map[string]struct {
+		answer func() ([]byte, error)
+		exit   int
+	}{
+		"podman fails":   {answer: exitWith(125), exit: 125},
+		"no ID":          {answer: answer("")},
+		"not an ID":      {answer: answer("sha256:0123\n")},
+		"no ID file":     {},
+		"an ID in upper": {answer: answer(strings.Repeat("A", 64))},
+	} {
+		answers := map[string]func() ([]byte, error){}
+		if tt.answer != nil {
+			answers[build] = tt.answer
+		}
+
+		cli, _ := scripted(answers)
+
+		if id, err := cli.build(t.Context(), nil, "FROM scratch\n"); err == nil || exitCode(err) != cmp.Or(tt.exit, -1) {
+			t.Errorf("%s: build = %q, %v; want it to fail", name, id, err)
+		}
+	}
+
+	if left, err := os.ReadDir(tmp); err != nil || len(left) != 0 {
+		t.Errorf("left %v in the temporary directory (%v), want nothing", left, err)
 	}
 }
 
@@ -592,8 +773,9 @@ func TestRunPodman(t *testing.T) {
 	t.Run("not installed", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 
-		if _, err := runPodman(t.Context(), nil, "ps"); !errors.Is(err, errNoPodman) {
-			t.Errorf("error = %v, want errNoPodman", err)
+		if _, err := runPodman(t.Context(), nil, "ps"); !errors.Is(err, errNoPodman) ||
+			!errors.Is(err, provider.ErrNotConfigured) {
+			t.Errorf("error = %v, want errNoPodman, which is podman not configured", err)
 		}
 	})
 }

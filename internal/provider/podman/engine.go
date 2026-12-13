@@ -10,11 +10,14 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // engine is what runs boxes: podman, or a fake in tests. Every method that
@@ -24,6 +27,19 @@ type engine interface {
 	volume(ctx context.Context, name string) (*volume, error)
 	image(ctx context.Context, ref string) (*image, error)
 	network(ctx context.Context, name string) (*network, error)
+
+	// containers returns every container, running or not, volumes every
+	// volume, and labeledNetworks every network, labeled label, a
+	// "key=value" pair, as podman lists them: a container without its
+	// capabilities, and a network with its name and labels alone.
+	containers(ctx context.Context, label string) ([]container, error)
+	volumes(ctx context.Context, label string) ([]volume, error)
+	labeledNetworks(ctx context.Context, label string) ([]network, error)
+
+	// images returns every image with a name reference matches, as podman
+	// matches it: a repository's name matches each of its tags, and '*'
+	// anything but a '/'.
+	images(ctx context.Context, reference string) ([]image, error)
 
 	// networks returns every podman network.
 	networks(ctx context.Context) ([]network, error)
@@ -35,9 +51,16 @@ type engine interface {
 
 	createNetwork(ctx context.Context, spec network) error
 
-	// build builds the image tag from containerfile, with no build context,
-	// labeled with labels.
-	build(ctx context.Context, tag string, labels map[string]string, containerfile string) error
+	// build builds an image from containerfile, with no build context,
+	// labeled with labels, and returns its ID. The image has no name: the
+	// caller tags it.
+	build(ctx context.Context, labels map[string]string, containerfile string) (string, error)
+
+	// tag gives the image id the name tag, which podman takes from any other
+	// image that has it, and untag takes it from the image id, which must
+	// have it.
+	tag(ctx context.Context, id, tag string) error
+	untag(ctx context.Context, id, tag string) error
 	createVolume(ctx context.Context, name string, labels map[string]string) error
 
 	// createContainer creates a container, without starting it, and
@@ -62,6 +85,10 @@ type engine interface {
 
 	removeContainer(ctx context.Context, id string) error
 	removeVolume(ctx context.Context, name string) error
+
+	// removeImage removes the image ref names, unless a container uses it,
+	// or, named by its ID, it has more than one tag; named by a tag, one
+	// that has others is only untagged.
 	removeImage(ctx context.Context, ref string) error
 	removeNetwork(ctx context.Context, name string) error
 }
@@ -99,6 +126,11 @@ type container struct {
 
 	// image is the ID of the image it was made from.
 	image string
+
+	// mounts are what it mounts, and where, as podman reports them: a
+	// volume by its name, and anything else, a host directory say, with no
+	// volume.
+	mounts []mount
 }
 
 // running reports whether the container is running.
@@ -126,6 +158,9 @@ type image struct {
 
 	// tags are the names it has, if any.
 	tags []string
+
+	// created is when it was built, as engine.images reports it.
+	created time.Time
 }
 
 // network is a podman network, as an engine reports it, or as one is
@@ -160,7 +195,8 @@ type containerSpec struct {
 	mounts []mount
 }
 
-// mount is a volume mounted in a container.
+// mount is a volume mounted in a container, by its name, and where. A mount
+// of something else has no volume.
 type mount struct {
 	volume, path string
 }
@@ -181,9 +217,10 @@ func newPodmanCLI() *podmanCLI {
 	return &podmanCLI{run: runPodman}
 }
 
-// errNoPodman reports that podman is not installed.
-var errNoPodman = errors.New("podman is not installed: install it to run codeboxes on this machine " +
-	"(see https://podman.io/docs/installation)")
+// errNoPodman reports that podman is not installed: no box of the
+// provider's is looked for, which is not a failed search.
+var errNoPodman = fmt.Errorf("podman is not installed (to run codeboxes on this machine, install it: see "+
+	"https://podman.io/docs/installation): %w", provider.ErrNotConfigured)
 
 // runPodman runs the podman command.
 func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {
@@ -447,6 +484,11 @@ func (p *podmanCLI) container(ctx context.Context, ref string) (*container, erro
 		}
 		EffectiveCaps []string
 		Image         string
+		Mounts        []struct {
+			Type        string
+			Name        string
+			Destination string
+		}
 	}
 
 	if err := p.inspect(ctx, "container", ref, &found); err != nil || len(found) == 0 {
@@ -455,9 +497,21 @@ func (p *podmanCLI) container(ctx context.Context, ref string) (*container, erro
 
 	c := found[0]
 
+	mounts := make([]mount, len(c.Mounts))
+
+	for i, m := range c.Mounts {
+		mounts[i].path = m.Destination
+
+		// A host directory's name, or an image's, is not a volume's.
+		if m.Type == "volume" {
+			mounts[i].volume = m.Name
+		}
+	}
+
 	return &container{
 		id: c.ID, name: c.Name, status: c.State.Status, labels: c.Config.Labels,
 		networks: slices.Sorted(maps.Keys(c.NetworkSettings.Networks)), caps: c.EffectiveCaps, image: c.Image,
+		mounts: mounts,
 	}, nil
 }
 
@@ -535,15 +589,10 @@ func (p *podmanCLI) network(ctx context.Context, name string) (*network, error) 
 }
 
 func (p *podmanCLI) networks(ctx context.Context) ([]network, error) {
-	data, err := p.run(ctx, nil, "network", "ls", "--format", "json")
-	if err != nil {
-		return nil, err
-	}
-
 	var found []networkJSON
 
-	if err := json.Unmarshal(data, &found); err != nil {
-		return nil, fmt.Errorf("reading 'podman network ls': %w", err)
+	if err := p.list(ctx, &found, "network", "ls", "--format", "json"); err != nil {
+		return nil, err
 	}
 
 	var all []network
@@ -553,6 +602,128 @@ func (p *podmanCLI) networks(ctx context.Context) ([]network, error) {
 		// two is not this command's business.
 		for _, s := range j.Subnets {
 			all = append(all, network{name: j.Name, subnet: s.Subnet})
+		}
+	}
+
+	return all, nil
+}
+
+// list runs podman with args, a command that lists what it finds as JSON,
+// and reads that into out, a slice.
+func (p *podmanCLI) list(ctx context.Context, out any, args ...string) error {
+	data, err := p.run(ctx, nil, args...)
+	if err != nil {
+		return err
+	}
+
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+
+	if err := json.Unmarshal(data, out); err != nil {
+		command := args
+		if i := slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "-") }); i >= 0 {
+			command = args[:i]
+		}
+
+		return fmt.Errorf("reading 'podman %s': %w", strings.Join(command, " "), err)
+	}
+
+	return nil
+}
+
+func (p *podmanCLI) containers(ctx context.Context, label string) ([]container, error) {
+	var found []struct {
+		ID       string `json:"Id"`
+		Names    []string
+		State    string
+		Labels   map[string]string
+		ImageID  string
+		Networks []string
+	}
+
+	if err := p.list(ctx, &found, "ps", "--all", "--filter", "label="+label, "--format", "json"); err != nil {
+		return nil, err
+	}
+
+	all := make([]container, len(found))
+
+	for i, c := range found {
+		all[i] = container{
+			id: c.ID, status: c.State, labels: c.Labels, image: c.ImageID,
+			networks: slices.Sorted(slices.Values(c.Networks)),
+		}
+
+		if len(c.Names) > 0 {
+			all[i].name = c.Names[0]
+		}
+	}
+
+	return all, nil
+}
+
+func (p *podmanCLI) volumes(ctx context.Context, label string) ([]volume, error) {
+	var found []struct {
+		Name   string
+		Labels map[string]string
+	}
+
+	if err := p.list(ctx, &found, "volume", "ls", "--filter", "label="+label, "--format", "json"); err != nil {
+		return nil, err
+	}
+
+	all := make([]volume, len(found))
+	for i, v := range found {
+		all[i] = volume{name: v.Name, labels: v.Labels}
+	}
+
+	return all, nil
+}
+
+func (p *podmanCLI) labeledNetworks(ctx context.Context, label string) ([]network, error) {
+	var found []networkJSON
+
+	if err := p.list(ctx, &found, "network", "ls", "--filter", "label="+label, "--format", "json"); err != nil {
+		return nil, err
+	}
+
+	all := make([]network, len(found))
+	for i, j := range found {
+		all[i] = network{name: j.Name, labels: j.Labels}
+	}
+
+	return all, nil
+}
+
+// images lists the images, once each, with every name each has: podman
+// reports them as its names, and, in some releases, its tags, and lists an
+// image once for each of them in others.
+func (p *podmanCLI) images(ctx context.Context, reference string) ([]image, error) {
+	var found []struct {
+		ID       string `json:"Id"`
+		Names    []string
+		RepoTags []string
+		Labels   map[string]string
+		Created  int64
+	}
+
+	if err := p.list(ctx, &found, "images", "--filter", "reference="+reference, "--format", "json"); err != nil {
+		return nil, err
+	}
+
+	var all []image
+
+	for _, f := range found {
+		i := slices.IndexFunc(all, func(img image) bool { return img.id == f.ID })
+		if i < 0 {
+			all = append(all, image{id: f.ID, labels: f.Labels, created: time.Unix(f.Created, 0)})
+			i = len(all) - 1
+		}
+
+		for _, name := range slices.Concat(f.Names, f.RepoTags) {
+			if !strings.Contains(name, "<none>") && !slices.Contains(all[i].tags, name) {
+				all[i].tags = append(all[i].tags, name)
+			}
 		}
 	}
 
@@ -637,12 +808,57 @@ func labelArgs(labels map[string]string) []string {
 // build builds with --pull=newer: what podman built before is reused, as long
 // as the base image is the registry's latest, and built afresh, with newer
 // packages and tools, once Fedora publishes another.
-func (p *podmanCLI) build(ctx context.Context, tag string, labels map[string]string, containerfile string) error {
-	args := append([]string{"build", "--pull=newer", "--tag", tag}, labelArgs(labels)...)
+//
+// podman writes the ID of the image it built to the file --iidfile names, in
+// a directory of codebox's own: what it prints is the build's progress.
+func (p *podmanCLI) build(ctx context.Context, labels map[string]string, containerfile string) (string, error) {
+	dir, err := os.MkdirTemp("", "codebox-build-")
+	if err != nil {
+		return "", fmt.Errorf("making a directory for the ID of the image built: %w", err)
+	}
+
+	defer func() {
+		// One left behind is in the system's temporary directory, and
+		// holds nothing but an image's ID.
+		_ = os.RemoveAll(dir) //nolint:errcheck // See note above.
+	}()
+
+	iidfile := filepath.Join(dir, "image-id")
+	args := append([]string{"build", "--pull=newer", "--iidfile", iidfile}, labelArgs(labels)...)
 
 	// "-" reads the Containerfile from standard input, with no context:
 	// nothing of the directory codebox runs in is sent to the build.
-	_, err := p.run(ctx, strings.NewReader(containerfile), append(args, "-")...)
+	if _, err := p.run(ctx, strings.NewReader(containerfile), append(args, "-")...); err != nil {
+		return "", err
+	}
+
+	data, err := os.ReadFile(iidfile) //nolint:gosec // G304: a file in codebox's own temporary directory.
+	if err != nil {
+		return "", fmt.Errorf("reading the ID of the image built: %w", err)
+	}
+
+	id := strings.TrimPrefix(strings.TrimSpace(string(data)), "sha256:")
+	if !isImageID(id) {
+		return "", fmt.Errorf("podman build reported %q as the ID of the image built, which is not an image ID", data)
+	}
+
+	return id, nil
+}
+
+// isImageID reports whether id is an image's ID, as podman reports it: 64
+// lowercase hex digits.
+func isImageID(id string) bool {
+	return len(id) == 64 && strings.Trim(id, "0123456789abcdef") == ""
+}
+
+func (p *podmanCLI) tag(ctx context.Context, id, tag string) error {
+	_, err := p.run(ctx, nil, "tag", id, tag)
+
+	return err
+}
+
+func (p *podmanCLI) untag(ctx context.Context, id, tag string) error {
+	_, err := p.run(ctx, nil, "untag", id, tag)
 
 	return err
 }

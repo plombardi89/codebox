@@ -21,8 +21,8 @@ func TestCreate_GivesEachBoxANetworkOfItsOwn(t *testing.T) {
 	// The user's own network, in the pool.
 	e.nets["mine"] = &network{name: "mine", subnet: "10.89.128.0/24"}
 
-	first, second := newRequest(t), newRequest(t)
-	second.Box.Name = "other"
+	first, second := newRequest(), newRequest()
+	second.Box = &provider.Box{Name: "other", Provider: Name}
 
 	for _, req := range []provider.Request{first, second} {
 		if err := p.Up(t.Context(), req); err != nil {
@@ -33,20 +33,20 @@ func TestCreate_GivesEachBoxANetworkOfItsOwn(t *testing.T) {
 	subnets := map[string]bool{}
 
 	for _, req := range []provider.Request{first, second} {
-		st := req.Box
-		name := resourceNames(st.Name, req.KeyID).network
+		box := req.Box
+		name := resourceNames(box.Name).network
 		n := e.nets[name]
 
-		if n == nil || st.ProviderData[KeyNetwork] != name || !provider.OwnedBy(n.labels, st.Name, req.KeyID) {
-			t.Fatalf("%s: network %+v, recorded %q", st.Name, n, st.ProviderData[KeyNetwork])
+		if n == nil || box.Resources[KeyNetwork] != name || !ownedAs(n.labels, box.Name, kindNetwork) {
+			t.Fatalf("%s: network %+v, recorded %q", box.Name, n, box.Resources[KeyNetwork])
 		}
 
 		if err := checkNetwork(n); err != nil {
-			t.Errorf("%s: %v", st.Name, err)
+			t.Errorf("%s: %v", box.Name, err)
 		}
 
-		if got := e.containers[st.VMID].networks; !slices.Equal(got, []string{name}) {
-			t.Errorf("%s: container on %v, want %s alone", st.Name, got, name)
+		if got := e.ctrs[box.VMID].networks; !slices.Equal(got, []string{name}) {
+			t.Errorf("%s: container on %v, want %s alone", box.Name, got, name)
 		}
 
 		subnets[n.subnet] = true
@@ -56,19 +56,23 @@ func TestCreate_GivesEachBoxANetworkOfItsOwn(t *testing.T) {
 		t.Errorf("subnets %v, want two of the boxes' own, none the user's", subnets)
 	}
 
+	first = again(t, p, first)
+
 	if err := p.DestroyVM(t.Context(), existing(first)); err != nil {
 		t.Fatal(err)
 	}
 
-	if e.nets[resourceNames("mybox", first.KeyID).network] == nil {
+	if e.nets[resourceNames("mybox").network] == nil {
 		t.Error("DestroyVM removed the box's network")
 	}
+
+	first = again(t, p, first)
 
 	if err := p.Delete(t.Context(), existing(first)); err != nil {
 		t.Fatal(err)
 	}
 
-	if e.nets[resourceNames("mybox", first.KeyID).network] != nil || first.Box.ProviderData[KeyNetwork] != "" {
+	if e.nets[resourceNames("mybox").network] != nil || first.Box.Resources[KeyNetwork] != "" {
 		t.Error("Delete left the box's network")
 	}
 }
@@ -87,13 +91,13 @@ func TestCreate_ASubnetTakenMeanwhile(t *testing.T) {
 		}
 	}
 
-	req := newRequest(t)
+	req := newRequest()
 
 	if err := p.Up(t.Context(), req); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if got := e.nets[req.Box.ProviderData[KeyNetwork]].subnet; got != "10.89.129.0/24" {
+	if got := e.nets[req.Box.Resources[KeyNetwork]].subnet; got != "10.89.129.0/24" {
 		t.Errorf("subnet %s, want the next free one", got)
 	}
 }
@@ -102,7 +106,7 @@ func TestFreeSubnet_NoneLeft(t *testing.T) {
 	p, e := newTestProvider()
 	e.nets["all"] = &network{name: "all", subnet: networkPool.String()}
 
-	if err := p.Up(t.Context(), newRequest(t)); !errors.Is(err, errNoSubnet) {
+	if err := p.Up(t.Context(), newRequest()); !errors.Is(err, errNoSubnet) {
 		t.Errorf("Up = %v, want errNoSubnet", err)
 	}
 }
@@ -123,14 +127,15 @@ func TestNetwork_ChangedIsRefused(t *testing.T) {
 		"a route more":               func(n *network) { n.routes = append(n.routes, route{"192.168.0.0/24", "10.89.128.1"}) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			req := newRequest(t)
+			req := newRequest()
 			p, e := created(t, req)
+			req = again(t, p, req)
 
 			if err := p.Down(t.Context(), existing(req)); err != nil {
 				t.Fatal(err)
 			}
 
-			change(e.nets[req.Box.ProviderData[KeyNetwork]])
+			change(e.nets[req.Box.Resources[KeyNetwork]])
 
 			writes := e.writeCount()
 
@@ -143,8 +148,17 @@ func TestNetwork_ChangedIsRefused(t *testing.T) {
 				}
 			}
 
-			if e.writeCount() != writes || e.containers[req.Box.VMID].running() {
+			if e.writeCount() != writes || e.ctrs[req.Box.VMID].running() {
 				t.Error("the box's container was started, or something changed")
+			}
+
+			// Nor is the box's container made again on it.
+			if err := p.DestroyVM(t.Context(), existing(req)); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := p.Up(t.Context(), again(t, p, req)); !errors.Is(err, errUnsafeNetwork) || len(e.ctrs) != 0 {
+				t.Errorf("creating Up = %v, %d containers; want errUnsafeNetwork, and none made", err, len(e.ctrs))
 			}
 		})
 	}
@@ -158,7 +172,7 @@ func TestContainer_KeptOffTheNetworks(t *testing.T) {
 	p, e := newTestProvider()
 	e.caps = append(e.caps, "CAP_NET_ADMIN", "CAP_NET_RAW")
 
-	req := newRequest(t)
+	req := newRequest()
 
 	if err := p.Up(t.Context(), req); err != nil {
 		t.Fatalf("Up with podman adding CAP_NET_ADMIN: %v", err)
@@ -174,13 +188,13 @@ func TestContainer_KeptOffTheNetworks(t *testing.T) {
 		"another network too": func(c *container) { c.networks = append(c.networks, "podman") },
 		"CAP_NET_ADMIN":       func(c *container) { c.caps = append(c.caps, "CAP_NET_ADMIN") },
 	} {
-		c := e.containers[id]
+		c := e.ctrs[id]
 		before := *c
 
 		change(c)
 		c.status = "exited"
 
-		if err := p.Up(t.Context(), existing(req)); !errors.Is(err, errUnsafeContainer) || c.running() {
+		if err := p.Up(t.Context(), existing(again(t, p, req))); !errors.Is(err, errUnsafeContainer) || c.running() {
 			t.Errorf("%s: Up = %v, running %v; want it refused, not started", name, err, c.running())
 		}
 

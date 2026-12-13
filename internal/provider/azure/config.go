@@ -6,14 +6,12 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	"github.com/spf13/pflag"
 
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // Defaults for the flags this provider registers.
@@ -71,41 +69,43 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 	return cfg, nil
 }
 
-// configFrom extracts this provider's configuration from a request, falling
-// back to defaults when a caller supplied none.
-func configFrom(req provider.Request) (*Config, error) {
-	if req.Config == nil {
+// configOf returns cfg as this provider's configuration, or the defaults
+// when a caller supplied none.
+func configOf(cfg provider.Config) (*Config, error) {
+	if cfg == nil {
 		return &Config{VMSize: DefaultVMSize, Location: DefaultLocation}, nil
 	}
 
-	cfg, ok := req.Config.(*Config)
+	c, ok := cfg.(*Config)
 	if !ok {
-		return nil, fmt.Errorf("azure: unexpected config type %T", req.Config)
+		return nil, fmt.Errorf("azure: unexpected config type %T", cfg)
 	}
 
-	return cfg, nil
+	return c, nil
 }
 
 // resolveSubscriptionID picks the subscription to operate in.
 //
-// A box's recorded subscription always wins, because that is where its
-// resources are. A flag that disagrees with it is an error, not a choice: in
-// another subscription 'rm' would find no group, take the box as already
-// gone, and delete its local state while the real group kept running.
+// The subscription Find found a box in always wins, because that is where
+// its resources are. A flag that disagrees with it is an error, not a
+// choice: in another subscription the box's resource group is not found, so
+// 'rm' would take the box as gone already while its VM kept running.
 //
-// The flag, then the environment, apply only to boxes not yet created.
-func resolveSubscriptionID(cfg *Config, st *state.Box) (string, error) {
+// The flag, then the environment, apply to looking for boxes, and to boxes
+// not yet created. With neither, this machine has no subscription to look
+// in, and the provider is not configured (provider.ErrNotConfigured).
+func resolveSubscriptionID(cfg *Config, box *provider.Box) (string, error) {
 	flag := cfg.SubscriptionID
 
-	if st != nil {
-		if recorded := st.ProviderData[KeySubscriptionID]; recorded != "" {
-			if flag != "" && !strings.EqualFold(flag, recorded) {
+	if box != nil {
+		if found := box.Resources[KeySubscriptionID]; found != "" {
+			if flag != "" && !strings.EqualFold(flag, found) {
 				return "", fmt.Errorf(
 					"box %q lives in subscription %s, but --azure-subscription-id is %s; "+
-						"omit the flag to operate on this box", st.Name, recorded, flag)
+						"omit the flag to operate on this box", box.Name, found, flag)
 			}
 
-			return recorded, nil
+			return found, nil
 		}
 	}
 
@@ -117,33 +117,38 @@ func resolveSubscriptionID(cfg *Config, st *state.Box) (string, error) {
 		return id, nil
 	}
 
-	return "", fmt.Errorf("azure subscription ID is required: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID")
+	return "", fmt.Errorf("no Azure subscription: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID: %w",
+		provider.ErrNotConfigured)
 }
 
 // clients holds the ARM clients for the subscription and credential a
 // request resolves to.
 type clients struct {
 	subID string
-	cred  azcore.TokenCredential
 
 	groups *armresources.ResourceGroupsClient
 	vms    *armcompute.VirtualMachinesClient
-	disks  *armcompute.DisksClient
 	skus   *armcompute.ResourceSKUsClient
 	vnets  *armnetwork.VirtualNetworksClient
 	pips   *armnetwork.PublicIPAddressesClient
 	nics   *armnetwork.InterfacesClient
 }
 
-// clientsFor resolves the subscription and credential for a request, and
-// builds the clients every operation on it uses.
-func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
-	cfg, err := configFrom(req)
+// clientsForConfig resolves the configuration cfg, and builds the clients for
+// looking for boxes with it.
+func (a *azureProvider) clientsForConfig(cfg provider.Config) (*clients, error) {
+	c, err := configOf(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	subID, err := resolveSubscriptionID(cfg, req.Box)
+	return a.clientsFor(c, nil)
+}
+
+// clientsFor resolves the subscription and credential for operating on box,
+// nil for none, with cfg, and builds the clients every operation on it uses.
+func (a *azureProvider) clientsFor(cfg *Config, box *provider.Box) (*clients, error) {
+	subID, err := resolveSubscriptionID(cfg, box)
 	if err != nil {
 		return nil, err
 	}
@@ -163,10 +168,8 @@ func (a *azureProvider) clientsFor(req provider.Request) (*clients, error) {
 
 	return &clients{
 		subID:  subID,
-		cred:   cred,
 		groups: resources.NewResourceGroupsClient(),
 		vms:    compute.NewVirtualMachinesClient(),
-		disks:  compute.NewDisksClient(),
 		skus:   compute.NewResourceSKUsClient(),
 		vnets:  network.NewVirtualNetworksClient(),
 		pips:   network.NewPublicIPAddressesClient(),

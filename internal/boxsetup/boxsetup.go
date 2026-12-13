@@ -16,17 +16,21 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 const (
-	// User is the account a box is used through.
-	User = state.DefaultUser
+	// User is the account a box is used through, on every box.
+	User = "dev"
 
 	// UserSudo is what User may run with sudo: anything, with no password,
 	// which User does not have.
 	UserSudo = "ALL=(ALL) NOPASSWD:ALL"
+
+	// PodmanMarker is a file a podman box's image has, and a VM does not: a
+	// podman box is set up as its image is built, and cloud-init, which sets
+	// up a VM, has nothing to say of it. What waits for a box to be ready
+	// asks cloud-init how a box's setup went unless the box has it.
+	PodmanMarker = "/etc/codebox/podman"
 
 	// OpenCodePort is the port the OpenCode server listens on, on the box's
 	// loopback interface.

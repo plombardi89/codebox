@@ -19,17 +19,16 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
-	"github.com/plombardi89/codebox/internal/provider"
 )
 
-func newOpenCodeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
+func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:               "opencode <name>",
 		Short:             "Attach to the OpenCode server running on a codebox",
 		Args:              withBoxName(cobra.ExactArgs(1)),
-		ValidArgsFunction: completeBoxNames(dataDir, log),
+		ValidArgsFunction: completeBoxNames(log),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runOpenCode(cmd, args, reg, *dataDir, log)
+			return runOpenCode(cmd, args, *dataDir, log)
 		},
 	}
 
@@ -43,16 +42,13 @@ func newOpenCodeCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *
 }
 
 func runOpenCode(
-	cmd *cobra.Command, args []string, reg *provider.Registry, dataDir string, log *slog.Logger,
+	cmd *cobra.Command, args []string, dataDir string, log *slog.Logger,
 ) error {
 	name := args[0]
 
-	st, err := loadRunningBox(dataDir, name)
-	if err != nil {
-		return err
-	}
-
 	localPort := mustFlag(cmd.Flags().GetInt("port"))
+
+	var err error
 
 	// A fixed default port could be held by another 'codebox opencode' or a
 	// local 'opencode serve', and the TUI would attach to that instead. A
@@ -79,12 +75,12 @@ func runOpenCode(
 		return err
 	}
 
-	host, err := connectAddress(cmd, dataDir, st, timeout, setUpByCloudInit(reg, st), log)
+	peer, err := connectBox(cmd, dataDir, name, timeout, log)
 	if err != nil {
 		return err
 	}
 
-	target, err := boxSSHTarget(cmd.Context(), dataDir, st, host, sshRoute{}, log)
+	target, err := boxSSHTarget(dataDir, name, peer, sshRoute{})
 	if err != nil {
 		return err
 	}

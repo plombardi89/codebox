@@ -1,13 +1,11 @@
 package azure
 
 import (
+	"maps"
 	"testing"
-
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/providertest"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 func TestConformance(t *testing.T) {
@@ -65,74 +63,163 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 
 func (c *cloud) Writes() int { return c.f.writeCount() }
 
-func (c *cloud) OnWrite(t *testing.T, fn func()) {
+// labeledAs reports whether tags mark a resource as the box name's, by this
+// codebox or an earlier one.
+func labeledAs(tags map[string]*string, name string) bool {
+	box, ok := provider.BoxOf(tagsOf(tags))
+
+	return ok && box == name
+}
+
+// relabelLocked replaces the tags of every resource labeled as the box
+// name's with what fn returns for them. c.f.mu must be held.
+func (c *cloud) relabelLocked(name string, fn func(map[string]string) map[string]string) {
+	relabel := func(tags *map[string]*string) {
+		if labeledAs(*tags, name) {
+			*tags = ptrTags(fn(tagsOf(*tags)))
+		}
+	}
+
+	for _, rg := range c.f.rgs {
+		relabel(&rg.Tags)
+	}
+
+	for _, v := range c.f.vms {
+		relabel(&v.vm.Tags)
+	}
+
+	for _, vnet := range c.f.vnets {
+		relabel(&vnet.Tags)
+	}
+
+	for _, pip := range c.f.pips {
+		relabel(&pip.Tags)
+	}
+
+	for _, nic := range c.f.nics {
+		relabel(&nic.Tags)
+	}
+}
+
+// boxVMLocked returns the key of the VM labeled as the box name's, failing
+// the test if there is none. c.f.mu must be held.
+func (c *cloud) boxVMLocked(t *testing.T, name string) string {
+	t.Helper()
+
+	for k, v := range c.f.vms {
+		if provider.OwnedBy(tagsOf(v.vm.Tags), name) {
+			return k
+		}
+	}
+
+	t.Fatalf("box %s has no VM", name)
+
+	return ""
+}
+
+func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
 	t.Helper()
 
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
 
-	c.f.onWrite = fn
-}
+	for _, v := range c.f.vms {
+		if !provider.OwnedBy(tagsOf(v.vm.Tags), name) {
+			continue
+		}
 
-// group returns the resource group a box's resources are in.
-func group(box *state.Box) string {
-	return rgPrefix + box.Name
-}
+		if v.powerState == "running" {
+			return providertest.VMRunning
+		}
 
-func (c *cloud) VM(t *testing.T, box *state.Box) providertest.VMState {
-	t.Helper()
-
-	switch power, ok := c.f.vm(group(box)); {
-	case !ok:
-		return providertest.VMAbsent
-	case power == "running":
-		return providertest.VMRunning
-	default:
 		return providertest.VMStopped
 	}
+
+	return providertest.VMAbsent
 }
 
-func (c *cloud) HasResources(t *testing.T, name, keyID string) bool {
+func (c *cloud) HasResources(t *testing.T, name string) bool {
 	t.Helper()
 
-	return c.f.hasResourceGroup(rgPrefix+name) && provider.OwnedBy(c.f.resourceGroupTags(rgPrefix+name), name, keyID)
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+
+	found := false
+
+	c.relabelLocked(name, func(tags map[string]string) map[string]string {
+		found = true
+
+		return tags
+	})
+
+	return found
 }
 
 // StopVM stops the box's VM as a shutdown from inside the guest does, which
 // leaves it allocated.
-func (c *cloud) StopVM(t *testing.T, box *state.Box) {
+func (c *cloud) StopVM(t *testing.T, name string) {
 	t.Helper()
-
-	c.f.setPowerState(group(box), "stopped")
-}
-
-func (c *cloud) DeleteVM(t *testing.T, box *state.Box) {
-	t.Helper()
-
-	c.f.deleteVM(group(box))
-}
-
-func (c *cloud) GiveToAnotherBox(t *testing.T, box *state.Box, keyID string) {
-	t.Helper()
-
-	tags := map[string]*string{tagUserID: to.Ptr(testObjectID)}
-
-	if keyID != "" {
-		for k, v := range provider.OwnerLabels(box.Name, keyID) {
-			tags[k] = to.Ptr(v)
-		}
-	}
 
 	c.f.mu.Lock()
 	defer c.f.mu.Unlock()
 
-	if rg, ok := c.f.rgs[key(group(box))]; ok {
-		rg.Tags = tags
-	}
+	c.f.vms[c.boxVMLocked(t, name)].powerState = "stopped"
 }
 
-func (c *cloud) DeleteEverything(t *testing.T, box *state.Box) {
+func (c *cloud) DeleteVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.f.deleteResourceGroup(group(box))
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+
+	k := c.boxVMLocked(t, name)
+
+	delete(c.f.vms, k)
+	delete(c.f.disks, k+"_osdisk_1")
+}
+
+func (c *cloud) GiveAway(t *testing.T, name string) {
+	t.Helper()
+
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+
+	c.relabelLocked(name, func(tags map[string]string) map[string]string {
+		out := maps.Clone(tags)
+		out[provider.LabelBox] = "someone-else"
+
+		return out
+	})
+}
+
+func (c *cloud) MakeLegacy(t *testing.T, name string) {
+	t.Helper()
+
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+
+	c.relabelLocked(name, func(map[string]string) map[string]string {
+		return map[string]string{provider.LabelManaged: "true", provider.LabelBox: name, "codebox-key": "0123456789abcdef"}
+	})
+}
+
+// Duplicate makes a second VM tagged as the box's in its resource group, as
+// a rebuild of the box on two machines at once could.
+func (c *cloud) Duplicate(t *testing.T, name string) {
+	t.Helper()
+
+	c.f.mu.Lock()
+	defer c.f.mu.Unlock()
+
+	v := c.f.vms[c.boxVMLocked(t, name)]
+
+	c.f.addVMLocked(resourceGroupOf(*v.vm.ID), "codebox-copy", "running", tagsOf(v.vm.Tags))
+}
+
+// Occupy reports that a box's create needs no name another resource could
+// have: its resource group and VM are given fresh ones.
+func (c *cloud) Occupy(t *testing.T, _ string) bool {
+	t.Helper()
+
+	return false
 }

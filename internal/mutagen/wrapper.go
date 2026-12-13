@@ -34,22 +34,32 @@ func (d *Daemon) binDir() string {
 	return filepath.Join(d.dir(), "bin")
 }
 
-// sshConfig is codebox's ssh_config, the one config file the daemon's ssh
-// and scp read.
-func (d *Daemon) sshConfig() string {
-	return sshconfig.ConfigPath(d.dataDir)
-}
-
 // writeWrappers writes, in bin, the ssh and scp mutagen's daemon runs. Each
-// runs the real one, as found on PATH now, with sshConfig as its only config
-// file, so the daemon reaches a box through its entry there and nothing
-// else, and with enough keepalives to ride out a short silence. One that is
-// already as it should be is left alone.
+// runs the real one, as found on PATH now, with dataDir's ssh_config as its
+// only config file, so the daemon reaches a box through its entry there and
+// nothing else, and with enough keepalives to ride out a short silence. One
+// that is already as it should be is left alone.
+//
+// Each is also told, on its command line, to check the box's host key, as
+// recorded in dataDir's known_hosts, and nothing else: a session connects
+// through the node alias of the box's machine when it was started, and once
+// the box's entry names another machine, that alias has no entry, and no
+// recorded key, and the session reaches no box.
 //
 // mutagen has no way to give ssh a config file or options of codebox's
 // choosing: it runs whatever ssh and scp are in MUTAGEN_SSH_PATH, which is
 // bin, with arguments of its own.
-func writeWrappers(bin, sshConfig string) error {
+func writeWrappers(bin, dataDir string) error {
+	knownHosts, err := sshconfig.QuotePath(sshconfig.KnownHostsPath(dataDir))
+	if err != nil {
+		return err
+	}
+
+	config, err := filepath.Abs(sshconfig.ConfigPath(dataDir))
+	if err != nil {
+		return fmt.Errorf("resolving the path of ssh_config: %w", err)
+	}
+
 	if err := os.MkdirAll(bin, wrapperPerm); err != nil {
 		return fmt.Errorf("creating %s: %w", bin, err)
 	}
@@ -65,7 +75,7 @@ func writeWrappers(bin, sshConfig string) error {
 		}
 
 		path := filepath.Join(bin, tool)
-		script := wrapperScript(program, sshConfig)
+		script := wrapperScript(program, config, knownHosts)
 
 		if err := writeIfChanged(path, script); err != nil {
 			return fmt.Errorf("writing %s, which file sync runs as %s: %w", path, tool, err)
@@ -97,11 +107,14 @@ func realProgram(tool, bin string) (string, error) {
 }
 
 // wrapperScript is a shell script that runs program with config as its only
-// config file, the keepalives of serverAliveCountMax, and the arguments it
-// was given. scp passes -F and -o on to the ssh it runs.
-func wrapperScript(program, config string) []byte {
+// config file, knownHosts, quoted as an OpenSSH option's value, as its only
+// known_hosts, checked strictly, the keepalives of serverAliveCountMax, and
+// the arguments it was given. scp passes -F and -o on to the ssh it runs.
+func wrapperScript(program, config, knownHosts string) []byte {
 	return fmt.Appendf(nil, "#!/bin/sh\n# Written by codebox, for the mutagen daemon of its data directory.\n"+
-		"exec %s -F %s -o ServerAliveCountMax=%d \"$@\"\n", shellQuote(program), shellQuote(config), serverAliveCountMax)
+		"exec %s -F %s -o StrictHostKeyChecking=yes -o %s -o GlobalKnownHostsFile=/dev/null "+
+		"-o ServerAliveCountMax=%d \"$@\"\n", shellQuote(program), shellQuote(config),
+		shellQuote("UserKnownHostsFile="+knownHosts), serverAliveCountMax)
 }
 
 // shellQuote quotes s for a POSIX shell, which takes everything between

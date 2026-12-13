@@ -3,6 +3,7 @@
 package podman
 
 import (
+	"path"
 	"slices"
 	"strings"
 
@@ -50,7 +51,8 @@ const tailscaleMTU = "1200"
 //
 // Tailscale runs in userspace mode, which needs no access to the host's
 // network devices, at tailscaleMTU. systemd runs as PID 1, and stops when
-// podman sends it the signal systemd takes for a clean shutdown.
+// podman sends it the signal systemd takes for a clean shutdown. The image
+// has boxsetup.PodmanMarker, which tells it from a cloud VM.
 func containerfile(cfg boxsetup.Config) (string, error) {
 	boxSteps, err := boxsetup.BoxSteps(cfg)
 	if err != nil {
@@ -78,7 +80,8 @@ func containerfile(cfg boxsetup.Config) (string, error) {
 		` && sed -i 's/^FLAGS=.*/FLAGS="--tun=userspace-networking"/' /etc/default/tailscaled` +
 		" && printf 'TS_DEBUG_MTU=" + tailscaleMTU + "\\n' >> /etc/default/tailscaled" +
 		" && systemctl enable tailscaled.service" +
-		" && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/" + user)
+		" && mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/" + user +
+		" && mkdir -p " + path.Dir(boxsetup.PodmanMarker) + " && touch " + boxsetup.PodmanMarker)
 
 	for _, step := range slices.Concat(boxsetup.Steps(), boxSteps) {
 		run(step.Script)

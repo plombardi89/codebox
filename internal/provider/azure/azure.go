@@ -2,7 +2,9 @@ package azure
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,8 +23,8 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 
 	"github.com/plombardi89/codebox/internal/boxname"
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // isNotFound reports whether err is an Azure API 404 Not Found response.
@@ -33,55 +35,111 @@ func isNotFound(err error) bool {
 }
 
 // errVMNotFound is returned by resumeVM when the box's VM no longer exists
-// in Azure (e.g. manually deleted). The caller falls through to the full
-// create path.
+// in Azure (e.g. manually deleted). The caller takes the box as having no
+// VM.
 var errVMNotFound = errors.New("VM not found")
 
-// Provider data keys persisted in Box.ProviderData.
+// The keys of Box.Resources: the names of the box's resource group and of
+// the VM in it, the subscription they are in, the group's region, which
+// every resource in it shares, and the size the box's VM is created with,
+// as the tags of the box's resources record it.
 const (
 	KeyResourceGroup  = "resource_group"
 	KeyVMName         = "vm_name"
 	KeySubscriptionID = "subscription_id"
 	KeyLocation       = "location"
 	KeyVMSize         = "vm_size"
-
-	// KeyKeyVaultName is the Key Vault a box created before codebox stopped
-	// keeping private keys there holds its key in. Nothing reads it: the
-	// vault is in the box's resource group, and goes with it.
-	KeyKeyVaultName = "key_vault_name"
 )
+
+// tagVMSize is the tag that records, on a box's resource group and VM, the
+// size its VM is created with. Its region is its group's.
+const tagVMSize = "codebox-vm-size"
+
+// tagPrefix begins the name of every tag codebox gives a resource, this
+// release's and earlier ones'.
+const tagPrefix = "codebox-"
 
 // Name is the identifier under which this provider is registered and the
 // value accepted by the --provider flag.
 const Name = "azure"
 
-// rgPrefix is prepended to a box name to form its resource group name.
+// rgPrefix begins the name of each box's resource group, which goes on with
+// the box's name and a random suffix.
 const rgPrefix = boxname.HostPrefix
 
-// resourceName names each of a box's resources -- its VM, NIC, VNet and
-// public IP -- within the box's resource group.
+// resourceName names the box's VNet, NIC and public IP within its resource
+// group, and, with a random suffix, its VM.
 const resourceName = "codebox"
+
+// groupNameAttempts is how many names a box's resource group is tried under
+// before its create gives up: a name is taken only by chance, which is next
+// to never.
+const groupNameAttempts = 3
 
 // fedoraImage is the community gallery image every box is created from.
 const fedoraImage = "Fedora-Cloud-45-x64"
 
-// tagUserID is the resource group tag that records who created a box's
-// group. Besides it, a box's group carries the labels every provider marks
-// a box's resources with (see provider.OwnerLabels).
-const tagUserID = "codebox-user-id"
+// fedoraGallery is the community gallery fedoraImage is published in.
+const fedoraGallery = "/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f"
 
 // tagsOf returns a resource's tags as plain strings, as provider.OwnedBy
-// reads them.
+// reads them. Azure takes a tag's name whatever its case, so the names of
+// codebox's tags are read in lower case, as codebox gives them: one recased
+// in the Azure portal is the same tag.
 func tagsOf(tags map[string]*string) map[string]string {
 	out := make(map[string]string, len(tags))
 
 	for k, v := range tags {
-		if v != nil {
-			out[k] = *v
+		if v == nil {
+			continue
+		}
+
+		if lower := strings.ToLower(k); strings.HasPrefix(lower, tagPrefix) {
+			k = lower
+		}
+
+		out[k] = *v
+	}
+
+	return out
+}
+
+// keepOthers returns labels, with those of the tags existing, a resource's,
+// read by tagsOf, that are not codebox's: someone else gave the resource
+// those, and an update of it keeps them.
+func keepOthers(labels, existing map[string]string) map[string]string {
+	out := maps.Clone(labels)
+
+	for k, v := range existing {
+		if !strings.HasPrefix(k, tagPrefix) {
+			out[k] = v
 		}
 	}
 
 	return out
+}
+
+// azureTags returns labels as the tags of an Azure resource.
+func azureTags(labels map[string]string) map[string]*string {
+	out := make(map[string]*string, len(labels))
+
+	for k, v := range labels {
+		out[k] = to.Ptr(v)
+	}
+
+	return out
+}
+
+// randomSuffix returns 12 random lowercase hex digits, which end the name of
+// a box's resource group and VM, so that each is new when it is created.
+func randomSuffix() (string, error) {
+	b := make([]byte, 6)
+
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating a resource name: %w", err)
+	}
+
+	return hex.EncodeToString(b), nil
 }
 
 // New returns a new Azure provider that logs to log.
@@ -153,237 +211,357 @@ func orDefault(d, def time.Duration) time.Duration {
 	return def
 }
 
+// open resolves req's configuration, the subscription of its box, and the
+// clients for it, and fetches the box's resources, as captured does.
+func (a *azureProvider) open(ctx context.Context, req provider.Request) (*Config, *clients, *boxResources, error) {
+	cfg, err := configOf(req.Config)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	c, err := a.clientsFor(cfg, req.Box)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	res, err := captured(ctx, c, req.Box)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	return cfg, c, res, nil
+}
+
+// Up implements provider.Provider.
 func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
-	st := req.Box
-	create := !req.UserData.IsZero()
+	box := req.Box
+	box.EnsureResources()
 
-	cfg, vmSize, location, err := createSettings(req)
+	cfg, c, res, err := a.open(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	b, err := a.resolve(ctx, req)
-	if create && errors.Is(err, provider.ErrNothingFound) {
-		// A create request is how a box none of whose resources exist is
-		// created afresh: the records of what is gone are dropped, and the
-		// box is looked for again as one that recorded nothing.
-		a.log.Warn("none of the box's recorded resources exist; creating it afresh", "name", st.Name)
-		forgetResources(st.ProviderData)
+	if res.vm != nil {
+		if err := checkResume(cfg, box, res); err != nil {
+			return err
+		}
 
-		b, err = a.resolve(ctx, req)
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if b.vm != nil {
-		err := a.resumeVM(ctx, b, st)
+		err := a.resumeVM(ctx, c, box, res.vm)
 		if !errors.Is(err, errVMNotFound) {
 			return err
 		}
 	}
 
-	// No VM -- create from scratch, which needs the full create request the
-	// caller only builds when told to. Every create call is a create-or-
-	// update, so the resources of the box that do exist are kept.
-	if !create {
+	// A VM deleted outside codebox must not wedge the box: a new one is
+	// built.
+	if vmName := box.Resources[KeyVMName]; vmName != "" {
+		a.log.Warn("the box's VM no longer exists", "name", box.Name, "vm_name", vmName)
+
+		delete(box.Resources, KeyVMName)
+	}
+
+	box.VMID = ""
+
+	// No VM -- create one, which needs the full create request the caller
+	// only builds when told to, unless there is nowhere to create it.
+	if req.UserData.IsZero() {
+		if err := checkGroupGone(box, res); err != nil {
+			return err
+		}
+
 		return provider.ErrNeedsCreate
 	}
 
-	if st.ProviderData[KeyVMName] != "" {
-		a.log.Info("the box's VM no longer exists; recreating it in its resource group",
-			"resource_group", b.name, "vm_name", b.vmName)
-	}
+	return a.create(ctx, c, cfg, req, res)
+}
 
-	if location, err = a.checkCreate(ctx, cfg, st.Name, b, vmSize, location); err != nil {
-		return err
-	}
+// create creates the box's VM, into the box's resource group in res, or a
+// new one if it has none, with the network the VM needs.
+func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req provider.Request, res *boxResources) error {
+	box := req.Box
 
-	c, rgName, keyID := b.c, b.name, req.KeyID
-
-	st.EnsureProviderData()
-
-	// Record where the box's resources live, and save it, before creating
-	// any of them. Every resource goes into this one group, so with it
-	// recorded an interrupted, failed or killed create can always be
-	// cleaned up by 'rm', which looks for the group in the subscription
-	// recorded, not the one the flags or the environment name.
-	st.ProviderData[KeySubscriptionID] = c.subID
-	st.ProviderData[KeyResourceGroup] = rgName
-	st.ProviderData[KeyVMSize] = vmSize
-
-	if err := req.SaveCheckpoint(); err != nil {
-		return err
-	}
-
-	a.log.Info("creating resource group", "name", rgName, "location", location)
-
-	if err := a.createGroup(ctx, b, st, location, keyID); err != nil {
-		return err
-	}
-
-	// The location is recorded only once the group exists there, so a create
-	// Azure refused -- for a region the group is not in -- does not pin the
-	// box to that region and have every later attempt refused as a move.
-	st.ProviderData[KeyLocation] = location
-
-	if err := req.SaveCheckpoint(); err != nil {
-		return err
-	}
-
-	subnetID, err := a.createVNet(ctx, c, rgName, location)
+	plan, err := checkCreate(ctx, c, cfg, box, res)
 	if err != nil {
 		return err
 	}
 
-	pipID, err := a.createPublicIP(ctx, c, rgName, location)
+	vmSize, location := plan.vmSize, plan.location
+	labels := boxLabels(box, vmSize)
+	rg := box.Resources[KeyResourceGroup]
+
+	a.log.Info("creating the box's VM", "name", box.Name, "vm_size", vmSize, "location", location,
+		"settings_from", settingsSource(cfg, box))
+
+	// What survives of the box says what it is created with, from the
+	// start.
+	if res.group == nil {
+		if rg, err = a.createGroup(ctx, c, box.Name, location, labels); err != nil {
+			return err
+		}
+	} else if err := a.retag(ctx, c, res.group, labels); err != nil {
+		return err
+	}
+
+	box.Resources[KeyResourceGroup] = rg
+	box.Resources[KeySubscriptionID] = c.subID
+	box.Resources[KeyLocation] = location
+	box.Resources[KeyVMSize] = vmSize
+
+	// The box's network resources are created or updated: an update
+	// replaces a resource's tags, and keeps those someone else gave it only
+	// if it is sent them.
+	subnetID, err := a.createVNet(ctx, c, rg, location, keepOthers(labels, plan.vnet))
 	if err != nil {
 		return err
 	}
 
-	nicID, err := a.createNIC(ctx, c, rgName, location, subnetID, pipID)
+	pipID, err := a.createPublicIP(ctx, c, rg, location, keepOthers(labels, plan.pip))
 	if err != nil {
 		return err
 	}
 
-	userData := base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))
-	if err := a.createVM(ctx, c, req, rgName, location, vmSize, userData, nicID); err != nil {
+	nicID, err := a.createNIC(ctx, c, rg, location, subnetID, pipID, keepOthers(labels, plan.nic))
+	if err != nil {
 		return err
 	}
 
-	// Re-fetch public IP to get assigned address.
-	ip, err := a.fetchPublicIP(ctx, c, rgName)
-	if err != nil {
-		return fmt.Errorf("fetching public IP: %w", err)
+	if err := a.createVM(ctx, c, req, rg, location, vmSize, nicID, labels); err != nil {
+		return err
 	}
 
-	st.SetUp(ip)
-	st.Image = fedoraImage
-	a.log.Debug("VM created", "resource_group", rgName, "ip", st.IP)
+	a.log.Debug("VM created", "resource_group", rg, "vm_name", box.Resources[KeyVMName])
 
 	return nil
+}
+
+// boxLabels returns the tags each of the resources of box, whose VM is
+// created with vmSize, carries.
+func boxLabels(box *provider.Box, vmSize string) map[string]string {
+	return provider.Labels(box.Name, box.Profile, map[string]string{tagVMSize: vmSize})
+}
+
+// vmSizeFor resolves the size to create the VM of box with: the one its tags
+// record, unless one is given explicitly, which is how a box is resized on
+// --recreate. A box rebuilt without the flags it was created with should
+// keep its size, rather than silently revert to the default.
+func vmSizeFor(cfg *Config, box *provider.Box) string {
+	if rec := box.Resources[KeyVMSize]; rec != "" && !cfg.VMSizeSet {
+		return rec
+	}
+
+	return cfg.VMSize
 }
 
 // settingsFor resolves the VM size and location for creating a box's VM.
 //
 // A box rebuilt inside its existing resource group -- by --recreate, or after
 // its VM was deleted out of band -- must stay in the group's region: Azure
-// rejects resources whose location differs from an existing group's. It should
-// keep its VM size too, rather than silently revert to the default.
-//
-// The recorded location therefore always applies, and choosing a different
-// one explicitly is an error. The recorded size applies unless a size is
-// given explicitly, which is how a box is resized on --recreate.
-func settingsFor(cfg *Config, st *state.Box) (vmSize, location string, err error) {
-	vmSize, location = cfg.VMSize, cfg.Location
+// rejects resources whose location differs from an existing group's. The
+// group's location therefore always applies, and choosing a different one
+// explicitly is an error. The size is vmSizeFor's.
+func settingsFor(cfg *Config, box *provider.Box) (vmSize, location string, err error) {
+	vmSize, location = vmSizeFor(cfg, box), cfg.Location
 
-	if rec := st.ProviderData[KeyLocation]; rec != "" {
+	if rec := box.Resources[KeyLocation]; rec != "" {
 		if cfg.LocationSet && !strings.EqualFold(cfg.Location, rec) {
-			return "", "", errCannotMove(st.Name, rec, cfg.Location)
+			return "", "", errCannotMove(box.Name, rec, cfg.Location)
 		}
 
 		location = rec
 	}
 
-	if rec := st.ProviderData[KeyVMSize]; rec != "" && !cfg.VMSizeSet {
-		vmSize = rec
-	}
-
 	return vmSize, location, nil
 }
 
-// createSettings resolves and checks what to create the box's VM with: the
-// configuration, the subscription, and the VM's size and region. Up uses it
-// before it creates anything, and CheckRebuild before 'up --recreate'
-// destroys the VM.
-func createSettings(req provider.Request) (cfg *Config, vmSize, location string, err error) {
-	if cfg, err = configFrom(req); err != nil {
-		return nil, "", "", err
+// checkResume refuses to resume the box's VM, in res, with a size or region
+// cfg gives explicitly that is not the VM's: a VM has those it was created
+// with, and a resume would pass over the flags in silence.
+func checkResume(cfg *Config, box *provider.Box, res *boxResources) error {
+	// The VM's own size, which may have been changed in the portal since
+	// its tag recorded it.
+	size := vmSizeOf(res.vm)
+	if size == "" {
+		size = box.Resources[KeyVMSize]
 	}
 
-	if _, err := resolveSubscriptionID(cfg, req.Box); err != nil {
-		return nil, "", "", err
+	if cfg.VMSizeSet && !strings.EqualFold(cfg.VMSize, size) {
+		return fmt.Errorf("box %q has a VM of size %s, and --azure-vm-size applies only when the VM is created; "+
+			"add --recreate to the command to rebuild the box's VM with size %s", box.Name, size, cfg.VMSize)
 	}
 
-	if vmSize, location, err = settingsFor(cfg, req.Box); err != nil {
-		return nil, "", "", err
+	if region := deref(res.group.Location); cfg.LocationSet && !strings.EqualFold(cfg.Location, region) {
+		return errCannotMove(box.Name, region, cfg.Location)
 	}
 
-	for _, f := range []struct{ flag, value string }{{"--azure-vm-size", vmSize}, {"--azure-location", location}} {
-		if f.value == "" {
-			return nil, "", "", fmt.Errorf("%s must not be empty", f.flag)
-		}
+	return nil
+}
+
+// vmSizeOf returns the size vm has.
+func vmSizeOf(vm *armcompute.VirtualMachine) string {
+	if p := vm.Properties; p != nil && p.HardwareProfile != nil && p.HardwareProfile.VMSize != nil {
+		return string(*p.HardwareProfile.VMSize)
 	}
 
-	return cfg, vmSize, location, nil
+	return ""
+}
+
+// settingsSource says where the settings of a create of box with cfg come
+// from, for the log: the flags, or what the box was created with, as its
+// tags say.
+func settingsSource(cfg *Config, box *provider.Box) string {
+	switch {
+	case box.Resources[KeyVMSize] == "" && box.Resources[KeyLocation] == "":
+		return "flags"
+	case cfg.VMSizeSet || cfg.LocationSet:
+		return "the box's tags, and flags"
+	default:
+		return "the box's tags"
+	}
 }
 
 // CheckRebuild implements provider.Provider. It returns the error Up would
-// return for rebuilding the box's VM with req's settings -- a config of the
+// return for creating the box's VM with req's settings -- a config of the
 // wrong type, another subscription, another region, an empty size, a size
-// the subscription cannot have in the box's region -- reading what it needs
-// from Azure, and changing nothing there or in req.Box.
+// the subscription cannot have in the box's region, a resource of the box's
+// that is no longer tagged as its own, a resource group deleted since --
+// reading what it needs from Azure, and changing nothing there or in
+// req.Box.
 func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
-	cfg, vmSize, location, err := createSettings(req)
+	cfg, c, res, err := a.open(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	box := *req.Box
-	box.ProviderData = maps.Clone(req.Box.ProviderData)
-	req.Box = &box
-
-	b, err := a.resolve(ctx, req)
-	if errors.Is(err, provider.ErrNothingFound) {
-		// The box is created afresh, as Up creates it.
-		forgetResources(box.ProviderData)
-
-		b, err = a.resolve(ctx, req)
-	}
-
-	if err != nil {
-		return err
-	}
-
-	_, err = a.checkCreate(ctx, cfg, box.Name, b, vmSize, location)
+	_, err = checkCreate(ctx, c, cfg, req.Box, res)
 
 	return err
 }
 
-// checkCreate checks what creating the box's VM in b, the box's resource
-// group as resolve found it, needs before anything is created, and returns
-// the region to create it in: that the group is the box's, that the box is
-// not moved to another region, and that the subscription can have a VM of
-// size vmSize there. Up calls it before it creates anything, and
-// CheckRebuild before 'up --recreate' destroys the VM.
-func (a *azureProvider) checkCreate(
-	ctx context.Context, cfg *Config, name string, b *boxGroup, vmSize, location string,
-) (string, error) {
-	// The group's name comes from the box's name alone, so another
-	// machine's box of the same name may have it. Creating into it would
-	// overwrite that box's tags and firewall rule, and record its group as
-	// this box's, so that 'codebox rm' here would delete it.
-	if b.foreign {
-		return "", fmt.Errorf("resource group %s already exists and was not created for this box; it may belong "+
-			"to a box named %q on another machine, which only that machine can use: choose another name",
-			b.name, name)
+// createPlan is what a create of the box's VM makes it with, as checkCreate
+// finds it.
+type createPlan struct {
+	vmSize, location string
+
+	// vnet, pip and nic are the tags of the box's VNet, public IP and NIC,
+	// of those it has already, which the create updates; nil for those it
+	// creates.
+	vnet, pip, nic map[string]string
+}
+
+// checkCreate checks what creating the VM of box, whose resources as
+// captured found them are res, needs before anything is created, and
+// returns what to create it with: that the box's resource group, if Find
+// found one, is still there, that the box is not moved to another region,
+// that the subscription can have a VM of the size there, and that the
+// network resources in the group, which the create updates, are the box's.
+// Up calls it before it creates anything, and CheckRebuild before 'up
+// --recreate' destroys the VM.
+func checkCreate(
+	ctx context.Context, c *clients, cfg *Config, box *provider.Box, res *boxResources,
+) (*createPlan, error) {
+	if err := checkGroupGone(box, res); err != nil {
+		return nil, err
+	}
+
+	vmSize, location, err := settingsFor(cfg, box)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, f := range []struct{ flag, value string }{{"--azure-vm-size", vmSize}, {"--azure-location", location}} {
+		if f.value == "" {
+			return nil, fmt.Errorf("%s must not be empty", f.flag)
+		}
 	}
 
 	// An existing group's region is the one its resources must use.
-	if b.group != nil && b.group.Location != nil && !strings.EqualFold(*b.group.Location, location) {
+	if g := res.group; g != nil && g.Location != nil && !strings.EqualFold(*g.Location, location) {
 		if cfg.LocationSet {
-			return "", errCannotMove(name, *b.group.Location, cfg.Location)
+			return nil, errCannotMove(box.Name, *g.Location, cfg.Location)
 		}
 
-		location = *b.group.Location
+		location = *g.Location
 	}
 
-	if err := checkVMSize(ctx, b.c, vmSize, location); err != nil {
-		return "", err
+	if err := checkVMSize(ctx, c, vmSize, location); err != nil {
+		return nil, err
 	}
 
-	return location, nil
+	plan := &createPlan{vmSize: vmSize, location: location}
+
+	// A group this create makes has nothing in it yet.
+	if res.group != nil {
+		if err := checkNetwork(ctx, c, box.Name, box.Resources[KeyResourceGroup], plan); err != nil {
+			return nil, err
+		}
+	}
+
+	return plan, nil
+}
+
+// checkNetwork reads the VNet, public IP and NIC in rg, the resource group of
+// the box called name, which a create updates under their fixed names, and
+// records the tags of those that exist in plan. One that is not the box's
+// refuses the create, which would otherwise take it over: someone else's
+// (provider.ErrForeign), or an earlier codebox's (provider.ErrLegacy).
+func checkNetwork(ctx context.Context, c *clients, name, rg string, plan *createPlan) error {
+	for _, r := range []struct {
+		what string
+		tags *map[string]string
+		get  func() (map[string]*string, error)
+	}{
+		{"VNet", &plan.vnet, func() (map[string]*string, error) {
+			resp, err := c.vnets.Get(ctx, rg, resourceName, nil)
+			return resp.Tags, err
+		}},
+		{"public IP", &plan.pip, func() (map[string]*string, error) {
+			resp, err := c.pips.Get(ctx, rg, resourceName, nil)
+			return resp.Tags, err
+		}},
+		{"NIC", &plan.nic, func() (map[string]*string, error) {
+			resp, err := c.nics.Get(ctx, rg, resourceName, nil)
+			return resp.Tags, err
+		}},
+	} {
+		azTags, err := r.get()
+		if isNotFound(err) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("looking up %s %s in resource group %s: %w", r.what, resourceName, rg, err)
+		}
+
+		tags := tagsOf(azTags)
+
+		switch {
+		case provider.IsLegacy(tags, name):
+			return fmt.Errorf("%s %s in resource group %s of box %q: %w; delete it with that release, or in the "+
+				"Azure portal", r.what, resourceName, rg, name, provider.ErrLegacy)
+		case !provider.OwnedBy(tags, name):
+			return fmt.Errorf("%s %s in resource group %s of box %q is not tagged as the box's: %w; codebox does "+
+				"not update it: delete it, or move it to another group, in the Azure portal", r.what, resourceName,
+				rg, name, provider.ErrForeign)
+		}
+
+		*r.tags = tags
+	}
+
+	return nil
+}
+
+// checkGroupGone refuses to create anything of box, whose resources as
+// captured found them are res, if Find found it a resource group that is
+// gone since. The group went with everything in it, and is not created
+// again: whoever deleted it, as by 'codebox rm' on another machine, meant
+// the box gone. Looking for the box again finds that it is, and creates it
+// afresh, in a group of a new name.
+func checkGroupGone(box *provider.Box, res *boxResources) error {
+	if rg := box.Resources[KeyResourceGroup]; rg != "" && res.group == nil {
+		return fmt.Errorf("resource group %s of box %q was deleted since the box was looked up; run the command "+
+			"again", rg, box.Name)
+	}
+
+	return nil
 }
 
 // errCannotMove refuses to create a box's resources in a region other than
@@ -404,9 +582,9 @@ func requireID(id *string, resource string) (string, error) {
 	return *id, nil
 }
 
-// vmIDOf is the identity of a VM as state.Box records it: the unique ID
-// Azure gives it when it is created, which a VM created again under the same
-// name does not share.
+// vmIDOf is the identity of a VM as provider.Box has it: the unique ID Azure
+// gives it when it is created, which a VM created again under the same name
+// does not share.
 func vmIDOf(vm *armcompute.VirtualMachine) string {
 	if vm == nil || vm.Properties == nil || vm.Properties.VMID == nil {
 		return ""
@@ -415,12 +593,30 @@ func vmIDOf(vm *armcompute.VirtualMachine) string {
 	return *vm.Properties.VMID
 }
 
-// resumeVM brings the box's VM to a running state. It returns errVMNotFound
-// if the VM is gone by the time it is started.
-func (a *azureProvider) resumeVM(ctx context.Context, b *boxGroup, st *state.Box) error {
-	c, rg, vmName := b.c, b.name, b.vmName
+// imageOf returns the name of the community gallery image vm was created
+// from, or "" if it was not created from one.
+func imageOf(vm *armcompute.VirtualMachine) string {
+	p := vm.Properties
+	if p == nil || p.StorageProfile == nil || p.StorageProfile.ImageReference == nil {
+		return ""
+	}
 
-	st.VMID = vmIDOf(b.vm)
+	_, image, ok := strings.Cut(deref(p.StorageProfile.ImageReference.CommunityGalleryImageID), "/Images/")
+	if !ok {
+		return ""
+	}
+
+	image, _, _ = strings.Cut(image, "/")
+
+	return image
+}
+
+// resumeVM brings vm, the box's VM, to a running state. It returns
+// errVMNotFound if the VM is gone by the time it is started.
+func (a *azureProvider) resumeVM(ctx context.Context, c *clients, box *provider.Box, vm *armcompute.VirtualMachine) error {
+	rg, vmName := box.Resources[KeyResourceGroup], box.Resources[KeyVMName]
+
+	box.VMID = vmIDOf(vm)
 
 	a.log.Debug("resuming the box's VM", "resource_group", rg, "vm_name", vmName)
 
@@ -429,11 +625,27 @@ func (a *azureProvider) resumeVM(ctx context.Context, b *boxGroup, st *state.Box
 		return err
 	}
 
+	// The wait can take minutes, and the VM is started by its name: what
+	// has the name once the wait is over must still be the VM found, and
+	// still the box's.
+	now, err := getVM(ctx, c, rg, vmName)
+
+	switch {
+	case err != nil:
+		return err
+	case now == nil:
+		return errVMNotFound
+	}
+
+	if err := checkVM(box, vmName, now); err != nil {
+		return err
+	}
+
 	// "stopped" is as stable as "deallocated": it is what a guest
 	// 'poweroff' or 'az vm stop' leaves behind, and the VM is still
 	// allocated and billed. Either way, the VM is started.
 	if powerState != "running" {
-		a.log.Info("starting VM", "name", st.Name, "power_state", powerState)
+		a.log.Info("starting VM", "name", box.Name, "power_state", powerState)
 
 		poller, err := c.vms.BeginStart(ctx, rg, vmName, nil)
 		if _, err := await(ctx, a, "starting VM", poller, err); err != nil {
@@ -441,12 +653,7 @@ func (a *azureProvider) resumeVM(ctx context.Context, b *boxGroup, st *state.Box
 		}
 	}
 
-	ip, err := a.fetchPublicIP(ctx, c, rg)
-	if err != nil {
-		return fmt.Errorf("fetching public IP: %w", err)
-	}
-
-	st.SetUp(ip)
+	box.Status = provider.StatusUp
 
 	return nil
 }
@@ -455,7 +662,7 @@ func (a *azureProvider) resumeVM(ctx context.Context, b *boxGroup, st *state.Box
 // Azure power state codes look like "PowerState/running", "PowerState/deallocated", etc.
 func extractPowerState(statuses []*armcompute.InstanceViewStatus) string {
 	for _, s := range statuses {
-		if s.Code == nil {
+		if s == nil || s.Code == nil {
 			continue
 		}
 
@@ -467,15 +674,25 @@ func extractPowerState(statuses []*armcompute.InstanceViewStatus) string {
 	return "unknown"
 }
 
-// statusOf returns the box status a VM power state means.
+// powerStateOf returns the power state of vm, fetched with its instance view.
+func powerStateOf(vm *armcompute.VirtualMachine) string {
+	if p := vm.Properties; p != nil && p.InstanceView != nil {
+		return extractPowerState(p.InstanceView.Statuses)
+	}
+
+	return "unknown"
+}
+
+// statusOf returns the status of a box whose VM is in powerState: the VM's
+// own, while it is changing.
 func statusOf(powerState string) string {
 	switch powerState {
 	case "running":
-		return state.StatusUp
+		return provider.StatusUp
 	case "deallocated", "stopped":
-		return state.StatusDown
+		return provider.StatusDown
 	default:
-		return state.StatusUnknown
+		return powerState
 	}
 }
 
@@ -510,7 +727,7 @@ func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatu
 			}
 		}
 
-		return fmt.Errorf("VM %s failed to provision (%s); create it again with 'codebox up --recreate'",
+		return fmt.Errorf("VM %s failed to provision (%s); add --recreate to the command to create it again",
 			vmName, detail)
 	}
 
@@ -571,54 +788,94 @@ func (a *azureProvider) waitForStablePowerState(
 	}
 }
 
-// tagValue returns the string value of an Azure resource tag, or "" if the tag
-// is missing or nil.
-func tagValue(tags map[string]*string, key string) string {
-	if v, ok := tags[key]; ok && v != nil {
-		return *v
-	}
-
-	return ""
-}
-
-// createGroup creates the resource group b names, tagged as the box's and
-// with the user's identity.
+// createGroup creates a resource group for the box called name, in
+// location, tagged with labels, and returns its name.
+//
+// The name is new: the box's name, and a random suffix. Azure creates a
+// group by creating or updating it, so one that exists under the name --
+// another box's, or someone else's -- would have its tags replaced, and be
+// deleted with the box. The name is looked up first, and one that is taken
+// is passed over for another.
 //
 // The box has no network security group: its public IP is of the Standard
 // SKU, which admits no inbound traffic without one, so nothing reaches the
 // VM from the internet, and the box is reached over the tailnet alone. The
 // public IP is for the VM's outbound traffic.
-func (a *azureProvider) createGroup(ctx context.Context, b *boxGroup, st *state.Box, location, keyID string) error {
-	c, rgName := b.c, b.name
+func (a *azureProvider) createGroup(
+	ctx context.Context, c *clients, name, location string, labels map[string]string,
+) (string, error) {
+	for range groupNameAttempts {
+		suffix, err := randomSuffix()
+		if err != nil {
+			return "", err
+		}
 
-	identity, err := identityFromCredential(ctx, c.cred)
+		rg := rgPrefix + name + "-" + suffix
+
+		_, err = c.groups.Get(ctx, rg, nil)
+
+		switch {
+		case err == nil:
+			a.log.Warn("a resource group of the name chosen for the box exists; choosing another", "resource_group", rg)
+
+			continue
+		case !isNotFound(err):
+			return "", fmt.Errorf("looking up resource group %s: %w", rg, err)
+		}
+
+		a.log.Info("creating resource group", "name", rg, "location", location)
+
+		_, err = c.groups.CreateOrUpdate(ctx, rg, armresources.ResourceGroup{
+			Location: to.Ptr(location),
+			Tags:     azureTags(labels),
+		}, nil)
+		if err != nil {
+			return "", fmt.Errorf("creating resource group %s: %w", rg, err)
+		}
+
+		return rg, nil
+	}
+
+	return "", fmt.Errorf("every name tried for the resource group of box %q exists already; run the command again",
+		name)
+}
+
+// retag gives group, the box's resource group, labels for codebox's tags, if
+// it does not have them already, so that what survives of the box says what
+// its VM is created with. Tags that are not codebox's, which someone else
+// gave the group, are kept.
+func (a *azureProvider) retag(
+	ctx context.Context, c *clients, group *armresources.ResourceGroup, labels map[string]string,
+) error {
+	tags := tagsOf(group.Tags)
+	want := keepOthers(labels, tags)
+
+	if maps.Equal(tags, want) {
+		return nil
+	}
+
+	rg := deref(group.Name)
+	a.log.Info("tagging resource group", "name", rg)
+
+	resp, err := c.groups.Update(ctx, rg, armresources.ResourceGroupPatchable{Tags: azureTags(want)}, nil)
 	if err != nil {
-		return fmt.Errorf("resolving Azure identity: %w", err)
+		return fmt.Errorf("tagging resource group %s: %w", rg, err)
 	}
 
-	tags := map[string]*string{tagUserID: to.Ptr(identity.ObjectID)}
-
-	for k, v := range provider.OwnerLabels(st.Name, keyID) {
-		tags[k] = to.Ptr(v)
-	}
-
-	_, err = c.groups.CreateOrUpdate(ctx, rgName, armresources.ResourceGroup{
-		Location: to.Ptr(location),
-		Tags:     tags,
-	}, nil)
-	if err != nil {
-		return fmt.Errorf("creating resource group: %w", err)
-	}
+	group.Tags = resp.Tags
 
 	return nil
 }
 
 // createVNet creates a virtual network with a default subnet and returns the subnet ID.
-func (a *azureProvider) createVNet(ctx context.Context, c *clients, rgName, location string) (string, error) {
+func (a *azureProvider) createVNet(
+	ctx context.Context, c *clients, rgName, location string, tags map[string]string,
+) (string, error) {
 	a.log.Info("creating VNet", "name", resourceName, "resource_group", rgName)
 
 	vnetPoller, err := c.vnets.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.VirtualNetwork{
 		Location: to.Ptr(location),
+		Tags:     azureTags(tags),
 		Properties: &armnetwork.VirtualNetworkPropertiesFormat{
 			AddressSpace: &armnetwork.AddressSpace{
 				AddressPrefixes: []*string{to.Ptr("10.0.0.0/16")},
@@ -651,11 +908,14 @@ func (a *azureProvider) createVNet(ctx context.Context, c *clients, rgName, loca
 }
 
 // createPublicIP creates a static public IP address and returns its ID.
-func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, location string) (string, error) {
+func (a *azureProvider) createPublicIP(
+	ctx context.Context, c *clients, rgName, location string, tags map[string]string,
+) (string, error) {
 	a.log.Info("creating public IP", "name", resourceName, "resource_group", rgName)
 
 	pipPoller, err := c.pips.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.PublicIPAddress{
 		Location: to.Ptr(location),
+		Tags:     azureTags(tags),
 		SKU: &armnetwork.PublicIPAddressSKU{
 			Name: to.Ptr(armnetwork.PublicIPAddressSKUNameStandard),
 		},
@@ -674,11 +934,14 @@ func (a *azureProvider) createPublicIP(ctx context.Context, c *clients, rgName, 
 
 // createNIC creates a network interface attached to the given subnet and
 // public IP, and returns its ID.
-func (a *azureProvider) createNIC(ctx context.Context, c *clients, rgName, location, subnetID, pipID string) (string, error) {
+func (a *azureProvider) createNIC(
+	ctx context.Context, c *clients, rgName, location, subnetID, pipID string, tags map[string]string,
+) (string, error) {
 	a.log.Info("creating NIC", "name", resourceName, "resource_group", rgName)
 
 	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.Interface{
 		Location: to.Ptr(location),
+		Tags:     azureTags(tags),
 		Properties: &armnetwork.InterfacePropertiesFormat{
 			IPConfigurations: []*armnetwork.InterfaceIPConfiguration{
 				{
@@ -701,21 +964,42 @@ func (a *azureProvider) createNIC(ctx context.Context, c *clients, rgName, locat
 	return requireID(resp.ID, "network interface")
 }
 
-// createVM creates the virtual machine with the given configuration.
+// createVM creates the box's VM, tagged with labels, in resource group rg.
 //
-// The VM's name is recorded in req's box, and saved, as soon as Azure accepts
-// the request, before waiting for provisioning, which takes minutes. An
-// interrupt during that wait then resumes the VM on the next 'up' rather
-// than trying to create it again.
+// The VM's name is new each time the box's VM is created, and the VM is
+// created only if no VM has the name (If-None-Match): Azure creates a VM by
+// creating or updating it, and would otherwise update one that has it.
+// Another machine's rebuild of the box makes its own VM, then, never this
+// one, and an operation on the VM Find found, by its name, acts on it alone.
+//
+// The VM's name is recorded in req's box as soon as Azure accepts the
+// request, before waiting for provisioning, which takes minutes: a box whose
+// wait failed has the VM, and its caller knows so.
 func (a *azureProvider) createVM(
-	ctx context.Context, c *clients, req provider.Request, rgName, location, vmSize, userData, nicID string,
+	ctx context.Context, c *clients, req provider.Request, rg, location, vmSize, nicID string, labels map[string]string,
 ) error {
-	st, pubKey := req.Box, req.SSHPublicKey
+	box := req.Box
 
-	a.log.Info("creating VM", "name", resourceName, "resource_group", rgName, "vm_size", vmSize)
+	suffix, err := randomSuffix()
+	if err != nil {
+		return err
+	}
 
-	vmPoller, err := c.vms.BeginCreateOrUpdate(ctx, rgName, resourceName, armcompute.VirtualMachine{
+	vmName := resourceName + "-" + suffix
+
+	// Azure creates a Linux VM with password authentication off only with
+	// a key. Nothing logs in to the box with one: the box is reached with
+	// Tailscale SSH, and the key's private half is never kept.
+	pubKey, err := provider.ThrowawayKey(box.Name)
+	if err != nil {
+		return err
+	}
+
+	a.log.Info("creating VM", "name", vmName, "resource_group", rg, "vm_size", vmSize)
+
+	vmPoller, err := c.vms.BeginCreateOrUpdate(ctx, rg, vmName, armcompute.VirtualMachine{
 		Location: to.Ptr(location),
+		Tags:     azureTags(labels),
 		Properties: &armcompute.VirtualMachineProperties{
 			HardwareProfile: &armcompute.HardwareProfile{
 				VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(vmSize)),
@@ -727,7 +1011,7 @@ func (a *azureProvider) createVM(
 			},
 			StorageProfile: &armcompute.StorageProfile{
 				ImageReference: &armcompute.ImageReference{
-					CommunityGalleryImageID: to.Ptr("/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f/Images/" + fedoraImage + "/Versions/latest"),
+					CommunityGalleryImageID: to.Ptr(fedoraGallery + "/Images/" + fedoraImage + "/Versions/latest"),
 				},
 				OSDisk: &armcompute.OSDisk{
 					CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage),
@@ -740,14 +1024,19 @@ func (a *azureProvider) createVM(
 				},
 			},
 			OSProfile: &armcompute.OSProfile{
-				ComputerName:  to.Ptr("codebox"),
-				AdminUsername: to.Ptr(state.DefaultUser),
+				ComputerName:  to.Ptr(resourceName),
+				AdminUsername: to.Ptr(boxsetup.User),
+				// The cloud-init document is custom data, which the VM is
+				// given on its first boot alone. Azure serves user data to
+				// the guest for as long as the VM exists, and the document
+				// holds the credentials the box joins the tailnet with.
+				CustomData: to.Ptr(base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))),
 				LinuxConfiguration: &armcompute.LinuxConfiguration{
 					DisablePasswordAuthentication: to.Ptr(true),
 					SSH: &armcompute.SSHConfiguration{
 						PublicKeys: []*armcompute.SSHPublicKey{
 							{
-								Path:    to.Ptr(fmt.Sprintf("/home/%s/.ssh/authorized_keys", state.DefaultUser)),
+								Path:    to.Ptr("/home/" + boxsetup.User + "/.ssh/authorized_keys"),
 								KeyData: to.Ptr(pubKey),
 							},
 						},
@@ -764,81 +1053,132 @@ func (a *azureProvider) createVM(
 					},
 				},
 			},
-			UserData: to.Ptr(userData),
 		},
-	}, nil)
+	}, &armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions{IfNoneMatch: to.Ptr("*")})
 	if err != nil {
-		return fmt.Errorf("creating VM: %w", err)
+		return fmt.Errorf("creating VM %s: %w", vmName, err)
 	}
 
-	st.ProviderData[KeyVMName] = resourceName
-
-	if err := req.SaveCheckpoint(); err != nil {
-		return err
-	}
+	box.Resources[KeyVMName] = vmName
 
 	resp, err := vmPoller.PollUntilDone(ctx, a.pollOptions())
 	if err != nil {
 		return fmt.Errorf("waiting for VM creation: %w", err)
 	}
 
-	st.VMID = vmIDOf(&resp.VirtualMachine)
+	box.VMID = vmIDOf(&resp.VirtualMachine)
+	box.Image = fedoraImage
+	box.Status = provider.StatusUp
 
 	return nil
 }
 
+// Down implements provider.Provider.
 func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
-	b, err := a.resolve(ctx, req)
+	box := req.Box
+
+	_, c, res, err := a.open(ctx, req)
 	if err != nil {
 		return err
 	}
 
-	if b.vm != nil {
-		a.log.Info("deallocating VM", "resource_group", b.name, "vm_name", b.vmName)
+	if res.vm == nil {
+		a.log.Info("the box has no VM, so there is nothing to stop", "name", box.Name)
 
-		poller, err := b.c.vms.BeginDeallocate(ctx, b.name, b.vmName, nil)
-		if _, err := await(ctx, a, "deallocating VM", poller, err); err != nil && !isNotFound(err) {
-			return err
-		}
-	} else {
-		a.log.Info("the box has no VM, so there is nothing to stop", "name", req.Box.Name)
-	}
-
-	req.Box.SetDown()
-
-	return nil
-}
-
-func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) error {
-	b, err := a.resolve(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	c, rg, vmName := b.c, b.name, b.vmName
-
-	if b.vm == nil {
-		a.log.Info("the box has no VM to delete", "name", req.Box.Name)
-		req.Box.VMID = ""
+		box.VMID, box.Status = "", provider.StatusIncomplete
 
 		return nil
 	}
 
-	var osDiskName string
+	rg, vmName := box.Resources[KeyResourceGroup], box.Resources[KeyVMName]
+	box.VMID = vmIDOf(res.vm)
 
-	if p := b.vm.Properties; p != nil && p.StorageProfile != nil && p.StorageProfile.OSDisk != nil &&
-		p.StorageProfile.OSDisk.Name != nil {
-		osDiskName = *p.StorageProfile.OSDisk.Name
+	// 'codebox down' is safe to repeat, so a VM that is deallocated already
+	// is only reported as such. One that is merely stopped, as a shutdown
+	// from inside the guest leaves it, is still allocated and billed, and is
+	// deallocated.
+	if powerStateOf(res.vm) == "deallocated" {
+		a.log.Info("VM is already deallocated", "name", box.Name)
+	} else {
+		a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
+
+		poller, err := c.vms.BeginDeallocate(ctx, rg, vmName, nil)
+		_, err = await(ctx, a, "deallocating VM", poller, err)
+
+		switch {
+		case isNotFound(err):
+			a.log.Info("VM disappeared before it was deallocated", "resource_group", rg, "vm_name", vmName)
+
+			box.VMID, box.Status = "", provider.StatusIncomplete
+
+			return nil
+		case err != nil:
+			return err
+		}
 	}
 
-	// Delete the VM.
+	box.Status = provider.StatusDown
+
+	return nil
+}
+
+// DestroyVM implements provider.Provider. The box's resource group, which
+// survives, is first tagged with the size and profile req has, which are
+// those a rebuild creates the VM with, so that one cut short once the VM is
+// gone is finished with them.
+//
+// The rebuild that follows updates the box's network resources, and would
+// refuse one that is not the box's once the VM is gone. CheckRebuild
+// refused it before the rebuild was confirmed; one retagged since is
+// refused here, before anything is changed.
+func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) error {
+	box := req.Box
+	box.EnsureResources()
+
+	cfg, c, res, err := a.open(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	if res.group != nil {
+		if err := checkNetwork(ctx, c, box.Name, box.Resources[KeyResourceGroup], &createPlan{}); err != nil {
+			return err
+		}
+
+		vmSize := vmSizeFor(cfg, box)
+
+		if err := a.retag(ctx, c, res.group, boxLabels(box, vmSize)); err != nil {
+			return err
+		}
+
+		if vmSize != "" {
+			box.Resources[KeyVMSize] = vmSize
+		}
+	}
+
+	if res.vm == nil {
+		a.log.Info("the box has no VM to delete", "name", box.Name)
+	} else if err := a.deleteVM(ctx, c, box.Resources[KeyResourceGroup], res.vm); err != nil {
+		return err
+	}
+
+	delete(box.Resources, KeyVMName)
+	box.VMID, box.Status = "", provider.StatusIncomplete
+
+	return nil
+}
+
+// deleteVM deletes vm, in resource group rg. Its OS disk goes with it: every
+// VM codebox creates has its disk deleted with it (DeleteOption), and no
+// disk is deleted by its name, which another disk may have since.
+func (a *azureProvider) deleteVM(ctx context.Context, c *clients, rg string, vm *armcompute.VirtualMachine) error {
+	vmName := deref(vm.Name)
+
 	a.log.Info("deleting VM", "resource_group", rg, "vm_name", vmName)
 
 	vmPoller, err := c.vms.BeginDelete(ctx, rg, vmName, nil)
 	if isNotFound(err) {
 		a.log.Info("VM disappeared before deletion", "resource_group", rg, "vm_name", vmName)
-
-		req.Box.VMID = ""
 
 		return nil
 	}
@@ -849,111 +1189,50 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 
 	a.log.Info("VM deleted", "resource_group", rg, "vm_name", vmName)
 
-	req.Box.VMID = ""
+	return nil
+}
 
-	// Delete the OS disk explicitly: a VM created without
-	// DeleteOption=Delete keeps it when the VM is deleted.
-	if osDiskName != "" {
-		a.log.Info("deleting OS disk", "resource_group", rg, "disk_name", osDiskName)
+// Delete implements provider.Provider. Everything of the box's is in its
+// resource group, which is deleted with everything in it at the time: a VM
+// another machine's rebuild of the box made meanwhile goes with it.
+func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error {
+	box := req.Box
 
-		diskPoller, err := c.disks.BeginDelete(ctx, rg, osDiskName, nil)
-		if isNotFound(err) {
-			a.log.Info("OS disk already gone", "resource_group", rg, "disk_name", osDiskName)
-			return nil
-		}
+	_, c, res, err := a.open(ctx, req)
+	if err != nil {
+		return err
+	}
 
-		if _, err := await(ctx, a, "deleting OS disk", diskPoller, err); err != nil {
+	if res.group == nil {
+		a.log.Info("the box has no resource group to delete", "name", box.Name)
+	} else {
+		rg := box.Resources[KeyResourceGroup]
+		a.log.Info("deleting resource group", "name", rg)
+
+		poller, err := c.groups.BeginDelete(ctx, rg, nil)
+		if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil && !isNotFound(err) {
 			return err
 		}
 
-		a.log.Info("OS disk deleted", "resource_group", rg, "disk_name", osDiskName)
+		a.log.Info("resource group deleted", "name", rg)
 	}
+
+	clear(box.Resources)
+	box.VMID = ""
 
 	return nil
 }
 
-func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error {
-	st := req.Box
+var _ provider.DeleteWarner = (*azureProvider)(nil)
 
-	b, err := a.resolve(ctx, req)
-	if err != nil {
-		return err
+// DeleteWarning implements provider.DeleteWarner: Delete deletes the box's
+// resource group, and with it whatever is in it, which may be more than
+// codebox made there.
+func (a *azureProvider) DeleteWarning(box *provider.Box) string {
+	rg := box.Resources[KeyResourceGroup]
+	if rg == "" {
+		return ""
 	}
 
-	// A group of the box's name that is not the box's is no reason to fail:
-	// the box has nothing in it.
-	if b.group == nil {
-		a.log.Info("the box has no resource group to delete", "name", st.Name, "resource_group", b.name)
-		forgetResources(st.ProviderData)
-
-		return nil
-	}
-
-	a.log.Info("deleting resource group", "name", b.name)
-
-	poller, err := b.c.groups.BeginDelete(ctx, b.name, nil)
-	if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil && !isNotFound(err) {
-		return err
-	}
-
-	a.log.Info("resource group deleted", "name", b.name)
-	forgetResources(st.ProviderData)
-	st.VMID = ""
-
-	return nil
-}
-
-func (a *azureProvider) Status(ctx context.Context, req provider.Request) error {
-	st := req.Box
-
-	b, err := a.resolve(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	if b.vm == nil {
-		return fmt.Errorf("box %q has no VM: %w", st.Name, provider.ErrNeedsCreate)
-	}
-
-	st.VMID = vmIDOf(b.vm)
-
-	powerState := "unknown"
-	if p := b.vm.Properties; p != nil && p.InstanceView != nil {
-		powerState = extractPowerState(p.InstanceView.Statuses)
-	}
-
-	if powerState == "stopped" {
-		a.log.Warn("VM is stopped but still allocated, so it is still billed; "+
-			"'codebox down' deallocates it", "name", st.Name)
-	}
-
-	st.Status = statusOf(powerState)
-
-	if st.Status == state.StatusUp {
-		ip, err := a.fetchPublicIP(ctx, b.c, b.name)
-		if err != nil {
-			return fmt.Errorf("fetching public IP: %w", err)
-		}
-
-		st.IP = ip
-	}
-
-	st.UpdatedAt = time.Now()
-
-	return nil
-}
-
-// fetchPublicIP retrieves the current IP address of the box's public IP
-// resource in the given resource group.
-func (a *azureProvider) fetchPublicIP(ctx context.Context, c *clients, rg string) (string, error) {
-	pipResp, err := c.pips.Get(ctx, rg, resourceName, nil)
-	if err != nil {
-		return "", fmt.Errorf("getting public IP: %w", err)
-	}
-
-	if pipResp.Properties == nil || pipResp.Properties.IPAddress == nil {
-		return "", fmt.Errorf("public IP address not yet assigned")
-	}
-
-	return *pipResp.Properties.IPAddress, nil
+	return fmt.Sprintf("Its resource group %s is deleted with everything in it, whether codebox made it or not.", rg)
 }

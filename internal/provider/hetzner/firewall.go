@@ -4,79 +4,41 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
-// KeyFirewallID records the firewall attached to a box.
+// KeyFirewallID is the key of Box.Resources that holds the ID of the box's
+// firewall.
 const KeyFirewallID = "firewall_id"
 
-// recordedID returns the resource ID recorded under key, or 0 if none is.
-func recordedID(st *state.Box, key string) (int64, error) {
-	raw := st.ProviderData[key]
-	if raw == "" {
-		return 0, nil
-	}
-
-	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parsing %s %q: %w", key, raw, err)
-	}
-
-	return id, nil
-}
-
-// recordedServerID returns the box's server ID, or 0 if none is recorded or
-// the recorded one is unreadable.
-func recordedServerID(st *state.Box) int64 {
-	id, err := recordedID(st, KeyServerID)
-	if err != nil {
-		return 0
-	}
-
-	return id
-}
-
-// ensureFirewall returns fw, the box's firewall, creating it if it is nil.
+// ensureFirewall returns fw, the box's firewall, creating it, with labels,
+// if it is nil.
 //
 // The firewall has no rules: Hetzner then denies all inbound traffic, and
 // the box is reached over the tailnet alone. A firewall it creates is
-// recorded in req's box, and saved through req's checkpoint.
+// recorded in box.
 func (h *hetznerProvider) ensureFirewall(
-	ctx context.Context, client *hcloud.Client, req provider.Request, fw *hcloud.Firewall,
+	ctx context.Context, client *hcloud.Client, box *provider.Box, fw *hcloud.Firewall, labels map[string]string,
 ) (*hcloud.Firewall, error) {
-	st, key := req.Box, req.KeyID
-
 	if fw != nil {
-		return fw, checkFirewall(fw, recordedServerID(st), st.Name)
+		return fw, nil
 	}
 
-	name := boxname.HostPrefix + st.Name
+	name := boxname.HostPrefix + box.Name
 	h.log.Info("creating firewall", "name", name)
 
-	result, _, err := client.Firewall.Create(ctx, hcloud.FirewallCreateOpts{
-		Name:   name,
-		Labels: provider.OwnerLabels(st.Name, key),
-	})
+	result, _, err := client.Firewall.Create(ctx, hcloud.FirewallCreateOpts{Name: name, Labels: labels})
 	if err != nil {
 		return nil, fmt.Errorf("creating firewall %s: %w", name, err)
 	}
 
-	// Record the firewall the moment it exists. If the wait below fails,
-	// an unrecorded firewall could not be found by the box's own later
-	// commands, would block re-creating one under its name, and would
-	// never be deleted.
-	st.EnsureProviderData()
-	st.ProviderData[KeyFirewallID] = strconv.FormatInt(result.Firewall.ID, 10)
-
-	if err := req.SaveCheckpoint(); err != nil {
-		return nil, err
-	}
+	box.Resources[KeyFirewallID] = strconv.FormatInt(result.Firewall.ID, 10)
 
 	if err := client.Action.WaitFor(ctx, result.Actions...); err != nil {
 		return nil, fmt.Errorf("waiting for firewall %s to be created: %w", name, err)
@@ -100,6 +62,12 @@ func checkFirewall(fw *hcloud.Firewall, serverID int64, name string) error {
 			"Hetzner console", fw.Name, name, errFirewallChanged)
 	}
 
+	return checkAttached(fw, serverID, name)
+}
+
+// checkAttached checks that fw, the firewall of the box name, whose server
+// is serverID, 0 for none, is attached to nothing but that server.
+func checkAttached(fw *hcloud.Firewall, serverID int64, name string) error {
 	for _, applied := range fw.AppliedTo {
 		if applied.Type != hcloud.FirewallResourceTypeServer || applied.Server == nil || applied.Server.ID != serverID {
 			return fmt.Errorf("firewall %s of box %q protects something else than the box's server: %w",
@@ -110,40 +78,82 @@ func checkFirewall(fw *hcloud.Firewall, serverID int64, name string) error {
 	return nil
 }
 
-// deleteFirewall removes the box's firewall, if it has one, and clears its
-// recorded ID.
+// firewallDrift describes how the firewalls protecting server, the box's,
+// differ from what codebox made: the box's firewall fw alone, with no
+// rules. It returns "" for none.
+func firewallDrift(server *hcloud.Server, fw *hcloud.Firewall) string {
+	var applied []int64
+
+	for _, s := range server.PublicNet.Firewalls {
+		if s != nil {
+			applied = append(applied, s.Firewall.ID)
+		}
+	}
+
+	switch {
+	case fw == nil:
+		return "the box has no firewall of its own"
+	case !slices.Contains(applied, fw.ID):
+		return fmt.Sprintf("its firewall, %s, is not applied to its server", fw.Name)
+	case len(applied) > 1:
+		return "other firewalls than its own are applied to its server"
+	case len(fw.Rules) > 0:
+		return fmt.Sprintf("its firewall, %s, has rules", fw.Name)
+	}
+
+	return ""
+}
+
+// deleteFirewall removes the box's firewall, if it has one, and clears it
+// from box.Resources. Rules added to it since codebox made it go with it.
 //
 // serverID is the box's server, which has just been deleted; a stale
 // attachment to it is removed first, since an attached firewall cannot be
-// deleted. An attachment to anything else means the firewall is not this
-// box's alone, and it is left in place.
-//
-// The ID is cleared only once the firewall is actually gone, so a failed
-// cleanup can be retried.
+// deleted. An attachment to anything else means the firewall protects
+// something else than the box, and it is left in place.
 func (h *hetznerProvider) deleteFirewall(
-	ctx context.Context, client *hcloud.Client, st *state.Box, fw *hcloud.Firewall, serverID int64,
+	ctx context.Context, client *hcloud.Client, box *provider.Box, fw *hcloud.Firewall, serverID int64,
 ) error {
 	if fw == nil {
-		delete(st.ProviderData, KeyFirewallID)
+		delete(box.Resources, KeyFirewallID)
 		return nil
 	}
 
-	// Read again: deleting the server detached the firewall from it.
-	fw, _, err := client.Firewall.GetByID(ctx, fw.ID)
-	if err != nil {
-		return fmt.Errorf("looking up firewall %s: %w", fw.Name, err)
-	}
+	// Read again, and check it is still the box's, and protects nothing
+	// else: deleting the server, which took a while, detached the firewall
+	// from it -- and so does detaching it here, after which it is read and
+	// checked again.
+	name, id := fw.Name, fw.ID
 
-	if fw == nil {
-		delete(st.ProviderData, KeyFirewallID)
-		return nil
-	}
+	for detached := false; ; detached = true {
+		var err error
 
-	if err := checkFirewall(fw, serverID, st.Name); err != nil {
-		return fmt.Errorf("%w; not deleting it", err)
-	}
+		fw, _, err = client.Firewall.GetByID(ctx, id)
 
-	if serverID != 0 && len(fw.AppliedTo) > 0 {
+		switch {
+		case err != nil:
+			return fmt.Errorf("looking up firewall %s: %w", name, err)
+		case fw == nil:
+			delete(box.Resources, KeyFirewallID)
+			return nil
+		case !provider.OwnedBy(fw.Labels, box.Name):
+			return fmt.Errorf("firewall %s of box %q is no longer labeled as the box's: %w; not deleting it", name,
+				box.Name, provider.ErrNotOwned)
+		}
+
+		if err := checkAttached(fw, serverID, box.Name); err != nil {
+			return fmt.Errorf("%w; not deleting it", err)
+		}
+
+		if serverID == 0 || len(fw.AppliedTo) == 0 {
+			break
+		}
+
+		if detached {
+			return fmt.Errorf("firewall %s is still attached to server %d once detached from it; not deleting it",
+				name, serverID)
+		}
+
 		actions, _, err := client.Firewall.RemoveResources(ctx, fw, []hcloud.FirewallResource{{
 			Type:   hcloud.FirewallResourceTypeServer,
 			Server: &hcloud.FirewallResourceServer{ID: serverID},
@@ -163,7 +173,7 @@ func (h *hetznerProvider) deleteFirewall(
 		return fmt.Errorf("deleting firewall %s: %w", fw.Name, err)
 	}
 
-	delete(st.ProviderData, KeyFirewallID)
+	delete(box.Resources, KeyFirewallID)
 
 	return nil
 }

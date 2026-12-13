@@ -1,4 +1,10 @@
-package state
+// Package lock serializes codebox processes on this machine: on a box, on a
+// data directory's ssh_config, and on its mutagen daemon.
+//
+// The locks are advisory and cooperative: they only exclude other codebox
+// processes. Each is released when its Unlock is called or when the process
+// exits, so a crash cannot leave anything locked.
+package lock
 
 import (
 	"context"
@@ -13,44 +19,52 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// lockDirName holds per-box lock files.
-//
-// Locks live beside the box directories rather than inside them so that
-// acquiring a lock does not create a box directory for a box that may never
-// exist, and so that deleting a box does not remove the file its own lock is
-// held on. It holds no state file, so ListAll passes over it, and a box name
-// cannot start with a dot, so no box can collide with it.
-const lockDirName = ".locks"
+// dataDirLocks holds the locks on a data directory's own files, in it. A box
+// name cannot start with a dot, so no box can collide with it.
+const dataDirLocks = ".locks"
 
-// ErrLocked is returned when another codebox process holds a box's lock.
+// ErrLocked is returned when another codebox process holds a lock.
 var ErrLocked = errors.New("another codebox process is operating on this box")
 
-// Unlock releases a box lock. It is safe to call more than once.
+// Unlock releases a lock. It is safe to call more than once.
 type Unlock func() error
 
-// LockBox acquires an exclusive advisory lock for a box.
+// BoxDir returns the directory of the box locks, ~/.cache/codebox/locks.
 //
-// Without this, two concurrent `codebox up mybox` invocations both observe "no
-// state", both create a cloud VM, and the second Save overwrites the first
-// box's resource IDs, orphaning a running instance that codebox can no longer
-// see or delete.
-//
-// The lock is advisory and cooperative: it only excludes other codebox
-// processes. It is released when Unlock is called or when the process exits,
-// so a crash cannot leave a box permanently locked.
-func LockBox(dataDir, name string) (Unlock, error) {
-	return tryLock(dataDir, name+".lock", name)
+// A box is its provider's, not a data directory's: every data directory on
+// this machine sees the same boxes, so their locks are the user's, in one
+// place, whatever the environment of the process that takes them.
+func BoxDir() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("finding where box locks are kept: %w", err)
+	}
+
+	return filepath.Join(home, ".cache", "codebox", "locks"), nil
 }
 
-// tryLock takes an exclusive, non-blocking flock on <dataDir>/.locks/<file>.
-// label names what is locked in ErrLocked.
-func tryLock(dataDir, file, label string) (Unlock, error) {
-	lockDir := filepath.Join(dataDir, lockDirName)
-	if err := os.MkdirAll(lockDir, 0o700); err != nil {
+// Box acquires an exclusive lock on the box called name, failing at once
+// with ErrLocked if another codebox process holds it.
+//
+// Without it, two 'codebox up mybox' on this machine could each find no box,
+// and each create one.
+func Box(name string) (Unlock, error) {
+	dir, err := BoxDir()
+	if err != nil {
+		return nil, err
+	}
+
+	return tryLock(dir, name+".lock", name)
+}
+
+// tryLock takes an exclusive, non-blocking flock on <dir>/<file>. label
+// names what is locked in ErrLocked.
+func tryLock(dir, file, label string) (Unlock, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("creating lock directory: %w", err)
 	}
 
-	lockPath := filepath.Join(lockDir, file)
+	lockPath := filepath.Join(dir, file)
 
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: path is derived from a validated box name.
 	if err != nil {
@@ -90,48 +104,47 @@ func tryLock(dataDir, file, label string) (Unlock, error) {
 	}, nil
 }
 
-// LockBoxWait acquires a box's lock, retrying while another codebox process
+// BoxWait acquires a box's lock, retrying while another codebox process
 // holds it, until ctx is done.
 //
-// LockBox fails fast, which is right for a command the user just typed. This
-// is for work that must happen once the box is free, such as recording what
-// a command learned of the box after a long wait.
-func LockBoxWait(ctx context.Context, dataDir, name string) (Unlock, error) {
-	return waitForLock(ctx, name, func() (Unlock, error) { return LockBox(dataDir, name) })
+// Box fails fast, which is right for a command the user just typed. This is
+// for work that must happen once the box is free.
+func BoxWait(ctx context.Context, name string) (Unlock, error) {
+	return waitForLock(ctx, name, func() (Unlock, error) { return Box(name) })
 }
 
-// LockSSHConfig takes the lock on codebox's shared SSH configuration, waiting
+// SSHConfig takes the lock on codebox's shared SSH configuration, waiting
 // while another codebox process holds it, until ctx is done.
 //
 // <dataDir>/ssh_config holds every box's entry, and the edits to it -- and to
 // ~/.ssh/config -- are read-modify-write. Per-box locks do not cover it, so
 // two commands on different boxes could each read it, add their own entry,
 // and the second write drop the first's.
-func LockSSHConfig(ctx context.Context, dataDir string) (Unlock, error) {
-	// Box names cannot contain "_", so this cannot collide with a box's lock.
+func SSHConfig(ctx context.Context, dataDir string) (Unlock, error) {
 	const file = "ssh_config.lock"
 
-	return waitForLock(ctx, "ssh_config", func() (Unlock, error) { return tryLock(dataDir, file, "ssh_config") })
+	return waitForLock(ctx, "ssh_config", func() (Unlock, error) {
+		return tryLock(filepath.Join(dataDir, dataDirLocks), file, "ssh_config")
+	})
 }
 
-// mutagenLockFile is the lock on a data directory's mutagen daemon. Box
-// names cannot contain "_", so it cannot be a box's lock.
+// mutagenLockFile is the lock on a data directory's mutagen daemon.
 const mutagenLockFile = "mutagen_daemon.lock"
 
-// LockMutagen takes the lock on a data directory's mutagen daemon, failing at
+// Mutagen takes the lock on a data directory's mutagen daemon, failing at
 // once with ErrLocked if another codebox process holds it.
 //
 // The daemon is stopped once it has no file sync session left, and only
 // under this lock; a command that creates sessions holds it until it has, so
 // that the daemon is not stopped, for having none yet, under it.
-func LockMutagen(dataDir string) (Unlock, error) {
-	return tryLock(dataDir, mutagenLockFile, "file sync's mutagen daemon")
+func Mutagen(dataDir string) (Unlock, error) {
+	return tryLock(filepath.Join(dataDir, dataDirLocks), mutagenLockFile, "file sync's mutagen daemon")
 }
 
-// LockMutagenWait is LockMutagen, but waits while another codebox process
-// holds the lock, until ctx is done.
-func LockMutagenWait(ctx context.Context, dataDir string) (Unlock, error) {
-	return waitForLock(ctx, "file sync's mutagen daemon", func() (Unlock, error) { return LockMutagen(dataDir) })
+// MutagenWait is Mutagen, but waits while another codebox process holds the
+// lock, until ctx is done.
+func MutagenWait(ctx context.Context, dataDir string) (Unlock, error) {
+	return waitForLock(ctx, "file sync's mutagen daemon", func() (Unlock, error) { return Mutagen(dataDir) })
 }
 
 // waitForLock retries try while the lock is held elsewhere, until ctx is done.
