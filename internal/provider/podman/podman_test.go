@@ -1185,3 +1185,23 @@ func TestPaused(t *testing.T) {
 		t.Errorf("Down = %v, box %q; want the failure, and the box not recorded down", err, req.Box.Status)
 	}
 }
+
+// TestDelete_AnImageBuildLeftovers: an image whose own removal took, but not
+// that of an image it was built from, which a container a build cut short
+// left holds, does not stop 'rm': the box's image is gone, and the rest of
+// it is removed.
+func TestDelete_AnImageBuildLeftovers(t *testing.T) {
+	req := newRequest(t)
+	p, e := created(t, req)
+	e.parentsKept = true
+
+	if err := p.Delete(t.Context(), existing(req)); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if len(e.images) != 0 || len(e.nets) != 0 || req.Box.ProviderData[KeyImage] != "" ||
+		req.Box.ProviderData[KeyNetwork] != "" {
+		t.Errorf("images %d, networks %d, recorded %v; want all of the box gone", len(e.images), len(e.nets),
+			req.Box.ProviderData)
+	}
+}

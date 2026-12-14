@@ -51,6 +51,11 @@ type fakeEngine struct {
 	// is what a failing exec reports.
 	fail       map[string]error
 	execOutput string
+
+	// parentsKept has removeImage remove the image, and fail to remove an
+	// image it was built from, as podman does when a container a build
+	// left holds one.
+	parentsKept bool
 }
 
 type fakeImage struct {
@@ -534,6 +539,10 @@ func (f *fakeEngine) removeImage(_ context.Context, ref string) error {
 	}
 
 	delete(f.images, img.id)
+
+	if f.parentsKept {
+		return fmt.Errorf("%w: image used by 39973d52be6e", errImageParentsKept)
+	}
 
 	return nil
 }

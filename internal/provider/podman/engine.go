@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -192,11 +194,25 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 
 	var stdout, stderr bytes.Buffer
 
+	build := len(args) > 0 && args[0] == "build"
+
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // G204: podman, with arguments codebox builds.
-	cmd.Env = podmanEnv(os.Environ(), len(args) > 0 && args[0] == "build")
+	cmd.Env = podmanEnv(os.Environ(), build)
 	cmd.Stdin = stdin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+
+	if build {
+		done := make(chan struct{})
+		defer close(done)
+
+		// In a process group of its own: Ctrl-C at a terminal signals the
+		// whole of its foreground group, and podman, interrupted, leaves
+		// what it was building with (see stopBuild). codebox stops it.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return stopBuild(cmd.Process, done) }
+		cmd.WaitDelay = buildStopDelay
+	}
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -207,6 +223,103 @@ func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, er
 	}
 
 	return stdout.Bytes(), nil
+}
+
+// buildStopDelay is how long an interrupted build is given to stop, once the
+// step it runs is ended, before podman is killed. A variable for tests.
+var buildStopDelay = 30 * time.Second
+
+// stepStopInterval is how often an interrupted build has the step it runs
+// ended, until it stops: between two steps, it runs none.
+const stepStopInterval = 250 * time.Millisecond
+
+// stopBuild stops the build podman runs as proc, until done is closed: by
+// ending what the step it runs runs, again and again, rather than podman.
+//
+// podman removes the containers a build works in when a step fails, but not
+// when it is killed, nor interrupted: they stay, outside its own list of
+// containers, each holding an image the build made, and 'podman image rm'
+// of an image built from one fails. So it is a step that is ended, and
+// podman left to fail the build, and clean up. Where there is no /proc to
+// find the step's processes by -- on macOS, where podman runs builds in a
+// virtual machine -- podman is killed, as it always was.
+func stopBuild(proc *os.Process, done <-chan struct{}) error {
+	if _, ok := descendants(proc.Pid); !ok {
+		return proc.Kill()
+	}
+
+	go func() {
+		tick := time.NewTicker(stepStopInterval)
+		defer tick.Stop()
+
+		for {
+			pids, _ := descendants(proc.Pid)
+			for _, pid := range pids {
+				// One that is gone already is no matter.
+				_ = syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // See note above.
+			}
+
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+
+	return nil
+}
+
+// descendants returns the processes pid started, and theirs, as /proc lists
+// them, and whether it could: ok is false where there is no /proc.
+func descendants(pid int) (pids []int, ok bool) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, false
+	}
+
+	children := map[int][]int{}
+
+	for _, e := range entries {
+		child, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+
+		stat, err := os.ReadFile("/proc/" + e.Name() + "/stat") //nolint:gosec // G304: a process's own /proc file.
+		if err != nil {
+			continue
+		}
+
+		// The command's name comes before, in parentheses, and may hold
+		// anything; the state follows it, then the parent's PID.
+		i := bytes.LastIndexByte(stat, ')')
+		if i < 0 {
+			continue
+		}
+
+		fields := strings.Fields(string(stat[i+1:]))
+		if len(fields) < 2 {
+			continue
+		}
+
+		if parent, err := strconv.Atoi(fields[1]); err == nil {
+			children[parent] = append(children[parent], child)
+		}
+	}
+
+	var walk func(int)
+
+	walk = func(p int) {
+		for _, c := range children[p] {
+			pids = append(pids, c)
+			walk(c)
+		}
+	}
+
+	walk(pid)
+
+	return pids, true
 }
 
 // podmanEnvNames and podmanEnvPrefixes are the environment variables podman
@@ -716,8 +829,27 @@ func (p *podmanCLI) removeNetwork(ctx context.Context, name string) error {
 	return err
 }
 
+// errImageParentsKept reports an image removed, but not every image it was
+// built from that nothing else used, which podman removes with it: one is
+// held by a container outside podman's own list, which a build left when it
+// was killed (see stopBuild). codebox cannot tell such a container from one
+// another build is working in, and leaves it.
+var errImageParentsKept = errors.New("removed the image, but not every image it was built from: a container " +
+	"an image build left when it was cut short holds one")
+
 func (p *podmanCLI) removeImage(ctx context.Context, ref string) error {
 	_, err := p.run(ctx, nil, "image", "rm", ref)
+	if err == nil {
+		return nil
+	}
 
-	return err
+	if ce, ok := errors.AsType[*commandError](err); !ok || !strings.Contains(ce.stderr, "in use by a container") {
+		return err
+	}
+
+	if exists, existsErr := p.exists(ctx, "image", ref); existsErr != nil || exists {
+		return err
+	}
+
+	return fmt.Errorf("%w: %w", errImageParentsKept, err)
 }

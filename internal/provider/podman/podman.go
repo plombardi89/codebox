@@ -1060,7 +1060,24 @@ func (p *podmanProvider) dropPreviousImage(ctx context.Context, st *state.Box, k
 		return nil
 	}
 
-	return p.engine.removeImage(ctx, id)
+	return p.removeImage(ctx, st, id)
+}
+
+// removeImage removes the box's image ref. One removed, but not every image
+// it was built from, which a container a build cut short left holds, is
+// removed: what is left is said, with how to remove it.
+func (p *podmanProvider) removeImage(ctx context.Context, st *state.Box, ref string) error {
+	err := p.engine.removeImage(ctx, ref)
+	if !errors.Is(err, errImageParentsKept) {
+		return err
+	}
+
+	p.log.Warn("removed the box's image, but not images it was built from, which containers an image build "+
+		"left when it was cut short hold; 'podman ps --external' lists them, as <image>-working-container, and "+
+		"'podman rm --force <id>', then 'podman image prune', removes them. codebox leaves them: it cannot tell "+
+		"them from those of a build that is running", "name", st.Name, "image", ref, "error", err)
+
+	return nil
 }
 
 // authKeyPath is where the box's Tailscale auth key is put, for 'tailscale
@@ -1239,7 +1256,7 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 	if res.image != nil {
 		ref := st.ProviderData[KeyImage]
 
-		if err := p.engine.removeImage(ctx, ref); err != nil {
+		if err := p.removeImage(ctx, st, ref); err != nil {
 			return fmt.Errorf("removing image %s: %w", ref, err)
 		}
 	}
