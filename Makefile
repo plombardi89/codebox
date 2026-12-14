@@ -11,6 +11,11 @@ GOLINT=golangci-lint run -c .golangci.yaml
 # golangci-lint's misspell checks only Go files; this one checks the Markdown,
 # at a pinned version run with 'go run' so that nothing needs installing.
 MISSPELL=$(GOCMD) run github.com/golangci/misspell/cmd/misspell@v0.8.0
+# Release builds, configured in .goreleaser.yaml. Must match GORELEASER_VERSION
+# in .github/workflows/ci.yml and release.yml. Run with 'go run', as misspell
+# is, so that nothing needs installing.
+GORELEASER_VERSION=v2.20.6
+GORELEASER=$(GOCMD) run github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
 
 # Minimum total statement coverage enforced by `make cover`. This is a ratchet:
 # it should only ever go up. Raise it as phases land.
@@ -20,8 +25,9 @@ COVERPROFILE=tmp/cover.out
 
 # Version metadata injected into the binary. VERSION can be overridden by a
 # release process; otherwise the git describe output is used, and the binary
-# falls back to Go's embedded build info when even that is unavailable.
-VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null)
+# falls back to Go's embedded build info when even that is unavailable. Only
+# version tags count: the edge release's tag, which moves with main, does not.
+VERSION?=$(shell git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null)
 COMMIT?=$(shell git rev-parse HEAD 2>/dev/null)
 DATE?=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 VERSIONPKG=github.com/plombardi89/codebox/internal/version
@@ -30,7 +36,8 @@ LDFLAGS=-ldflags "-s -w \
 	-X $(VERSIONPKG).commit=$(COMMIT) \
 	-X $(VERSIONPKG).date=$(DATE)"
 
-.PHONY: lint-version default all codebox fmt fmt-check lint spelling test cover cover-html check tidy clean
+.PHONY: lint-version default all codebox fmt fmt-check lint spelling test cover cover-html check tidy clean \
+	release-check snapshot
 
 default: fmt lint codebox
 
@@ -94,5 +101,14 @@ check: fmt-check lint
 tidy:
 	$(GOCMD) mod tidy
 
+# release-check validates .goreleaser.yaml.
+release-check:
+	$(GORELEASER) check
+
+# snapshot builds what a release would publish, into dist/, without publishing
+# anything: the archive, with its binary, and checksums.txt.
+snapshot:
+	$(GORELEASER) release --snapshot --clean
+
 clean:
-	rm -rf bin/ tmp/cover.out
+	rm -rf bin/ dist/ tmp/cover.out

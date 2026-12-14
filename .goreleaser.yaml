@@ -1,0 +1,79 @@
+# Release builds of codebox. A pushed v* tag is released by
+# .github/workflows/release.yml; every push to main is published as the
+# rolling "edge" pre-release by the edge job in .github/workflows/ci.yml,
+# from a snapshot build. 'make snapshot' builds the same locally, into dist/.
+#
+# The GoReleaser version is pinned in the Makefile and both workflows, as
+# GORELEASER_VERSION: keep them the same.
+version: 2
+
+project_name: codebox
+
+git:
+  # The edge release's tag moves with main, and is no version: GoReleaser
+  # must neither release it nor take it for the previous release.
+  ignore_tags:
+    - edge
+
+builds:
+  - id: codebox
+    main: ./cmd/codebox
+    binary: codebox
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+    # The same tag builds the same binary: no local paths, and the commit's
+    # time rather than the build's.
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/plombardi89/codebox/internal/version.version=v{{ .Version }}
+      - -X github.com/plombardi89/codebox/internal/version.commit={{ .FullCommit }}
+      - -X github.com/plombardi89/codebox/internal/version.date={{ .CommitDate }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: codebox
+    formats:
+      - tar.gz
+    # No version in the name, so that the newest release, and the edge one,
+    # each have a download URL that does not change.
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    # Owned by root, and dated by the commit, wherever the archive is made.
+    builds_info:
+      owner: root
+      group: root
+      mtime: "{{ .CommitDate }}"
+    files:
+      - src: README.md
+        info:
+          owner: root
+          group: root
+          mtime: "{{ .CommitDate }}"
+      - src: LICENSE
+        info:
+          owner: root
+          group: root
+          mtime: "{{ .CommitDate }}"
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  # A build of main after v0.1.0 is v0.1.1-edge.<commit>: a pre-release of
+  # the next version, by semver.
+  version_template: "{{ incpatch .Version }}-edge.{{ .ShortCommit }}"
+
+changelog:
+  # The notes GitHub generates: the pull requests merged since the
+  # previous release.
+  use: github-native
+
+release:
+  # A tag such as v0.2.0-rc.1 is a pre-release.
+  prerelease: auto

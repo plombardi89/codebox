@@ -1,0 +1,57 @@
+name: Release
+
+# Pushing a v* tag releases it: the checks CI runs, then GoReleaser builds
+# the release, as .goreleaser.yaml says, publishes it on GitHub, and the
+# archive is attested. To release: git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  # Must match GORELEASER_VERSION in the Makefile and ci.yml.
+  GORELEASER_VERSION: v2.20.6
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    # A called workflow's jobs may have no more than these, and ci.yml's
+    # edge job asks for them, although it does not run for a tag.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+  release:
+    name: Release
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # GoReleaser finds the previous release in the tags, for the notes.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build and publish
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Attest
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/codebox_linux_amd64.tar.gz
