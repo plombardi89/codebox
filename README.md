@@ -6,17 +6,35 @@ Boxes join a Tailscale tailnet and are reached there alone, with Tailscale SSH: 
 
 codebox keeps no record of a box. Labels on the box's own resources say which box each belongs to and what it was created with, and the tailnet says where the box is. So every machine with the same credentials, on the same tailnet, sees the same boxes, with nothing to copy between them, and so does every data directory on a machine.
 
-Supported on Linux and macOS.
+Supported on Linux and macOS. Releases are built for Linux on x86-64; elsewhere, [build it from source](#build).
 
 ## Prerequisites
 
-- Go 1.27+ (the build pins toolchain go1.27.5, which Go fetches automatically)
+- Go 1.27+, to [build codebox](#build) rather than [install a release](#install) (the build pins toolchain go1.27.5, which Go fetches automatically)
 - For cloud boxes, a Hetzner API token (`HCLOUD_TOKEN`) or Azure credentials (`AZURE_SUBSCRIPTION_ID` + `az login`); for local boxes, rootless [podman](https://podman.io/) (tested with 5.8 under WSL 2, where SELinux is off: on a host enforcing SELinux, podman's documentation says a container running systemd may need the `container_manage_cgroup` boolean) — see [Local boxes](#local-boxes-podman)
 - A Tailscale auth key (`TAILSCALE_AUTHKEY`) for creating boxes, which gives them the box tag, `tag:codebox` — see [Tailscale keys](#tailscale-keys)
 - This machine connected to the same tailnet, with the `tailscale` command available: codebox reads the tailnet with it to find and reach a box, to check that no machine has a new box's hostname, to list boxes, and to complete box names
 - OpenSSH 8.5+ for `codebox ssh`, `codebox opencode` and file sync: codebox's SSH configuration disables `KnownHostsCommand`, which 8.5 added, so that nothing but the tailnet supplies a box's host keys
 - [mutagen](https://mutagen.io/) 0.12+ installed locally (only for `filesync`)
 - [opencode](https://opencode.ai/) installed locally (only for `codebox opencode`)
+
+## Install
+
+Download the newest release, check it, and put `codebox` on your `PATH`:
+
+```sh
+base=https://github.com/plombardi89/codebox/releases/latest/download
+curl -fsSLO "$base/codebox_linux_amd64.tar.gz"
+curl -fsSLO "$base/checksums.txt"
+sha256sum --check checksums.txt
+tar -xzf codebox_linux_amd64.tar.gz codebox
+install -m 0755 codebox ~/.local/bin/codebox
+codebox --version
+```
+
+`gh attestation verify codebox_linux_amd64.tar.gz --repo plombardi89/codebox` checks, with the GitHub CLI, that the archive was built by this repository's workflows.
+
+Every push to `main` that passes CI is published too, as the `edge` pre-release, which the next one replaces: for it, set `base=https://github.com/plombardi89/codebox/releases/download/edge`. Its version is the next release's, with `-edge.` and the commit it was built from.
 
 ## Build
 
@@ -34,6 +52,17 @@ make cover    # coverage report, enforces the COVER_MIN floor
 ```
 
 `make check` must pass before a change is committed. The coverage floor in the `Makefile` is a ratchet: raise it as coverage improves, never lower it.
+
+### Releasing
+
+Pushing a version tag releases it:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The release workflow runs CI's checks on the tag, and then [GoReleaser](https://goreleaser.com), as `.goreleaser.yaml` says, builds the archive and `checksums.txt`, and publishes them as a GitHub release, with notes listing the pull requests merged since the previous release. A tag such as `v0.2.0-rc.1` is a pre-release. The archive is attested, as the `edge` one is. `make snapshot` builds the same into `dist/` without publishing anything, and `make release-check` validates `.goreleaser.yaml`.
 
 ## Quick start
 

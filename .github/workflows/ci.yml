@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # release.yml runs these checks on a tag before releasing it.
+  workflow_call:
 
 permissions:
   contents: read
@@ -12,6 +14,8 @@ permissions:
 env:
   # Must match GOLANGCI_VERSION in the Makefile, which explains why.
   GOLANGCI_VERSION: 2.15.0
+  # Must match GORELEASER_VERSION in the Makefile and release.yml.
+  GORELEASER_VERSION: v2.20.6
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -36,6 +40,11 @@ jobs:
             echo "::error::go.mod/go.sum are not tidy. Run 'make tidy' and commit the result."
             exit 1
           }
+      - name: Validate the release configuration
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: check
 
   lint:
     name: Lint
@@ -92,3 +101,47 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck ./...
+
+  # Every push to main that passes the checks is published as the "edge"
+  # pre-release, which replaces the one before: a build of main, with no
+  # version of its own. Its tag moves with it; .goreleaser.yaml and the
+  # Makefile ignore it.
+  edge:
+    name: Edge release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, lint, test, vuln]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # GoReleaser versions the build from the tags.
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --snapshot --clean
+      - name: Attest
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/codebox_linux_amd64.tar.gz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete edge --cleanup-tag --yes || true
+          # A tag left without its release, by a run cancelled midway, would
+          # be reused as it is, wherever it points.
+          git push --delete origin refs/tags/edge 2>/dev/null || true
+          gh release create edge dist/codebox_linux_amd64.tar.gz dist/checksums.txt \
+            --target "$GITHUB_SHA" --prerelease --title "Edge (main at ${GITHUB_SHA::12})" \
+            --notes "A build of main at $GITHUB_SHA, which the next push to main replaces. It has no version of its own; for a release, see the newest v* release."
