@@ -19,8 +19,7 @@ func fullDocument(t *testing.T) string {
 	t.Helper()
 
 	out, err := cloudinit.Generate(cloudinit.Config{
-		SSHPubKey:     pubKey,
-		TailScaleAuth: "tskey-auth-example",
+		TailScaleAuth: authKey,
 		BoxName:       "mybox",
 		ExtraPackages: []string{"python3"},
 	}, discardLogger())
@@ -53,8 +52,8 @@ func parseDocument(t *testing.T, out string) document {
 
 // TestGenerate_InstallsGHApartFromTheBasePackages: gh is installed in a
 // transaction of its own, so that a failure to fetch it cannot cost the base
-// set semanage, without which sshd cannot move to port 2222. It comes before
-// the SSH setup, so that it is on the box as soon as the box answers on SSH.
+// set. It comes before the rest of the setup, so that it is on the box as
+// soon as the box answers on SSH.
 func TestGenerate_InstallsGHApartFromTheBasePackages(t *testing.T) {
 	out := fullDocument(t)
 
@@ -65,8 +64,7 @@ func TestGenerate_InstallsGHApartFromTheBasePackages(t *testing.T) {
 	assertOrder(t, out,
 		"dnf install -y '",
 		"dnf install -y gh",
-		"semanage port -a -t ssh_port_t -p tcp 2222",
-		"systemctl restart sshd",
+		"opencode.ai/install",
 	)
 
 	if want := `dnf install -y gh || codebox_failed="$codebox_failed gh-install"`; !slices.Contains(

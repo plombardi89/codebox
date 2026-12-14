@@ -2,7 +2,8 @@
 // conventional exit codes.
 //
 // The first signal cancels the command's context, so in-flight work can
-// unwind and persist state. A second signal means the user wants out now.
+// unwind, and say what it left done. A second signal means the user wants
+// out now.
 package interrupt
 
 import (
@@ -17,8 +18,7 @@ import (
 // Signals are the signals a codebox command treats as a request to stop.
 //
 // SIGHUP is included because closing the terminal must unwind the same way
-// Ctrl-C does: otherwise an 'up' loses the resource IDs it has not yet saved,
-// and a 'firewall allow --ttl' never revokes its grant.
+// Ctrl-C does: a cloud API call, a podman build, stopped as they would be.
 var Signals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
 // SignalError is the cancellation cause recorded when a signal arrives.
@@ -92,8 +92,8 @@ func ExitCode(ctx context.Context, err error) int {
 //
 // A bare cancellation caused by a signal is noise: the interrupt has already
 // been announced. Anything else is shown, even after an interrupt -- work
-// that runs then on purpose, such as revoking a temporary firewall grant or
-// saving state, reports its own failures, and those must never be swallowed.
+// that runs then on purpose, such as stopping a podman build, reports its
+// own failures, and those must never be swallowed.
 // That holds for errors joined with a cancellation too: such an error is
 // hidden only if every error in it is a cancellation.
 func ShouldReport(ctx context.Context, err error) bool {

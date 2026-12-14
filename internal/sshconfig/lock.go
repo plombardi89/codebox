@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/lock"
 )
 
 // userConfigLockSuffix names the lock file beside the user's SSH config.
@@ -28,9 +28,9 @@ const userConfigLockSuffix = ".codebox-lock"
 // edit replaces the config with a new file, which a lock on the old one would
 // not cover.
 //
-// Like the state package's locks it is an advisory flock, released by Unlock
+// Like the lock package's locks it is an advisory flock, released by Unlock
 // or when the process exits.
-func lockUserConfig(ctx context.Context, path string) (state.Unlock, error) {
+func lockUserConfig(ctx context.Context, path string) (lock.Unlock, error) {
 	const (
 		initialBackoff = 10 * time.Millisecond
 		maxBackoff     = 250 * time.Millisecond

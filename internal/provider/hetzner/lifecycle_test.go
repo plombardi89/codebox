@@ -15,10 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hetznercloud/hcloud-go/v2/hcloud"
+	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // testPublicKey returns a fresh authorized_keys line.
@@ -38,65 +39,83 @@ func testPublicKey(t *testing.T) string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
 }
 
-// testKeyID returns the key ID of a public key.
-func testKeyID(t *testing.T, publicKey string) string {
-	t.Helper()
+// ownLabels returns the labels of a resource of the box name's, created
+// with no profile and no settings.
+func ownLabels(name string) map[string]string {
+	return provider.Labels(name, "", nil)
+}
 
-	id, err := provider.KeyID(publicKey)
-	if err != nil {
-		t.Fatalf("KeyID: %v", err)
-	}
-
-	return id
+// defaultConfig is the configuration of a box created with the defaults.
+func defaultConfig() *Config {
+	return &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage}
 }
 
 // createRequest builds a request for creating a new box.
-func createRequest(t *testing.T, name string) provider.Request {
+func createRequest(name string) provider.Request {
+	return provider.Request{
+		Box:      &provider.Box{Name: name, Provider: Name},
+		Config:   defaultConfig(),
+		UserData: provider.NewSecret("#cloud-config\n"),
+	}
+}
+
+// found returns the request p makes of the box "mybox" as Find finds it,
+// with cfg, creating the box's VM if create.
+func found(t *testing.T, p *hetznerProvider, cfg *Config, create bool) provider.Request {
 	t.Helper()
 
-	pub := testPublicKey(t)
-
-	return provider.Request{
-		Box:          &state.Box{Name: name, Provider: Name},
-		Config:       &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage},
-		SSHPublicKey: pub,
-		KeyID:        testKeyID(t, pub),
-		UserData:     provider.NewSecret("#cloud-config\n"),
+	box, err := p.Find(context.Background(), cfg, "mybox")
+	if err != nil || box == nil {
+		t.Fatalf("Find(mybox) = %v, %v", box, err)
 	}
+
+	req := provider.Request{Box: box, Config: cfg}
+	if create {
+		req.UserData = provider.NewSecret("#cloud-config\n")
+	}
+
+	return req
 }
 
 func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "devbox")
+	req := createRequest("devbox")
+	req.Box.Profile = "python"
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
-	st := req.Box
+	box := req.Box
 
-	// With no allowed ranges the firewall has no rules, which denies all
-	// inbound traffic: the box is reached over Tailscale.
+	// Every resource says what the box is, and what it was created with.
+	want := provider.Labels("devbox", "python", map[string]string{
+		"codebox-server-type": DefaultServerType, "codebox-location": DefaultLocation,
+	})
+
+	// The firewall has no rules, which denies all inbound traffic: the box
+	// is reached over the tailnet.
 	if fw, ok := api.firewallByName("codebox-devbox"); !ok {
 		t.Error("firewall codebox-devbox was not created")
-	} else if fw.Labels["codebox-box"] != "devbox" || len(fw.Rules) != 0 {
-		t.Errorf("firewall labels=%v rules=%v, want codebox-box=devbox and no rules", fw.Labels, fw.Rules)
+	} else if !maps.Equal(fw.Labels, want) || len(fw.Rules) != 0 {
+		t.Errorf("firewall labels=%v rules=%v, want %v and no rules", fw.Labels, fw.Rules, want)
+	}
+
+	id, _ := capturedID(box, KeyServerID)
+	if s := api.server(id); !maps.Equal(s.Labels, want) {
+		t.Errorf("server labels = %v, want %v", s.Labels, want)
 	}
 
 	for _, key := range []string{KeyServerID, KeySSHKeyID, KeyFirewallID} {
-		if st.ProviderData[key] == "" {
-			t.Errorf("ProviderData[%q] not recorded", key)
+		if box.Resources[key] == "" {
+			t.Errorf("Resources[%q] not recorded", key)
 		}
 	}
 
-	if st.Status != state.StatusUp {
-		t.Errorf("Status = %q, want %q", st.Status, state.StatusUp)
-	}
-
-	if st.IP == "" {
-		t.Error("IP not recorded")
+	if box.Status != provider.StatusUp || box.VMID != strconv.FormatInt(id, 10) {
+		t.Errorf("box status %q, VMID %q; want up, with the server's", box.Status, box.VMID)
 	}
 
 	if api.serverCount() != 1 || api.sshKeyCount() != 1 || api.firewallCount() != 1 {
@@ -114,19 +133,16 @@ func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 	}
 }
 
-// testBoxKeyID is the key ID of the box "mybox" that existingBox returns.
-const testBoxKeyID = "fedcba9876543210"
-
 // existingBox returns a request for the box "mybox", whose server already
-// exists.
+// exists, as Find finds it.
 func existingBox(serverID int64) provider.Request {
 	return provider.Request{
-		Box: &state.Box{
-			Name:         "mybox",
-			Provider:     Name,
-			ProviderData: map[string]string{KeyServerID: strconv.FormatInt(serverID, 10)},
+		Box: &provider.Box{
+			Name:      "mybox",
+			Provider:  Name,
+			Resources: map[string]string{KeyServerID: strconv.FormatInt(serverID, 10)},
 		},
-		KeyID: testBoxKeyID,
+		Config: defaultConfig(),
 	}
 }
 
@@ -139,54 +155,9 @@ func TestUp_HonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
-	err := p.Up(ctx, createRequest(t, "mybox"))
+	err := p.Up(ctx, createRequest("mybox"))
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Up error = %v, want context.DeadlineExceeded", err)
-	}
-}
-
-// TestUp_RecordsServerBeforeWaiting is the orphaned-VM case: an interrupt
-// while waiting for the create action must not leave a running, billed server
-// with no local record.
-func TestUp_RecordsServerBeforeWaiting(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	api.pendingActions = true
-	api.blockOn("GET /actions")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
-	req := createRequest(t, "mybox")
-
-	if err := p.Up(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Up error = %v, want context.DeadlineExceeded", err)
-	}
-
-	if api.serverCount() != 1 {
-		t.Fatalf("servers = %d, want the one created before the interrupt", api.serverCount())
-	}
-
-	if req.Box.ProviderData[KeyServerID] == "" {
-		t.Error("server_id was not recorded before waiting; the created server is orphaned")
-	}
-}
-
-func TestUp_RecordsServerWhenANextActionFails(t *testing.T) {
-	t.Parallel()
-
-	p, api := newTestProvider(t)
-	api.nextActionStatus = "error"
-
-	req := createRequest(t, "mybox")
-
-	if err := p.Up(context.Background(), req); err == nil {
-		t.Fatal("Up succeeded despite a failed next action")
-	}
-
-	if req.Box.ProviderData[KeyServerID] == "" {
-		t.Error("server_id was not recorded; the created server is orphaned")
 	}
 }
 
@@ -197,7 +168,7 @@ func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "stopping", provider.OwnerLabels("mybox", testBoxKeyID))
+	id := api.addServer("mybox", "stopping", ownLabels("mybox"))
 
 	var gets int
 
@@ -220,8 +191,8 @@ func TestUp_PowersOnServerThatSettlesOff(t *testing.T) {
 		t.Errorf("server status = %q, want running", s.Status)
 	}
 
-	if req.Box.Status != state.StatusUp || req.Box.IP == "" {
-		t.Errorf("box = %+v, want up with an IP", req.Box)
+	if req.Box.Status != provider.StatusUp {
+		t.Errorf("box = %+v, want up", req.Box)
 	}
 
 	if n := len(api.requestsFor("POST /servers")); n != 0 {
@@ -236,16 +207,14 @@ func TestDelete_CleansUpWithoutAServer(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	key := api.addSSHKey("codebox-mybox", testPublicKey(t), provider.OwnerLabels("mybox", testBoxKeyID))
-	fwID := api.addFirewall("codebox-mybox", provider.OwnerLabels("mybox", testBoxKeyID), nil)
+	api.addSSHKey("codebox-mybox", testPublicKey(t), ownLabels("mybox"))
+	api.addFirewall("codebox-mybox", ownLabels("mybox"), nil)
 
-	req := provider.Request{Box: &state.Box{
-		Name: "mybox",
-		ProviderData: map[string]string{
-			KeySSHKeyID:   strconv.FormatInt(key.ID, 10),
-			KeyFirewallID: strconv.FormatInt(fwID, 10),
-		},
-	}, KeyID: testBoxKeyID}
+	req := found(t, p, defaultConfig(), false)
+
+	if req.Box.Status != provider.StatusIncomplete {
+		t.Errorf("Find reports the box %q, want incomplete", req.Box.Status)
+	}
 
 	if err := p.Delete(context.Background(), req); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -255,36 +224,37 @@ func TestDelete_CleansUpWithoutAServer(t *testing.T) {
 		t.Errorf("keys=%d firewalls=%d after Delete, want 0", api.sshKeyCount(), api.firewallCount())
 	}
 
-	if len(req.Box.ProviderData) != 0 {
-		t.Errorf("ProviderData = %v after Delete, want empty", req.Box.ProviderData)
+	if len(req.Box.Resources) != 0 {
+		t.Errorf("Resources = %v after Delete, want empty", req.Box.Resources)
 	}
 }
 
 // TestDelete_ReportsIncompleteCleanup ensures a failure to remove the firewall
-// is returned rather than logged, so the caller keeps the local record needed
-// to retry.
+// is returned rather than logged, so that the user knows the box is not gone,
+// and 'rm' again finds what is left of it, and finishes.
 func TestDelete_ReportsIncompleteCleanup(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
 
-	if err := p.Up(context.Background(), req); err != nil {
+	if err := p.Up(context.Background(), createRequest("mybox")); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
 	api.failOn("DELETE /firewalls/{id}", http.StatusConflict, "conflict")
 
-	if err := p.Delete(context.Background(), req); err == nil {
+	if err := p.Delete(context.Background(), found(t, p, defaultConfig(), false)); err == nil {
 		t.Fatal("Delete succeeded although the firewall could not be removed")
 	}
 
-	if req.Box.ProviderData[KeyFirewallID] == "" {
-		t.Error("firewall_id was cleared although the firewall still exists")
+	api.hook("DELETE /firewalls/{id}", func(http.ResponseWriter, *http.Request) bool { return false })
+
+	if err := p.Delete(context.Background(), found(t, p, defaultConfig(), false)); err != nil {
+		t.Fatalf("Delete again: %v", err)
 	}
 
-	if req.Box.ProviderData[KeyServerID] != "" {
-		t.Error("server_id was kept although the server was deleted")
+	if api.firewallCount() != 0 || api.serverCount() != 0 || api.sshKeyCount() != 0 {
+		t.Error("Delete again left some of the box")
 	}
 }
 
@@ -295,7 +265,7 @@ func TestDestroyVM_WaitsForServerToDisappear(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
+	req := createRequest("mybox")
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
@@ -311,59 +281,84 @@ func TestDestroyVM_WaitsForServerToDisappear(t *testing.T) {
 		t.Fatal("DestroyVM returned while the server still existed")
 	}
 
-	if req.Box.ProviderData[KeyServerID] != "" {
-		t.Error("server_id was kept after DestroyVM")
+	if req.Box.Resources[KeyServerID] != "" || req.Box.VMID != "" {
+		t.Error("the server was kept in the box after DestroyVM")
 	}
 }
 
-// TestUp_RecreatesIntoAnEmptyFirewall is the --recreate path with the default
-// Tailscale configuration: the firewall already exists with no rules, and
-// updating it to "still no rules" must send an empty list rather than
-// "rules": null, which the API rejects.
-func TestUp_RecreatesIntoAnEmptyFirewall(t *testing.T) {
+// TestUp_TheFirewallHasNoRules: the box's firewall is created with no rules,
+// so that Hetzner denies all inbound traffic; a rebuild reuses it as it is.
+func TestUp_TheFirewallHasNoRules(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
 
-	if err := p.Up(context.Background(), req); err != nil {
+	if err := p.Up(context.Background(), createRequest("mybox")); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
 
-	if err := p.DestroyVM(context.Background(), req); err != nil {
+	creates := api.requestsFor("POST /firewalls")
+	if len(creates) != 1 || strings.Contains(string(creates[0].Body), `"direction"`) {
+		t.Fatalf("firewall creates = %q, want one with no rules", creates)
+	}
+
+	if err := p.DestroyVM(context.Background(), found(t, p, defaultConfig(), false)); err != nil {
 		t.Fatalf("DestroyVM: %v", err)
 	}
 
-	if err := p.Up(context.Background(), req); err != nil {
+	if err := p.Up(context.Background(), found(t, p, defaultConfig(), true)); err != nil {
 		t.Fatalf("Up after DestroyVM: %v", err)
 	}
 
-	sets := api.requestsFor("POST /firewalls/{id}/actions/set_rules")
-	if len(sets) == 0 {
-		t.Fatal("recreate did not update the existing firewall")
+	if n := len(api.requestsFor("POST /firewalls")) + len(api.requestsFor("POST /firewalls/{id}/actions/set_rules")); n != 1 {
+		t.Errorf("firewall writes = %d, want the first create alone", n)
+	}
+}
+
+// TestUp_RefusesAFirewallWithRules: a box's firewall that has rules, which
+// codebox never makes, lets something in: the box's server is not created
+// behind it.
+func TestUp_RefusesAFirewallWithRules(t *testing.T) {
+	t.Parallel()
+
+	p, api := newTestProvider(t)
+	rule := schema.FirewallRule{Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("22"), SourceIPs: []string{"0.0.0.0/0"}}
+	api.addFirewall("codebox-mybox", ownLabels("mybox"), []schema.FirewallRule{rule})
+
+	if err := p.Up(context.Background(), found(t, p, defaultConfig(), true)); !errors.Is(err, errFirewallChanged) {
+		t.Errorf("Up = %v, want errFirewallChanged", err)
 	}
 
-	if body := string(sets[len(sets)-1].Body); !strings.Contains(body, `"rules":[]`) {
-		t.Errorf("set_rules body = %s, want an empty rule list", body)
+	if n := len(api.requestsFor("POST /servers")); n != 0 {
+		t.Error("a server was created behind a firewall with rules")
 	}
 }
 
 // TestUp_RebuildKeepsTheServerTypeAndLocation covers rebuilding a box: it
 // keeps the server type and location it was created with unless others are
-// given explicitly, and records whichever it used for the next rebuild.
+// given explicitly, and labels the box with whichever it used, for the next
+// rebuild -- from the moment the old server is destroyed, so that a rebuild
+// cut short there is finished with them.
 func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
 
-	// rebuild deletes the box's server, if it has one, and brings the box up
-	// with cfg.
+	if err := p.Up(context.Background(), createRequest("mybox")); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	// rebuild deletes the box's server and brings the box up with cfg.
 	rebuild := func(cfg *Config, wantType, wantLocation string) {
 		t.Helper()
 
-		if err := p.DestroyVM(context.Background(), req); err != nil {
+		if err := p.DestroyVM(context.Background(), found(t, p, cfg, false)); err != nil {
 			t.Fatalf("DestroyVM: %v", err)
+		}
+
+		req := found(t, p, defaultConfig(), true)
+		if got := req.Box.Resources; got[KeyServerType] != wantType || got[KeyLocation] != wantLocation {
+			t.Errorf("Find reports %v once the server is destroyed, want %s in %s", got, wantType, wantLocation)
 		}
 
 		req.Config = cfg
@@ -371,7 +366,8 @@ func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
 			t.Fatalf("Up: %v", err)
 		}
 
-		if s := api.server(recordedServerID(req.Box)); s.ServerType.Name != wantType || s.Location.Name != wantLocation {
+		id, _ := capturedID(req.Box, KeyServerID)
+		if s := api.server(id); s.ServerType.Name != wantType || s.Location.Name != wantLocation {
 			t.Errorf("server type=%q location=%q, want %s in %s",
 				s.ServerType.Name, s.Location.Name, wantType, wantLocation)
 		}
@@ -393,8 +389,9 @@ func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
 	// Explicit settings replace them.
 	rebuild(explicit("cpx41", "nbg1"), "cpx41", "nbg1")
 
-	if req.Box.ProviderData[KeyLocation] != "nbg1" || req.Box.ProviderData[KeyServerType] != "cpx41" {
-		t.Errorf("recorded %v, want the explicit settings", req.Box.ProviderData)
+	if got := found(t, p, defaultConfig(), false).Box.Resources; got[KeyLocation] != "nbg1" ||
+		got[KeyServerType] != "cpx41" {
+		t.Errorf("Find reports %v, want the explicit settings", got)
 	}
 }
 
@@ -427,7 +424,7 @@ func TestDown_ShutsTheGuestDown(t *testing.T) {
 				p.timing.shutdownDeadline = 10 * time.Millisecond
 			}
 
-			id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
+			id := api.addServer("mybox", "running", ownLabels("mybox"))
 			req := existingBox(id)
 
 			if err := p.Down(context.Background(), req); err != nil {
@@ -442,7 +439,7 @@ func TestDown_ShutsTheGuestDown(t *testing.T) {
 				t.Errorf("server status = %q, want off", got)
 			}
 
-			if req.Box.Status != state.StatusDown {
+			if req.Box.Status != provider.StatusDown {
 				t.Errorf("Status = %q, want down", req.Box.Status)
 			}
 
@@ -461,9 +458,9 @@ func TestDown_LeavesAStoppedServerAlone(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "off", provider.OwnerLabels("mybox", testBoxKeyID))
+	id := api.addServer("mybox", "off", ownLabels("mybox"))
 	req := existingBox(id)
-	req.Box.Status = state.StatusUp
+	req.Box.Status = provider.StatusUp
 
 	if err := p.Down(context.Background(), req); err != nil {
 		t.Fatalf("Down: %v", err)
@@ -473,7 +470,7 @@ func TestDown_LeavesAStoppedServerAlone(t *testing.T) {
 		t.Errorf("server actions = %v, want none", got)
 	}
 
-	if req.Box.Status != state.StatusDown {
+	if req.Box.Status != provider.StatusDown {
 		t.Errorf("Status = %q, want down", req.Box.Status)
 	}
 }
@@ -482,7 +479,7 @@ func TestDown_SurfacesAPIErrors(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
+	id := api.addServer("mybox", "running", ownLabels("mybox"))
 	req := existingBox(id)
 
 	api.failOn("POST /servers/{id}/actions/{action}", http.StatusLocked, "locked")
@@ -491,7 +488,7 @@ func TestDown_SurfacesAPIErrors(t *testing.T) {
 		t.Fatal("Down succeeded although the shutdown was refused")
 	}
 
-	if req.Box.Status == state.StatusDown {
+	if req.Box.Status == provider.StatusDown {
 		t.Error("the box was recorded as stopped although it is still running")
 	}
 }
@@ -531,7 +528,7 @@ func TestCheckRebuild_SaysWhatIsWrong(t *testing.T) {
 			t.Parallel()
 
 			p, api := newTestProvider(t)
-			req := createRequest(t, "mybox")
+			req := createRequest("mybox")
 			req.Config = tc.cfg
 
 			if err := p.CheckRebuild(context.Background(), req); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -548,23 +545,24 @@ func TestCheckRebuild_SaysWhatIsWrong(t *testing.T) {
 	p, api := newTestProvider(t)
 	api.failOn("GET /server_types", http.StatusServiceUnavailable, "unavailable")
 
-	if err := p.CheckRebuild(context.Background(), createRequest(t, "mybox")); err == nil {
+	if err := p.CheckRebuild(context.Background(), createRequest("mybox")); err == nil {
 		t.Error("CheckRebuild succeeded although the server type could not be looked up")
 	}
 }
 
 // TestCheckRebuild_OfABoxWhoseResourcesAreGone covers 'up --recreate' of a
-// box none of whose resources exist, which creates the box afresh: it is
-// checked as the box created afresh, and its record is left as it is.
+// box all of whose resources were deleted since it was found: it is checked
+// as the box created afresh, and is left as it was found.
 func TestCheckRebuild_OfABoxWhoseResourcesAreGone(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	req := createRequest(t, "mybox")
 
-	if err := p.Up(context.Background(), req); err != nil {
+	if err := p.Up(context.Background(), createRequest("mybox")); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
+
+	req := found(t, p, defaultConfig(), true)
 
 	api.mu.Lock()
 	clear(api.servers)
@@ -572,19 +570,19 @@ func TestCheckRebuild_OfABoxWhoseResourcesAreGone(t *testing.T) {
 	clear(api.firewalls)
 	api.mu.Unlock()
 
-	recorded := maps.Clone(req.Box.ProviderData)
+	was := maps.Clone(req.Box.Resources)
 	writes := api.writeCount()
 
 	if err := p.CheckRebuild(context.Background(), req); err != nil {
 		t.Errorf("CheckRebuild: %v", err)
 	}
 
-	if !maps.Equal(req.Box.ProviderData, recorded) {
-		t.Errorf("CheckRebuild changed the box's record to %v, from %v", req.Box.ProviderData, recorded)
+	if !maps.Equal(req.Box.Resources, was) {
+		t.Errorf("CheckRebuild changed the box to %v, from %v", req.Box.Resources, was)
 	}
 
-	// Created afresh, the box would take another box's server of its name.
-	api.addServer("mybox", "running", provider.OwnerLabels("mybox", "0123456789abcdef"))
+	// Created afresh, the box would take another's server of its name.
+	api.addServer("mybox", "running", map[string]string{"owner": "someone"})
 
 	if err := p.CheckRebuild(context.Background(), req); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Errorf("CheckRebuild = %v, want another box's server refused", err)
@@ -618,7 +616,7 @@ func TestDown_BoundsTheWholeGracePeriod(t *testing.T) {
 			api.stuckCommands = map[string]bool{"shutdown": true}
 			p.timing.shutdownDeadline = 50 * time.Millisecond
 
-			id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
+			id := api.addServer("mybox", "running", ownLabels("mybox"))
 			req := existingBox(id)
 
 			done := make(chan error, 1)
@@ -638,7 +636,7 @@ func TestDown_BoundsTheWholeGracePeriod(t *testing.T) {
 				t.Errorf("server actions = %v, want %v", got, tc.wantActions)
 			}
 
-			if api.server(id).Status != "off" || req.Box.Status != state.StatusDown {
+			if api.server(id).Status != "off" || req.Box.Status != provider.StatusDown {
 				t.Errorf("server %q, box %q; want both stopped", api.server(id).Status, req.Box.Status)
 			}
 		})
@@ -656,7 +654,7 @@ func TestDown_KeepsTheCallersCancellationApart(t *testing.T) {
 	api.stuckCommands = map[string]bool{"shutdown": true}
 	p.timing.shutdownDeadline = time.Hour
 
-	id := api.addServer("mybox", "running", provider.OwnerLabels("mybox", testBoxKeyID))
+	id := api.addServer("mybox", "running", ownLabels("mybox"))
 	req := existingBox(id)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -670,7 +668,7 @@ func TestDown_KeepsTheCallersCancellationApart(t *testing.T) {
 		t.Errorf("server actions = %v, want only the shutdown", got)
 	}
 
-	if req.Box.Status == state.StatusDown {
+	if req.Box.Status == provider.StatusDown {
 		t.Error("the box was recorded as stopped")
 	}
 }

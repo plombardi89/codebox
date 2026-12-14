@@ -1,6 +1,7 @@
 package azure
 
 import (
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -8,24 +9,23 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 func TestResolveSubscriptionID(t *testing.T) {
-	recorded := &state.Box{Name: "mybox", ProviderData: map[string]string{KeySubscriptionID: "recorded"}}
-	fresh := &state.Box{Name: "mybox"}
+	found := &provider.Box{Name: "mybox", Resources: map[string]string{KeySubscriptionID: "recorded"}}
+	fresh := &provider.Box{Name: "mybox"}
 
 	tests := []struct {
 		name    string
 		env     string
 		flag    string
-		box     *state.Box
+		box     *provider.Box
 		want    string
 		wantErr string
 	}{
-		{name: "recorded beats environment", env: "from-env", box: recorded, want: "recorded"},
-		{name: "matching flag is accepted", flag: "RECORDED", box: recorded, want: "recorded"},
-		{name: "conflicting flag is refused", flag: "other", box: recorded, wantErr: "lives in subscription recorded"},
+		{name: "recorded beats environment", env: "from-env", box: found, want: "recorded"},
+		{name: "matching flag is accepted", flag: "RECORDED", box: found, want: "recorded"},
+		{name: "conflicting flag is refused", flag: "other", box: found, wantErr: "lives in subscription recorded"},
 		{name: "flag applies to a new box", env: "from-env", flag: "from-flag", box: fresh, want: "from-flag"},
 		{name: "environment applies to a new box", env: "from-env", box: fresh, want: "from-env"},
 		{name: "no box (discovery) uses the flag", env: "from-env", flag: "from-flag", want: "from-flag"},
@@ -41,6 +41,12 @@ func TestResolveSubscriptionID(t *testing.T) {
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("error = %v, want it to mention %q", err, tt.wantErr)
+				}
+
+				// Only a machine with no subscription at all is not
+				// configured: a flag at odds with the box's is a mistake.
+				if notConfigured := tt.flag == ""; errors.Is(err, provider.ErrNotConfigured) != notConfigured {
+					t.Errorf("error = %v, want ErrNotConfigured: %v", err, notConfigured)
 				}
 
 				return
@@ -85,11 +91,12 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 	}
 }
 
-// TestUsesTailscaleSSH: a tailnet box is reached with Tailscale SSH.
-func TestUsesTailscaleSSH(t *testing.T) {
+// TestNoGuestAgent: Azure has an agent of its own; a box's VM is not given
+// the QEMU guest agent.
+func TestNoGuestAgent(t *testing.T) {
 	t.Parallel()
 
-	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.TailscaleSSH); !ok || !p.UsesTailscaleSSH() {
-		t.Error("the provider's tailnet boxes are not reached with Tailscale SSH")
+	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.GuestAgent); ok && p.UsesGuestAgent() {
+		t.Error("the provider's VMs are given the QEMU guest agent")
 	}
 }

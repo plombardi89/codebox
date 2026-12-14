@@ -1,250 +1,141 @@
 # Migrating
 
-This release changes the command surface and the default network posture.
+This release keeps no record of a box on your machine. A box's only record
+is the labels on its own cloud resources (or podman's), and its machine on
+the tailnet: every machine with the same credentials sees the same boxes,
+and nothing is copied between them. Every box is reached over the tailnet,
+with Tailscale SSH, and nothing else: the ways in from the public internet
+are gone.
 
-What applies to your boxes depends on the state codebox wrote for them, in
-each box's `state.json`:
+This release neither reads the state earlier releases kept for their boxes
+nor acts on the boxes they created. Delete every box with the previous
+release before you install it.
 
-- **No `schema_version`**, written by the previous release: retire those
-  boxes before you upgrade, as the next section says.
-- **A `schema_version`**, written by a codebox since: nothing needs to be
-  retired or rebuilt. Read the sections below for what changed.
+## Before you upgrade: delete every box
 
-## Before you upgrade: retire existing boxes
+With the **previous** release still installed:
 
-`state.json` now carries a `schema_version` and snake_case keys, and this
-version does not read the state files the previous release wrote: they have
-no `schema_version`, and every command refuses them. It cannot start, stop or
-delete a box created by the previous release.
+1. Copy off anything on your boxes that you want to keep.
+2. Delete every box, on each machine that created boxes: `codebox rm <name>`
+   for each box `codebox ls` lists there.
+3. Remove the deleted boxes' machines in the Tailscale
+   [admin console](https://login.tailscale.com/admin/machines). The previous
+   release's `rm` did not log a cloud box out of the tailnet, and a machine
+   left there keeps the box's hostname: this release refuses to create a box
+   of that name while a machine has it, unless given `--new`.
+4. Drop the `tcp:2222` grant from your tailnet policy, if it has one: boxes
+   are reached with Tailscale SSH, on port 22, alone.
+5. Make sure the auth key your boxes join with gives them `tag:codebox`, or
+   set `CODEBOX_TAILSCALE_TAG` to the tag it gives them: this release takes
+   a machine on the tailnet for a box only if it carries that tag. See the
+   README's [Tailscale keys](../README.md#tailscale-keys).
 
-So, **before installing this version**, delete every box with the previous
-release, first copying off anything on it you want to keep:
+Then install this release, and create the boxes you need with `codebox up`.
 
-```sh
-codebox down <name> --delete --delete-local-storage   # with the previous release
-```
+## What this release does with leftovers
 
-Then install this version and create the boxes you still need with
-`codebox up`.
+- **An earlier release's resources** — labeled `codebox-managed=true` and
+  `codebox-box=<name>`, with no `codebox-schema` — are listed by
+  `codebox ls` as `legacy`, and refused by `up`, `down` and `rm`, which
+  name them. `up` does not create a box of that name either while they
+  exist. Delete them with the earlier release, or in the Hetzner console,
+  the Azure portal, or with podman.
+- **Box directories** an earlier release kept in the data directory —
+  `<data dir>/<name>/`, with its `state.json`, and its `ssh/`, which held
+  the box's key pair and pinned host key — are not read. `codebox ls` warns
+  of each one; delete it once its box is gone. The data directory's
+  `.locks/<name>.lock` files, the earlier box locks, are no longer used
+  either: a box's lock is now in `~/.cache/codebox/locks`.
+- **The data directory's `ssh_config`** is kept, and so is the Include of it
+  in your `~/.ssh/config`. A box's entry is written anew whenever codebox
+  connects to the box; an earlier release's entry for a box of the same
+  name is replaced then.
 
-Do not use `codebox rm --forget` as a migration. It removes only the local
-state, without touching the cloud: a box forgotten that way keeps running
-and billing, and codebox no longer knows it exists. It is meant for a box
-whose cloud resources are already gone or out of reach.
-
-The same goes for a previous release's Azure box. Its resource group lacks
-the ownership tags this version requires before acting on a box's
-resources — `codebox-managed`, `codebox-box` and `codebox-key` — so every
-command refuses its resources: delete it with the previous release first.
-
-## `codebox sync` and Key Vault are gone
-
-`codebox sync`, which adopted Azure boxes on another machine, is removed,
-and so is the Key Vault each Azure box kept its SSH private key in for it.
-A new box's private key never leaves the machine that created it, as was
-always so for Hetzner: use a box from that machine.
-
-- A box adopted on another machine with `sync` keeps working there: that
-  machine has its key and its state. Each machine still manages it
-  separately: `--ttl` firewall grants are tracked per machine, so one does
-  not see another take a range over, and its waiting command still revokes
-  the range.
-- An Azure box created before this change keeps its Key Vault, with its
-  private key, in its resource group, until `codebox rm` deletes the group;
-  `up --recreate` keeps the group, and the box's key pair. Azure then keeps
-  the vault soft-deleted for its retention period, as before, and purges it.
-- Creating an Azure box no longer needs permission to create Key Vaults or
-  write their secrets.
-
-## Cloud boxes are reached with Tailscale SSH
-
-A Hetzner or Azure box on the tailnet now runs Tailscale SSH: it is
-reached on port 22 of its tailnet address, with no key, by any machine
-your tailnet policy lets in as `dev`. sshd stays, on port 2222 behind the
-box's cloud firewall, with the box's key, for the break-glass path:
-`--public` connects there, from the machine that created the box.
-
-- **Before creating or rebuilding a box**, add an `ssh` rule letting you
-  in as `dev`, and a grant of `tcp:22`, to your tailnet policy (see the
-  README's Tailscale keys). Without the `ssh` rule, the box refuses the
-  login, and codebox gives its reason; without the grant, nothing reaches
-  the box's port 22 over the tailnet, and the wait for it times out. Name
-  yourself, or a group you trust: `dev` has passwordless sudo.
-- **An existing cloud box** keeps being reached with its key, on port
-  2222, until a new VM is made for it: by `up --recreate`, or by `up` when
-  its VM was deleted outside codebox. Keep the policy's `tcp:2222` grant
-  while you have such boxes.
-- **`up` waits for up to 10 minutes**, not 5, by default: a cloud box is
-  ready once cloud-init has set it up. A setup that failed now fails
-  `up`, naming the steps that failed, rather than being reported as a
-  box with a service that failed to start.
-
-### State schema version 2
-
-This version writes each box's state as `schema_version` 2, and reads
-version 1 as it is. Once it has saved a box's state, an older codebox
-refuses it, as written by a newer version, rather than misreading how
-the box is reached.
-
-Before upgrading, let any `codebox firewall allow --ttl` that is waiting
-finish, or interrupt it, which revokes its range: an older codebox's
-waiting command cannot read the box's state once this version has saved
-it, and leaves the range open, saying so. If one did, `codebox firewall ls <name>`
-shows the range, and `codebox firewall revoke <name> <range>` closes it.
-
-## Command changes
+## What is gone
 
 | Before | Now |
 |--------|-----|
-| `codebox down <name> --delete` | `codebox rm <name>` |
-| `codebox down <name> --delete --delete-local-storage` | `codebox rm <name>` |
-| `codebox down <name> --delete-local-storage` | no longer possible (see below) |
-| `codebox down <name>` | unchanged — stops the VM only |
-| `codebox up <name> --tailscale` | Tailscale is the default; `--tailscale` is gone |
-| `codebox up <name> --recreate` | now asks for confirmation; add `--yes` in scripts |
-| `codebox ssh <name> --wait` | `--wait` needs a value, e.g. `--wait 5m` |
+| `codebox firewall allow`, `revoke`, `ls` (`--ttl`, `--allow-any`) | Gone: nothing reaches a box from the internet, and nothing can open it |
+| `codebox ssh`, `opencode`, `auth github` `--public` | Gone: the tailnet is the only way in |
+| `codebox up --no-tailscale`, `--ssh-allow-cidr` | Gone: every box joins the tailnet |
+| `codebox rm --keep-local` | Gone: there is no local state to keep; `rm` deletes what the provider has |
+| `codebox rm --forget` | Gone: there is no local state to forget. An `rm` that fails partway leaves what is left labeled as the box's, and `rm` again deletes it |
+| `codebox ls --refresh` | `codebox ls`, which is always live |
+| A box's SSH key pair | Gone: nothing logs in to a box with a key |
+| A host key pinned on first use, per box | The host keys the box's machine advertises on the tailnet, in `<data dir>/known_hosts` |
 
-`down` now only stops a box. Deletion moved to `rm`, which removes the cloud
-resources and the local state together and prompts before doing so. Pass
-`--yes` to skip the prompt in scripts, or `--keep-local` to delete only the
-cloud resources.
+There is no replacement for the firewall commands or `--public`. When a box
+cannot be reached over the tailnet, the ways in are: on Hetzner, a root
+password reset through the API or the console, which works through the
+QEMU guest agent every Hetzner box now has, and the server's web console;
+on Azure, `codebox up <name> --recreate`; on podman,
+`podman exec -it codebox-<name> su - dev`. See the README's
+[A box that is not on the tailnet](../README.md#a-box-that-is-not-on-the-tailnet).
 
-`--delete-local-storage` on its own has no direct replacement, and that is
-deliberate: it removed the only local record of a box while its cloud
-resources kept running and billing, which is unrecoverable on providers that
-cannot enumerate boxes. For a box codebox can no longer manage at all — its
-cloud account is gone, or its resources were deleted by hand — use
-`codebox rm --forget`, which lists the resources codebox recorded before
-forgetting the box. It is not a way to migrate a box from the previous
-release: see [Before you upgrade](#before-you-upgrade-retire-existing-boxes).
+A VM no longer runs sshd: cloud-init stops, disables and masks it, and no
+longer sets up sshd on port 2222, firewalld, the SELinux port or fail2ban.
+A Hetzner box's firewall has no rules at all, and an Azure box has no
+network security group.
 
-## `--wait`
+## What is new
 
-`--wait` now always takes a value:
-
-```sh
-codebox ssh mybox --wait 10m     # works (previously failed)
-codebox ssh mybox --wait=10m     # works
-codebox ssh mybox --wait         # error: flag needs an argument
-```
-
-Previously a bare `--wait` meant "5m" and `--wait 10m` failed with
-`accepts 1 arg(s), received 2`, even though that form was documented. If you
-relied on a bare `--wait`, pass `--wait 5m` explicitly.
-
-## Networking
-
-Boxes join a Tailscale tailnet and their cloud firewall denies inbound SSH
-from the public internet. Creating a box now requires `TAILSCALE_AUTHKEY`;
-starting an existing one does not. See the README's
-[Tailscale keys](../README.md#tailscale-keys) section for the kind of key to use —
-in short, tagged, pre-authorized and **not** ephemeral.
-
-To create a publicly reachable box instead:
-
-```sh
-codebox up mybox --no-tailscale
-```
-
-The firewall is then scoped to your machine's detected public address rather
-than being open to the internet. Override with `--ssh-allow-cidr`.
-
-A box keeps the network mode it was created with. `--no-tailscale`,
-`--ssh-allow-cidr` and `--profile` are refused when starting an existing box
-with different values; rebuild it with `codebox up <name> --recreate` to
-change them.
-
-If you need temporary public access to a tailnet box, use
-`codebox firewall allow <name>` and connect with `codebox ssh <name> --public`.
-
-## State and downgrades
-
-A state file written by a newer codebox is rejected rather than silently
-downgraded.
-
-**Do not run an older codebox against a data directory used by this
-version.** Older versions read these files without understanding them and can
-lose the recorded cloud resource IDs on their next write.
-
-## `~/.ssh/config`
-
-Earlier versions added an `Include` of codebox's `ssh_config` to the top of
-your `~/.ssh/config` themselves, on every `codebox up` and
-`codebox filesync start`. This version leaves `~/.ssh/config` alone:
-`codebox ssh`, `codebox opencode` and file sync run ssh with codebox's own
-`ssh_config` and no other file. You can remove the `Include` line; codebox
-adds it again only when you run `codebox ssh <name> --user-ssh-config`,
-which you need only for a plain `ssh codebox-<name>` to work.
-
-For the same reason, `codebox ssh` and the OpenCode tunnel no longer read
-your `~/.ssh/config` or the system's `ssh_config`: settings you made there
-for every host, such as `ForwardAgent`, no longer apply to them. With
-`codebox ssh <name> --user-ssh-config` they do, except where they would
-change where ssh connects, as whom, or which host key the box must
-present.
-
-## File sync
-
-File sync sessions now run in a mutagen daemon of each data directory's
-own, not in your default mutagen daemon; see the README's
-[`codebox filesync`](../README.md#codebox-filesync). Sessions created by an
-earlier version are still in your default daemon, where codebox no longer
-looks: no `codebox filesync` command, `down` or `rm` sees or ends them. End
-them with mutagen itself, without `MUTAGEN_DATA_DIRECTORY` set, so that it
-reaches your default daemon, and start them again with codebox:
-
-```sh
-mutagen sync list --label-selector codebox=true
-mutagen sync terminate --label-selector codebox=true
-codebox filesync start <name> <local>:<remote> ...
-```
-
-`mutagen` is now a reserved box name: the data directory's `mutagen`
-directory holds the daemon.
-
-## Host keys
-
-codebox now pins each box's SSH host key the first time it reaches the box,
-and refuses a different key from then on; see the README's
-[Security notes](../README.md#security-notes). Previously no host key was ever
-checked.
-
-ssh, as codebox runs it and through the box's `ssh codebox-<name>` alias
-(which needs `codebox ssh <name> --user-ssh-config` now; see
-[`~/.ssh/config`](#sshconfig)), checks the key against the same pin,
-strictly: it connects to no box whose key is not pinned, and pins none
-itself. codebox pins the key before it runs ssh, so `codebox ssh`,
-`codebox opencode` and `codebox filesync start` work as before, but a plain
-`ssh codebox-<name>` fails with `Host key verification failed` until the
-key is pinned. `codebox up <name>` or `codebox ssh <name>` pins it.
+- **Every machine sees the same boxes.** `up`, `down` and `rm` ask every
+  provider configured on the machine — Hetzner when `HCLOUD_TOKEN` is set,
+  Azure when a subscription is, podman when the `podman` command is found —
+  at once. A box two providers have is refused, and so is one that one
+  provider has while another could not be searched, unless `--provider`
+  names the one that has it: `down` and `rm` now take `--provider` too. A
+  box no provider has is created while one could not be searched only with
+  `--provider` given explicitly, naming one that could be. See the README's
+  [`codebox up`](../README.md#codebox-up-name).
+- **`up --new`.** Before it creates a box, `up` checks the tailnet: a
+  machine there with the box's hostname, with any tag, online or offline,
+  refuses the create. It is a box of an account this machine has no
+  credentials for, or a deleted box whose machine was not removed. `--new`
+  creates the box all the same, unless that machine reports no node ID.
+- **Incomplete boxes.** A box with resources but no VM — its create cut
+  short, or its VM destroyed for a rebuild that was cut short — is listed
+  as `incomplete`; `up` finishes it, with the settings and profile its
+  labels record, and `rm` deletes it.
+- **The box tag.** A box's machine is the one online machine on the
+  tailnet with the hostname `codebox-<name>` and the box tag. No machine ID
+  is recorded anywhere, so anyone who can give a machine the tag can make
+  one that codebox takes for a box: read the README's
+  [Security notes](../README.md#security-notes).
+- **`ls`** lists each configured provider's boxes, as they are now, with
+  `PROFILE`, `TAILNET` and `HOST` columns, and the tagged machines on the
+  tailnet no provider here has, as `elsewhere`. Its JSON has `name`,
+  `provider`, `status`, `profile`, `tailnet` and `host`.
+- **Completion** of box names reads the tailnet, and needs no provider.
+- **`ssh`, `opencode`, `auth github` and `filesync`** need the tailnet
+  alone, and no provider's credentials.
+- **Profile names** must be letters, digits, `.`, `_` and `-`, starting and
+  ending with a letter or digit, up to 63 characters: the name is recorded
+  in a label. A profile's file must be on whichever machine rebuilds a box
+  with it.
+- **Azure.** A box's resource group is named `codebox-<name>-<12 hex
+  digits>`, and its VM `codebox-<12 hex digits>`, new each time it is
+  created. The cloud-init document goes in the VM's custom data, which it
+  is given on its first boot alone, rather than its user data, which the
+  instance metadata service served for the VM's life.
+- **`up` prints** the box's name, provider, status and host, without an
+  SSH port.
 
 ## Provider interface
 
-If you have written code against `internal/provider`, the interface changed
-substantially: methods take a `provider.Request` instead of loose arguments,
-options are typed per provider rather than a `map[string]string`, secrets are
-wrapped in `provider.Secret`, `Up` returns `provider.ErrNeedsCreate` when a
-resume finds no VM, and the `Discoverer` and `KeyEscrower` interfaces and
-`Request.SSHPrivateKey` are gone. Every request carries the box's `KeyID`, which a provider requires;
-every operation first checks the box's resources, marked with
-`provider.OwnerLabels`, and refuses with `provider.ErrNotOwned` or
-`provider.ErrNothingFound`; and `CheckRebuild` is part of the interface. A
-provider whose boxes have a cloud firewall implements `provider.FirewallStore`
-rather than `Firewaller`: the firewall operations are written once, as
-`provider.AllowSSH`, `RevokeSSH`, `RevokeAllSSH` and `ListSSHRules`.
-`FirewallStore` is optional, since a provider whose boxes are reachable only
-over the tailnet has no public address to protect: codebox refuses the
-firewall commands, and `--no-tailscale`, for its boxes, and the suite skips
-its firewall scenarios. A provider whose tailnet boxes run Tailscale SSH
-implements `provider.TailscaleSSH`, and codebox reaches them on port 22 with
-no key; the cloud-init document of such a box enables it, and keeps sshd,
-on port 2222, which `--public` reaches with the box's key. A provider that sets a box up itself, rather than with cloud-init,
-reads the auth key and the profile's packages from the request's
-`TailscaleAuthKey` and `ExtraPackages`, builds the box from
-`internal/boxsetup`, as cloud-init does -- returning
-`provider.ErrNeedsJoin` from `Up` for a box whose VM is not on the tailnet,
-so that codebox calls it again with the key alone -- and implements
-`provider.SelfProvisioner`, so that the cloud-init document, which only
-tells it a request creates the box, is not held to a cloud's size limit. See `internal/provider/provider.go`,
-`internal/provider/labels.go` and `internal/provider/sshaccess.go`, and
+If you have written code against `internal/provider`: a box has no state
+but what `Find` returns, an in-memory `provider.Box` with the IDs of the
+resources it found; `List` returns every box in an account. `Up`, `Down`,
+`Delete`, `DestroyVM` and `CheckRebuild` act on those resources alone,
+checking each is still labeled as the box's (`provider.OwnedBy`,
+`provider.ErrNotOwned`), and never on something found since. Resources are
+labeled with `provider.Labels`; an earlier release's are
+`provider.ErrLegacy`, two of a kind for one box `provider.ErrConflict`, and
+a resource of another's with a name a create needs `provider.ErrForeign`.
+A provider that is not set up on the machine returns
+`provider.ErrNotConfigured`. `Provider.Status`, `Request.Checkpoint`,
+`Request.KeyID`, `Request.SSHPublicKey`, `Request.AllowedSSHCIDRs`,
+`provider.FirewallStore`, `provider.KeyID` and `provider.TailscaleSSH` are
+gone; `provider.GuestAgent` is new. See
+`internal/provider/provider.go`, `internal/provider/labels.go`, and
 `internal/provider/providertest`, the suite every provider runs.

@@ -15,9 +15,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // loginSSH is a stand-in for ssh to a box that runs gh there: it records its
@@ -144,9 +141,7 @@ func newAuthEnv(t *testing.T) *testEnv {
 	t.Helper()
 
 	env := newTestEnv(t)
-	writeExistingBox(t, env, tailnetBox(state.StatusUp))
-	pin(t, env, newHostKey(t).PublicKey())
-	stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+	env.onTailnet()
 
 	return env
 }
@@ -169,9 +164,7 @@ func TestAuthGitHub_LogsInInTheBrowser(t *testing.T) {
 		t.Fatalf("auth github: %v\n%s", err, env.errOut)
 	}
 
-	want := []string{
-		"-F", sshconfig.ConfigPath(env.dataDir), "-o", "HostName=" + tailnetName, "-T", "codebox-mybox", ghLoginBrowser,
-	}
+	want := slices.Concat(boxSSHOptions(env, tailnetName), []string{"-T", testAlias, ghLoginBrowser})
 	if got := ssh.args(t); !slices.Equal(got, want) {
 		t.Errorf("ssh arguments %q, want %q", got, want)
 	}

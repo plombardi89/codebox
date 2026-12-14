@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/spf13/pflag"
@@ -15,83 +17,113 @@ import (
 // errFakeProvider is returned by fakeProvider when it is configured to fail.
 var errFakeProvider = errors.New("fake provider failure")
 
-// fakeProvider is a provider.Provider that records calls instead of talking to
-// a cloud, so command wiring can be exercised end to end.
+// fakeProvider is a provider.Provider over an in-memory cloud: Find and List
+// read its boxes, and the lifecycle methods change them, recording every
+// request, so command wiring can be exercised end to end.
 type fakeProvider struct {
 	name string
 
-	// fakeFirewall is the box's cloud firewall.
-	fakeFirewall
+	mu    sync.Mutex
+	boxes map[string]*provider.Box
+	vms   int
 
-	upCalls        int
-	downCalls      int
-	deleteCalls    int
-	destroyVMCalls int
-	statusCalls    int
+	// notConfigured makes Find and List report the provider not configured
+	// here, and findErr, if set, is what they return instead of answering.
+	notConfigured bool
+	findErr       error
 
 	// err, when set, is returned by every lifecycle method.
 	err error
 
-	// idsBeforeFailure are written into Request.Box before err is returned,
-	// mimicking a provider that has already created cloud resources when a
-	// later step fails or the context is canceled.
-	idsBeforeFailure map[string]string
-
-	// vmMissing makes Up behave as if the box's VM is gone: it returns
-	// provider.ErrNeedsCreate unless the request can create one. needsJoin
-	// makes it behave as if the VM is not on the tailnet: it returns
-	// provider.ErrNeedsJoin unless the request has an auth key.
-	vmMissing bool
+	// needsJoin makes Up behave as if the VM is not on the tailnet: it
+	// returns provider.ErrNeedsJoin unless the request has an auth key.
 	needsJoin bool
 
+	// loseVM makes the box's VM vanish once Find has found it, as one
+	// deleted from the console meanwhile does.
+	loseVM bool
+
 	// createErr, when set, is returned by Up for a request that creates
-	// the VM.
+	// the VM; onCreate, when set, is called by it as it starts creating
+	// it, and an error it returns is Up's.
 	createErr error
+	onCreate  func(req provider.Request) error
 
-	// onCreate, when set, is called by Up for a request that creates the
-	// VM, as the provider starts creating it; an error it returns is Up's.
-	onCreate func(req provider.Request) error
+	// destroyErr is returned by DestroyVM, and rebuildErr by CheckRebuild.
+	destroyErr error
+	rebuildErr error
 
-	// upRequests records every request passed to Up, and the others every
-	// request passed to the method they are named for.
+	// The requests each method was given.
+	findCalls       []string
 	upRequests      []provider.Request
 	downRequests    []provider.Request
 	deleteRequests  []provider.Request
 	destroyRequests []provider.Request
-	statusRequests  []provider.Request
-
-	// liveStatus, when set, is the status Status reports.
-	liveStatus string
-
-	// deleteClears names ProviderData keys Delete removes before returning
-	// deleteErr or err, as a provider does for each resource it manages to
-	// delete.
-	deleteClears []string
-	deleteErr    error
-
-	// destroyErr, when set, is returned by DestroyVM after it removes the
-	// ProviderData keys named in destroyClears, as a provider does for each
-	// resource it manages to delete before failing.
-	destroyErr    error
-	destroyClears []string
-
-	// rebuildErr is returned by CheckRebuild, and rebuildRequests records
-	// every request it was given.
-	rebuildErr      error
 	rebuildRequests []provider.Request
 
-	// tailscaleSSH is what UsesTailscaleSSH reports, and selfProvisions
-	// what ProvisionsBoxes does.
-	tailscaleSSH   bool
+	// selfProvisions is what ProvisionsBoxes reports.
 	selfProvisions bool
+
+	// deleteWarning is what DeleteWarning reports, after the box's group.
+	deleteWarning string
+}
+
+// newFakeProvider returns a fake provider called name, with no boxes.
+func newFakeProvider(name string) *fakeProvider {
+	return &fakeProvider{name: name, boxes: map[string]*provider.Box{}}
 }
 
 // fakeConfig is this provider's opaque configuration value.
 type fakeConfig struct{ size string }
 
+// clone returns a copy of b, as Find would return it.
+func clone(b *provider.Box) *provider.Box {
+	c := *b
+	c.Resources = maps.Clone(b.Resources)
+
+	return &c
+}
+
+// addBox puts a box called name in the cloud, with status, and with a VM
+// unless status is provider.StatusIncomplete, and returns it.
+func (f *fakeProvider) addBox(name, status string) *provider.Box {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	b := &provider.Box{Name: name, Provider: f.name, Status: status, Resources: map[string]string{"group": name}}
+
+	if status != provider.StatusIncomplete {
+		f.vms++
+		b.VMID = fmt.Sprintf("vm-%d", f.vms)
+		b.Resources["vm"] = b.VMID
+	}
+
+	f.boxes[name] = b
+
+	return clone(b)
+}
+
+// box returns the box called name, as the cloud has it, or nil.
+func (f *fakeProvider) box(name string) *provider.Box {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if b, ok := f.boxes[name]; ok {
+		return clone(b)
+	}
+
+	return nil
+}
+
 func (f *fakeProvider) Name() string { return f.name }
 
-func (f *fakeProvider) UsesTailscaleSSH() bool { return f.tailscaleSSH }
+func (f *fakeProvider) DeleteWarning(box *provider.Box) string {
+	if f.deleteWarning == "" {
+		return ""
+	}
+
+	return box.Resources["group"] + " " + f.deleteWarning
+}
 
 func (f *fakeProvider) ProvisionsBoxes() bool { return f.selfProvisions }
 
@@ -102,293 +134,227 @@ func (f *fakeProvider) RegisterFlags(fs *pflag.FlagSet) {
 func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
 	size, err := fs.GetString(f.name + "-size")
 	if err != nil {
-		return nil, err
+		// A command that does not register the provider's flags.
+		return &fakeConfig{size: "small"}, nil //nolint:nilerr // See note above.
 	}
 
 	return &fakeConfig{size: size}, nil
 }
 
-// checkKeyID refuses a request without the box's key ID, as every provider
-// does.
-func checkKeyID(req provider.Request) error {
-	_, err := provider.RequireKeyID(req)
+func (f *fakeProvider) Find(_ context.Context, _ provider.Config, name string) (*provider.Box, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	return err
+	f.findCalls = append(f.findCalls, name)
+
+	switch {
+	case f.notConfigured:
+		return nil, fmt.Errorf("%s: %w", f.name, provider.ErrNotConfigured)
+	case f.findErr != nil:
+		return nil, f.findErr
+	}
+
+	b, ok := f.boxes[name]
+	if !ok {
+		return nil, nil
+	}
+
+	switch b.Status {
+	case provider.StatusLegacy:
+		return nil, fmt.Errorf("box %q: %w", name, provider.ErrLegacy)
+	case provider.StatusConflict:
+		return nil, fmt.Errorf("box %q: %w", name, provider.ErrConflict)
+	}
+
+	found := clone(b)
+
+	if f.loseVM {
+		b.VMID, b.Status = "", provider.StatusIncomplete
+		delete(b.Resources, "vm")
+	}
+
+	return found, nil
+}
+
+func (f *fakeProvider) List(context.Context, provider.Config) ([]*provider.Box, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	switch {
+	case f.notConfigured:
+		return nil, fmt.Errorf("%s: %w", f.name, provider.ErrNotConfigured)
+	case f.findErr != nil:
+		return nil, f.findErr
+	}
+
+	out := make([]*provider.Box, 0, len(f.boxes))
+	for _, name := range slices.Sorted(maps.Keys(f.boxes)) {
+		out = append(out, clone(f.boxes[name]))
+	}
+
+	return out, nil
+}
+
+// owned returns the cloud's box of req's, or ErrNotOwned if the box req was
+// found as no longer has the resources it was found with.
+func (f *fakeProvider) owned(req provider.Request) (*provider.Box, error) {
+	b, ok := f.boxes[req.Box.Name]
+	if !ok {
+		return nil, nil
+	}
+
+	if b.Resources["group"] != "" && req.Box.Resources["group"] != "" && b.Resources["group"] != req.Box.Resources["group"] {
+		return nil, fmt.Errorf("group %s: %w", req.Box.Resources["group"], provider.ErrNotOwned)
+	}
+
+	return b, nil
 }
 
 func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
-	f.upCalls++
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.upRequests = append(f.upRequests, req)
 
-	if err := checkKeyID(req); err != nil {
+	if f.err != nil {
+		return f.err
+	}
+
+	b, err := f.owned(req)
+	if err != nil {
 		return err
 	}
 
-	if f.vmMissing && req.UserData.IsZero() {
+	if b != nil && b.VMID == req.Box.VMID && b.VMID != "" {
+		if f.needsJoin && req.TailscaleAuthKey.IsZero() {
+			return fmt.Errorf("box %q: %w", req.Box.Name, provider.ErrNeedsJoin)
+		}
+
+		b.Status = provider.StatusUp
+		req.Box.Status = provider.StatusUp
+
+		return nil
+	}
+
+	if req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
 	}
 
-	if f.needsJoin && req.TailscaleAuthKey.IsZero() {
-		return provider.ErrNeedsJoin
-	}
-
-	if f.onCreate != nil && !req.UserData.IsZero() {
+	if f.onCreate != nil {
 		if err := f.onCreate(req); err != nil {
 			return err
 		}
 	}
 
-	// Record identifiers before failing, as the provider contract requires:
-	// each one is written as soon as the resource it names exists. The real
-	// providers are held to this by their own tests.
-	if len(f.idsBeforeFailure) > 0 {
-		req.Box.EnsureProviderData()
-
-		for k, v := range f.idsBeforeFailure {
-			req.Box.ProviderData[k] = v
-		}
-	}
-
-	if f.err != nil {
-		return f.err
-	}
-
-	if f.createErr != nil && !req.UserData.IsZero() {
+	if f.createErr != nil {
 		return f.createErr
 	}
 
-	// A create makes a new VM, with an identity of its own.
-	if !req.UserData.IsZero() || req.Box.VMID == "" {
-		req.Box.VMID = fmt.Sprintf("fake-vm-%d", f.upCalls)
+	if b == nil {
+		b = &provider.Box{Name: req.Box.Name, Provider: f.name, Resources: map[string]string{"group": req.Box.Name}}
+		f.boxes[b.Name] = b
 	}
 
-	req.Box.SetUp("192.0.2.10")
+	f.vms++
+	b.VMID, b.Status, b.Profile = fmt.Sprintf("vm-%d", f.vms), provider.StatusUp, req.Box.Profile
+	b.Resources["vm"] = b.VMID
+
+	req.Box.VMID, req.Box.Status = b.VMID, b.Status
+	req.Box.Resources = maps.Clone(b.Resources)
 
 	return nil
 }
 
 func (f *fakeProvider) Down(_ context.Context, req provider.Request) error {
-	f.downCalls++
-	f.downRequests = append(f.downRequests, req)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	if err := checkKeyID(req); err != nil {
-		return err
-	}
+	f.downRequests = append(f.downRequests, req)
 
 	if f.err != nil {
 		return f.err
 	}
 
-	req.Box.SetDown()
+	b, err := f.owned(req)
+	if err != nil {
+		return err
+	}
+
+	if b != nil && b.VMID != "" {
+		b.Status = provider.StatusDown
+	}
 
 	return nil
 }
 
 func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
-	f.deleteCalls++
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.deleteRequests = append(f.deleteRequests, req)
 
-	if err := checkKeyID(req); err != nil {
+	if f.err != nil {
+		return f.err
+	}
+
+	if _, err := f.owned(req); err != nil {
 		return err
 	}
 
-	for _, k := range f.deleteClears {
-		delete(req.Box.ProviderData, k)
-	}
+	delete(f.boxes, req.Box.Name)
 
-	if f.deleteErr != nil {
-		return f.deleteErr
-	}
-
-	return f.err
+	return nil
 }
 
 func (f *fakeProvider) DestroyVM(_ context.Context, req provider.Request) error {
-	f.destroyVMCalls++
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.destroyRequests = append(f.destroyRequests, req)
 
-	if err := checkKeyID(req); err != nil {
-		return err
-	}
-
-	for _, k := range f.destroyClears {
-		delete(req.Box.ProviderData, k)
-	}
-
-	if f.destroyErr != nil {
+	switch {
+	case f.err != nil:
+		return f.err
+	case f.destroyErr != nil:
 		return f.destroyErr
 	}
 
-	return f.err
-}
-
-func (f *fakeProvider) Status(_ context.Context, req provider.Request) error {
-	f.statusCalls++
-	f.statusRequests = append(f.statusRequests, req)
-
-	if err := checkKeyID(req); err != nil {
+	b, err := f.owned(req)
+	if err != nil || b == nil {
 		return err
 	}
 
-	if f.liveStatus != "" {
-		req.Box.Status = f.liveStatus
-	}
+	// What survives of the box says what the rebuild creates it with.
+	b.VMID, b.Status, b.Profile = "", provider.StatusIncomplete, req.Box.Profile
+	delete(b.Resources, "vm")
 
-	return f.err
+	req.Box.VMID, req.Box.Status = "", provider.StatusIncomplete
+	delete(req.Box.Resources, "vm")
+
+	return nil
 }
 
 func (f *fakeProvider) CheckRebuild(_ context.Context, req provider.Request) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	f.rebuildRequests = append(f.rebuildRequests, req)
+
+	if f.err != nil {
+		return f.err
+	}
 
 	return f.rebuildErr
 }
 
-// fakeFirewall is a fakeProvider's in-memory cloud firewall, whose rule set
-// is recorded so command behavior can be asserted without a cloud.
-//
-// Guarded by a mutex: the --ttl path changes the rules from the command
-// goroutine while a test observes them from another.
-type fakeFirewall struct {
-	mu    sync.Mutex
-	rules []string
-
-	// detached, missing and shared set what the firewall is attached to;
-	// by default, the box's VM and nothing else. openWhenUnprotected is
-	// whether the VM accepts all traffic while it is not attached.
-	detached, missing, shared bool
-	openWhenUnprotected       bool
-
-	// openErr fails OpenFirewall, as when the firewall cannot be read.
-	openErr error
-
-	// writeErr fails a change to the rules, which changes nothing;
-	// writeAppliesThenFails makes it change them and then fail, as when
-	// the reply to a request that was carried out is lost.
-	writeErr, writeAppliesThenFails error
-
-	// attachErr fails attaching the firewall.
-	attachErr error
-
-	// recordOnWrite is written into the box's ProviderData by a change to
-	// the rules, as a provider does when it has to create a firewall.
-	recordOnWrite map[string]string
-
-	// requests records every request passed to OpenFirewall.
-	requests []provider.Request
-}
-
-// Requests returns a copy of the requests passed to OpenFirewall.
-func (f *fakeFirewall) Requests() []provider.Request {
+// calls returns how many times each lifecycle method was called, for
+// messages.
+func (f *fakeProvider) calls() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return slices.Clone(f.requests)
-}
-
-// Rules returns a copy of the current rule set.
-func (f *fakeFirewall) Rules() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.rules)
-}
-
-// SetRules replaces the rule set.
-func (f *fakeFirewall) SetRules(rules ...string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.rules = rules
-}
-
-// SetOpenErr changes the error OpenFirewall returns, safely while a command
-// runs.
-func (f *fakeFirewall) SetOpenErr(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.openErr = err
-}
-
-func (f *fakeProvider) OpenFirewall(_ context.Context, req provider.Request) (provider.BoxFirewall, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	f.requests = append(f.requests, req)
-
-	if err := checkKeyID(req); err != nil {
-		return nil, err
-	}
-
-	if f.err != nil {
-		return nil, f.err
-	}
-
-	if f.openErr != nil {
-		return nil, f.openErr
-	}
-
-	st := provider.FirewallState{
-		Name: "fake firewall", Sources: slices.Clone(f.rules),
-		Attachment: provider.FirewallAttached, OpenWhenUnprotected: f.openWhenUnprotected,
-	}
-
-	switch {
-	case f.missing:
-		st.Attachment, st.Sources = provider.FirewallMissing, nil
-	case f.shared:
-		st.Attachment = provider.FirewallShared
-	case f.detached:
-		st.Attachment = provider.FirewallDetached
-	}
-
-	return &fakeBoxFirewall{f: f, req: req, state: st}, nil
-}
-
-// fakeBoxFirewall is a fakeFirewall as OpenFirewall read it.
-type fakeBoxFirewall struct {
-	f     *fakeProvider
-	req   provider.Request
-	state provider.FirewallState
-}
-
-func (b *fakeBoxFirewall) State() provider.FirewallState { return b.state }
-
-func (b *fakeBoxFirewall) WriteSources(_ context.Context, sources []string) error {
-	f := b.f
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.writeErr != nil {
-		return f.writeErr
-	}
-
-	f.rules = slices.Clone(sources)
-
-	if f.missing {
-		f.missing, f.detached = false, true
-	}
-
-	for k, v := range f.recordOnWrite {
-		b.req.Box.EnsureProviderData()
-		b.req.Box.ProviderData[k] = v
-	}
-
-	return f.writeAppliesThenFails
-}
-
-func (b *fakeBoxFirewall) Attach(context.Context) error {
-	f := b.f
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.attachErr != nil {
-		return f.attachErr
-	}
-
-	f.detached = false
-
-	return nil
+	return strings.Join([]string{
+		fmt.Sprintf("up=%d", len(f.upRequests)), fmt.Sprintf("down=%d", len(f.downRequests)),
+		fmt.Sprintf("delete=%d", len(f.deleteRequests)), fmt.Sprintf("destroy=%d", len(f.destroyRequests)),
+	}, " ")
 }

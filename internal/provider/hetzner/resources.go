@@ -2,7 +2,10 @@ package hetzner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -10,183 +13,418 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
-// boxResources are a box's resources, as resolve found them. A nil field is
-// a resource the box does not have.
+// boxResources are a box's resources, as captured finds them. A nil field
+// is a resource the box does not have.
 type boxResources struct {
 	server   *hcloud.Server
 	sshKey   *hcloud.SSHKey
 	firewall *hcloud.Firewall
-
-	// foreignServer and foreignFirewall are a server and firewall named as
-	// the box's would be but labeled for another box, such as one of the
-	// same name on another machine. Names are unique per project, so they
-	// block creating the box's own.
-	foreignServer, foreignFirewall bool
 }
 
-// resourceKeys are the ProviderData keys that record a box's resources, as
-// opposed to the settings it was created with.
-var resourceKeys = []string{KeyServerID, KeySSHKeyID, KeyFirewallID}
+// labeled are the resources labeled as one box's, as Find and List read
+// them.
+type labeled struct {
+	servers   []*hcloud.Server
+	sshKeys   []*hcloud.SSHKey
+	firewalls []*hcloud.Firewall
+}
 
-// resolve finds the box's resources. Every operation calls it before it acts
-// on any of them.
-//
-// The resources the box's state records are looked up by ID. Hetzner never
-// reuses an ID, so one found is the resource the box created -- but it must
-// still be labeled as the box's, or nothing is done to it
-// (provider.ErrNotOwned): the box's state may have been copied from another
-// box's, or the labels changed. If none of them is found, the box is refused
-// too (provider.ErrNothingFound): a token for another project finds none of
-// them either, and acting as if they had been deleted would create a
-// duplicate VM, or forget a running one.
-//
-// A resource the state does not record, as after a forced exit during a
-// create, which saves nothing, is looked for by the name the box would have
-// given it, and recorded if its labels show it is the box's.
-func (h *hetznerProvider) resolve(ctx context.Context, client *hcloud.Client, req provider.Request) (*boxResources, error) {
-	key, err := provider.RequireKeyID(req)
+// Find implements provider.Provider: it reads every server, SSH key and
+// firewall labeled as the box's, on every page.
+func (h *hetznerProvider) Find(ctx context.Context, _ provider.Config, name string) (*provider.Box, error) {
+	client, err := h.newClient()
 	if err != nil {
 		return nil, err
 	}
 
-	st := req.Box
+	boxes, err := listLabeled(ctx, client,
+		provider.LabelManaged+"=true,"+provider.LabelBox+"="+name)
+	if err != nil {
+		return nil, err
+	}
+
+	g, ok := boxes[name]
+	if !ok {
+		return nil, nil
+	}
+
+	return assemble(name, g)
+}
+
+// List implements provider.Provider.
+func (h *hetznerProvider) List(ctx context.Context, _ provider.Config) ([]*provider.Box, error) {
+	client, err := h.newClient()
+	if err != nil {
+		return nil, err
+	}
+
+	boxes, err := listLabeled(ctx, client, provider.LabelManaged+"=true")
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]*provider.Box, 0, len(boxes))
+
+	for _, name := range slices.Sorted(maps.Keys(boxes)) {
+		b, err := assemble(name, boxes[name])
+
+		switch {
+		case errors.Is(err, provider.ErrLegacy):
+			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusLegacy}
+		case errors.Is(err, provider.ErrConflict):
+			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusConflict}
+		case err != nil:
+			return nil, err
+		}
+
+		out = append(out, b)
+	}
+
+	return out, nil
+}
+
+// listLabeled reads every server, SSH key and firewall selector selects,
+// and returns them by the box they are labeled as, by this codebox or an
+// earlier one.
+func listLabeled(ctx context.Context, client *hcloud.Client, selector string) (map[string]*labeled, error) {
+	opts := hcloud.ListOpts{LabelSelector: selector}
+
+	servers, err := client.Server.AllWithOpts(ctx, hcloud.ServerListOpts{ListOpts: opts})
+	if err != nil {
+		return nil, fmt.Errorf("listing servers: %w", err)
+	}
+
+	sshKeys, err := client.SSHKey.AllWithOpts(ctx, hcloud.SSHKeyListOpts{ListOpts: opts})
+	if err != nil {
+		return nil, fmt.Errorf("listing SSH keys: %w", err)
+	}
+
+	firewalls, err := client.Firewall.AllWithOpts(ctx, hcloud.FirewallListOpts{ListOpts: opts})
+	if err != nil {
+		return nil, fmt.Errorf("listing firewalls: %w", err)
+	}
+
+	boxes := map[string]*labeled{}
+
+	of := func(labels map[string]string) *labeled {
+		name, ok := provider.BoxOf(labels)
+		if !ok {
+			return nil
+		}
+
+		if boxes[name] == nil {
+			boxes[name] = &labeled{}
+		}
+
+		return boxes[name]
+	}
+
+	for _, s := range servers {
+		if g := of(s.Labels); g != nil {
+			g.servers = append(g.servers, s)
+		}
+	}
+
+	for _, k := range sshKeys {
+		if g := of(k.Labels); g != nil {
+			g.sshKeys = append(g.sshKeys, k)
+		}
+	}
+
+	for _, fw := range firewalls {
+		if g := of(fw.Labels); g != nil {
+			g.firewalls = append(g.firewalls, fw)
+		}
+	}
+
+	return boxes, nil
+}
+
+// assemble returns the box name, whose resources are g. A box with a
+// resource an earlier codebox labeled is ErrLegacy, and one with two
+// resources of a kind ErrConflict.
+func assemble(name string, g *labeled) (*provider.Box, error) {
+	var legacy, conflicts []string
+
+	check := func(kind string, labels []map[string]string, names []string) {
+		for i, l := range labels {
+			if provider.IsLegacy(l, name) {
+				legacy = append(legacy, kind+" "+names[i])
+			}
+		}
+
+		if len(labels) > 1 {
+			conflicts = append(conflicts, kind+"s "+strings.Join(names, ", "))
+		}
+	}
+
+	check("server", labelsOf(g.servers, func(s *hcloud.Server) map[string]string { return s.Labels }),
+		namesOf(g.servers, func(s *hcloud.Server) (string, int64) { return s.Name, s.ID }))
+	check("SSH key", labelsOf(g.sshKeys, func(k *hcloud.SSHKey) map[string]string { return k.Labels }),
+		namesOf(g.sshKeys, func(k *hcloud.SSHKey) (string, int64) { return k.Name, k.ID }))
+	check("firewall", labelsOf(g.firewalls, func(fw *hcloud.Firewall) map[string]string { return fw.Labels }),
+		namesOf(g.firewalls, func(fw *hcloud.Firewall) (string, int64) { return fw.Name, fw.ID }))
+
+	if len(legacy) > 0 {
+		return nil, fmt.Errorf("box %q: %s: %w; delete it with that release, or in the Hetzner console",
+			name, strings.Join(legacy, ", "), provider.ErrLegacy)
+	}
+
+	if len(conflicts) > 0 {
+		return nil, fmt.Errorf("box %q: %s: %w; delete the ones that are not the box's in the Hetzner console",
+			name, strings.Join(conflicts, "; "), provider.ErrConflict)
+	}
+
+	b := &provider.Box{Name: name, Provider: Name, Status: provider.StatusIncomplete, Resources: map[string]string{}}
+
+	// What the box was created with, as its server says, or, without one,
+	// as what survives of it does.
+	var settings map[string]string
+
+	if len(g.sshKeys) == 1 {
+		b.Resources[KeySSHKeyID] = strconv.FormatInt(g.sshKeys[0].ID, 10)
+		settings = g.sshKeys[0].Labels
+	}
+
+	if len(g.firewalls) == 1 {
+		b.Resources[KeyFirewallID] = strconv.FormatInt(g.firewalls[0].ID, 10)
+		settings = g.firewalls[0].Labels
+	}
+
+	if len(g.servers) == 1 {
+		s := g.servers[0]
+		b.Resources[KeyServerID] = strconv.FormatInt(s.ID, 10)
+		b.VMID = vmID(s)
+		b.Status = statusOf(s)
+		settings = s.Labels
+
+		if s.Image != nil {
+			b.Image = s.Image.Name
+		}
+	}
+
+	b.Profile = settings[provider.LabelProfile]
+
+	for key, label := range settingLabels {
+		if v := settings[label]; v != "" {
+			b.Resources[key] = v
+		}
+	}
+
+	return b, nil
+}
+
+func labelsOf[T any](items []T, labels func(T) map[string]string) []map[string]string {
+	out := make([]map[string]string, len(items))
+	for i, item := range items {
+		out[i] = labels(item)
+	}
+
+	return out
+}
+
+func namesOf[T any](items []T, name func(T) (string, int64)) []string {
+	out := make([]string, len(items))
+
+	for i, item := range items {
+		n, id := name(item)
+		out[i] = fmt.Sprintf("%s (%d)", n, id)
+	}
+
+	return out
+}
+
+// statusOf returns the status of the box whose server is s.
+func statusOf(s *hcloud.Server) string {
+	switch s.Status {
+	case hcloud.ServerStatusRunning:
+		return provider.StatusUp
+	case hcloud.ServerStatusOff:
+		return provider.StatusDown
+	default:
+		return string(s.Status)
+	}
+}
+
+// capturedID returns the ID of the resource Find found under key, or 0 if
+// it found none.
+func capturedID(box *provider.Box, key string) (int64, error) {
+	raw := box.Resources[key]
+	if raw == "" {
+		return 0, nil
+	}
+
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parsing %s %q: %w", key, raw, err)
+	}
+
+	return id, nil
+}
+
+// captured fetches the resources Find found for the box, by their IDs. Every
+// operation calls it before it acts on any of them, and acts on nothing
+// else: Hetzner never reuses an ID, so one found is the resource Find found.
+// One that is gone since is nil, and one no longer labeled as the box's is
+// refused (provider.ErrNotOwned).
+func captured(ctx context.Context, client *hcloud.Client, box *provider.Box) (*boxResources, error) {
 	res := &boxResources{}
 
-	var found recordedLookup
+	var err error
 
-	if res.server, err = lookUpRecorded(ctx, st, KeyServerID, "server", client.Server.GetByID,
-		func(s *hcloud.Server) bool { return provider.OwnedBy(s.Labels, st.Name, key) }, &found); err != nil {
+	owned := func(labels map[string]string) bool { return provider.OwnedBy(labels, box.Name) }
+
+	if res.server, err = fetch(ctx, box, KeyServerID, "server", client.Server.GetByID,
+		func(s *hcloud.Server) bool { return owned(s.Labels) }); err != nil {
 		return nil, err
 	}
 
-	if res.sshKey, err = lookUpRecorded(ctx, st, KeySSHKeyID, "SSH key", client.SSHKey.GetByID,
-		func(k *hcloud.SSHKey) bool { return usableSSHKey(k.Labels, st.Name, key) }, &found); err != nil {
+	if res.sshKey, err = fetch(ctx, box, KeySSHKeyID, "SSH key", client.SSHKey.GetByID,
+		func(k *hcloud.SSHKey) bool { return owned(k.Labels) }); err != nil {
 		return nil, err
 	}
 
-	if res.firewall, err = lookUpRecorded(ctx, st, KeyFirewallID, "firewall", client.Firewall.GetByID,
-		func(fw *hcloud.Firewall) bool { return provider.OwnedBy(fw.Labels, st.Name, key) }, &found); err != nil {
-		return nil, err
-	}
-
-	if len(found.recorded) > 0 && len(found.missing) == len(found.recorded) {
-		return nil, fmt.Errorf("none of the resources recorded for box %q (%s) exist in the Hetzner project "+
-			"HCLOUD_TOKEN is a token for: %w", st.Name, strings.Join(found.recorded, ", "), provider.ErrNothingFound)
-	}
-
-	if err := h.findUnrecorded(ctx, client, req, res); err != nil {
+	if res.firewall, err = fetch(ctx, box, KeyFirewallID, "firewall", client.Firewall.GetByID,
+		func(fw *hcloud.Firewall) bool { return owned(fw.Labels) }); err != nil {
 		return nil, err
 	}
 
 	return res, nil
 }
 
-// recordedLookup collects what lookUpRecorded looked for, and did not find.
-type recordedLookup struct {
-	recorded, missing []string
-}
-
-// lookUpRecorded fetches the resource recorded under key with get, and checks
-// with owned that it is the box's. It returns nil if none is recorded, or the
-// one recorded no longer exists.
-func lookUpRecorded[T any](
-	ctx context.Context, st *state.Box, key, what string,
-	get func(context.Context, int64) (*T, *hcloud.Response, error),
-	owned func(*T) bool, found *recordedLookup,
+// fetch fetches the resource Find found under key with get, and checks with
+// owned that it is still the box's. It returns nil if Find found none, or
+// the one it found is gone.
+func fetch[T any](
+	ctx context.Context, box *provider.Box, key, what string,
+	get func(context.Context, int64) (*T, *hcloud.Response, error), owned func(*T) bool,
 ) (*T, error) {
-	id, err := recordedID(st, key)
+	id, err := capturedID(box, key)
 	if err != nil || id == 0 {
 		return nil, err
 	}
-
-	desc := fmt.Sprintf("%s %d", what, id)
-	found.recorded = append(found.recorded, desc)
 
 	r, _, err := get(ctx, id)
 
 	switch {
 	case err != nil:
-		return nil, fmt.Errorf("looking up %s: %w", desc, err)
+		return nil, fmt.Errorf("looking up %s %d: %w", what, id, err)
 	case r == nil:
-		found.missing = append(found.missing, desc)
-
 		return nil, nil
 	case !owned(r):
-		return nil, fmt.Errorf("%s, recorded for box %q, is not labeled as the box's: %w",
-			desc, st.Name, provider.ErrNotOwned)
+		return nil, fmt.Errorf("%s %d of box %q is no longer labeled as the box's: %w", what, id, box.Name,
+			provider.ErrNotOwned)
 	}
 
 	return r, nil
 }
 
-// findUnrecorded looks for the box's resources whose IDs were never saved,
-// as after a create cut short by a forced exit, which saves no state at all,
-// and records each one it finds.
-//
-// Each is taken only if its labels show it was created for the box: the
-// server and firewall, found by name, and the SSH key, found by holding the
-// box's public key. A key uploaded by hand holds it too, but codebox did not
-// create it, and does not take it over. A server or firewall of the box's
-// name that is labeled for another box is noted in res, and left alone.
-func (h *hetznerProvider) findUnrecorded(
-	ctx context.Context, client *hcloud.Client, req provider.Request, res *boxResources,
-) error {
-	st, key := req.Box, req.KeyID
+// checkNames refuses to create the box's server, and whatever else of the
+// box res lacks, if another resource has a name one of them needs. Names
+// are unique per project: such a resource would make the create fail
+// partway. One not labeled as the box's is someone else's, and is
+// provider.ErrForeign; one labeled as the box's that Find did not find was
+// made since, as by another machine creating the box at the same time, and
+// is provider.ErrConflict.
+func checkNames(ctx context.Context, client *hcloud.Client, name string, res *boxResources) error {
+	prefixed := boxname.HostPrefix + name
 
-	record := func(what, recordKey string, id int64) {
-		h.log.Warn("found the box's unrecorded "+what, "name", st.Name, recordKey, id)
-		st.EnsureProviderData()
-		st.ProviderData[recordKey] = strconv.FormatInt(id, 10)
+	type taken struct {
+		what, name string
+		labels     map[string]string
 	}
 
-	if st.ProviderData[KeyServerID] == "" {
-		server, _, err := client.Server.GetByName(ctx, st.Name)
-		if err != nil {
-			return fmt.Errorf("looking up a server named %q: %w", st.Name, err)
-		}
+	var found []taken
 
-		switch {
-		case server == nil:
-		case provider.OwnedBy(server.Labels, st.Name, key):
-			res.server = server
-			record("server", KeyServerID, server.ID)
-		default:
-			res.foreignServer = true
-		}
+	server, _, err := client.Server.GetByName(ctx, name)
+	if err != nil {
+		return fmt.Errorf("looking up a server named %q: %w", name, err)
 	}
 
-	if st.ProviderData[KeySSHKeyID] == "" && req.SSHPublicKey != "" {
-		sshKey, err := sshKeyByFingerprint(ctx, client, req.SSHPublicKey)
+	if server != nil && (res.server == nil || server.ID != res.server.ID) {
+		found = append(found, taken{"server", name, server.Labels})
+	}
+
+	if res.sshKey == nil {
+		key, _, err := client.SSHKey.GetByName(ctx, prefixed)
 		if err != nil {
-			return err
+			return fmt.Errorf("looking up an SSH key named %q: %w", prefixed, err)
 		}
 
-		if sshKey != nil && provider.OwnedBy(sshKey.Labels, st.Name, key) {
-			res.sshKey = sshKey
-			record("SSH key", KeySSHKeyID, sshKey.ID)
+		if key != nil {
+			found = append(found, taken{"SSH key", prefixed, key.Labels})
 		}
 	}
 
-	if st.ProviderData[KeyFirewallID] == "" {
-		name := boxname.HostPrefix + st.Name
-
-		fw, _, err := client.Firewall.GetByName(ctx, name)
+	if res.firewall == nil {
+		fw, _, err := client.Firewall.GetByName(ctx, prefixed)
 		if err != nil {
-			return fmt.Errorf("looking up firewall %s: %w", name, err)
+			return fmt.Errorf("looking up a firewall named %q: %w", prefixed, err)
 		}
 
-		switch {
-		case fw == nil:
-		case provider.OwnedBy(fw.Labels, st.Name, key):
-			res.firewall = fw
-			record("firewall", KeyFirewallID, fw.ID)
-		default:
-			res.foreignFirewall = true
+		if fw != nil {
+			found = append(found, taken{"firewall", prefixed, fw.Labels})
+		}
+	}
+
+	if len(found) == 0 {
+		return nil
+	}
+
+	if t := found[0]; provider.OwnedBy(t.labels, name) {
+		return fmt.Errorf("a %s named %q, labeled as box %q's, was created since the box was looked up, as "+
+			"by another machine creating it too: %w; run the command again", t.what, t.name, name,
+			provider.ErrConflict)
+	}
+
+	return fmt.Errorf("a %s named %q already exists in this Hetzner project and is not box %q's: %w; it may "+
+		"be another codebox's box of the same name: choose another name, or delete it in the Hetzner console "+
+		"if it is unused", found[0].what, found[0].name, name, provider.ErrForeign)
+}
+
+// relabel gives the box's SSH key and firewall, in res, labels, if they do
+// not have them already, so that what survives of the box says what it is to
+// be created with. Labels that are not codebox's, which someone else gave
+// them, are kept.
+func relabel(ctx context.Context, client *hcloud.Client, res *boxResources, labels map[string]string) error {
+	if k := res.sshKey; k != nil {
+		if want := mergeLabels(k.Labels, labels); !maps.Equal(k.Labels, want) {
+			updated, _, err := client.SSHKey.Update(ctx, k, hcloud.SSHKeyUpdateOpts{Labels: want})
+			if err != nil {
+				return fmt.Errorf("labeling SSH key %s: %w", k.Name, err)
+			}
+
+			res.sshKey = updated
+		}
+	}
+
+	if fw := res.firewall; fw != nil {
+		if want := mergeLabels(fw.Labels, labels); !maps.Equal(fw.Labels, want) {
+			updated, _, err := client.Firewall.Update(ctx, fw, hcloud.FirewallUpdateOpts{Labels: want})
+			if err != nil {
+				return fmt.Errorf("labeling firewall %s: %w", fw.Name, err)
+			}
+
+			res.firewall = updated
 		}
 	}
 
 	return nil
+}
+
+// mergeLabels returns have, with codebox's labels replaced by labels: those
+// whose keys start codebox's prefix are codebox's, and the rest someone
+// else's.
+func mergeLabels(have, labels map[string]string) map[string]string {
+	out := maps.Clone(labels)
+
+	for k, v := range have {
+		if !strings.HasPrefix(k, boxname.HostPrefix) {
+			out[k] = v
+		}
+	}
+
+	return out
 }

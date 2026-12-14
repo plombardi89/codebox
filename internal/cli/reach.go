@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,395 +22,132 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
-	"github.com/plombardi89/codebox/internal/cloudinit"
-	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/hostkey"
-	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/sshkey"
-	"github.com/plombardi89/codebox/internal/state"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-// resolveTailnet finds a machine on the tailnet. It is a variable so tests can
-// stand in for the local Tailscale client.
-var resolveTailnet = tailnet.Resolve
+// readTailnet reads this machine's view of the tailnet. It is a variable so
+// tests can stand in for the local Tailscale client.
+var readTailnet = tailnet.Read
 
-// boxAddress returns the address to reach a box at right now.
-//
-// A tailnet box is looked up through the local Tailscale client by the
-// hostname it asked for, which finds it even when the tailnet renamed it --
-// as happens to a recreated box while its predecessor still holds the name.
-// Without the Tailscale CLI the recorded name is used instead.
-func boxAddress(ctx context.Context, st *state.Box, log *slog.Logger) (string, error) {
-	if st.Network != state.NetworkTailscale {
-		if st.IP == "" {
-			return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
-		}
+// boxSSHPort is the port Tailscale SSH answers on, on a box's tailnet
+// address. A variable for tests, whose servers listen where they can.
+var boxSSHPort = 22
 
-		return st.IP, nil
+// findMachine returns the box name's machine on the tailnet as it is now:
+// the one online machine with the box's hostname and tag, but for those
+// exclude names (see tailnet.Status.Box).
+func findMachine(ctx context.Context, name string, exclude []string) (*tailnet.Peer, error) {
+	st, err := readTailnet(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	addr, err := resolveTailnet(ctx, cloudinit.TailscaleHostname(st.Name))
-
-	switch {
-	case err == nil:
-		return addr, nil
-
-	case errors.Is(err, tailnet.ErrCLINotFound):
-		log.Debug("tailscale command not found; using the recorded tailnet name", "host", st.Host())
-
-		return st.Host(), nil
-
-	default:
-		return "", err
-	}
+	return st.Box(name, tailnet.Tag(), exclude)
 }
 
-// explainUnreachable adds what to do next to an error about reaching a box.
-// For a tailnet box with a public address, that includes the break-glass
-// path; a box with none, such as a local container, has none.
-func explainUnreachable(st *state.Box, err error) error {
-	// A box that presents another host key was reached, and the advice
-	// about reaching it does not apply: the error explains itself.
-	if errors.Is(err, hostkey.ErrMismatch) {
-		return err
-	}
-
+// explainUnreachable adds what to do next to an error about reaching the box
+// name.
+func explainUnreachable(name string, err error) error {
 	var hint string
 
 	switch {
-	case errors.Is(err, tailnet.ErrNotRunning):
-		hint = "connect this machine to the tailnet the box joins"
+	case errors.Is(err, tailnet.ErrCLINotFound), errors.Is(err, tailnet.ErrNotRunning):
+		hint = "a box is reached over the tailnet alone: install Tailscale on this machine, and connect it to " +
+			"the tailnet the box joins"
 	case errors.Is(err, tailnet.ErrPeerNotOnline):
-		hint = "the box is not on the tailnet: it may still be booting, or its Tailscale auth key may " +
-			"have been invalid, expired or awaiting approval in the admin console"
+		hint = fmt.Sprintf("the box is not on the tailnet: it may be stopped ('codebox up %s' starts it), "+
+			"still booting, or its Tailscale auth key may have been invalid, expired or awaiting approval in "+
+			"the admin console", name)
 	case errors.Is(err, tailnet.ErrAmbiguousPeer):
-		hint = "another machine on the tailnet uses the same hostname; remove the stale one in the " +
-			"Tailscale admin console"
+		hint = "remove the stale machine in the Tailscale admin console"
+	case errors.Is(err, tailnet.ErrUntagged):
+		hint = fmt.Sprintf("if your boxes' auth key gives them another tag, set %s to it", tailnet.TagEnv)
 	}
-
-	if st.Network != state.NetworkTailscale || st.PublicHost() == "" {
-		if hint == "" {
-			return err
-		}
-
-		return fmt.Errorf("%w; %s", err, hint)
-	}
-
-	breakGlass := fmt.Sprintf("if the tailnet is unavailable, open public SSH with 'codebox firewall allow %s' "+
-		"and connect with 'codebox ssh %s --public'", st.Name, st.Name)
 
 	if hint == "" {
-		return fmt.Errorf("%w; %s", err, breakGlass)
+		return err
 	}
 
-	return fmt.Errorf("%w; %s, and %s", err, hint, breakGlass)
+	return fmt.Errorf("%w; %s", err, hint)
 }
 
-// breakGlassPort is the port sshd answers on, with the box's key, on a box
-// whose tailnet address is reached with Tailscale SSH: its public address,
-// through its cloud firewall, is the break-glass path, should the tailnet be
-// unavailable. A variable for tests.
-var breakGlassPort = state.DefaultSSHPort
+// connectBox finds the box name's machine on the tailnet, for ssh to connect
+// to, and records it, as recordMachine does. With wait > 0 it first waits
+// for the box to be ready, as waitForSSH does; a box whose setup failed is
+// connected to all the same: it is up, and connecting to it is how to find
+// out why.
+func connectBox(
+	cmd *cobra.Command, dataDir, name string, wait time.Duration, log *slog.Logger,
+) (*tailnet.Peer, error) {
+	find := func(ctx context.Context) (*tailnet.Peer, error) { return findMachine(ctx, name, nil) }
 
-// routeAccess returns how the box st is reached over the route public says:
-// its usual one, or, with public, its public address. A box reached with
-// Tailscale SSH over the tailnet is reached there by sshd, with its key,
-// which only the machine that created it has.
-func routeAccess(st *state.Box, public bool) sshconfig.Access {
-	if public && st.TailscaleSSH {
-		return sshconfig.Access{Port: breakGlassPort}
-	}
-
-	return sshconfig.BoxAccess(st)
-}
-
-// setUpByCloudInit reports whether the box st was set up by cloud-init: by a
-// provider that sends it, rather than one that sets boxes up itself. A box
-// of a provider not registered here is taken for one: the wait for it asks
-// cloud-init, rather than take it for ready without.
-func setUpByCloudInit(reg *provider.Registry, st *state.Box) bool {
-	p, err := reg.Get(st.Provider)
-	if err != nil {
-		return true
-	}
-
-	self, ok := p.(provider.SelfProvisioner)
-
-	return !ok || !self.ProvisionsBoxes()
-}
-
-// connectAddress returns the address to connect to a box at, for ssh to
-// connect to, and makes sure the box's host key is pinned first: ssh checks
-// it strictly, and pins none itself.
-//
-// With wait > 0 it first waits for SSH to accept a connection, checking the
-// box's host key, and pins the key if none was pinned. Without, a box with no
-// key pinned is reached once to pin it. The box's lock is taken to pin the
-// key, so a command holding the lock must not call this. With public, the
-// box's public IP is used whatever its network mode: the break-glass path for
-// a tailnet box whose firewall has been opened with 'codebox firewall allow',
-// reached as routeAccess says. cloudInit says whether cloud-init set the box
-// up, for the wait (see waitForSSH).
-func connectAddress(
-	cmd *cobra.Command, dataDir string, st *state.Box, wait time.Duration, public, cloudInit bool, log *slog.Logger,
-) (string, error) {
-	address := func(ctx context.Context) (string, error) { return boxAddress(ctx, st, log) }
-	access := routeAccess(st, public)
-
-	if public {
-		host, err := publicAddress(st)
-		if err != nil {
-			return "", err
-		}
-
-		address = func(context.Context) (string, error) { return host, nil }
-	}
-
-	unreachable := func(err error) error {
-		if public && !errors.Is(err, hostkey.ErrMismatch) {
-			return fmt.Errorf("%w; check that the firewall allows this machine with 'codebox firewall ls %s'",
-				err, st.Name)
-		}
-
-		return explainUnreachable(st, err)
-	}
+	var (
+		peer *tailnet.Peer
+		err  error
+	)
 
 	if wait > 0 {
-		sshDir := datadir.SSHDir(dataDir, st.Name)
-		hostKeys := hostkey.NewVerifier(sshDir, st.Name)
+		peer, err = waitForSSH(cmd.Context(), cmd.ErrOrStderr(), wait, log, find)
 
-		host, err := waitForSSH(cmd.Context(), cmd.ErrOrStderr(), sshkey.PrivateKeyPath(sshDir), hostKeys,
-			access, cloudInit, wait, log, address)
-
-		// A box whose setup failed is connected to all the same: it is
-		// up, and connecting to it is how to find out why.
 		if errors.Is(err, errSetupFailed) {
-			log.Warn("connecting all the same", "name", st.Name, "error", err)
+			log.Warn("connecting all the same", "name", name, "error", err)
 
 			err = nil
 		}
-
-		if err != nil {
-			return "", unreachable(err)
-		}
-
-		if err := checkProbedVM(cmd.Context(), dataDir, st, hostKeys.Unpinned(), log); err != nil {
-			return "", err
-		}
-
-		return host, nil
+	} else {
+		peer, err = find(cmd.Context())
 	}
 
-	host, err := address(cmd.Context())
 	if err != nil {
-		return "", explainUnreachable(st, err)
+		return nil, explainUnreachable(name, err)
 	}
 
-	if err := pinFirst(cmd.Context(), dataDir, st, host, access, log); err != nil {
-		if errors.Is(err, errNotReachedToPin) {
-			return "", unreachable(err)
-		}
-
-		return "", err
+	if err := recordMachine(dataDir, name, peer); err != nil {
+		return nil, err
 	}
 
-	return host, nil
+	return peer, nil
 }
 
-// publicAddress returns the box's public address, for the break-glass path.
-func publicAddress(st *state.Box) (string, error) {
-	if st.PublicHost() == "" {
-		return "", fmt.Errorf("box %q has no public address recorded; run 'codebox ls --refresh'", st.Name)
-	}
-
-	return st.PublicHost(), nil
-}
-
-// checkPublicAddress refuses --public for a box whose provider gives it no
-// public address, and so no firewall to open one: a box reached only over
-// the tailnet. A provider not registered here is left for the address
-// lookup that follows to explain.
-func checkPublicAddress(reg *provider.Registry, st *state.Box) error {
-	p, err := reg.Get(st.Provider)
+// recordMachine points the box name's entry in codebox's ssh_config at its
+// machine, peer, and records the host keys the tailnet says peer has in
+// codebox's known_hosts, in place of any its earlier machines had: ssh
+// checks the key the box presents against them, and connects to nothing
+// else.
+func recordMachine(dataDir, name string, peer *tailnet.Peer) error {
+	keys, err := peer.PublicKeys()
 	if err != nil {
-		return nil //nolint:nilerr // The lookup of the box's address reports it.
+		return err
 	}
 
-	if _, ok := p.(provider.FirewallStore); !ok {
-		return fmt.Errorf("codebox %q runs on %s, which gives a box no public address for --public to "+
-			"connect to: %w; the box is reached only over the tailnet", st.Name, p.Name(), errNoFirewall)
+	if err := sshconfig.WriteBox(dataDir, name, peer.Address(), peer.ID, keys); err != nil {
+		return fmt.Errorf("writing the box's SSH config entry: %w", err)
 	}
 
 	return nil
 }
 
-// errNotReachedToPin reports that a box with no host key pinned could not be
-// reached to pin one. ssh, which checks the key strictly and pins none
-// itself, refuses the box until one is.
-var errNotReachedToPin = errors.New("its host key is not pinned yet, and it could not be reached to pin it")
-
-// pinFirst pins the host key of a box with none pinned, before ssh connects
-// to it at host, as access says. The box is reached once, without its lock,
-// and the key it presents is pinned under the lock, if the box still has the
-// VM st describes. A box that cannot be reached is an errNotReachedToPin.
-func pinFirst(
-	ctx context.Context, dataDir string, st *state.Box, host string, access sshconfig.Access, log *slog.Logger,
-) error {
-	sshDir := datadir.SSHDir(dataDir, st.Name)
-
-	pinned, err := hostkey.Pinned(sshDir, st.Name)
-	if err != nil || pinned {
-		return err
-	}
-
-	auth, err := sshAuth(sshkey.PrivateKeyPath(sshDir), access)
-	if err != nil {
-		return err
-	}
-
-	hostKeys := hostkey.NewVerifier(sshDir, st.Name)
-	addr := net.JoinHostPort(host, strconv.Itoa(access.Port))
-
-	log.Debug("reaching the box to pin its host key", "name", st.Name, "addr", addr)
-
-	if err := probeSSH(ctx, sshNetwork(access), addr, sshClientConfig(auth, hostKeys)); err != nil {
-		// Another command may have pinned another key meanwhile.
-		if mismatch, ok := errors.AsType[*hostkey.MismatchError](err); ok {
-			return mismatch
-		}
-
-		return fmt.Errorf("%s: %w: %w", st.Name, errNotReachedToPin, err)
-	}
-
-	return checkProbedVM(ctx, dataDir, st, hostKeys.Unpinned(), log)
-}
-
-// checkProbedVM checks, once a box has been reached, that it still has the
-// VM probed describes, and pins key, the host key the box presented if none
-// was pinned, or nil.
-//
-// The check is made under the box's lock, which is waited for a while. A box
-// deleted, stopped or rebuilt during the wait is an error: what answered is
-// a VM the box no longer has, whose key may be its predecessor's, and whose
-// address is not to be connected to. With no key to pin, the lock not being
-// had in time is not: the box is taken as it was. A key that cannot be
-// pinned, for want of the lock or otherwise, is an error, as is a different
-// key pinned meanwhile.
-func checkProbedVM(ctx context.Context, dataDir string, probed *state.Box, key ssh.PublicKey, log *slog.Logger) error {
-	name := probed.Name
-
-	// The box was reached, so its key is worth pinning even if the command
-	// is interrupted now: the wait for the lock has a deadline of its own.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-
-	release, err := lockBoxWait(ctx, dataDir, name, log)
-
-	switch {
-	case err != nil && key != nil:
-		return notPinnedError(dataDir, name, err)
-
-	case err != nil:
-		log.Warn("could not check the box is unchanged", "name", name, "error", err)
-
-		return nil
-	}
-
-	defer release()
-
-	st, err := state.LoadBox(dataDir, name)
-	if err != nil || !sameVM(st, probed) {
-		return fmt.Errorf("%s: %w, so the VM that answered is not the box's; run the command again",
-			name, errVMChanged)
-	}
-
-	if key == nil {
-		return nil
-	}
-
-	return pinHostKey(dataDir, name, key, log)
-}
-
-// errVMChanged reports that a box was deleted, stopped or rebuilt while
-// codebox waited for SSH on it. What answered is then a VM the box no longer
-// has: its host key is not pinned, and the address it answered at is used
-// for nothing.
-var errVMChanged = errors.New("the box was deleted, stopped or rebuilt while waiting for SSH")
-
-// errNotPinned reports that the host key a box presented, the first time it
-// was reached, could not be pinned. ssh checks the key strictly and pins none
-// itself, so it would refuse the box: this fails the command, rather than
-// leave the key to be pinned later.
-var errNotPinned = errors.New("ssh connects to a box only once its host key is pinned")
-
-// notPinnedError explains err, which kept the host key of the box name from
-// being pinned, as an errNotPinned.
-func notPinnedError(dataDir, name string, err error) error {
-	return fmt.Errorf("pinning the host key of %s in %s: %w; %w",
-		name, hostkey.Path(datadir.SSHDir(dataDir, name)), err, errNotPinned)
-}
-
-// pinHostKey pins key as a box's host key, if none is pinned. The caller
-// holds the box's lock. A different key already pinned is a MismatchError,
-// and a key that cannot be written an errNotPinned.
-func pinHostKey(dataDir, name string, key ssh.PublicKey, log *slog.Logger) error {
-	err := hostkey.Pin(datadir.SSHDir(dataDir, name), name, key)
-
-	switch {
-	case err == nil:
-		log.Debug("pinned the box's host key", "name", name, "fingerprint", ssh.FingerprintSHA256(key))
-
-		return nil
-
-	case errors.Is(err, hostkey.ErrMismatch):
-		return err
-
-	default:
-		return fmt.Errorf("%w; %w", err, errNotPinned)
-	}
-}
-
-// sameVM reports whether the box st still has the VM was describes, as it
-// was: the same VM, by the identity its provider gives it, in the same
-// status. A box whose VM is not known is not taken for any.
-func sameVM(st, was *state.Box) bool {
-	return was.VMID != "" && st.VMID == was.VMID && st.Status == was.Status
-}
-
-// addPublicFlag registers --public on a command that connects to a box.
-func addPublicFlag(cmd *cobra.Command) {
-	cmd.Flags().Bool("public", false,
-		"connect to the box's public IP instead of over the tailnet; open the firewall first "+
-			"with 'codebox firewall allow'")
-}
-
 // sshPollInterval is how often waitForSSH retries. A variable for tests.
 var sshPollInterval = 5 * time.Second
 
-// waitForSSH polls until the box is ready, for up to timeout, and returns the
-// address that worked. A box is ready once an SSH connection to it, made as
-// access says, succeeds; on a box reached with Tailscale SSH, which answers as
-// soon as the box joins the tailnet, once the box has finished booting, too.
-// Such a box's services are then waited for as well, while the wait lasts.
+// waitForSSH polls until the box is ready, for up to timeout, and returns
+// its machine on the tailnet, as find finds it. A box is ready once it
+// answers over Tailscale SSH, which it does as soon as it joins the tailnet,
+// and has finished booting; its services are then waited for as well, while
+// the wait lasts.
 //
-// The address is looked up again on every attempt: a box that has just been
+// The machine is looked up again on every attempt: a box that has just been
 // created joins the tailnet some time into its boot, and only then can it be
-// found. The box's host key is checked with hostKeys on every attempt, and a
-// box that presents another key than the one pinned ends the wait at once:
-// it will go on doing so. On a box cloud-init set up, as cloudInit says,
-// the wait asks cloud-init how the setup went, too: one that failed ends
-// the wait at once, as an errSetupFailed, with the box's address.
+// found. The host key the box presents is checked against those the tailnet
+// says its machine has, and one that is not among them ends the wait at
+// once. On a box cloud-init set up, the wait asks cloud-init how the setup
+// went, too: one that failed ends the wait at once, as an errSetupFailed,
+// with the box's machine.
 func waitForSSH(
-	ctx context.Context, progress io.Writer, keyPath string, hostKeys *hostkey.Verifier, access sshconfig.Access,
-	cloudInit bool, timeout time.Duration, log *slog.Logger, address func(context.Context) (string, error),
-) (string, error) {
-	auth, err := sshAuth(keyPath, access)
-	if err != nil {
-		return "", err
-	}
-
+	ctx context.Context, progress io.Writer, timeout time.Duration, log *slog.Logger,
+	find func(context.Context) (*tailnet.Peer, error),
+) (*tailnet.Peer, error) {
 	deadline := time.Now().Add(timeout)
 
 	// A key exchange that stalled, or a login the box refused, is reported
@@ -421,25 +159,24 @@ func waitForSSH(
 	defer writeProgress(progress, "\n")
 
 	for attempt := 1; ; attempt++ {
-		host, err := readyAttempt(ctx, attempt, attemptDeadline(deadline, timeout), auth, hostKeys, access, cloudInit,
-			log, address)
+		peer, err := readyAttempt(ctx, attempt, attemptDeadline(deadline, timeout), log, find)
 
 		// A box reached as the command was interrupted is not ready: the
 		// wait for its services, which may run to its end, is not required.
 		if err == nil && ctx.Err() == nil {
 			writeProgress(progress, " ready")
 
-			return host, nil
+			return peer, nil
 		}
 
-		if mismatch, ok := errors.AsType[*hostkey.MismatchError](err); ok {
-			return "", mismatch
+		if errors.Is(err, errHostKeyNotListed) {
+			return nil, err
 		}
 
 		if errors.Is(err, errSetupFailed) && ctx.Err() == nil {
 			writeProgress(progress, " up, but its setup failed")
 
-			return host, err
+			return peer, err
 		}
 
 		lastErr = err
@@ -453,7 +190,7 @@ func waitForSSH(
 		}
 
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 
 		if time.Now().After(deadline) {
@@ -463,14 +200,14 @@ func waitForSSH(
 				}
 			}
 
-			return "", fmt.Errorf("SSH not ready after %s: %w", timeout, lastErr)
+			return nil, fmt.Errorf("SSH not ready after %s: %w", timeout, lastErr)
 		}
 
 		writeProgress(progress, ".")
 
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(min(sshPollInterval, time.Until(deadline)+time.Millisecond)):
 		}
 	}
@@ -499,80 +236,101 @@ func attemptDeadline(deadline time.Time, timeout time.Duration) time.Time {
 	}
 }
 
-// readyAttempt makes one attempt to reach the box, as access says, at the
-// address address looks up, by deadline, and returns that address if the
-// box is ready, or if it is up but its setup failed.
+// readyAttempt makes one attempt to reach the box's machine, as find finds
+// it, by deadline, and returns the machine if the box is ready, or if it is
+// up but its setup failed.
 func readyAttempt(
-	ctx context.Context, attempt int, deadline time.Time, auth []ssh.AuthMethod, hostKeys *hostkey.Verifier,
-	access sshconfig.Access, cloudInit bool, log *slog.Logger, address func(context.Context) (string, error),
-) (string, error) {
+	ctx context.Context, attempt int, deadline time.Time, log *slog.Logger,
+	find func(context.Context) (*tailnet.Peer, error),
+) (*tailnet.Peer, error) {
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
-	host, err := address(ctx)
+	peer, err := find(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	addr := net.JoinHostPort(host, strconv.Itoa(access.Port))
-	log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr)
+	// A box that has just joined may not advertise its keys yet.
+	keys, err := peer.PublicKeys()
+	if err != nil {
+		return nil, err
+	}
 
-	// The configuration is built afresh too: ssh, run meanwhile, may have
-	// pinned a key, which decides the key asked for.
-	if err := probeReady(ctx, addr, sshClientConfig(auth, hostKeys), access, cloudInit, log); err != nil {
+	addr := net.JoinHostPort(peer.Address(), strconv.Itoa(boxSSHPort))
+	log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr, "node", peer.ID)
+
+	if err := probeReady(ctx, addr, sshClientConfig(peer, keys), log); err != nil {
 		if errors.Is(err, errSetupFailed) {
-			return host, err
+			return peer, err
 		}
 
-		return "", err
+		return nil, err
 	}
 
-	return host, nil
+	return peer, nil
 }
 
-// probeReady makes one SSH connection to the box at addr, as access says,
-// and, on a box reached with Tailscale SSH, waits until ctx is done for the
-// box to finish booting, checks how its setup went, if cloud-init set it up,
-// as cloudInit says, and waits for its services.
-func probeReady(
-	ctx context.Context, addr string, cfg *ssh.ClientConfig, access sshconfig.Access, cloudInit bool, log *slog.Logger,
-) error {
-	client, stop, err := dialSSH(ctx, sshNetwork(access), addr, cfg)
+// probeReady makes one SSH connection to the box at addr, and waits until
+// ctx is done for the box to finish booting, checks how its setup went, if
+// cloud-init set it up, and waits for its services.
+func probeReady(ctx context.Context, addr string, cfg *ssh.ClientConfig, log *slog.Logger) error {
+	client, stop, err := dialSSH(ctx, "tcp4", addr, cfg)
 	if err != nil {
 		return err
 	}
 
 	defer stop()
 
-	if access.TailscaleSSH {
-		if err := awaitBoot(ctx, client, log); err != nil {
-			ignoreErr(client.Close())
-
-			return err
-		}
-
-		if cloudInit {
-			if err := checkSetup(ctx, client); err != nil {
-				ignoreErr(client.Close())
-
-				return err
-			}
-		}
-
-		// The box is up: its services are waited for, but not required,
-		// and the connection's end, whenever the wait closed it, is not.
-		awaitServices(ctx, client, log)
+	if err := awaitBoot(ctx, client, log); err != nil {
 		ignoreErr(client.Close())
 
-		return nil
+		return err
 	}
 
-	return client.Close()
+	cloudInit, err := setUpByCloudInit(ctx, client)
+	if err == nil && cloudInit {
+		err = checkSetup(ctx, client)
+	}
+
+	if err != nil {
+		ignoreErr(client.Close())
+
+		return err
+	}
+
+	// The box is up: its services are waited for, but not required, and the
+	// connection's end, whenever the wait closed it, is not.
+	awaitServices(ctx, client, log)
+	ignoreErr(client.Close())
+
+	return nil
 }
 
-// serviceCheck returns the command that waits until url answers.
-func serviceCheck(url string) string {
-	return "until curl -fsS -o /dev/null " + url + "; do sleep 1; done"
+// setUpByCloudInit asks the box, over client, whether cloud-init set it up:
+// whether it is not a podman box. It is decided on the box, so that a box
+// only the tailnet knows of is waited for as any other.
+func setUpByCloudInit(ctx context.Context, client *ssh.Client) (bool, error) {
+	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
+	defer stop()
+
+	err := runOnBox(client, "test -e "+boxsetup.PodmanMarker)
+
+	exit, exited := errors.AsType[*ssh.ExitError](err)
+
+	switch {
+	case err == nil:
+		return false, nil
+	case exited && exit.ExitStatus() == 1:
+		return true, nil
+	default:
+		return false, fmt.Errorf("asking the box how it was set up: %w", err)
+	}
+}
+
+// serviceCheck returns the command that waits until svc answers.
+func serviceCheck(svc boxsetup.Service) string {
+	return "until " + svc.HealthCheck() + "; do sleep 1; done"
 }
 
 // awaitServices waits, over client, until each service every box runs
@@ -591,7 +349,7 @@ func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
 	var wg sync.WaitGroup
 
 	for i, svc := range services {
-		wg.Go(func() { answered[i] = runOnBox(client, serviceCheck(svc.Health)) == nil })
+		wg.Go(func() { answered[i] = runOnBox(client, serviceCheck(svc)) == nil })
 	}
 
 	wg.Wait()
@@ -781,73 +539,71 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// sshAuth returns how codebox's own SSH connections log in to a box reached
-// as access says: with the box's key, at keyPath, or, with Tailscale SSH,
-// which logs this tailnet machine in, with none.
-func sshAuth(keyPath string, access sshconfig.Access) ([]ssh.AuthMethod, error) {
-	if access.TailscaleSSH {
-		return nil, nil
-	}
-
-	signer, err := loadSigner(keyPath)
-	if err != nil {
-		return nil, err
-	}
-
-	return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
-}
-
-// sshNetwork returns the network codebox's own SSH connections to a box
-// reached as access says are made on: for a box reached with Tailscale SSH,
-// IPv4 alone, as ssh's are; see sshconfig.Access.
-func sshNetwork(access sshconfig.Access) string {
-	if access.TailscaleSSH {
-		return "tcp4"
-	}
-
-	return "tcp"
-}
+// errHostKeyNotListed reports a box that presented a host key its machine
+// does not advertise on the tailnet: whatever answered at the machine's
+// address is not to be trusted, and codebox connects to it no further.
+var errHostKeyNotListed = errors.New("the box presented an SSH host key its machine does not advertise on the tailnet")
 
 // sshClientConfig returns the client configuration for codebox's own SSH
-// connections to a box: logging in with auth, and checking its host key with
-// hostKeys.
-func sshClientConfig(auth []ssh.AuthMethod, hostKeys *hostkey.Verifier) *ssh.ClientConfig {
+// connections to the box's machine, peer, whose host keys are keys: logging
+// in with no key, as Tailscale SSH lets this machine in, and checking the
+// host key the box presents is one of keys.
+func sshClientConfig(peer *tailnet.Peer, keys []ssh.PublicKey) *ssh.ClientConfig {
 	return &ssh.ClientConfig{
-		User:              state.DefaultUser,
-		Auth:              auth,
-		HostKeyCallback:   hostKeys.Check,
-		HostKeyAlgorithms: hostKeys.HostKeyAlgorithms(),
+		User: sshconfig.User,
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			for _, k := range keys {
+				if bytes.Equal(k.Marshal(), key.Marshal()) {
+					return nil
+				}
+			}
+
+			return fmt.Errorf("%s (%s) presented %s: %w; it is not connected to", peer.Name(), peer.ID,
+				ssh.FingerprintSHA256(key), errHostKeyNotListed)
+		},
+		HostKeyAlgorithms: hostKeyAlgorithms(keys),
 		Timeout:           sshHandshakeTimeout,
 	}
+}
+
+// preferredAlgorithms is the order host key algorithms are asked for in:
+// OpenSSH's. SHA-1 RSA is left out, as OpenSSH leaves it out.
+var preferredAlgorithms = []string{
+	ssh.KeyAlgoED25519,
+	ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256,
+}
+
+// hostKeyAlgorithms returns the host key algorithms to ask a box whose
+// machine has keys for, in order of preference: those of keys alone, so that
+// it presents one of them rather than another of its keys, which could not
+// be checked.
+func hostKeyAlgorithms(keys []ssh.PublicKey) []string {
+	var algos []string
+
+	for _, algo := range preferredAlgorithms {
+		if slices.ContainsFunc(keys, func(k ssh.PublicKey) bool {
+			return k.Type() == algo || (k.Type() == ssh.KeyAlgoRSA && strings.HasPrefix(algo, "rsa-sha2-"))
+		}) {
+			algos = append(algos, algo)
+		}
+	}
+
+	return algos
 }
 
 // sshHandshakeTimeout is how long codebox's own SSH connections are given to
 // connect, and to complete their handshake. A variable for tests.
 var sshHandshakeTimeout = 5 * time.Second
 
-// loadSigner reads the private key at keyPath.
-func loadSigner(keyPath string) (ssh.Signer, error) {
-	keyData, err := os.ReadFile(keyPath) //nolint:gosec // G304: path is built from the data dir and a validated box name.
-	if err != nil {
-		return nil, fmt.Errorf("reading private key: %w", err)
-	}
-
-	signer, err := ssh.ParsePrivateKey(keyData)
-	if err != nil {
-		return nil, fmt.Errorf("parsing private key: %w", err)
-	}
-
-	return signer, nil
-}
-
 // ignoreErr discards an error that cannot affect the outcome, explicitly.
 func ignoreErr(error) {}
 
-// errLoginRefused reports a box reached with Tailscale SSH that refused to
-// log this machine in: its tailnet policy decides who may, and as whom.
+// errLoginRefused reports a box whose Tailscale SSH refused to log this
+// machine in: its tailnet policy decides who may, and as whom.
 // Tailscale says why in an auth banner, and then closes the connection.
 var errLoginRefused = errors.New("the box's Tailscale SSH refused to log this machine in: the tailnet " +
-	"policy's ssh rules must let it in as " + state.DefaultUser)
+	"policy's ssh rules must let it in as " + sshconfig.User)
 
 // errKeyExchangeStalled reports a box that answered an SSH connection, but
 // whose key exchange then stalled. The key exchange sends the connection's
@@ -927,7 +683,7 @@ func dialSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) (
 		// connection; a banner followed by a timeout -- one asking to
 		// authenticate again, say -- is only reported.
 		switch said := banner.Load(); {
-		case said == nil || len(cfg.Auth) != 0:
+		case said == nil:
 		case errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
 			err = fmt.Errorf("%w; the box said %q", err, fromBox([]byte(*said)))
 		default:
@@ -956,16 +712,4 @@ func dialSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) (
 	}
 
 	return ssh.NewClient(c, chans, reqs), func() { stop() }, nil
-}
-
-// probeSSH completes one SSH handshake, on network.
-func probeSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) error {
-	client, stop, err := dialSSH(ctx, network, addr, cfg)
-	if err != nil {
-		return err
-	}
-
-	defer stop()
-
-	return client.Close()
 }

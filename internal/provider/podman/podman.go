@@ -1,13 +1,13 @@
 package podman
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -19,33 +19,31 @@ import (
 	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // Name is the identifier under which this provider is registered and the
 // value accepted by the --provider flag.
 const Name = "podman"
 
-// Provider data keys persisted in Box.ProviderData.
+// The keys of Box.Resources: what Find found of a box, by its container's ID
+// and its volumes' and network's names.
 const (
 	KeyContainerID     = "container_id"
 	KeyHomeVolume      = "home_volume"
 	KeyTailscaleVolume = "tailscale_volume"
-	KeyImage           = "image"
 	KeyNetwork         = "network"
 
-	// KeyImageID is the ID of the image codebox built, which the box's tag
-	// must still name: an image built from it, and tagged as it is, has
-	// its labels too.
+	// KeyImage is the name of the build of the box's image (see isBuild)
+	// its container was made from, or, without one, of its newest build,
+	// and KeyImageID that build's ID.
+	KeyImage   = "image"
 	KeyImageID = "image_id"
 
-	// KeyPreviousImages are the IDs of the images rebuilds replaced, until
-	// they are removed, separated by spaces: untagged, nothing else would
-	// find them.
-	KeyPreviousImages = "previous_images"
-
-	// KeyHost is the name of the machine the box runs on.
-	KeyHost = "host"
+	// KeyImages are the IDs of every build of the box's image, separated by
+	// spaces: its container's, and those of earlier containers that could
+	// not be removed when they were replaced, which a rebuild, or 'rm',
+	// removes.
+	KeyImages = "images"
 )
 
 // labelKind says what of a box's a resource is. A container has its image's
@@ -56,6 +54,7 @@ const (
 	labelKind     = "codebox-kind"
 	kindContainer = "container"
 	kindImage     = "image"
+	kindVolume    = "volume"
 )
 
 // withKind returns labels, with the kind of resource they label.
@@ -70,10 +69,11 @@ func withKind(labels map[string]string, kind string) map[string]string {
 	return out
 }
 
-// resourceKeys are the ProviderData keys that record a box's resources.
-//
-//nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
-var resourceKeys = []string{KeyContainerID, KeyHomeVolume, KeyTailscaleVolume, KeyImage, KeyNetwork}
+// ownedAs reports whether labels mark a resource as one of kind that codebox
+// created for the box called name.
+func ownedAs(labels map[string]string, name, kind string) bool {
+	return provider.OwnedBy(labels, name) && labels[labelKind] == kind
+}
 
 // Where a box's volumes are mounted: the dev user's home, and Tailscale's
 // state, which holds the box's identity on the tailnet.
@@ -88,7 +88,7 @@ type Config struct{}
 // New returns a podman provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
 	return &podmanProvider{
-		log: log, engine: newPodmanCLI(), hostname: os.Hostname, getenv: os.Getenv,
+		log: log, engine: newPodmanCLI(), lookPath: exec.LookPath, getenv: os.Getenv,
 		machineVM: runtime.GOOS == "darwin",
 	}
 }
@@ -98,14 +98,16 @@ func New(log *slog.Logger) provider.Provider {
 // A box is a container running systemd, built from an image of its own, with
 // two volumes: the dev user's home, and Tailscale's state. It has no public
 // address: it joins the tailnet in userspace mode, and is reached there with
-// Tailscale SSH. It runs on the machine that created it, and only there can
-// it be started, stopped or deleted.
+// Tailscale SSH. Its resources are this machine's podman's, as its user runs
+// it, and only that podman finds them: another machine's, or another user's,
+// is another account.
 type podmanProvider struct {
 	log    *slog.Logger
 	engine engine
 
-	// hostname returns this machine's name. A variable for tests.
-	hostname func() (string, error)
+	// lookPath finds an executable, podman, as exec.LookPath does. A
+	// variable for tests.
+	lookPath func(file string) (string, error)
 
 	// machineVM is set where podman always runs containers in a VM of its
 	// own, a podman machine, which it reaches as a podman service: macOS.
@@ -124,12 +126,23 @@ var errEngine = errors.New("podman does not run containers as a box needs")
 //nolint:gochecknoglobals // Effectively a constant; Go has no const slices.
 var remoteSelectors = []string{"CONTAINER_HOST", "CONTAINER_CONNECTION"}
 
+// ready refuses to look for a box, or act on one, without podman
+// (provider.ErrNotConfigured), or with a podman that does not run containers
+// as a box needs (see checkEngine).
+func (p *podmanProvider) ready(ctx context.Context) error {
+	if _, err := p.lookPath("podman"); err != nil {
+		return errNoPodman
+	}
+
+	return p.checkEngine(ctx)
+}
+
 // checkEngine refuses a podman that does not run containers rootless, on
-// this machine. Every operation checks it, before it acts on a box. A
-// rootful container's root is the machine's, and may change the routes that
-// keep a box off the networks around it; and a box's state records this
-// machine as where it runs, which a podman service elsewhere would make
-// untrue, and which would be given the box's auth key.
+// this machine. Every operation checks it, Find and List too, before it
+// looks for a box, or acts on one. A rootful container's root is the
+// machine's, and may change the routes that keep a box off the networks
+// around it; and a podman service elsewhere would run the box on a machine
+// codebox knows nothing of, and be given the box's auth key.
 //
 // On macOS podman always runs containers through a service, in a VM of its
 // own, a podman machine: there the default connection must be a podman
@@ -139,7 +152,7 @@ func (p *podmanProvider) checkEngine(ctx context.Context) error {
 	for _, name := range remoteSelectors {
 		if p.getenv(name) != "" {
 			return fmt.Errorf("%s points podman at a podman service, which may be on another machine: %w; "+
-				"unset it, so that a box runs on this machine's podman, as its state records", name, errEngine)
+				"unset it, so that a box runs on this machine's podman", name, errEngine)
 		}
 	}
 
@@ -155,7 +168,7 @@ func (p *podmanProvider) checkEngine(ctx context.Context) error {
 	case info.remote && !p.machineVM:
 		return fmt.Errorf("podman runs containers through a podman service, which may be on another machine: "+
 			"%w; make a local connection the default ('podman system connection'), so that a box runs on "+
-			"this machine, as its state records", errEngine)
+			"this machine", errEngine)
 	case info.remote:
 		return p.checkMachine(ctx)
 	}
@@ -189,10 +202,7 @@ func (p *podmanProvider) checkMachine(ctx context.Context) error {
 		"'podman machine init' and 'podman machine start'", errEngine)
 }
 
-var (
-	_ provider.TailscaleSSH    = (*podmanProvider)(nil)
-	_ provider.SelfProvisioner = (*podmanProvider)(nil)
-)
+var _ provider.SelfProvisioner = (*podmanProvider)(nil)
 
 func (p *podmanProvider) Name() string { return Name }
 
@@ -202,375 +212,55 @@ func (p *podmanProvider) ParseConfig(*pflag.FlagSet) (provider.Config, error) {
 	return &Config{}, nil
 }
 
-func (p *podmanProvider) UsesTailscaleSSH() bool { return true }
-
 func (p *podmanProvider) ProvisionsBoxes() bool { return true }
 
-// names are the names of a box's resources. A container's name, as a
-// volume's, is unique on the machine; its image is named after its key pair
-// too, so that it is a box's own whatever other box has the same name.
+// names are the names of a box's resources, which are unique on the machine,
+// and the repository of its builds (see isBuild).
 type names struct {
-	container, homeVolume, tailscaleVolume, image, network, hostname string
+	container, homeVolume, tailscaleVolume, network, hostname, repository string
 }
 
-func resourceNames(box, keyID string) names {
+// repositoryPrefix begins the repository of every box's builds.
+const repositoryPrefix = "localhost/" + boxname.HostPrefix
+
+// tagIDLength is how many digits of a build's ID its tag has.
+const tagIDLength = 12
+
+func resourceNames(box string) names {
 	base := boxname.HostPrefix + box
 
 	return names{
 		container:       base,
 		homeVolume:      base + "-home",
 		tailscaleVolume: base + "-tailscale",
-		image:           "localhost/" + base + ":" + keyID,
 		network:         base,
 		hostname:        cloudinit.TailscaleHostname(box),
+		repository:      repositoryPrefix + box,
 	}
 }
 
-// errOtherHost reports a box that runs on another machine than this one.
-var errOtherHost = errors.New("the box runs on another machine")
-
-// checkHost refuses a box that runs on another machine: its container and
-// volumes are there, and podman here does not see them. One with none
-// recorded is taken to be this machine's.
-func (p *podmanProvider) checkHost(st *state.Box) error {
-	recorded := st.ProviderData[KeyHost]
-	if recorded == "" {
-		return nil
-	}
-
-	host, err := p.hostname()
-	if err != nil {
-		return fmt.Errorf("finding this machine's name, to check box %q runs on it: %w", st.Name, err)
-	}
-
-	if host != recorded {
-		return fmt.Errorf("box %q is a podman container on %s, and this is %s: %w; run the command there",
-			st.Name, recorded, host, errOtherHost)
-	}
-
-	return nil
+// tag returns the tag of the build of the box's image whose ID is id: the
+// repository of the box's builds, and the first digits of the ID, which
+// tell a build from an image given its tag by hand (see isBuild).
+func (n names) tag(id string) string {
+	return n.repository + ":" + shortID(id)
 }
 
-// boxResources are a box's resources, as resolve found them. A nil field is
-// a resource the box does not have.
-type boxResources struct {
-	container                   *container
-	homeVolume, tailscaleVolume *volume
-	image                       *image
-	network                     *network
-
-	// foreign names resources named as the box's would be but labeled
-	// for another box, such as one of the same name in another data
-	// directory. Names are unique on the machine, so they block creating
-	// the box's own.
-	foreign []string
-}
-
-// lookups collects what resolve looked for by what the box's state records,
-// and did not find.
-type lookups struct {
-	recorded, missing []string
-}
-
-// resolve finds the box's resources. Every operation calls it before it acts
-// on any of them.
-//
-// The resources the box's state records are looked up by their container ID
-// or name. Each found must be labeled as the box's, or nothing is done to it
-// (provider.ErrNotOwned). If none is found, the box is refused too
-// (provider.ErrNothingFound): podman for another user, or on another machine,
-// finds none of them either.
-//
-// A resource the state does not record, as after a forced exit during a
-// create, which saves nothing, is looked for by the name the box would have
-// given it, and recorded if its labels show it is the box's.
-func (p *podmanProvider) resolve(ctx context.Context, req provider.Request) (*boxResources, error) {
-	key, err := provider.RequireKeyID(req)
-	if err != nil {
-		return nil, err
-	}
-
-	st := req.Box
-
-	if err := p.checkHost(st); err != nil {
-		return nil, err
-	}
-
-	if err := p.checkEngine(ctx); err != nil {
-		return nil, err
-	}
-
-	n := resourceNames(st.Name, key)
-	owned := func(labels map[string]string) bool { return provider.OwnedBy(labels, st.Name, key) }
-	ownedContainer := func(labels map[string]string) bool { return owned(labels) && labels[labelKind] == kindContainer }
-	ownedNetwork := func(labels map[string]string) bool { return owned(labels) && labels[labelKind] == kindNetwork }
-
-	var (
-		res   boxResources
-		found lookups
-	)
-
-	// recorded reports whether a resource recorded under recordKey that
-	// get found is the box's, by ours, refusing it if it is not.
-	recorded := func(recordKey, what string, exists bool, labels map[string]string,
-		ours func(map[string]string) bool,
-	) (bool, error) {
-		desc := what + " " + st.ProviderData[recordKey]
-		found.recorded = append(found.recorded, desc)
-
-		switch {
-		case !exists:
-			found.missing = append(found.missing, desc)
-
-			return false, nil
-		case !ours(labels):
-			return false, fmt.Errorf("%s, recorded for box %q, is not labeled as the box's: %w",
-				desc, st.Name, provider.ErrNotOwned)
-		}
-
-		return true, nil
-	}
-
-	if ref := st.ProviderData[KeyContainerID]; ref != "" {
-		c, err := p.engine.container(ctx, ref)
-		if err != nil {
-			return nil, fmt.Errorf("looking up container %s: %w", ref, err)
-		}
-
-		if ok, err := recorded(KeyContainerID, "container", c != nil, labelsOf(c), ownedContainer); err != nil {
-			return nil, err
-		} else if ok {
-			res.container = c
-		}
-	}
-
-	for _, v := range []struct {
-		key string
-		dst **volume
-	}{{KeyHomeVolume, &res.homeVolume}, {KeyTailscaleVolume, &res.tailscaleVolume}} {
-		ref := st.ProviderData[v.key]
-		if ref == "" {
-			continue
-		}
-
-		vol, err := p.engine.volume(ctx, ref)
-		if err != nil {
-			return nil, fmt.Errorf("looking up volume %s: %w", ref, err)
-		}
-
-		if ok, err := recorded(v.key, "volume", vol != nil, volumeLabels(vol), owned); err != nil {
-			return nil, err
-		} else if ok {
-			*v.dst = vol
-		}
-	}
-
-	if ref := st.ProviderData[KeyImage]; ref != "" {
-		img, err := p.engine.image(ctx, ref)
-		if err != nil {
-			return nil, fmt.Errorf("looking up image %s: %w", ref, err)
-		}
-
-		ok, err := recorded(KeyImage, "image", img != nil, imageLabels(img), owned)
-
-		switch id := st.ProviderData[KeyImageID]; {
-		case err != nil:
-			return nil, err
-		case ok && id != "" && img.id != id:
-			return nil, fmt.Errorf("image %s, recorded for box %q, is not the image codebox built for it (%s), "+
-				"but one tagged as it was: %w", ref, st.Name, id, provider.ErrNotOwned)
-		case ok:
-			res.image = img
-		}
-	}
-
-	if ref := st.ProviderData[KeyNetwork]; ref != "" {
-		nw, err := p.engine.network(ctx, ref)
-		if err != nil {
-			return nil, fmt.Errorf("looking up network %s: %w", ref, err)
-		}
-
-		if ok, err := recorded(KeyNetwork, "network", nw != nil, networkLabels(nw), ownedNetwork); err != nil {
-			return nil, err
-		} else if ok {
-			res.network = nw
-		}
-	}
-
-	if len(found.recorded) > 0 && len(found.missing) == len(found.recorded) {
-		return nil, fmt.Errorf("none of the resources recorded for box %q (%s) exist in podman here: %w",
-			st.Name, strings.Join(found.recorded, ", "), provider.ErrNothingFound)
-	}
-
-	if err := p.findUnrecorded(ctx, st, n, owned, ownedContainer, ownedNetwork, &res); err != nil {
-		return nil, err
-	}
-
-	return &res, nil
-}
-
-// findUnrecorded looks for the box's resources the box's state does not
-// record, by the names the box gives them, and records each one labeled as
-// the box's. One labeled for another box is noted in res, and left alone, as
-// is a container that holds the name of the box's but is not the box's own,
-// recorded or not: the box's next container needs the name.
-//
-// A container is taken for the box's by its name only if none is recorded,
-// and it was made from the box's image, if it has one: one made by a create
-// cut short before it was recorded. Labels alone do not tell: a 'podman
-// commit' of the box's container makes an image with its labels, and so has
-// a container made from that.
-func (p *podmanProvider) findUnrecorded(
-	ctx context.Context, st *state.Box, n names, owned, ownedContainer, ownedNetwork func(map[string]string) bool,
-	res *boxResources,
-) error {
-	record := func(what, recordKey, ref string) {
-		p.log.Warn("found the box's unrecorded "+what, "name", st.Name, recordKey, ref)
-		st.EnsureProviderData()
-		st.ProviderData[recordKey] = ref
-	}
-
-	for _, v := range []struct {
-		key, name string
-		dst       **volume
-	}{{KeyHomeVolume, n.homeVolume, &res.homeVolume}, {KeyTailscaleVolume, n.tailscaleVolume, &res.tailscaleVolume}} {
-		if st.ProviderData[v.key] != "" {
-			continue
-		}
-
-		vol, err := p.engine.volume(ctx, v.name)
-		if err != nil {
-			return fmt.Errorf("looking up volume %s: %w", v.name, err)
-		}
-
-		switch {
-		case vol == nil:
-		case owned(vol.labels):
-			*v.dst = vol
-			record("volume", v.key, vol.name)
-		default:
-			res.foreign = append(res.foreign, "volume "+v.name)
-		}
-	}
-
-	if st.ProviderData[KeyImage] == "" {
-		img, err := p.engine.image(ctx, n.image)
-		if err != nil {
-			return fmt.Errorf("looking up image %s: %w", n.image, err)
-		}
-
-		switch {
-		case img == nil:
-		case owned(img.labels):
-			res.image = img
-			record("image", KeyImage, n.image)
-		default:
-			res.foreign = append(res.foreign, "image "+n.image)
-		}
-	}
-
-	// The image the box's container is made from: the one recorded, or,
-	// with none, the box's image, found by its tag.
-	built := st.ProviderData[KeyImageID]
-	if built == "" && res.image != nil {
-		built = res.image.id
-	}
-
-	c, err := p.engine.container(ctx, n.container)
-	if err != nil {
-		return fmt.Errorf("looking up container %s: %w", n.container, err)
-	}
-
-	switch {
-	case c == nil:
-	case res.container != nil && c.id == res.container.id:
-	case st.ProviderData[KeyContainerID] == "" && ownedContainer(c.labels) && (built == "" || c.image == built):
-		res.container = c
-		record("container", KeyContainerID, c.id)
-	default:
-		res.foreign = append(res.foreign, "container "+n.container)
-	}
-
-	if st.ProviderData[KeyNetwork] == "" {
-		nw, err := p.engine.network(ctx, n.network)
-		if err != nil {
-			return fmt.Errorf("looking up network %s: %w", n.network, err)
-		}
-
-		switch {
-		case nw == nil:
-		case ownedNetwork(nw.labels):
-			res.network = nw
-			record("network", KeyNetwork, nw.name)
-		default:
-			res.foreign = append(res.foreign, "network "+n.network)
-		}
-	}
-
-	// What the box has is here.
-	if st.ProviderData[KeyHost] == "" && (res.container != nil || res.homeVolume != nil ||
-		res.tailscaleVolume != nil || res.image != nil || res.network != nil) {
-		host, err := p.hostname()
-		if err != nil {
-			return fmt.Errorf("finding this machine's name: %w", err)
-		}
-
-		st.ProviderData[KeyHost] = host
-	}
-
-	return nil
-}
-
-func labelsOf(c *container) map[string]string {
-	if c == nil {
-		return nil
-	}
-
-	return c.labels
-}
-
-func volumeLabels(v *volume) map[string]string {
-	if v == nil {
-		return nil
-	}
-
-	return v.labels
-}
-
-func networkLabels(n *network) map[string]string {
-	if n == nil {
-		return nil
-	}
-
-	return n.labels
-}
-
-func imageLabels(i *image) map[string]string {
-	if i == nil {
-		return nil
-	}
-
-	return i.labels
+// shortID returns the first digits of id, a container's or image's ID, as
+// podman shows them.
+func shortID(id string) string {
+	return id[:min(len(id), tagIDLength)]
 }
 
 func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
-	st := req.Box
-	create := !req.UserData.IsZero()
+	box := req.Box
+	box.EnsureResources()
 
-	res, err := p.resolve(ctx, req)
-	if create && errors.Is(err, provider.ErrNothingFound) {
-		// A create request is how a box none of whose resources exist is
-		// created afresh: the records of what is gone are dropped, and the
-		// box is looked for again as one that recorded nothing.
-		p.log.Warn("none of the box's recorded resources exist; creating it afresh", "name", st.Name)
-
-		for _, k := range resourceKeys {
-			delete(st.ProviderData, k)
-		}
-
-		res, err = p.resolve(ctx, req)
+	if err := p.ready(ctx); err != nil {
+		return err
 	}
 
+	res, err := p.captured(ctx, box)
 	if err != nil {
 		return err
 	}
@@ -579,16 +269,16 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 		return p.resume(ctx, req, res)
 	}
 
-	// A container deleted outside codebox must not wedge the box: its
-	// record is dropped, and a new one is made.
-	if id := st.ProviderData[KeyContainerID]; id != "" {
-		p.log.Warn("recorded container no longer exists", "name", st.Name, "container_id", id)
-		delete(st.ProviderData, KeyContainerID)
+	// A container deleted outside codebox must not wedge the box: a new one
+	// is made.
+	if id := box.Resources[KeyContainerID]; id != "" {
+		p.log.Warn("the box's container no longer exists", "name", box.Name, "container_id", id)
+		delete(box.Resources, KeyContainerID)
 	}
 
-	st.VMID = ""
+	box.VMID = ""
 
-	if !create {
+	if req.UserData.IsZero() {
 		return provider.ErrNeedsCreate
 	}
 
@@ -603,24 +293,29 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 // the request's auth key; without one, Up asks for it, with
 // provider.ErrNeedsJoin. The container, and what is on it, is kept.
 func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *boxResources) error {
-	st, c := req.Box, res.container
-	st.VMID = c.id
+	box, c := req.Box, res.container
+	box.VMID = c.id
+
+	// It mounts the box's volumes, or is not started.
+	if err := checkResumedMounts(box, c, res); err != nil {
+		return err
+	}
 
 	// It is kept off the networks around it, or not started.
-	if err := p.checkKeptOff(ctx, st, req.KeyID, c, resourceNames(st.Name, req.KeyID)); err != nil {
+	if err := p.checkKeptOff(ctx, box, c); err != nil {
 		return err
 	}
 
 	switch {
 	case c.paused():
-		p.log.Info("unpausing the box's container", "name", st.Name)
+		p.log.Info("unpausing the box's container", "name", box.Name)
 
 		if err := p.engine.unpause(ctx, c.id); err != nil {
 			return fmt.Errorf("unpausing container %s: %w", c.name, err)
 		}
 
 	case !c.running():
-		p.log.Info("starting the box's container", "name", st.Name, "status", c.status)
+		p.log.Info("starting the box's container", "name", box.Name, "status", c.status)
 
 		if err := p.engine.start(ctx, c.id); err != nil {
 			return fmt.Errorf("starting container %s: %w", c.name, err)
@@ -629,7 +324,7 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 
 	login, err := p.engine.loginState(ctx, c.id)
 	if err != nil {
-		return fmt.Errorf("finding whether box %q is on the tailnet: %w", st.Name, err)
+		return fmt.Errorf("finding whether box %q is on the tailnet: %w", box.Name, err)
 	}
 
 	switch login {
@@ -638,48 +333,52 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 	case "NeedsLogin", "Stopped":
 		if req.TailscaleAuthKey.IsZero() {
 			return fmt.Errorf("box %q is not on the tailnet (Tailscale on it reports %s): its create stopped "+
-				"before it joined, or Tailscale removed its machine: %w", st.Name, login, provider.ErrNeedsJoin)
+				"before it joined, or Tailscale removed its machine: %w", box.Name, login, provider.ErrNeedsJoin)
 		}
 
-		if err := p.join(ctx, st, c.id, cloudinit.TailscaleHostname(st.Name), req.TailscaleAuthKey); err != nil {
+		if err := p.join(ctx, box, c.id, cloudinit.TailscaleHostname(box.Name), req.TailscaleAuthKey); err != nil {
 			return err
 		}
 
 	case "NeedsMachineAuth":
 		return fmt.Errorf("box %q has joined the tailnet, and is waiting to be approved in the Tailscale admin "+
-			"console", st.Name)
+			"console", box.Name)
 
 	default:
 		return fmt.Errorf("box %q is not on the tailnet: Tailscale on it reports %s; 'tailscale status' "+
-			"on the box, through 'podman exec', may say why", st.Name, login)
+			"on the box, through 'podman exec', may say why", box.Name, login)
 	}
 
-	st.SetUp("")
+	box.Status = provider.StatusUp
 
 	return nil
 }
 
 // checkCreate refuses to create the box's container, as req asks, among res,
-// the box's resources as resolve found them, for what would make the create
-// fail once it has started. Up calls it before it creates anything, and
-// CheckRebuild before 'up --recreate' destroys the container.
-func checkCreate(req provider.Request, res *boxResources) (string, error) {
+// the box's resources as captured found them, for what would make the create
+// fail once it has started, and returns the Containerfile of the box's
+// image. Up calls it before it creates anything, and CheckRebuild before 'up
+// --recreate' destroys the container.
+func (p *podmanProvider) checkCreate(ctx context.Context, req provider.Request, res *boxResources) (string, error) {
 	if _, ok := req.Config.(*Config); !ok {
 		return "", fmt.Errorf("the podman provider was given another provider's configuration (%T)", req.Config)
 	}
 
-	if len(res.foreign) > 0 {
-		return "", fmt.Errorf("%s already exist in podman here but were not created for box %q; they may "+
-			"belong to a box of the same name in another data directory. Choose a different box name",
-			strings.Join(res.foreign, " and "), req.Box.Name)
-	}
-
-	if req.Box.Network != state.NetworkTailscale || req.TailscaleAuthKey.IsZero() {
+	if req.TailscaleAuthKey.IsZero() {
 		return "", fmt.Errorf("box %q: a podman box is reached only over the tailnet, and joins it with "+
 			"TAILSCALE_AUTHKEY, which is not set", req.Box.Name)
 	}
 
-	return containerfile(boxsetup.Config{BoxName: req.Box.Name, ExtraPackages: req.ExtraPackages})
+	file, err := containerfile(boxsetup.Config{BoxName: req.Box.Name, ExtraPackages: req.ExtraPackages})
+	if err != nil {
+		return "", err
+	}
+
+	if err := p.checkNames(ctx, req.Box.Name, res); err != nil {
+		return "", err
+	}
+
+	return file, nil
 }
 
 // errVolumeInUse reports a box's volume that a container besides the box's
@@ -690,7 +389,7 @@ var errVolumeInUse = errors.New("a volume of the box's is used by a container th
 // the box's own uses either: podman would not remove it, and the box's other
 // volume, its home, say, would be gone by then; nor is a new container of the
 // box's to share it.
-func (p *podmanProvider) checkVolumesFree(ctx context.Context, st *state.Box, res *boxResources) error {
+func (p *podmanProvider) checkVolumesFree(ctx context.Context, box *provider.Box, res *boxResources) error {
 	for _, v := range []*volume{res.homeVolume, res.tailscaleVolume} {
 		if v == nil {
 			continue
@@ -704,7 +403,7 @@ func (p *podmanProvider) checkVolumesFree(ctx context.Context, st *state.Box, re
 		others := slices.DeleteFunc(users, func(id string) bool { return res.container != nil && id == res.container.id })
 		if len(others) > 0 {
 			return fmt.Errorf("volume %s of box %q is used by container %s: %w; remove that container, "+
-				"or stop it using the volume", v.name, st.Name, strings.Join(others, ", "), errVolumeInUse)
+				"or stop it using the volume", v.name, box.Name, strings.Join(others, ", "), errVolumeInUse)
 		}
 	}
 
@@ -715,36 +414,36 @@ func (p *podmanProvider) checkVolumesFree(ctx context.Context, st *state.Box, re
 // volumes it mounts are the box's. podman makes a volume a container mounts
 // that does not exist, unlabeled, and one removed since the create looked
 // would be: the container then goes, before it is started or given a key.
-func (p *podmanProvider) checkMounts(
-	ctx context.Context, st *state.Box, id string, n names, labels map[string]string,
-) error {
+func (p *podmanProvider) checkMounts(ctx context.Context, box *provider.Box, id string) error {
+	n := resourceNames(box.Name)
+
 	for _, name := range []string{n.homeVolume, n.tailscaleVolume} {
 		v, err := p.engine.volume(ctx, name)
 		if err != nil {
 			return fmt.Errorf("looking up volume %s: %w", name, err)
 		}
 
-		if v != nil && provider.OwnedBy(v.labels, st.Name, labels[provider.LabelKey]) {
+		if v != nil && ownedAs(v.labels, box.Name, kindVolume) {
 			continue
 		}
 
 		err = fmt.Errorf("volume %s, which box %q's new container mounts, is not the box's: the box's was "+
 			"removed while the box was being created, and podman, or something else, made this one in its "+
 			"place, which holds nothing of the box's; the new container is removed: remove the volume with "+
-			"'podman volume rm %s', and run 'codebox up %s' again", name, st.Name, name, st.Name)
+			"'podman volume rm %s', and run 'codebox up %s' again", name, box.Name, name, box.Name)
 
 		if v == nil {
 			err = fmt.Errorf("volume %s, which box %q's new container mounts, is gone: it was removed while "+
 				"the box was being created; the new container is removed: run 'codebox up %s' again",
-				name, st.Name, st.Name)
+				name, box.Name, box.Name)
 		}
 
 		if rmErr := p.engine.removeContainer(ctx, id); rmErr != nil {
 			return errors.Join(err, fmt.Errorf("removing the new container: %w", rmErr))
 		}
 
-		delete(st.ProviderData, KeyContainerID)
-		st.VMID = ""
+		delete(box.Resources, KeyContainerID)
+		box.VMID = ""
 
 		return err
 	}
@@ -752,28 +451,98 @@ func (p *podmanProvider) checkMounts(
 	return nil
 }
 
-// ensureNetwork makes sure the box has its network, have if it has one,
-// which must keep it off the networks around it, and creates it, and
-// records it, if it has not.
-func (p *podmanProvider) ensureNetwork(
-	ctx context.Context, req provider.Request, n names, labels map[string]string, have *network,
-) error {
-	if have != nil {
-		return checkNetwork(have)
+// errForeignMount reports a box's container that mounts a volume that is not
+// the box's.
+var errForeignMount = errors.New("the box's container mounts a volume that is not the box's")
+
+// boxMounts are the volumes the box's container mounts, by their names, and
+// where: its home volume at the dev user's home, and its Tailscale volume
+// where Tailscale keeps its state.
+func boxMounts(name string) (home, tailscale mount) {
+	n := resourceNames(name)
+
+	return mount{n.homeVolume, homePath}, mount{n.tailscaleVolume, tailscalePath}
+}
+
+// checkMounted refuses c, a container labeled as the box's, unless it mounts
+// both of the box's volumes, as volumes, by their names, where codebox makes
+// the box's container mount them (see boxMounts). Its labels and its image
+// do not tell a container restored, or copied from another, from the one
+// codebox made; what it mounts does.
+func checkMounted(box *provider.Box, c *container) error {
+	home, tailscale := boxMounts(box.Name)
+
+	for _, want := range []mount{home, tailscale} {
+		if !slices.Contains(c.mounts, want) {
+			return fmt.Errorf("container %s, labeled as box %q's, does not mount the box's volume %s at %s: %w; it "+
+				"is not the box's container as codebox made it, but restored, or copied from another, and codebox "+
+				"leaves it as it is: if it holds nothing you need, remove it, stopping it if it runs ('podman rm -f "+
+				"%s'), then run the command again, which makes the box's container anew, on the box's volumes",
+				c.name, box.Name, want.volume, want.path, errForeignMount, c.name)
+		}
 	}
 
-	if err := p.createNetwork(ctx, n.network, labels); err != nil {
+	return nil
+}
+
+// checkResumedMounts refuses to resume the box's container, c, unless both
+// volumes it mounts are the box's, as captured found them, in res, and are
+// mounted where they are to be (see checkMounted). A create cut short once
+// the container was made, before checkMounts removed it, leaves one that
+// mounts a volume podman made in place of one of the box's removed
+// meanwhile, which holds nothing of the box's.
+func checkResumedMounts(box *provider.Box, c *container, res *boxResources) error {
+	// What it mounts is checked first: only a volume it mounts is one to
+	// remove with it.
+	if err := checkMounted(box, c); err != nil {
 		return err
 	}
 
-	req.Box.ProviderData[KeyNetwork] = n.network
+	n := resourceNames(box.Name)
 
-	return req.SaveCheckpoint()
+	for _, v := range []struct {
+		name string
+		have *volume
+	}{{n.homeVolume, res.homeVolume}, {n.tailscaleVolume, res.tailscaleVolume}} {
+		if v.have == nil {
+			return fmt.Errorf("volume %s, which box %q's container mounts, is not the box's: %w; a create cut "+
+				"short leaves such a container, on a volume podman made in place of one of the box's removed "+
+				"meanwhile. codebox leaves it as it is: if they hold nothing you need, remove the container, "+
+				"stopping it if it runs ('podman rm -f %s'), and the volume ('podman volume rm %s'), then run the "+
+				"command again", v.name, box.Name, errForeignMount, c.name, v.name)
+		}
+	}
+
+	return nil
 }
 
-// checkBoxContainer checks the box's new container, id, is kept off the
-// networks around it, before it is started or given the key.
-func (p *podmanProvider) checkBoxContainer(ctx context.Context, st *state.Box, key, id string, n names) error {
+// ensureNetwork makes sure the box has its network, and records it: have, if
+// it has one, which must keep it off the networks around it, or one created
+// now, labeled labels. A network keeps the labels it was created with: podman
+// does not change them, and nothing of the box's settings is read from them
+// (see assemble).
+func (p *podmanProvider) ensureNetwork(
+	ctx context.Context, box *provider.Box, have *network, labels map[string]string,
+) error {
+	name := resourceNames(box.Name).network
+
+	if have != nil {
+		if err := checkNetwork(have); err != nil {
+			return err
+		}
+	} else if err := p.createNetwork(ctx, name, labels); err != nil {
+		return err
+	}
+
+	box.Resources[KeyNetwork] = name
+
+	return nil
+}
+
+// checkBoxContainer checks the box's new container, id, mounts the box's
+// volumes where it is to, and is kept off the networks around it, before it
+// is started or given the key.
+func (p *podmanProvider) checkBoxContainer(ctx context.Context, box *provider.Box, id string) error {
 	c, err := p.engine.container(ctx, id)
 	if err != nil {
 		return fmt.Errorf("looking up container %s: %w", id, err)
@@ -783,7 +552,11 @@ func (p *podmanProvider) checkBoxContainer(ctx context.Context, st *state.Box, k
 		return fmt.Errorf("container %s is gone", id)
 	}
 
-	return p.checkKeptOff(ctx, st, key, c, n)
+	if err := checkMounted(box, c); err != nil {
+		return err
+	}
+
+	return p.checkKeptOff(ctx, box, c)
 }
 
 // checkKeptOff checks, just before the box's container c is started, or
@@ -792,23 +565,25 @@ func (p *podmanProvider) checkBoxContainer(ctx context.Context, st *state.Box, k
 // box change its routes, and that the network, looked up afresh, is the
 // box's, as codebox creates one. podman attaches a container to a network
 // by its name, which another network may have taken since it was checked.
-func (p *podmanProvider) checkKeptOff(ctx context.Context, st *state.Box, key string, c *container, n names) error {
-	if err := checkContainer(c, n.network); err != nil {
+func (p *podmanProvider) checkKeptOff(ctx context.Context, box *provider.Box, c *container) error {
+	name := resourceNames(box.Name).network
+
+	if err := checkContainer(c, name); err != nil {
 		return err
 	}
 
-	nw, err := p.engine.network(ctx, n.network)
+	nw, err := p.engine.network(ctx, name)
 	if err != nil {
-		return fmt.Errorf("looking up network %s: %w", n.network, err)
+		return fmt.Errorf("looking up network %s: %w", name, err)
 	}
 
 	switch {
 	case nw == nil:
 		return fmt.Errorf("network %s, which box %q's container is on, is gone: %w; 'codebox up %s "+
-			"--recreate' makes the box again", n.network, st.Name, errUnsafeNetwork, st.Name)
-	case !provider.OwnedBy(nw.labels, st.Name, key) || nw.labels[labelKind] != kindNetwork:
+			"--recreate' makes the box again", name, box.Name, errUnsafeNetwork, box.Name)
+	case !ownedAs(nw.labels, box.Name, kindNetwork):
 		return fmt.Errorf("network %s, which box %q's container is on, is not labeled as the box's: %w",
-			n.network, st.Name, provider.ErrNotOwned)
+			name, box.Name, provider.ErrNotOwned)
 	}
 
 	return checkNetwork(nw)
@@ -818,25 +593,16 @@ func (p *podmanProvider) checkKeptOff(ctx context.Context, st *state.Box, key st
 // would, and what would stop the box's container and volumes being removed
 // first, changing nothing in podman or in req.Box.
 func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
-	box := *req.Box
-	box.ProviderData = maps.Clone(req.Box.ProviderData)
-	req.Box = &box
-
-	res, err := p.resolve(ctx, req)
-	if errors.Is(err, provider.ErrNothingFound) {
-		// The box is created afresh, as Up creates it.
-		for _, k := range resourceKeys {
-			delete(box.ProviderData, k)
-		}
-
-		res, err = p.resolve(ctx, req)
+	if err := p.ready(ctx); err != nil {
+		return err
 	}
 
+	res, err := p.captured(ctx, req.Box)
 	if err != nil {
 		return err
 	}
 
-	if _, err := checkCreate(req, res); err != nil {
+	if _, err := p.checkCreate(ctx, req, res); err != nil {
 		return err
 	}
 
@@ -852,59 +618,38 @@ func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request)
 }
 
 // create builds the box's image and creates its container, with whatever
-// volumes res lacks, starts it and joins it to the tailnet.
+// else of the box res lacks, starts it and joins it to the tailnet. Each
+// resource is recorded in req.Box as it is made.
 func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *boxResources) error {
-	st, key := req.Box, req.KeyID
+	box := req.Box
 
-	file, err := checkCreate(req, res)
+	file, err := p.checkCreate(ctx, req, res)
 	if err != nil {
 		return err
 	}
 
-	if err := p.checkVolumesFree(ctx, st, res); err != nil {
+	if err := p.checkVolumesFree(ctx, box, res); err != nil {
 		return err
 	}
 
-	host, err := p.hostname()
-	if err != nil {
-		return fmt.Errorf("finding this machine's name: %w", err)
-	}
+	n := resourceNames(box.Name)
+	labels := provider.Labels(box.Name, box.Profile, nil)
 
-	n := resourceNames(st.Name, key)
-	labels := provider.OwnerLabels(st.Name, key)
-
-	// What the box makes is on this machine. Each resource is recorded as
-	// soon as it is made, and saved before the next is: one made but not
-	// recorded, by a create killed in between, is found by its name.
-	st.EnsureProviderData()
-	st.ProviderData[KeyHost] = host
-
-	if err := req.SaveCheckpoint(); err != nil {
+	if err := p.ensureNetwork(ctx, box, res.network, labels); err != nil {
 		return err
 	}
 
-	if err := p.ensureNetwork(ctx, req, n, labels, res.network); err != nil {
-		return err
-	}
-
-	imageID, err := p.buildImage(ctx, req, n.image, withKind(labels, kindImage), file, res.image)
+	imageID, err := p.buildImage(ctx, box, labels, file)
 	if err != nil {
 		return err
 	}
 
-	st.ProviderData[KeyImage] = n.image
-	st.ProviderData[KeyImageID] = imageID
+	kept := p.removeBuilds(ctx, box, res.builds, imageID)
+	box.Resources[KeyImages] = strings.Join(append(kept, imageID), " ")
+	box.Resources[KeyImage], box.Resources[KeyImageID] = n.tag(imageID), imageID
+	box.Image = n.tag(imageID)
 
-	if err := req.SaveCheckpoint(); err != nil {
-		return err
-	}
-
-	if err := p.removePreviousImages(ctx, st, key); err != nil {
-		p.log.Warn("codebox tries again to remove the image at the box's next rebuild, or 'rm'",
-			"name", st.Name, "error", err)
-	}
-
-	if err := req.SaveCheckpoint(); err != nil {
+	if err := p.freshTailscaleVolume(ctx, box, res); err != nil {
 		return err
 	}
 
@@ -912,45 +657,36 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		key, name string
 		have      *volume
 	}{{KeyHomeVolume, n.homeVolume, res.homeVolume}, {KeyTailscaleVolume, n.tailscaleVolume, res.tailscaleVolume}} {
-		if v.have != nil {
-			continue
+		if v.have == nil {
+			if err := p.engine.createVolume(ctx, v.name, withKind(labels, kindVolume)); err != nil {
+				return fmt.Errorf("creating volume %s: %w", v.name, err)
+			}
 		}
 
-		if err := p.engine.createVolume(ctx, v.name, labels); err != nil {
-			return fmt.Errorf("creating volume %s: %w", v.name, err)
-		}
-
-		st.ProviderData[v.key] = v.name
-
-		if err := req.SaveCheckpoint(); err != nil {
-			return err
-		}
+		box.Resources[v.key] = v.name
 	}
 
-	p.log.Info("creating the box's container", "name", st.Name, "container", n.container)
+	p.log.Info("creating the box's container", "name", box.Name, "container", n.container)
+
+	home, tailscale := boxMounts(box.Name)
 
 	// From the image built, by its ID: the tag may have been moved since.
 	id, err := p.engine.createContainer(ctx, containerSpec{
 		name: n.container, hostname: n.hostname, image: imageID, network: n.network,
-		labels: withKind(labels, kindContainer), capDrop: droppedCaps,
-		mounts: []mount{{n.homeVolume, homePath}, {n.tailscaleVolume, tailscalePath}},
+		labels: withKind(labels, kindContainer), capDrop: droppedCaps, mounts: []mount{home, tailscale},
 	})
 	if err != nil {
 		return fmt.Errorf("creating container %s: %w", n.container, err)
 	}
 
-	st.ProviderData[KeyContainerID] = id
-	st.VMID = id
+	box.Resources[KeyContainerID] = id
+	box.VMID = id
 
-	if err := req.SaveCheckpoint(); err != nil {
+	if err := p.checkMounts(ctx, box, id); err != nil {
 		return err
 	}
 
-	if err := p.checkMounts(ctx, st, id, n, labels); err != nil {
-		return err
-	}
-
-	if err := p.checkBoxContainer(ctx, st, key, id, n); err != nil {
+	if err := p.checkBoxContainer(ctx, box, id); err != nil {
 		return err
 	}
 
@@ -958,115 +694,146 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return fmt.Errorf("starting container %s: %w", n.container, err)
 	}
 
-	if err := p.join(ctx, st, id, n.hostname, req.TailscaleAuthKey); err != nil {
+	if err := p.join(ctx, box, id, n.hostname, req.TailscaleAuthKey); err != nil {
 		return err
 	}
 
-	st.SetUp("")
-	st.Image = n.image
+	box.Status = provider.StatusUp
 
 	return nil
 }
 
-// buildImage builds the box's image, as tag, from file, and returns its ID.
-// The image is built afresh with each new container, and the one it
-// replaces, was, if any, untagged, would be left behind: its ID is recorded
-// first, for the caller, or a later rebuild, or 'rm', should this one be cut
-// short, to remove. What every box has is built once, and reused.
+// freshTailscaleVolume removes the box's Tailscale volume, in res, if it has
+// one, for the create to make afresh: every container the box is created
+// with is a new machine on the tailnet. One the box's earlier container left
+// -- removed outside codebox, or by a DestroyVM cut short before the volumes
+// were -- holds that container's machine: the new container would be it
+// again, which codebox's readiness check takes for a machine there before
+// the create, and waits past; and what reached the old container, a file
+// sync session, would reach the new one. The home volume is kept.
+func (p *podmanProvider) freshTailscaleVolume(ctx context.Context, box *provider.Box, res *boxResources) error {
+	v := res.tailscaleVolume
+	if v == nil {
+		return nil
+	}
+
+	p.log.Info("removing the box's Tailscale volume, which an earlier container left, so that the new one joins "+
+		"the tailnet as a new machine", "name", box.Name, "volume", v.name)
+
+	if err := p.engine.removeVolume(ctx, v.name); err != nil {
+		return fmt.Errorf("removing volume %s, to make it afresh: %w", v.name, err)
+	}
+
+	delete(box.Resources, KeyTailscaleVolume)
+
+	res.tailscaleVolume = nil
+
+	return nil
+}
+
+// buildImage builds the box's image, labeled labels, from file, tags it as a
+// build of the box's (see isBuild), and returns its ID. What every box has
+// is built once, and reused; a build that changes nothing is the image built
+// before, which has its tag already.
+//
+// The tag is the build's own: another image that has it was given it by
+// hand, and is not taken from it (see nameTaken).
 func (p *podmanProvider) buildImage(
-	ctx context.Context, req provider.Request, tag string, labels map[string]string, file string, was *image,
+	ctx context.Context, box *provider.Box, labels map[string]string, file string,
 ) (string, error) {
-	st := req.Box
+	p.log.Info("building the box's image; the first build on this machine takes some minutes", "name", box.Name)
 
-	if was != nil {
-		ids := strings.Fields(st.ProviderData[KeyPreviousImages])
-		if !slices.Contains(ids, was.id) {
-			st.ProviderData[KeyPreviousImages] = strings.Join(append(ids, was.id), " ")
-		}
-	}
-
-	// The tag is to name another image, which a create cut short before
-	// recording it must not have refused as one codebox did not build.
-	delete(st.ProviderData, KeyImageID)
-
-	if err := req.SaveCheckpoint(); err != nil {
-		return "", err
-	}
-
-	p.log.Info("building the box's image; the first build on this machine takes some minutes",
-		"name", st.Name, "image", tag)
-
-	if err := p.engine.build(ctx, tag, labels, file); err != nil {
+	id, err := p.engine.build(ctx, withKind(labels, kindImage), file)
+	if err != nil {
 		return "", fmt.Errorf("building the box's image: %w", err)
 	}
 
-	built, err := p.engine.image(ctx, tag)
-	if err != nil || built == nil {
-		return "", fmt.Errorf("looking up image %s, just built: %w", tag, errors.Join(err, errors.New("not found")))
+	tag := resourceNames(box.Name).tag(id)
+
+	img, err := p.engine.image(ctx, tag)
+
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("looking up image %s: %w", tag, err)
+	case img == nil:
+		if err := p.engine.tag(ctx, id, tag); err != nil {
+			return "", fmt.Errorf("tagging the box's image as %s: %w", tag, err)
+		}
+	case img.id != id:
+		return "", nameTaken("image", tag, box.Name, ownedAs(img.labels, box.Name, kindImage))
 	}
 
-	return built.id, nil
+	return id, nil
 }
 
-// removePreviousImages removes the images rebuilds replaced, which are
-// recorded, that are the box's, and that nothing uses -- the box's image
-// itself, should a build have made the same one -- and clears their record.
-// One that cannot be removed now is kept recorded, for the next try. It
-// returns the first failure.
-func (p *podmanProvider) removePreviousImages(ctx context.Context, st *state.Box, key string) error {
-	var (
-		kept  []string
-		first error
-	)
+// removeBuilds removes the box's builds, of builds, but the one keep: those
+// of its earlier containers, which nothing of the box's uses once a new one
+// is made. One that cannot be removed -- something else uses it, say -- is
+// left, with a warning, for the next rebuild, or 'rm', to remove. It returns
+// the IDs of those left.
+func (p *podmanProvider) removeBuilds(ctx context.Context, box *provider.Box, builds []*image, keep string) []string {
+	var kept []string
 
-	for _, id := range strings.Fields(st.ProviderData[KeyPreviousImages]) {
-		if err := p.dropPreviousImage(ctx, st, key, id); err != nil {
-			kept = append(kept, id)
-			first = cmp.Or(first, fmt.Errorf("removing image %s, which the box's was rebuilt from: %w", id, err))
+	for _, img := range builds {
+		if img.id == keep {
+			continue
+		}
+
+		if err := p.removeBuild(ctx, box, img); err != nil {
+			p.log.Warn("could not remove an earlier build of the box's image; codebox tries again at the box's "+
+				"next rebuild, or 'rm'", "name", box.Name, "image", img.id, "error", err)
+
+			kept = append(kept, img.id)
 		}
 	}
 
-	if len(kept) == 0 {
-		delete(st.ProviderData, KeyPreviousImages)
-	} else {
-		st.ProviderData[KeyPreviousImages] = strings.Join(kept, " ")
-	}
-
-	return first
+	return kept
 }
 
-// dropPreviousImage removes the image id a rebuild replaced, unless it is
-// gone, not the box's, or the box's image still -- or has a tag, which only
-// something else can have given it, once the box's moved to the new image:
-// that is kept, as whatever tagged it wants it, and no longer codebox's to
-// remove.
-func (p *podmanProvider) dropPreviousImage(ctx context.Context, st *state.Box, key, id string) error {
-	img, err := p.engine.image(ctx, id)
-	if err != nil || img == nil || !provider.OwnedBy(img.labels, st.Name, key) {
-		return err
+// removeBuild removes img, a build of the box's image, as it is now, by its
+// ID: its tag names whatever image was last given it, which, since img was
+// found, may be another. One given tags of its own besides codebox's, as by
+// a user keeping it, is only untagged, by its ID too, and kept. podman
+// removes none a container uses, nor, by its ID, one given another tag
+// meanwhile.
+func (p *podmanProvider) removeBuild(ctx context.Context, box *provider.Box, img *image) error {
+	tag := resourceNames(box.Name).tag(img.id)
+
+	now, err := p.engine.image(ctx, img.id)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("looking up image %s: %w", img.id, err)
+	case now == nil || now.id != img.id:
+		return nil
 	}
 
-	if tag := st.ProviderData[KeyImage]; tag != "" {
-		current, err := p.engine.image(ctx, tag)
-		if err != nil || (current != nil && current.id == img.id) {
-			return err
-		}
-	}
+	others := slices.DeleteFunc(slices.Clone(now.tags), func(t string) bool { return t == tag })
 
-	if len(img.tags) > 0 {
-		p.log.Info("keeping an image the box's was rebuilt from, which has been tagged since",
-			"name", st.Name, "image", id, "tags", img.tags)
+	switch {
+	case len(others) == 0:
+		return p.removeImage(ctx, box, img.id)
+	case len(others) == len(now.tags):
+		p.log.Info("keeping an image that was a build of the box's image: its tag is gone, and it has tags of its "+
+			"own", "name", box.Name, "image", img.id, "tags", others)
 
 		return nil
 	}
 
-	return p.removeImage(ctx, st, id)
+	p.log.Info("untagging a build of the box's image, which has tags of its own that keep it", "name", box.Name,
+		"image", tag, "tags", others)
+
+	if err := p.engine.untag(ctx, img.id, tag); err != nil {
+		return fmt.Errorf("untagging image %s: %w", img.id, err)
+	}
+
+	return nil
 }
 
 // removeImage removes the box's image ref. One removed, but not every image
 // it was built from, which a container a build cut short left holds, is
 // removed: what is left is said, with how to remove it.
-func (p *podmanProvider) removeImage(ctx context.Context, st *state.Box, ref string) error {
+func (p *podmanProvider) removeImage(ctx context.Context, box *provider.Box, ref string) error {
 	err := p.engine.removeImage(ctx, ref)
 	if !errors.Is(err, errImageParentsKept) {
 		return err
@@ -1075,7 +842,7 @@ func (p *podmanProvider) removeImage(ctx context.Context, st *state.Box, ref str
 	p.log.Warn("removed the box's image, but not images it was built from, which containers an image build "+
 		"left when it was cut short hold; 'podman ps --external' lists them, as <image>-working-container, and "+
 		"'podman rm --force <id>', then 'podman image prune', removes them. codebox leaves them: it cannot tell "+
-		"them from those of a build that is running", "name", st.Name, "image", ref, "error", err)
+		"them from those of a build that is running", "name", box.Name, "image", ref, "error", err)
 
 	return nil
 }
@@ -1113,8 +880,8 @@ exit "$status"
 // join joins the box's container, id, to the tailnet as hostname, with
 // authKey. A container that cannot join is kept, with whatever is on it: the
 // next 'up' finds it not on the tailnet, and joins it again.
-func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname string, authKey provider.Secret) error {
-	p.log.Info("joining the box to the tailnet", "name", st.Name, "hostname", hostname)
+func (p *podmanProvider) join(ctx context.Context, box *provider.Box, id, hostname string, authKey provider.Secret) error {
+	p.log.Info("joining the box to the tailnet", "name", box.Name, "hostname", hostname)
 
 	joinCtx, cancel := context.WithTimeout(ctx, joinTimeout)
 	defer cancel()
@@ -1137,7 +904,7 @@ func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname s
 		return s
 	}
 
-	joinErr := fmt.Errorf("joining box %q to the tailnet: %s", st.Name, redact(err.Error()))
+	joinErr := fmt.Errorf("joining box %q to the tailnet: %s", box.Name, redact(err.Error()))
 	if text := lastLines(redact(string(out)), 5); text != "" {
 		joinErr = fmt.Errorf("%w: %s", joinErr, text)
 	}
@@ -1147,13 +914,17 @@ func (p *podmanProvider) join(ctx context.Context, st *state.Box, id, hostname s
 	}
 
 	return fmt.Errorf("%w; the auth key may be invalid, expired or awaiting approval in the Tailscale admin "+
-		"console. 'codebox up %s' tries again", joinErr, st.Name)
+		"console. 'codebox up %s' tries again", joinErr, box.Name)
 }
 
 func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
-	st := req.Box
+	box := req.Box
 
-	res, err := p.resolve(ctx, req)
+	if err := p.ready(ctx); err != nil {
+		return err
+	}
+
+	res, err := p.captured(ctx, box)
 	if err != nil {
 		return err
 	}
@@ -1162,9 +933,15 @@ func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 
 	switch {
 	case c == nil:
-		p.log.Info("the box has no container, so there is nothing to stop", "name", st.Name)
+		p.log.Info("the box has no container, so there is nothing to stop", "name", box.Name)
+
+		box.VMID, box.Status = "", provider.StatusIncomplete
+
+		return nil
+
 	case c.stopped():
-		p.log.Info("the box's container is already stopped", "name", st.Name)
+		p.log.Info("the box's container is already stopped", "name", box.Name)
+
 	default:
 		// podman stops no paused container.
 		if c.paused() {
@@ -1173,53 +950,83 @@ func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 			}
 		}
 
-		p.log.Info("stopping the box's container", "name", st.Name)
+		p.log.Info("stopping the box's container", "name", box.Name)
 
 		if err := p.engine.stop(ctx, c.id); err != nil {
 			return fmt.Errorf("stopping container %s: %w", c.name, err)
 		}
 	}
 
-	st.SetDown()
+	box.Status = provider.StatusDown
 
 	return nil
 }
 
+// DestroyVM implements provider.Provider: it removes the box's container and
+// its volumes, and leaves its network and its image's builds, which keep the
+// labels they were made with: a rebuild with another profile records it as
+// it creates the new container (see assemble).
 func (p *podmanProvider) DestroyVM(ctx context.Context, req provider.Request) error {
-	res, err := p.resolve(ctx, req)
+	box := req.Box
+	box.EnsureResources()
+
+	if err := p.ready(ctx); err != nil {
+		return err
+	}
+
+	res, err := p.captured(ctx, box)
 	if err != nil {
 		return err
 	}
 
-	return p.destroyContainer(ctx, req.Box, res)
+	return p.destroyContainer(ctx, box, res)
+}
+
+// logout takes the box's running container, c, off the tailnet -- if the
+// Tailscale state it runs on is the box's: its Tailscale volume, as captured
+// found it, in res, mounted where Tailscale keeps its state. A container
+// restored, or copied from another, that runs on another's state is
+// another's machine, which a logout would take off the tailnet; it is left
+// on it, and the container removed all the same.
+func (p *podmanProvider) logout(ctx context.Context, box *provider.Box, c *container, res *boxResources) {
+	if _, tailscale := boxMounts(box.Name); res.tailscaleVolume == nil || !slices.Contains(c.mounts, tailscale) {
+		p.log.Warn("not taking the box's container off the tailnet: it does not run on the box's Tailscale volume, "+
+			"so its machine there may be another's; if it is the box's, remove it in the Tailscale admin console",
+			"name", box.Name, "container", c.name, "volume", tailscale.volume)
+
+		return
+	}
+
+	if _, err := p.engine.exec(ctx, c.id, nil, "tailscale", "logout"); err != nil {
+		p.log.Warn("the box could not leave the tailnet; remove it in the Tailscale admin console",
+			"name", box.Name, "error", err)
+	}
 }
 
 // destroyContainer removes the box's container and its volumes, which hold
 // its home directory and its identity on the tailnet, as a VM's disk does,
-// and clears their records. A running box leaves the tailnet first, so that
-// its name there is free for the container that replaces it.
-func (p *podmanProvider) destroyContainer(ctx context.Context, st *state.Box, res *boxResources) error {
-	if err := p.checkVolumesFree(ctx, st, res); err != nil {
+// and clears their records. A running box leaves the tailnet first (see
+// logout), so that its name there is free for the container that replaces
+// it.
+func (p *podmanProvider) destroyContainer(ctx context.Context, box *provider.Box, res *boxResources) error {
+	if err := p.checkVolumesFree(ctx, box, res); err != nil {
 		return err
 	}
 
 	if c := res.container; c != nil {
 		if c.running() {
-			if _, err := p.engine.exec(ctx, c.id, nil, "tailscale", "logout"); err != nil {
-				p.log.Warn("the box could not leave the tailnet; remove it in the Tailscale admin console",
-					"name", st.Name, "error", err)
-			}
+			p.logout(ctx, box, c, res)
 		}
 
-		p.log.Info("removing the box's container", "name", st.Name)
+		p.log.Info("removing the box's container", "name", box.Name)
 
 		if err := p.engine.removeContainer(ctx, c.id); err != nil {
 			return fmt.Errorf("removing container %s: %w", c.name, err)
 		}
 	}
 
-	delete(st.ProviderData, KeyContainerID)
-	st.VMID = ""
+	delete(box.Resources, KeyContainerID)
+	box.VMID, box.Status = "", provider.StatusIncomplete
 
 	for _, v := range []struct {
 		key string
@@ -1231,38 +1038,43 @@ func (p *podmanProvider) destroyContainer(ctx context.Context, st *state.Box, re
 			}
 		}
 
-		delete(st.ProviderData, v.key)
+		delete(box.Resources, v.key)
 	}
 
 	return nil
 }
 
 func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error {
-	st := req.Box
+	box := req.Box
+	box.EnsureResources()
 
-	res, err := p.resolve(ctx, req)
+	if err := p.ready(ctx); err != nil {
+		return err
+	}
+
+	res, err := p.captured(ctx, box)
 	if err != nil {
 		return err
 	}
 
-	if err := p.destroyContainer(ctx, st, res); err != nil {
+	if err := p.destroyContainer(ctx, box, res); err != nil {
 		return err
 	}
 
-	if err := p.removePreviousImages(ctx, st, req.KeyID); err != nil {
-		return err
-	}
-
-	if res.image != nil {
-		ref := st.ProviderData[KeyImage]
-
-		if err := p.removeImage(ctx, st, ref); err != nil {
-			return fmt.Errorf("removing image %s: %w", ref, err)
+	for _, img := range res.builds {
+		if err := p.removeBuild(ctx, box, img); err != nil {
+			return fmt.Errorf("removing image %s: %w", resourceNames(box.Name).tag(img.id), err)
 		}
+
+		left := slices.DeleteFunc(strings.Fields(box.Resources[KeyImages]), func(id string) bool { return id == img.id })
+		box.Resources[KeyImages] = strings.Join(left, " ")
 	}
 
-	delete(st.ProviderData, KeyImage)
-	delete(st.ProviderData, KeyImageID)
+	for _, k := range []string{KeyImages, KeyImage, KeyImageID} {
+		delete(box.Resources, k)
+	}
+
+	box.Image = ""
 
 	if res.network != nil {
 		if err := p.engine.removeNetwork(ctx, res.network.name); err != nil {
@@ -1270,36 +1082,7 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 		}
 	}
 
-	delete(st.ProviderData, KeyNetwork)
-
-	return nil
-}
-
-func (p *podmanProvider) Status(ctx context.Context, req provider.Request) error {
-	st := req.Box
-
-	res, err := p.resolve(ctx, req)
-	if err != nil {
-		return err
-	}
-
-	c := res.container
-	if c == nil {
-		return fmt.Errorf("box %q has no container: %w", st.Name, provider.ErrNeedsCreate)
-	}
-
-	st.VMID = c.id
-
-	switch c.status {
-	case "running":
-		st.Status = state.StatusUp
-	case "exited", "stopped", "created", "configured", "initialized":
-		st.Status = state.StatusDown
-	default:
-		st.Status = state.StatusUnknown
-	}
-
-	st.UpdatedAt = time.Now()
+	delete(box.Resources, KeyNetwork)
 
 	return nil
 }

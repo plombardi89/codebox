@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -10,12 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/plombardi89/codebox/internal/datadir"
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/sshkey"
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
 // mutagenCall is one run of the fake mutagen: the daemon it was pointed at,
@@ -80,23 +77,6 @@ func fakeSSHTools(t *testing.T, bin string) {
 	}
 }
 
-// keyIDOf returns the ID of a box's key pair.
-func keyIDOf(t *testing.T, env *testEnv, name string) string {
-	t.Helper()
-
-	pub, err := sshkey.ReadPublicKey(datadir.SSHDir(env.dataDir, name))
-	if err != nil {
-		t.Fatalf("reading public key: %v", err)
-	}
-
-	id, err := provider.KeyID(pub)
-	if err != nil {
-		t.Fatalf("KeyID: %v", err)
-	}
-
-	return id
-}
-
 // TestFileSync_ConfirmationsEndInANewline: each session command confirms
 // what it did on a line of its own.
 func TestFileSync_ConfirmationsEndInANewline(t *testing.T) {
@@ -107,7 +87,7 @@ func TestFileSync_ConfirmationsEndInANewline(t *testing.T) {
 	} {
 		t.Run(sub, func(t *testing.T) {
 			env := newTestEnv(t)
-			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			env.provider.addBox("mybox", provider.StatusUp)
 			fakeMutagen(t)
 
 			if err := env.run("filesync", sub, "mybox"); err != nil {
@@ -126,7 +106,7 @@ func TestFileSync_ConfirmationsEndInANewline(t *testing.T) {
 func TestFileSyncStatus_IsAnAliasOfLs(t *testing.T) {
 	for _, sub := range []string{"ls", "status"} {
 		env := newTestEnv(t)
-		writeExistingBox(t, env, tailnetBox(state.StatusUp))
+		env.provider.addBox("mybox", provider.StatusUp)
 		fakeMutagen(t)
 
 		if err := env.run("filesync", sub, "mybox"); err != nil {
@@ -154,7 +134,7 @@ func TestFileSync_SessionsAreTheBoxsOwn(t *testing.T) {
 	envs := []*testEnv{newTestEnv(t), newTestEnv(t)}
 
 	for _, env := range envs {
-		writeExistingBox(t, env, tailnetBox(state.StatusUp))
+		env.provider.addBox("mybox", provider.StatusUp)
 	}
 
 	calls := fakeMutagen(t)
@@ -181,7 +161,7 @@ func TestFileSync_SessionsAreTheBoxsOwn(t *testing.T) {
 // data directory's.
 func TestFileSyncLs_WithoutANameListsThisDataDirectorysBoxes(t *testing.T) {
 	env := newTestEnv(t)
-	writeExistingBox(t, env, tailnetBox(state.StatusUp))
+	env.provider.addBox("mybox", provider.StatusUp)
 
 	calls := fakeMutagen(t)
 
@@ -198,41 +178,23 @@ func TestFileSyncLs_WithoutANameListsThisDataDirectorysBoxes(t *testing.T) {
 	}
 }
 
-// TestFileSyncLs_WithNoBoxes runs no mutagen command: there is nothing of
-// this data directory's to list.
-func TestFileSyncLs_WithNoBoxes(t *testing.T) {
+// TestFileSyncStart_ConnectsThroughTheMachinesAlias: sessions reach the box
+// through the node alias of its machine on the tailnet, which no other
+// machine has, pointed at where the machine can be reached now: a session
+// that outlives the machine reaches no box, rather than the machine that
+// replaced it.
+func TestFileSyncStart_ConnectsThroughTheMachinesAlias(t *testing.T) {
 	env := newTestEnv(t)
+	env.onTailnet()
 	fakeMutagen(t)
 
-	if err := env.run("filesync", "ls"); err != nil {
-		t.Fatalf("filesync ls: %v", err)
-	}
-
-	if env.out.Len() != 0 || !strings.Contains(env.errOut.String(), "No codeboxes") {
-		t.Errorf("stdout = %q, stderr = %q; want only a note that there are no boxes", env.out, env.errOut)
-	}
-}
-
-// TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias: sessions reach the box
-// through an alias carrying its key, which no other box shares, pointed at
-// where the box can be reached now -- a tailnet box may have been renamed
-// since its address was recorded.
-func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
-	env := newTestEnv(t)
-	writeExistingBox(t, env, tailnetBox(state.StatusUp))
-	pin(t, env, newHostKey(t).PublicKey())
-	fakeMutagen(t)
-
-	stubTailnet(t, func(context.Context, string) (string, error) { return "codebox-mybox-1.tail.ts.net", nil })
-
-	id := keyIDOf(t, env, "mybox")
 	local := t.TempDir()
 
 	if err := env.run("filesync", "start", "mybox", local+":/home/dev/project"); err != nil {
 		t.Fatalf("filesync start: %v", err)
 	}
 
-	for _, want := range []string{"--label codebox-box=mybox", "codebox-mybox." + id + ":/home/dev/project"} {
+	for _, want := range []string{"--label codebox-box=mybox", testAlias + ":/home/dev/project"} {
 		if !strings.Contains(env.out.String(), want) {
 			t.Errorf("output = %q, want %q", env.out, want)
 		}
@@ -243,37 +205,27 @@ func TestFileSyncStart_ConnectsThroughTheBoxsOwnAlias(t *testing.T) {
 		t.Fatalf("reading ssh_config: %v", err)
 	}
 
-	for _, want := range []string{"Host codebox-mybox codebox-mybox." + id + "\n", "HostName codebox-mybox-1.tail.ts.net"} {
+	for _, want := range []string{"Host codebox-mybox " + testAlias + "\n", "HostName " + tailnetName} {
 		if !strings.Contains(string(config), want) {
 			t.Errorf("ssh_config = %q, want %q", config, want)
 		}
 	}
 }
 
-// TestFileSyncStart_LeavesABoxRebuiltMeanwhile: the box is looked up, and its
-// host key pinned, without its lock, which is taken only to write its SSH
-// config entry. A box rebuilt in between is not pointed at what was found.
-func TestFileSyncStart_LeavesABoxRebuiltMeanwhile(t *testing.T) {
+// TestFileSyncStart_RefusesABoxNotOnTheTailnet: a session is created only
+// for a box whose machine is on the tailnet now; none is, and nothing is
+// written, for one that is not.
+func TestFileSyncStart_RefusesABoxNotOnTheTailnet(t *testing.T) {
 	env := newTestEnv(t)
-	writeExistingBox(t, env, tailnetBox(state.StatusUp))
-	pin(t, env, newHostKey(t).PublicKey())
 	fakeMutagen(t)
 
-	stubTailnet(t, func(context.Context, string) (string, error) {
-		st := loadState(t, env, "mybox")
-		st.VMID = "vm-2"
-		env.writeBox(t, st)
-
-		return "codebox-mybox-1.tail.ts.net", nil
-	})
-
 	err := env.run("filesync", "start", "mybox", t.TempDir()+":/home/dev/project")
-	if err == nil || !strings.Contains(err.Error(), "rebuilt") {
-		t.Fatalf("filesync start: error = %v, want the rebuilt box refused", err)
+	if !errors.Is(err, tailnet.ErrPeerNotOnline) {
+		t.Fatalf("filesync start: error = %v, want ErrPeerNotOnline", err)
 	}
 
-	if config, _ := os.ReadFile(sshconfig.ConfigPath(env.dataDir)); strings.Contains(string(config), "Host ") {
-		t.Errorf("ssh_config = %q, written for a box rebuilt meanwhile", config)
+	if _, err := os.Stat(sshconfig.ConfigPath(env.dataDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ssh_config was written (stat error %v)", err)
 	}
 
 	if strings.Contains(env.out.String(), "mutagen sync create") {
@@ -287,9 +239,8 @@ func TestFileSyncStart_LeavesABoxRebuiltMeanwhile(t *testing.T) {
 // own daemon, and has it run the ssh and scp codebox wrote there.
 func TestFileSync_EveryMutagenCommandGoesToTheDataDirectorysDaemon(t *testing.T) {
 	env := newTestEnv(t)
-	writeExistingBox(t, env, tailnetBox(state.StatusUp))
-	pin(t, env, newHostKey(t).PublicKey())
-	stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+	env.provider.addBox("mybox", provider.StatusUp)
+	env.onTailnet()
 
 	calls := fakeMutagen(t)
 
@@ -331,10 +282,10 @@ func TestFileSync_EveryMutagenCommandGoesToTheDataDirectorysDaemon(t *testing.T)
 // used from the data directory there is no session to end, and 'down' and
 // 'rm' start no mutagen daemon for nothing.
 func TestDownAndRm_RunMutagenOnlyOnceFileSyncWasUsed(t *testing.T) {
-	for _, args := range [][]string{{"down", "mybox"}, {"rm", "mybox", "--yes"}, {"rm", "mybox", "--forget", "--yes"}} {
+	for _, args := range [][]string{{"down", "mybox"}, {"rm", "mybox", "--yes"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			env := newTestEnv(t)
-			writeExistingBox(t, env, tailnetBox(state.StatusUp))
+			env.provider.addBox("mybox", provider.StatusUp)
 
 			calls := fakeMutagen(t)
 
@@ -365,9 +316,8 @@ func TestFileSync_RefusesADataDirectoryTooLongForTheDaemon(t *testing.T) {
 		t.Run(strings.Join(args[:2], " "), func(t *testing.T) {
 			env := newTestEnv(t)
 			env.dataDir = filepath.Join(env.dataDir, strings.Repeat("x", 120))
-			writeExistingBox(t, env, tailnetBox(state.StatusUp))
-			pin(t, env, newHostKey(t).PublicKey())
-			stubTailnet(t, func(context.Context, string) (string, error) { return tailnetName, nil })
+			env.provider.addBox("mybox", provider.StatusUp)
+			env.onTailnet()
 
 			calls := fakeMutagen(t)
 
@@ -394,7 +344,7 @@ func TestFileSync_StopsTheDaemonAfterTheLastSession(t *testing.T) {
 		for _, sessionsLeft := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, sessions left %v", strings.Join(args, " "), sessionsLeft), func(t *testing.T) {
 				env := newTestEnv(t)
-				writeExistingBox(t, env, tailnetBox(state.StatusUp))
+				env.provider.addBox("mybox", provider.StatusUp)
 
 				calls := fakeMutagen(t)
 
@@ -445,11 +395,9 @@ func TestCommands_LeaveTheUsersSSHConfigAlone(t *testing.T) {
 	} {
 		for _, existing := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, existing %v", strings.Join(args, " "), existing), func(t *testing.T) {
-				fastPolling(t)
-				reachAt127(t)
-
 				env := newTestEnv(t)
-				newProbeBox(t, env)
+				env.provider.addBox("mybox", provider.StatusUp)
+				env.readyBox(t, "mybox", testNode)
 
 				// The mutagen's PATH has an ssh for 'codebox ssh' to find.
 				stubExecSSH(t, func([]string) {})

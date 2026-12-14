@@ -1,11 +1,18 @@
 // Package sshconfig manages codebox's own SSH config file, which has an entry
-// for each box with everything ssh needs to reach it. codebox runs ssh with
-// it as its only config file, and mutagen reaches boxes through it for file
-// sync.
+// for each box with everything ssh needs to reach it, and its known_hosts
+// file, which has the host keys of each box's machine on the tailnet. codebox
+// runs ssh with that config file as its only one, and mutagen reaches boxes
+// through it for file sync.
+//
+// Both files are written from what the tailnet says of a box's machine,
+// whenever codebox connects to it: they are a cache of the tailnet, which is
+// what codebox trusts, and hold nothing else.
 package sshconfig
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,22 +20,23 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/plombardi89/codebox/internal/atomicfile"
 	"github.com/plombardi89/codebox/internal/boxname"
-	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/hostkey"
-	"github.com/plombardi89/codebox/internal/sshkey"
-	"github.com/plombardi89/codebox/internal/state"
+	"github.com/plombardi89/codebox/internal/lock"
 )
 
-// configPerm is the mode used for every SSH config file codebox writes.
-// OpenSSH rejects group- or world-writable configs, and these files reference
-// private key paths, so they are kept owner-only.
+// User is the account ssh logs in to a box as.
+const User = "dev"
+
+// configPerm is the mode used for every file codebox writes here. OpenSSH
+// rejects group- or world-writable configs, and expects a user's known_hosts
+// to be the user's alone.
 const configPerm = 0o600
 
 // backupSuffix names the one-time backup taken before codebox first modifies
@@ -41,22 +49,23 @@ func HostAlias(name string) string {
 	return boxname.HostPrefix + name
 }
 
-// InternalAlias returns the box's other SSH config host alias, which carries
-// the ID of its key pair, keyID.
+// NodeAlias returns the box's other SSH config host alias, which names its
+// machine on the tailnet, nodeID: twelve hex digits of a hash of the
+// machine's stable node ID.
 //
-// Box names are unique only within a data directory, and with 'codebox ssh
-// --user-ssh-config' the ssh_config of several data directories may be
-// included in ~/.ssh/config, where the first entry for a host wins.
-// HostAlias can thus lead to another data directory's box of the same name;
-// this alias cannot. File sync connects through it too, so a session that
-// outlives its box reaches no box, rather than one created since under the
-// same name, with another key pair.
+// The box's host keys are recorded under this alias, and ssh checks them
+// under it, so that ssh connects to the machine that alias names or to none:
+// once the box's VM is rebuilt, its new machine has another ID, and its keys
+// go under another alias. File sync connects through it too, so a session
+// that outlives the box's machine reaches no box, rather than the machine
+// that replaced it.
 //
-// The key ID is joined with a dot, which no box name can contain, so this is
-// never another box's HostAlias: with a hyphen, the box named dev-<keyID>
-// would have had dev's internal alias as its own.
-func InternalAlias(name, keyID string) string {
-	return HostAlias(name) + "." + keyID
+// The hash is joined with a dot, which no box name can contain, so this is
+// never another box's HostAlias.
+func NodeAlias(name, nodeID string) string {
+	sum := sha256.Sum256([]byte(nodeID))
+
+	return HostAlias(name) + "." + hex.EncodeToString(sum[:])[:12]
 }
 
 // ConfigPath returns the path to the codebox SSH config file.
@@ -64,16 +73,22 @@ func ConfigPath(dataDir string) string {
 	return filepath.Join(dataDir, "ssh_config")
 }
 
+// KnownHostsPath returns the path to codebox's known_hosts file, which holds
+// the host keys of the boxes' machines, under their node aliases.
+func KnownHostsPath(dataDir string) string {
+	return filepath.Join(dataDir, "known_hosts")
+}
+
 // lockTimeout bounds how long an edit waits for another codebox process to
 // finish editing the SSH configuration.
 const lockTimeout = 30 * time.Second
 
-// lock takes the lock on the shared SSH configuration.
-func lock(dataDir string) (state.Unlock, error) {
+// lockConfig takes the lock on the data directory's SSH configuration.
+func lockConfig(dataDir string) (lock.Unlock, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), lockTimeout)
 	defer cancel()
 
-	return state.LockSSHConfig(ctx, dataDir)
+	return lock.SSHConfig(ctx, dataDir)
 }
 
 // Option is an OpenSSH configuration option: a keyword and its value, quoted
@@ -112,129 +127,109 @@ func HostName(host string) (Option, error) {
 	return Option{Keyword: "HostName", Value: host}, nil
 }
 
-// Access is how ssh reaches a box.
-type Access struct {
-	// Port is the port SSH answers on.
-	Port int
-
-	// TailscaleSSH is set for a box reached with Tailscale SSH, which logs
-	// the connecting tailnet machine in with no key: ssh offers none, and
-	// connects over IPv4. Such a box may run Tailscale with an MTU too small
-	// for IPv6, and an address ssh tried first and could not connect to
-	// would hold every connection up until it timed out.
-	TailscaleSSH bool
-}
-
-// BoxAccess returns how ssh reaches the box st over its usual route.
-func BoxAccess(st *state.Box) Access {
-	return Access{Port: st.SSHPort, TailscaleSSH: st.TailscaleSSH}
-}
-
-// Options returns the options ssh needs to reach the box name, in dataDir,
-// at host, as access says: what its entry in ssh_config says, and what is
-// passed on the command line where ssh reads more configuration than that
-// file.
+// Options returns the options ssh needs to reach the box name, from dataDir,
+// at host, as its machine on the tailnet, nodeID: what its entry in
+// ssh_config says, and what is passed on the command line where ssh reads
+// more configuration than that file.
 //
-// IdentitiesOnly matters: without it ssh offers every key in the agent before
-// IdentityFile, and with six or more loaded -- common with 1Password or
-// Secretive -- sshd's MaxAuthTries ends the connection with "Too many
-// authentication failures" before the box's key is tried, and fail2ban on the
-// box may then ban the address. A box reached with Tailscale SSH is offered
-// no key at all; one reached with its key says so, so that a route given on
-// the command line to a box whose entry offers none offers it.
+// A box is reached with Tailscale SSH, which logs the connecting tailnet
+// machine in with no key: ssh offers none, and connects over IPv4. A box may
+// run Tailscale with an MTU too small for IPv6, and an address ssh tried
+// first and could not connect to would hold every connection up until it
+// timed out.
 //
-// The host key is checked against the box's own known_hosts file, under its
-// alias rather than the address, which changes. The check is strict: ssh
-// refuses a box whose key is not pinned, as well as a different key, and
-// records nothing in the file -- not the key, nor the box's address, nor
-// other keys the box offers. codebox pins the key, under the box's lock,
-// when it first reaches the box; until then ssh fails.
+// The host key is checked against codebox's known_hosts file, under the
+// machine's node alias rather than the address, which changes. The check is
+// strict: ssh refuses a box whose machine's keys are not recorded, as well
+// as a different key, and records nothing in the file. codebox records the
+// keys the tailnet says the machine has, when it connects to the box.
 //
 // Nor may anything else vouch for the key or skip the check: there is no
 // global known_hosts file, where an entry under the alias would let another
-// key in, and no connection sharing, since a session over an existing master
-// connection makes no host key check of its own. ssh takes each option from
-// the first place that sets it, and these come before anything else that
-// might set them for every host.
-//
-// A KnownHostsCommand, which could also supply a key, is not disabled: it
-// can come only from the user's own configuration, and the keyword, which
-// OpenSSH 8.5 added, would make an older ssh refuse it.
-func Options(dataDir, name, host string, access Access) ([]Option, error) {
+// key in, no key taken from DNS or a KnownHostsCommand, and no connection
+// sharing, since a session over an existing master connection makes no host
+// key check of its own. ssh takes each option from the first place that
+// sets it, and these come before anything else that might set them for
+// every host. KnownHostsCommand needs OpenSSH 8.5 or later.
+func Options(dataDir, name, host, nodeID string) ([]Option, error) {
 	hostName, err := HostName(host)
 	if err != nil {
 		return nil, err
 	}
 
-	sshDir := datadir.SSHDir(dataDir, name)
-
-	_, keyPath, err := configPathArg(sshkey.PrivateKeyPath(sshDir))
+	pin, err := PinOptions(dataDir, name, nodeID)
 	if err != nil {
 		return nil, err
 	}
 
-	_, knownHosts, err := configPathArg(hostkey.Path(sshDir))
-	if err != nil {
-		return nil, err
-	}
-
-	opts := []Option{
+	return slices.Concat([]Option{
 		hostName,
-		{Keyword: "Port", Value: strconv.Itoa(access.Port)},
-		{Keyword: "User", Value: state.DefaultUser},
-	}
-
-	if access.TailscaleSSH {
-		opts = append(opts,
-			Option{Keyword: "PubkeyAuthentication", Value: "no"},
-			Option{Keyword: "AddressFamily", Value: "inet"},
-		)
-	} else {
-		opts = append(opts,
-			Option{Keyword: "PubkeyAuthentication", Value: "yes"},
-			Option{Keyword: "IdentityFile", Value: keyPath},
-		)
-	}
-
-	return append(opts,
-		Option{Keyword: "IdentitiesOnly", Value: "yes"},
-		Option{Keyword: "UserKnownHostsFile", Value: knownHosts},
-		Option{Keyword: "HostKeyAlias", Value: hostkey.Alias(name)},
-		Option{Keyword: "StrictHostKeyChecking", Value: "yes"},
-		Option{Keyword: "CheckHostIP", Value: "no"},
-		Option{Keyword: "UpdateHostKeys", Value: "no"},
-		Option{Keyword: "GlobalKnownHostsFile", Value: "/dev/null"},
-		Option{Keyword: "ControlMaster", Value: "no"},
-		Option{Keyword: "ControlPath", Value: "none"},
-	), nil
+		{Keyword: "Port", Value: "22"},
+		{Keyword: "User", Value: User},
+		{Keyword: "PubkeyAuthentication", Value: "no"},
+		{Keyword: "AddressFamily", Value: "inet"},
+		{Keyword: "IdentitiesOnly", Value: "yes"},
+	}, pin, []Option{
+		{Keyword: "VerifyHostKeyDNS", Value: "no"},
+		{Keyword: "KnownHostsCommand", Value: "none"},
+		{Keyword: "CheckHostIP", Value: "no"},
+		{Keyword: "UpdateHostKeys", Value: "no"},
+		{Keyword: "ControlMaster", Value: "no"},
+		{Keyword: "ControlPath", Value: "none"},
+	}), nil
 }
 
-// WriteBoxEntry writes or updates a Host entry for the given box in the
-// codebox SSH config file at <dataDir>/ssh_config, with the box's Options.
-// The entry is for both of the box's aliases; with an empty keyID, only for
-// HostAlias.
-func WriteBoxEntry(dataDir, name, keyID, host string, access Access) (err error) {
-	opts, err := Options(dataDir, name, host, access)
+// PinOptions returns the options that have ssh check the host key of the
+// box name's machine nodeID, as recorded in dataDir's known_hosts, and
+// nothing else: the options of Options that decide which key ssh accepts.
+//
+// Every ssh codebox runs, and file sync's, is given them on its command
+// line, as well as the box's entry: the entry may be rewritten for another
+// of the box's machines meanwhile, and these keep ssh to the one it was
+// pointed at.
+func PinOptions(dataDir, name, nodeID string) ([]Option, error) {
+	knownHosts, err := QuotePath(KnownHostsPath(dataDir))
+	if err != nil {
+		return nil, err
+	}
+
+	return []Option{
+		{Keyword: "UserKnownHostsFile", Value: knownHosts},
+		{Keyword: "GlobalKnownHostsFile", Value: "/dev/null"},
+		{Keyword: "HostKeyAlias", Value: NodeAlias(name, nodeID)},
+		{Keyword: "StrictHostKeyChecking", Value: "yes"},
+	}, nil
+}
+
+// WriteBox writes or updates the box name's entry in dataDir's ssh_config,
+// for both its aliases, with its Options, and records keys, its machine's
+// host keys, in dataDir's known_hosts in place of any recorded for the box
+// before. Both files are written under the lock on the data directory's SSH
+// configuration.
+func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) (err error) {
+	opts, err := Options(dataDir, name, host, nodeID)
 	if err != nil {
 		return err
 	}
 
-	unlock, err := lock(dataDir)
+	if len(keys) == 0 {
+		return fmt.Errorf("box %q: no host keys to record", name)
+	}
+
+	unlock, err := lockConfig(dataDir)
 	if err != nil {
 		return err
 	}
 
 	defer func() { err = errors.Join(err, unlock()) }()
 
-	configPath := ConfigPath(dataDir)
-	alias := HostAlias(name)
-
-	patterns := alias
-	if keyID != "" {
-		patterns += " " + InternalAlias(name, keyID)
+	if err := writeKnownHosts(dataDir, name, NodeAlias(name, nodeID), keys); err != nil {
+		return err
 	}
 
-	entry := formatEntry(patterns, opts)
+	configPath := ConfigPath(dataDir)
+	alias := HostAlias(name)
+	entry := formatEntry(alias+" "+NodeAlias(name, nodeID), opts)
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -250,15 +245,19 @@ func WriteBoxEntry(dataDir, name, keyID, host string, access Access) (err error)
 	return nil
 }
 
-// RemoveBoxEntry removes the Host entry for a box from the codebox SSH config
-// file. If the file does not exist or the entry is not found, this is a no-op.
-func RemoveBoxEntry(dataDir, name string) (err error) {
-	unlock, err := lock(dataDir)
+// RemoveBox removes the box name's entry from dataDir's ssh_config, and its
+// host keys from its known_hosts. Either may have none.
+func RemoveBox(dataDir, name string) (err error) {
+	unlock, err := lockConfig(dataDir)
 	if err != nil {
 		return err
 	}
 
 	defer func() { err = errors.Join(err, unlock()) }()
+
+	if err := writeKnownHosts(dataDir, name, "", nil); err != nil {
+		return err
+	}
 
 	configPath := ConfigPath(dataDir)
 	alias := HostAlias(name)
@@ -298,7 +297,7 @@ func EnsureInclude(dataDir string) (err error) {
 		return err
 	}
 
-	unlock, err := lock(dataDir)
+	unlock, err := lockConfig(dataDir)
 	if err != nil {
 		return err
 	}

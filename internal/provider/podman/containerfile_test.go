@@ -125,3 +125,19 @@ func TestContainerfile_RefusesABadProfilePackage(t *testing.T) {
 		t.Error("want an error")
 	}
 }
+
+// TestContainerfile_MarksTheImage: every box's image has the file that tells
+// a box codebox's readiness check reads no cloud-init status on, in a step
+// every box shares.
+func TestContainerfile_MarksTheImage(t *testing.T) {
+	lines := instructions(t, boxsetup.Config{})
+
+	// All but STOPSIGNAL and CMD, which every box shares (see
+	// TestContainerfile_BoxesShareEverythingButTheirOwnSteps).
+	shared := lines[:len(lines)-2]
+	if !slices.ContainsFunc(shared, func(line string) bool {
+		return strings.HasPrefix(line, "RUN ") && strings.Contains(line, "mkdir -p /etc/codebox && touch /etc/codebox/podman")
+	}) {
+		t.Errorf("no step of every box's makes %s:\n%s", boxsetup.PodmanMarker, strings.Join(lines, "\n"))
+	}
+}

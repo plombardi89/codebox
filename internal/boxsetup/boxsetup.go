@@ -16,17 +16,21 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 const (
-	// User is the account a box is used through.
-	User = state.DefaultUser
+	// User is the account a box is used through, on every box.
+	User = "dev"
 
 	// UserSudo is what User may run with sudo: anything, with no password,
 	// which User does not have.
 	UserSudo = "ALL=(ALL) NOPASSWD:ALL"
+
+	// PodmanMarker is a file a podman box's image has, and a VM does not: a
+	// podman box is set up as its image is built, and cloud-init, which sets
+	// up a VM, has nothing to say of it. What waits for a box to be ready
+	// asks cloud-init how a box's setup went unless the box has it.
+	PodmanMarker = "/etc/codebox/podman"
 
 	// OpenCodePort is the port the OpenCode server listens on, on the box's
 	// loopback interface.
@@ -82,6 +86,14 @@ type Service struct {
 
 	// Health is a URL on the box that answers once the service is up.
 	Health string
+}
+
+// HealthCheck returns the command, run on the box, that asks s once whether
+// it is up. It gives up on an answer after a few seconds: a service that is
+// starting can accept a connection and never answer it, which would hold a
+// check without a limit, and so whatever waits on it, forever.
+func (s Service) HealthCheck() string {
+	return "curl -fsS --max-time 5 -o /dev/null " + s.Health
 }
 
 // openCodeUnit is the unit of the OpenCode server.

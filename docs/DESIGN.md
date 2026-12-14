@@ -1,5 +1,8 @@
 # Codebox Design Document
 
+> Historical: the original requirements, kept for reference. The [README](../README.md) describes how codebox
+> works now.
+
 - Single Go binary (`bin/codebox`).
 
 # High-Level
@@ -53,8 +56,8 @@ A codebox is VM running in a cloud such as Azure or Hetzner.
     - Put SSH private key in key vault that exists for each codebox.
     - Store basic configuration on the Resource Group tags for the Codebox.
     - Find all Codeboxes for a User by listing codebox resource groups and discriminating by the user's Object ID.
-  - Removed later: a box is used from the machine that created it, and its private key never leaves it (see
-    MIGRATION.md).
+  - Removed later, with the Key Vault and every box's key pair: codebox now keeps no local state, and every machine
+    with the same credentials sees the same boxes, by their labels and the tailnet (see MIGRATION.md).
 
 # v5 Features
 

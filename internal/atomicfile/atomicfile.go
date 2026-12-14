@@ -2,8 +2,9 @@
 //
 // A plain os.WriteFile truncates the destination before writing, so an
 // interrupted write destroys the previous contents. That is unacceptable for
-// the files codebox manages: state.json is the only record of a running cloud
-// VM's resource IDs, and ~/.ssh/config belongs to the user.
+// the files codebox manages: ~/.ssh/config belongs to the user, and a
+// known_hosts or ssh_config cut short would fail every connection to a box,
+// or every file sync session.
 //
 // Write instead creates a temporary file in the same directory, flushes it to
 // stable storage, and renames it over the destination. Rename is atomic within

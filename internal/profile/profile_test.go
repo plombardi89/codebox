@@ -3,6 +3,7 @@ package profile_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/plombardi89/codebox/internal/profile"
@@ -75,5 +76,26 @@ func TestLoad_EmptyFileIsValid(t *testing.T) {
 
 	if len(p.Packages) != 0 {
 		t.Errorf("Packages = %v, want empty", p.Packages)
+	}
+}
+
+// TestValidateName: a profile's name is recorded in a label on every
+// resource of a box, so it is what every provider's labels can hold; any
+// other is refused before anything is read.
+func TestValidateName(t *testing.T) {
+	for _, name := range []string{"go", "Py3", "web.dev_2-x", "a", strings.Repeat("a", 63)} {
+		if err := profile.ValidateName(name); err != nil {
+			t.Errorf("ValidateName(%q) = %v, want it taken", name, err)
+		}
+	}
+
+	for _, name := range []string{"", "-go", "go-", ".hidden", "a b", "../etc/passwd", "x/y", "é", strings.Repeat("a", 64)} {
+		if err := profile.ValidateName(name); err == nil {
+			t.Errorf("ValidateName(%q) accepted it", name)
+		}
+
+		if _, err := profile.Load(t.TempDir(), name); err == nil || !strings.Contains(err.Error(), "invalid profile name") {
+			t.Errorf("Load(%q) = %v, want the name refused", name, err)
+		}
 	}
 }

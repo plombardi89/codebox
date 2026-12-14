@@ -145,10 +145,10 @@ type call struct {
 // arguments, one to a line. The
 // directory has a space and a quote in its path, which the wrappers must
 // carry. It returns a function that reads the log.
-func fakeTools(t *testing.T) (calls func() []call, bin string) {
+func fakeTools(t *testing.T) (calls func() []call) {
 	t.Helper()
 
-	bin = filepath.Join(t.TempDir(), "tool's bin")
+	bin := filepath.Join(t.TempDir(), "tool's bin")
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -186,7 +186,7 @@ func fakeTools(t *testing.T) (calls func() []call, bin string) {
 		}
 
 		return calls
-	}, bin
+	}
 }
 
 // shortTempDir returns a temporary directory with a short path. One from
@@ -225,7 +225,7 @@ func newDaemon(t *testing.T, dataDir string) *mutagen.Daemon {
 // requires, whatever the environment says -- and has it run codebox's ssh
 // and scp.
 func TestDaemon_EveryCommandGoesToTheDataDirectorysOwnDaemon(t *testing.T) {
-	calls, _ := fakeTools(t)
+	calls := fakeTools(t)
 
 	base := shortTempDir(t)
 	t.Chdir(base)
@@ -296,7 +296,7 @@ func TestStopSessions_StopsAnIdleDaemon(t *testing.T) {
 		"held by another process": {held: true, want: []string{"sync terminate --label-selector codebox-box=mybox"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			calls, _ := fakeTools(t)
+			calls := fakeTools(t)
 
 			if tt.sessions {
 				t.Setenv("FAKE_MUTAGEN_SESSIONS", "1")
@@ -353,11 +353,12 @@ func TestNoSessions(t *testing.T) {
 
 // TestPrepare_WritesTheWrappers: the ssh and scp the daemon runs are scripts
 // that run the real ones, as found on PATH, with codebox's ssh_config as the
-// only config file and the keepalives ahead of mutagen's, and pass every
-// argument on as it was. Paths with spaces and single quotes are quoted for
-// the shell. Only their owner may change them.
+// only config file, its known_hosts as the only one, checked strictly, and
+// the keepalives ahead of mutagen's, and pass every argument on as it was.
+// Paths with spaces and single quotes are quoted for the shell. Only their
+// owner may change them.
 func TestPrepare_WritesTheWrappers(t *testing.T) {
-	_, tools := fakeTools(t)
+	fakeTools(t)
 
 	dataDir := filepath.Join(shortTempDir(t), "it's my data")
 	d := newDaemon(t, dataDir)
@@ -384,21 +385,18 @@ func TestPrepare_WritesTheWrappers(t *testing.T) {
 
 		assertMode(t, wrapper, 0o700)
 
-		want := "#!/bin/sh\n# Written by codebox, for the mutagen daemon of its data directory.\n" +
-			`exec '` + strings.ReplaceAll(filepath.Join(tools, tool), "'", `'\''`) + `' -F '` +
-			strings.ReplaceAll(config, "'", `'\''`) + `' -o ServerAliveCountMax=3 "$@"` + "\n"
-
-		if got, _ := os.ReadFile(wrapper); string(got) != want {
-			t.Errorf("%s = %q, want %q", wrapper, got, want)
-		}
-
 		out, err := exec.CommandContext(t.Context(), wrapper, "-oServerAliveCountMax=1", "it's", "a b", "").Output()
 		if err != nil {
 			t.Fatalf("running %s: %v", wrapper, err)
 		}
 
+		// The box's host key is checked against codebox's known_hosts
+		// alone, strictly: an alias with no recorded key reaches no box.
 		if got, want := strings.Split(string(out), "\n"), []string{
-			"-F", config, "-o", "ServerAliveCountMax=3", "-oServerAliveCountMax=1", "it's", "a b", "", "",
+			"-F", config, "-o", "StrictHostKeyChecking=yes",
+			"-o", `UserKnownHostsFile="` + sshconfig.KnownHostsPath(dataDir) + `"`,
+			"-o", "GlobalKnownHostsFile=/dev/null", "-o", "ServerAliveCountMax=3",
+			"-oServerAliveCountMax=1", "it's", "a b", "", "",
 		}; !slices.Equal(got, want) {
 			t.Errorf("%s ran %s with %q, want %q", wrapper, tool, got, want)
 		}
@@ -531,7 +529,7 @@ func TestPrepare_RewritesAStaleWrapper(t *testing.T) {
 // TestPrepare_NeedsTheRealSSH: without an ssh on PATH, or with only the
 // wrapper there -- which would run itself -- the daemon is not started.
 func TestPrepare_NeedsTheRealSSH(t *testing.T) {
-	calls, _ := fakeTools(t)
+	calls := fakeTools(t)
 
 	dataDir := shortTempDir(t)
 
@@ -584,7 +582,7 @@ func TestCheckSocketPath(t *testing.T) {
 // start the daemon, and would say only that it could not connect to it. The
 // command fails before mutagen is run, saying what to do about it.
 func TestDaemon_RefusesADataDirectoryTooLongForItsSocket(t *testing.T) {
-	calls, _ := fakeTools(t)
+	calls := fakeTools(t)
 
 	dataDir := filepath.Join(t.TempDir(), strings.Repeat("x", 120))
 

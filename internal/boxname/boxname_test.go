@@ -35,9 +35,9 @@ func TestValidate_Rejects(t *testing.T) {
 
 	tests := []struct{ name, box string }{
 		{"empty", ""},
-		// datadir.RemoveBoxDir calls os.RemoveAll(filepath.Join(dataDir,
-		// name)), and Join cleans away "..", so an unvalidated name escaped
-		// the data directory entirely.
+		// A box's lock is a file named after it, and filepath.Join cleans
+		// away "..", so an unvalidated name would escape the lock
+		// directory.
 		{"parent directory", ".."},
 		{"absolute path", "/etc/passwd"},
 		// The name is interpolated into a single-quoted shell string in the

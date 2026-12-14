@@ -33,8 +33,8 @@ func run() int {
 
 	log := logging.New(os.Stderr, &levelVar)
 
-	// A signal cancels this context, so in-flight work can unwind and save
-	// the state of anything it created.
+	// A signal cancels this context, so in-flight work can unwind, and say
+	// what it left done.
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 
@@ -70,9 +70,9 @@ func run() int {
 // kill the process.
 //
 // A Go program dies of SIGPIPE when it writes to a stdout or stderr whose
-// reader has gone away -- 'codebox firewall allow --ttl 1h | head -1' once
-// head exits. Dying skips what codebox does on its way out, such as revoking
-// that --ttl grant, or saving the IDs of the resources 'up' created. With the
+// reader has gone away -- 'codebox up mybox | head -1' once head exits.
+// Dying skips what codebox does on its way out, such as saving the IDs of the
+// resources 'up' created. With the
 // signal caught, the write returns EPIPE and the command unwinds as it does
 // for any other error.
 //

@@ -2,13 +2,12 @@ package azure
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -27,12 +26,11 @@ import (
 	networkfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v6/fake"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	resourcesfake "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/fake"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
-const (
-	testSubscription = "00000000-0000-0000-0000-0000000000aa"
-	testObjectID     = "00000000-0000-0000-0000-0000000000bb"
-)
+const testSubscription = "00000000-0000-0000-0000-0000000000aa"
 
 // fakeAzure is an in-memory model of the Azure resources codebox manages.
 //
@@ -43,7 +41,7 @@ const (
 type fakeAzure struct {
 	mu       sync.Mutex
 	rgs      map[string]*armresources.ResourceGroup
-	nsgs     map[string]*armnetwork.SecurityGroup
+	vnets    map[string]*armnetwork.VirtualNetwork
 	pips     map[string]*armnetwork.PublicIPAddress
 	nics     map[string]*armnetwork.Interface
 	vms      map[string]*fakeVM
@@ -56,10 +54,27 @@ type fakeAzure struct {
 	// done out of band at that moment.
 	hooks map[string]func()
 
-	// writes counts the requests received that change something, and
-	// onWrite, if set, is called as each arrives.
-	writes  int
-	onWrite func()
+	// writes counts the requests received that change something.
+	writes int
+
+	// pageSize is the most a list of resource groups or VMs returns on a
+	// page: small, so that every list is read across pages.
+	pageSize int
+
+	// groupNamesTaken is how many more resource groups looked up and not
+	// found are made, someone else's, just as they are looked up: as if
+	// their names were taken.
+	groupNamesTaken int
+
+	// vmNameTaken makes the next VM create find someone else's VM made
+	// under the name it creates just before.
+	vmNameTaken bool
+
+	// upserts are the resource groups created over one that existed, and
+	// unguarded the VMs created without If-None-Match: *. Codebox makes
+	// neither: newTestProvider fails a test that does.
+	upserts   []string
+	unguarded []string
 
 	// vmCreateFailsWhilePolling makes VM creation accepted but then fail
 	// while the client waits for it, like a provisioning failure.
@@ -92,7 +107,7 @@ type fakeVM struct {
 func newFakeAzure() *fakeAzure {
 	return &fakeAzure{
 		rgs:      map[string]*armresources.ResourceGroup{},
-		nsgs:     map[string]*armnetwork.SecurityGroup{},
+		vnets:    map[string]*armnetwork.VirtualNetwork{},
 		pips:     map[string]*armnetwork.PublicIPAddress{},
 		nics:     map[string]*armnetwork.Interface{},
 		vms:      map[string]*fakeVM{},
@@ -100,6 +115,7 @@ func newFakeAzure() *fakeAzure {
 		failures: map[string]int{},
 		blocks:   map[string]bool{},
 		hooks:    map[string]func(){},
+		pageSize: 2,
 		skus:     fakeSKUs(),
 	}
 }
@@ -173,7 +189,9 @@ func fakeSKUs() []*armcompute.ResourceSKU {
 	)
 }
 
-// newTestProvider returns an Azure provider wired to a fresh fake.
+// newTestProvider returns an Azure provider wired to a fresh fake. The test
+// fails if the provider creates a resource group over one that exists, or a
+// VM without If-None-Match: *.
 func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 	t.Helper()
 
@@ -183,7 +201,7 @@ func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 	p := &azureProvider{
 		log: slog.New(slog.DiscardHandler),
 		newCredential: func() (azcore.TokenCredential, error) {
-			return claimsCredential{"oid": testObjectID}, nil
+			return fakeCredential{}, nil
 		},
 		clientOptions: &arm.ClientOptions{ClientOptions: policy.ClientOptions{
 			Transport: tr,
@@ -192,16 +210,27 @@ func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 		timing: timing{powerPoll: time.Millisecond, powerDeadline: time.Second, lroPoll: time.Millisecond},
 	}
 
+	t.Cleanup(func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		if len(f.upserts) > 0 {
+			t.Errorf("resource groups created over existing ones: %v", f.upserts)
+		}
+
+		if len(f.unguarded) > 0 {
+			t.Errorf("VMs created without If-None-Match: *: %v", f.unguarded)
+		}
+	})
+
 	return p, f
 }
 
-// claimsCredential returns an unsigned JWT carrying the given claims.
-type claimsCredential map[string]string
+// fakeCredential is a credential the fake takes, whatever its token.
+type fakeCredential struct{}
 
-func (c claimsCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
-	payload, err := json.Marshal(c)
-
-	return azcore.AccessToken{Token: "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"}, err
+func (fakeCredential) GetToken(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
+	return azcore.AccessToken{Token: "fake", ExpiresOn: time.Now().Add(time.Hour)}, nil
 }
 
 func key(parts ...string) string {
@@ -212,6 +241,15 @@ func armID(rg, providerType, name string) string {
 	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/%s/%s", testSubscription, rg, providerType, name)
 }
 
+// resourceGroupOf returns the name of the resource group of the resource
+// whose ARM ID is id.
+func resourceGroupOf(id string) string {
+	_, rest, _ := strings.Cut(id, "/resourceGroups/")
+	rg, _, _ := strings.Cut(rest, "/")
+
+	return rg
+}
+
 // failOn makes the named SDK operation (e.g.
 // "VirtualMachinesClient.BeginCreateOrUpdate") fail with an HTTP error.
 func (f *fakeAzure) failOn(apiName string, status int) {
@@ -219,14 +257,6 @@ func (f *fakeAzure) failOn(apiName string, status int) {
 	defer f.mu.Unlock()
 
 	f.failures[apiName] = status
-}
-
-// stopFailing undoes failOn.
-func (f *fakeAzure) stopFailing(apiName string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	delete(f.failures, apiName)
 }
 
 // before makes fn run before the named SDK operation is handled.
@@ -250,21 +280,7 @@ func (f *fakeAzure) called(apiName string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	for _, c := range f.calls {
-		if c == apiName {
-			return true
-		}
-	}
-
-	return false
-}
-
-// callCount returns how many SDK operations have been invoked.
-func (f *fakeAzure) callCount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return len(f.calls)
+	return slices.Contains(f.calls, apiName)
 }
 
 // writeCount returns how many requests that change something were received.
@@ -283,6 +299,14 @@ func (f *fakeAzure) callsSince(n int) []string {
 	return slices.Clone(f.calls[n:])
 }
 
+// callCount returns how many SDK operations were invoked.
+func (f *fakeAzure) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return len(f.calls)
+}
+
 // routingTransport sends each request to the fake for its SDK module.
 type routingTransport struct {
 	f        *fakeAzure
@@ -292,11 +316,9 @@ type routingTransport struct {
 func (f *fakeAzure) transport() *routingTransport {
 	compute := computefake.NewServerFactoryTransport(&computefake.ServerFactory{
 		VirtualMachinesServer: f.vmServer(),
-		DisksServer:           f.diskServer(),
 		ResourceSKUsServer:    f.skuServer(),
 	})
 	network := networkfake.NewServerFactoryTransport(&networkfake.ServerFactory{
-		SecurityGroupsServer:    f.nsgServer(),
 		VirtualNetworksServer:   f.vnetServer(),
 		PublicIPAddressesServer: f.pipServer(),
 		InterfacesServer:        f.nicServer(),
@@ -307,9 +329,7 @@ func (f *fakeAzure) transport() *routingTransport {
 
 	return &routingTransport{f: f, byClient: map[string]policy.Transporter{
 		"VirtualMachinesClient":   compute,
-		"DisksClient":             compute,
 		"ResourceSKUsClient":      compute,
-		"SecurityGroupsClient":    network,
 		"VirtualNetworksClient":   network,
 		"PublicIPAddressesClient": network,
 		"InterfacesClient":        network,
@@ -328,21 +348,14 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 	rt.f.mu.Lock()
 	rt.f.calls = append(rt.f.calls, method)
 
-	var onWrite func()
-
 	if req.Method != http.MethodGet {
 		rt.f.writes++
-		onWrite = rt.f.onWrite
 	}
 
 	status, fail := rt.f.failures[method]
 	block := rt.f.blocks[method]
 	hook := rt.f.hooks[method]
 	rt.f.mu.Unlock()
-
-	if onWrite != nil {
-		onWrite()
-	}
 
 	if hook != nil {
 		hook()
@@ -383,21 +396,71 @@ func (rt *routingTransport) Do(req *http.Request) (*http.Response, error) {
 	return tr.Do(req.WithContext(context.WithoutCancel(req.Context())))
 }
 
+// pages splits items into pages of f.pageSize, of which there is always at
+// least one, as Azure returns an empty list.
+func pages[T any](f *fakeAzure, items []T) [][]T {
+	out := [][]T{}
+
+	for chunk := range slices.Chunk(items, max(f.pageSize, 1)) {
+		out = append(out, chunk)
+	}
+
+	if len(out) == 0 {
+		out = append(out, nil)
+	}
+
+	return out
+}
+
+// sortedKeys returns the keys of m in order, which the fake lists resources
+// in.
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
 // --- resource groups -------------------------------------------------------
 
-func (f *fakeAzure) addResourceGroup(name string, tags map[string]*string) {
+// plainTags returns tags as plain strings, under the names they have, as
+// the Azure portal shows them.
+func plainTags(tags map[string]*string) map[string]string {
+	out := map[string]string{}
+
+	for k, v := range tags {
+		if v != nil {
+			out[k] = *v
+		}
+	}
+
+	return out
+}
+
+// ptrTags returns tags as an Azure resource has them.
+func ptrTags(tags map[string]string) map[string]*string {
+	if tags == nil {
+		return nil
+	}
+
+	return azureTags(tags)
+}
+
+func (f *fakeAzure) addResourceGroup(name string, tags map[string]string) {
 	f.addResourceGroupIn(name, DefaultLocation, tags)
 }
 
-func (f *fakeAzure) addResourceGroupIn(name, location string, tags map[string]*string) {
+func (f *fakeAzure) addResourceGroupIn(name, location string, tags map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.addResourceGroupLocked(name, location, tags)
+}
+
+// addResourceGroupLocked adds a group. f.mu must be held.
+func (f *fakeAzure) addResourceGroupLocked(name, location string, tags map[string]string) {
 	f.rgs[key(name)] = &armresources.ResourceGroup{
 		ID:       to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", testSubscription, name)),
 		Name:     to.Ptr(name),
 		Location: to.Ptr(location),
-		Tags:     tags,
+		Tags:     ptrTags(tags),
 	}
 }
 
@@ -410,6 +473,20 @@ func (f *fakeAzure) hasResourceGroup(name string) bool {
 	return ok
 }
 
+// groupNames returns the names of every resource group, in order.
+func (f *fakeAzure) groupNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var names []string
+
+	for _, k := range sortedKeys(f.rgs) {
+		names = append(names, *f.rgs[k].Name)
+	}
+
+	return names
+}
+
 // deleteResourceGroup removes a group and everything in it, as if deleted
 // out of band.
 func (f *fakeAzure) deleteResourceGroup(name string) {
@@ -419,6 +496,40 @@ func (f *fakeAzure) deleteResourceGroup(name string) {
 	f.deleteResourceGroupLocked(name)
 }
 
+// setGroupTags replaces a group's tags, as someone in the Azure portal might.
+func (f *fakeAzure) setGroupTags(name string, tags map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if rg, ok := f.rgs[key(name)]; ok {
+		rg.Tags = ptrTags(tags)
+	}
+}
+
+// resourceGroupTags returns a stored group's tags as plain strings, under
+// the names they have.
+func (f *fakeAzure) resourceGroupTags(name string) map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if rg, ok := f.rgs[key(name)]; ok {
+		return plainTags(rg.Tags)
+	}
+
+	return map[string]string{}
+}
+
+// groupExistsLocked reports whether the group rg exists. f.mu must be held.
+func (f *fakeAzure) groupExistsLocked(rg string) bool {
+	_, ok := f.rgs[key(rg)]
+
+	return ok
+}
+
+// tagFilterPattern matches the only filter of resource groups codebox uses,
+// on a tag's value.
+var tagFilterPattern = regexp.MustCompile(`^tagName eq '([^']*)' and tagValue eq '([^']*)'$`)
+
 func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 	return resourcesfake.ResourceGroupsServer{
 		CreateOrUpdate: func(
@@ -427,11 +538,16 @@ func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
-			// Azure refuses to move an existing group to another region.
-			if existing, ok := f.rgs[key(name)]; ok && params.Location != nil && existing.Location != nil &&
-				!strings.EqualFold(*existing.Location, *params.Location) {
-				errResp.SetResponseError(http.StatusConflict, "InvalidResourceGroupLocation")
-				return resp, errResp
+			// Azure updates a group that exists, as long as it is not moved
+			// to another region; codebox never asks it to.
+			if existing, ok := f.rgs[key(name)]; ok {
+				f.upserts = append(f.upserts, name)
+
+				if params.Location != nil && existing.Location != nil &&
+					!strings.EqualFold(*existing.Location, *params.Location) {
+					errResp.SetResponseError(http.StatusConflict, "InvalidResourceGroupLocation")
+					return resp, errResp
+				}
 			}
 
 			params.ID = to.Ptr(fmt.Sprintf("/subscriptions/%s/resourceGroups/%s", testSubscription, name))
@@ -448,6 +564,11 @@ func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
+			if !f.groupExistsLocked(name) && f.groupNamesTaken > 0 {
+				f.groupNamesTaken--
+				f.addResourceGroupLocked(name, "eastus", map[string]string{"owner": "someone"})
+			}
+
 			rg, ok := f.rgs[key(name)]
 			if !ok {
 				errResp.SetResponseError(http.StatusNotFound, "ResourceGroupNotFound")
@@ -458,13 +579,79 @@ func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 
 			return resp, errResp
 		},
+		// Update replaces a group's tags, as a PATCH of them does.
+		Update: func(
+			_ context.Context, name string, params armresources.ResourceGroupPatchable, _ *armresources.ResourceGroupsClientUpdateOptions,
+		) (resp azfake.Responder[armresources.ResourceGroupsClientUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			rg, ok := f.rgs[key(name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceGroupNotFound")
+				return resp, errResp
+			}
+
+			if params.Tags != nil {
+				rg.Tags = params.Tags
+			}
+
+			resp.SetResponse(http.StatusOK, armresources.ResourceGroupsClientUpdateResponse{ResourceGroup: *rg}, nil)
+
+			return resp, errResp
+		},
+		// NewListPager lists the groups a filter on a tag's value selects,
+		// or every group without one, in pages of f.pageSize. Any other
+		// filter is refused, rather than answered with every group.
+		NewListPager: func(
+			opts *armresources.ResourceGroupsClientListOptions,
+		) (resp azfake.PagerResponder[armresources.ResourceGroupsClientListResponse]) {
+			selects := func(map[string]*string) bool { return true }
+
+			if opts != nil && opts.Filter != nil {
+				m := tagFilterPattern.FindStringSubmatch(*opts.Filter)
+				if m == nil {
+					resp.AddResponseError(http.StatusBadRequest, "InvalidFilter")
+					return resp
+				}
+
+				selects = func(tags map[string]*string) bool {
+					for k, v := range tags {
+						if strings.EqualFold(k, m[1]) && v != nil && *v == m[2] {
+							return true
+						}
+					}
+
+					return false
+				}
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			var groups []*armresources.ResourceGroup
+
+			for _, k := range sortedKeys(f.rgs) {
+				if rg := *f.rgs[k]; selects(rg.Tags) {
+					groups = append(groups, &rg)
+				}
+			}
+
+			for _, page := range pages(f, groups) {
+				resp.AddPage(http.StatusOK, armresources.ResourceGroupsClientListResponse{
+					ResourceGroupListResult: armresources.ResourceGroupListResult{Value: page},
+				}, nil)
+			}
+
+			return resp
+		},
 		BeginDelete: func(
 			_ context.Context, name string, _ *armresources.ResourceGroupsClientBeginDeleteOptions,
 		) (resp azfake.PollerResponder[armresources.ResourceGroupsClientDeleteResponse], errResp azfake.ErrorResponder) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
-			if _, ok := f.rgs[key(name)]; !ok {
+			if !f.groupExistsLocked(name) {
 				errResp.SetResponseError(http.StatusNotFound, "ResourceGroupNotFound")
 				return resp, errResp
 			}
@@ -484,7 +671,7 @@ func (f *fakeAzure) deleteResourceGroupLocked(name string) {
 
 	prefix := key(name) + "/"
 
-	deletePrefixed(f.nsgs, prefix)
+	deletePrefixed(f.vnets, prefix)
 	deletePrefixed(f.pips, prefix)
 	deletePrefixed(f.nics, prefix)
 	deletePrefixed(f.vms, prefix)
@@ -501,120 +688,78 @@ func deletePrefixed[V any](m map[string]V, prefix string) {
 
 // --- network ---------------------------------------------------------------
 
-// detachNSG removes the box's security group from everything it protects, as
-// someone editing the NIC in the portal would.
-func (f *fakeAzure) detachNSG(rg string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if nsg, ok := f.nsgs[key(rg, resourceName)]; ok && nsg.Properties != nil {
-		nsg.Properties.NetworkInterfaces = nil
-		nsg.Properties.Subnets = nil
+// noGroup refuses a resource created in the group rg, which does not exist,
+// as Azure does. f.mu must be held.
+func (f *fakeAzure) noGroup(rg string, errResp *azfake.ErrorResponder) bool {
+	if f.groupExistsLocked(rg) {
+		return false
 	}
 
-	if nic, ok := f.nics[key(rg, resourceName)]; ok && nic.Properties != nil {
-		nic.Properties.NetworkSecurityGroup = nil
-	}
+	errResp.SetResponseError(http.StatusNotFound, "ResourceGroupNotFound")
+
+	return true
 }
 
-// deleteNSG removes the box's security group, as someone who first detached
-// it in the portal could; Azure refuses to delete a group still in use.
-func (f *fakeAzure) deleteNSG(rg string) {
-	f.detachNSG(rg)
+// The box's network resources, which have fixed names in its group, by the
+// kinds the provider names them by.
+const (
+	kindVNet     = "VNet"
+	kindPublicIP = "public IP"
+	kindNIC      = "NIC"
+)
 
-	f.mu.Lock()
-	defer f.mu.Unlock()
+// networkTagsLocked returns where the fake holds the tags of the box's
+// network resource of kind in the group rg, or nil if it has none. f.mu must
+// be held.
+func (f *fakeAzure) networkTagsLocked(rg, kind string) *map[string]*string {
+	switch kind {
+	case kindVNet:
+		if v, ok := f.vnets[key(rg, resourceName)]; ok {
+			return &v.Tags
+		}
+	case kindPublicIP:
+		if p, ok := f.pips[key(rg, resourceName)]; ok {
+			return &p.Tags
+		}
+	case kindNIC:
+		if n, ok := f.nics[key(rg, resourceName)]; ok {
+			return &n.Tags
+		}
+	}
 
-	delete(f.nsgs, key(rg, resourceName))
+	return nil
 }
 
-// attachNSGTo attaches the box's security group to something besides the
-// box's network interface, such as another VM's interface or a subnet.
-func (f *fakeAzure) attachNSGTo(rg, nicID, subnetID string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	nsg, ok := f.nsgs[key(rg, resourceName)]
-	if !ok || nsg.Properties == nil {
-		return
-	}
-
-	if nicID != "" {
-		nsg.Properties.NetworkInterfaces = append(nsg.Properties.NetworkInterfaces, &armnetwork.Interface{ID: to.Ptr(nicID)})
-	}
-
-	if subnetID != "" {
-		nsg.Properties.Subnets = append(nsg.Properties.Subnets, &armnetwork.Subnet{ID: to.Ptr(subnetID)})
-	}
-}
-
-// pointNICAt makes the box's network interface go through the security group
-// nsgID instead of the box's own, as someone editing it in the portal could.
-func (f *fakeAzure) pointNICAt(rg, nsgID string) {
-	f.detachNSG(rg)
+// setNetworkTags replaces the tags of the box's network resource of kind in
+// the group rg, as someone in the Azure portal might.
+func (f *fakeAzure) setNetworkTags(t *testing.T, rg, kind string, tags map[string]string) {
+	t.Helper()
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if nic, ok := f.nics[key(rg, resourceName)]; ok && nic.Properties != nil {
-		nic.Properties.NetworkSecurityGroup = &armnetwork.SecurityGroup{ID: to.Ptr(nsgID)}
+	held := f.networkTagsLocked(rg, kind)
+	if held == nil {
+		t.Fatalf("group %s has no %s", rg, kind)
 	}
+
+	*held = ptrTags(tags)
 }
 
-func (f *fakeAzure) nsg(rg string) (*armnetwork.SecurityGroup, bool) {
+// networkTags returns the tags of the box's network resource of kind in the
+// group rg, under the names they have.
+func (f *fakeAzure) networkTags(t *testing.T, rg, kind string) map[string]string {
+	t.Helper()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	nsg, ok := f.nsgs[key(rg, resourceName)]
-
-	return nsg, ok
-}
-
-func (f *fakeAzure) nsgServer() networkfake.SecurityGroupsServer {
-	return networkfake.SecurityGroupsServer{
-		BeginCreateOrUpdate: func(
-			_ context.Context, rg, name string, params armnetwork.SecurityGroup, _ *armnetwork.SecurityGroupsClientBeginCreateOrUpdateOptions,
-		) (resp azfake.PollerResponder[armnetwork.SecurityGroupsClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-
-			params.ID = to.Ptr(armID(rg, "Microsoft.Network/networkSecurityGroups", name))
-			params.Name = to.Ptr(name)
-
-			// What the group is attached to is read-only, maintained by
-			// Azure from the other side; an update does not change it.
-			if existing, ok := f.nsgs[key(rg, name)]; ok && existing.Properties != nil {
-				if params.Properties == nil {
-					params.Properties = &armnetwork.SecurityGroupPropertiesFormat{}
-				}
-
-				params.Properties.NetworkInterfaces = existing.Properties.NetworkInterfaces
-				params.Properties.Subnets = existing.Properties.Subnets
-			}
-
-			f.nsgs[key(rg, name)] = &params
-
-			resp.SetTerminalResponse(http.StatusOK, armnetwork.SecurityGroupsClientCreateOrUpdateResponse{SecurityGroup: params}, nil)
-
-			return resp, errResp
-		},
-		Get: func(
-			_ context.Context, rg, name string, _ *armnetwork.SecurityGroupsClientGetOptions,
-		) (resp azfake.Responder[armnetwork.SecurityGroupsClientGetResponse], errResp azfake.ErrorResponder) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-
-			nsg, ok := f.nsgs[key(rg, name)]
-			if !ok {
-				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
-				return resp, errResp
-			}
-
-			resp.SetResponse(http.StatusOK, armnetwork.SecurityGroupsClientGetResponse{SecurityGroup: *nsg}, nil)
-
-			return resp, errResp
-		},
+	held := f.networkTagsLocked(rg, kind)
+	if held == nil {
+		t.Fatalf("group %s has no %s", rg, kind)
 	}
+
+	return plainTags(*held)
 }
 
 func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
@@ -622,6 +767,13 @@ func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
 		BeginCreateOrUpdate: func(
 			_ context.Context, rg, name string, params armnetwork.VirtualNetwork, _ *armnetwork.VirtualNetworksClientBeginCreateOrUpdateOptions,
 		) (resp azfake.PollerResponder[armnetwork.VirtualNetworksClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if f.noGroup(rg, &errResp) {
+				return resp, errResp
+			}
+
 			params.ID = to.Ptr(armID(rg, "Microsoft.Network/virtualNetworks", name))
 			params.Name = to.Ptr(name)
 
@@ -633,7 +785,25 @@ func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
 				}
 			}
 
+			f.vnets[key(rg, name)] = &params
+
 			resp.SetTerminalResponse(http.StatusOK, armnetwork.VirtualNetworksClientCreateOrUpdateResponse{VirtualNetwork: params}, nil)
+
+			return resp, errResp
+		},
+		Get: func(
+			_ context.Context, rg, name string, _ *armnetwork.VirtualNetworksClientGetOptions,
+		) (resp azfake.Responder[armnetwork.VirtualNetworksClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			vnet, ok := f.vnets[key(rg, name)]
+			if !ok {
+				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
+				return resp, errResp
+			}
+
+			resp.SetResponse(http.StatusOK, armnetwork.VirtualNetworksClientGetResponse{VirtualNetwork: *vnet}, nil)
 
 			return resp, errResp
 		},
@@ -647,6 +817,10 @@ func (f *fakeAzure) pipServer() networkfake.PublicIPAddressesServer {
 		) (resp azfake.PollerResponder[armnetwork.PublicIPAddressesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+
+			if f.noGroup(rg, &errResp) {
+				return resp, errResp
+			}
 
 			params.ID = to.Ptr(armID(rg, "Microsoft.Network/publicIPAddresses", name))
 			params.Name = to.Ptr(name)
@@ -689,23 +863,13 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
+			if f.noGroup(rg, &errResp) {
+				return resp, errResp
+			}
+
 			params.ID = to.Ptr(armID(rg, "Microsoft.Network/networkInterfaces", name))
 			params.Name = to.Ptr(name)
 			f.nics[key(rg, name)] = &params
-
-			// Azure lists the NICs a security group is attached to on the
-			// group itself.
-			if params.Properties != nil && params.Properties.NetworkSecurityGroup != nil &&
-				params.Properties.NetworkSecurityGroup.ID != nil {
-				id := *params.Properties.NetworkSecurityGroup.ID
-				if nsg, ok := f.nsgs[key(rg, id[strings.LastIndex(id, "/")+1:])]; ok && nsg.Properties != nil &&
-					!slices.ContainsFunc(nsg.Properties.NetworkInterfaces, func(n *armnetwork.Interface) bool {
-						return n.ID != nil && *n.ID == *params.ID
-					}) {
-					nsg.Properties.NetworkInterfaces = append(nsg.Properties.NetworkInterfaces,
-						&armnetwork.Interface{ID: params.ID})
-				}
-			}
 
 			resp.SetTerminalResponse(http.StatusOK, armnetwork.InterfacesClientCreateOrUpdateResponse{Interface: params}, nil)
 
@@ -732,12 +896,51 @@ func (f *fakeAzure) nicServer() networkfake.InterfacesServer {
 
 // --- compute ---------------------------------------------------------------
 
-// vm reports whether the box's VM exists and its power state.
-func (f *fakeAzure) vm(rg string) (string, bool) {
+// vmsIn returns the names of the VMs in the group rg, in order.
+func (f *fakeAzure) vmsIn(rg string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	v, ok := f.vms[key(rg, resourceName)]
+	var names []string
+
+	for _, k := range sortedKeys(f.vms) {
+		if strings.HasPrefix(k, key(rg)+"/") {
+			names = append(names, *f.vms[k].vm.Name)
+		}
+	}
+
+	return names
+}
+
+// addVM adds a VM to the group rg, as if made out of band.
+func (f *fakeAzure) addVM(rg, name, powerState string, tags map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.addVMLocked(rg, name, powerState, tags)
+}
+
+// addVMLocked adds a VM. f.mu must be held.
+func (f *fakeAzure) addVMLocked(rg, name, powerState string, tags map[string]string) {
+	f.vmsCreated++
+	id := fmt.Sprintf("00000000-0000-0000-0000-%012d", f.vmsCreated)
+
+	f.vms[key(rg, name)] = &fakeVM{powerState: powerState, vm: armcompute.VirtualMachine{
+		ID:         to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name)),
+		Name:       to.Ptr(name),
+		Location:   to.Ptr(DefaultLocation),
+		Tags:       ptrTags(tags),
+		Properties: &armcompute.VirtualMachineProperties{VMID: to.Ptr(id)},
+	}}
+}
+
+// vm reports whether the VM vmName in the group rg exists, and its power
+// state.
+func (f *fakeAzure) vm(rg, vmName string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	v, ok := f.vms[key(rg, vmName)]
 	if !ok {
 		return "", false
 	}
@@ -745,47 +948,67 @@ func (f *fakeAzure) vm(rg string) (string, bool) {
 	return v.powerState, true
 }
 
-// setTransientPowerState puts the box's VM in a transient power state that
-// becomes settled after the given number of further instance-view reads.
-func (f *fakeAzure) setTransientPowerState(rg, transient, settled string, after int) {
+// model returns what the fake holds of the VM vmName in the group rg: the
+// VM as it was created, failing the test if it does not exist.
+func (f *fakeAzure) model(t *testing.T, rg, vmName string) armcompute.VirtualMachine {
+	t.Helper()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, resourceName)]; ok {
-		v.powerState, v.settlesTo, v.settleAfter = transient, settled, after
+	v, ok := f.vms[key(rg, vmName)]
+	if !ok {
+		t.Fatalf("VM %s/%s does not exist", rg, vmName)
+	}
+
+	return v.vm
+}
+
+// withVM calls fn with the VM vmName in the group rg, if it exists, holding
+// f.mu.
+func (f *fakeAzure) withVM(rg, vmName string, fn func(*fakeVM)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if v, ok := f.vms[key(rg, vmName)]; ok {
+		fn(v)
 	}
 }
 
-func (f *fakeAzure) setPowerState(rg, powerState string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if v, ok := f.vms[key(rg, resourceName)]; ok {
-		v.powerState = powerState
-	}
+// setTransientPowerState puts a VM in a transient power state that becomes
+// settled after the given number of further instance-view reads.
+func (f *fakeAzure) setTransientPowerState(rg, vmName, transient, settled string, after int) {
+	f.withVM(rg, vmName, func(v *fakeVM) { v.powerState, v.settlesTo, v.settleAfter = transient, settled, after })
 }
 
-// setProvisioningFailed marks the box's VM as having failed to provision, as
-// after an allocation failure: Azure then reports no power state at all.
-func (f *fakeAzure) setProvisioningFailed(rg string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if v, ok := f.vms[key(rg, resourceName)]; ok {
-		v.provisioning = "failed/AllocationFailed"
-	}
+func (f *fakeAzure) setPowerState(rg, vmName, powerState string) {
+	f.withVM(rg, vmName, func(v *fakeVM) { v.powerState = powerState })
 }
 
-// setStartFailed records a failed start of the box's VM: the provisioning
-// state reports the failure, but the VM keeps its power state.
-func (f *fakeAzure) setStartFailed(rg string) {
+// setVMTags replaces a VM's tags, as someone in the Azure portal might.
+func (f *fakeAzure) setVMTags(rg, vmName string, tags map[string]string) {
+	f.withVM(rg, vmName, func(v *fakeVM) { v.vm.Tags = ptrTags(tags) })
+}
+
+// setProvisioningFailed marks a VM as having failed to provision, as after
+// an allocation failure: Azure then reports no power state at all.
+func (f *fakeAzure) setProvisioningFailed(rg, vmName string) {
+	f.withVM(rg, vmName, func(v *fakeVM) { v.provisioning = "failed/AllocationFailed" })
+}
+
+// setStartFailed records a failed start of a VM: the provisioning state
+// reports the failure, but the VM keeps its power state.
+func (f *fakeAzure) setStartFailed(rg, vmName string) {
+	f.withVM(rg, vmName, func(v *fakeVM) { v.provisioning, v.keepPowerState = "failed/AllocationFailed", true })
+}
+
+// deleteVM removes a VM, and its OS disk, as if deleted out of band.
+func (f *fakeAzure) deleteVM(rg, vmName string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if v, ok := f.vms[key(rg, resourceName)]; ok {
-		v.provisioning = "failed/AllocationFailed"
-		v.keepPowerState = true
-	}
+	delete(f.vms, key(rg, vmName))
+	delete(f.disks, key(rg, vmName+"_OsDisk_1"))
 }
 
 func (v *fakeVM) instanceView() *armcompute.VirtualMachineInstanceView {
@@ -814,10 +1037,31 @@ func (v *fakeVM) instanceView() *armcompute.VirtualMachineInstanceView {
 func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 	return computefake.VirtualMachinesServer{
 		BeginCreateOrUpdate: func(
-			_ context.Context, rg, name string, params armcompute.VirtualMachine, _ *armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions,
+			_ context.Context, rg, name string, params armcompute.VirtualMachine, opts *armcompute.VirtualMachinesClientBeginCreateOrUpdateOptions,
 		) (resp azfake.PollerResponder[armcompute.VirtualMachinesClientCreateOrUpdateResponse], errResp azfake.ErrorResponder) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
+
+			if f.noGroup(rg, &errResp) {
+				return resp, errResp
+			}
+
+			if f.vmNameTaken {
+				f.vmNameTaken = false
+				f.addVMLocked(rg, name, "running", map[string]string{"owner": "someone"})
+			}
+
+			existing, exists := f.vms[key(rg, name)]
+
+			guarded := opts != nil && opts.IfNoneMatch != nil && *opts.IfNoneMatch == "*"
+			if !guarded {
+				f.unguarded = append(f.unguarded, name)
+			}
+
+			if guarded && exists {
+				errResp.SetResponseError(http.StatusPreconditionFailed, "PreconditionFailed")
+				return resp, errResp
+			}
 
 			params.ID = to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name))
 			params.Name = to.Ptr(name)
@@ -829,7 +1073,7 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 
 			// A VM gets a new ID when it is created, not when it is
 			// updated.
-			if existing, ok := f.vms[key(rg, name)]; ok && existing.vm.Properties != nil {
+			if exists && existing.vm.Properties != nil {
 				params.Properties.VMID = existing.vm.Properties.VMID
 			} else if params.Properties != nil {
 				f.vmsCreated++
@@ -842,7 +1086,7 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 				f.vms[key(rg, name)].powerState = "unknown"
 
 				resp.AddNonTerminalResponse(http.StatusCreated, nil)
-				resp.AddPollingError(errors.New("injected provisioning failure"))
+				resp.AddPollingError(fmt.Errorf("injected provisioning failure"))
 
 				return resp, errResp
 			}
@@ -850,6 +1094,42 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientCreateOrUpdateResponse{VirtualMachine: params}, nil)
 
 			return resp, errResp
+		},
+		// NewListPager lists the VMs in a group, in pages of f.pageSize,
+		// without their instance views: Azure gives those only with a
+		// filter.
+		NewListPager: func(
+			rg string, opts *armcompute.VirtualMachinesClientListOptions,
+		) (resp azfake.PagerResponder[armcompute.VirtualMachinesClientListResponse]) {
+			if opts != nil && opts.Expand != nil && opts.Filter == nil {
+				resp.AddResponseError(http.StatusBadRequest, "InvalidParameter")
+				return resp
+			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if !f.groupExistsLocked(rg) {
+				resp.AddResponseError(http.StatusNotFound, "ResourceGroupNotFound")
+				return resp
+			}
+
+			var vms []*armcompute.VirtualMachine
+
+			for _, k := range sortedKeys(f.vms) {
+				if strings.HasPrefix(k, key(rg)+"/") {
+					vm := f.vms[k].vm
+					vms = append(vms, &vm)
+				}
+			}
+
+			for _, page := range pages(f, vms) {
+				resp.AddPage(http.StatusOK, armcompute.VirtualMachinesClientListResponse{
+					VirtualMachineListResult: armcompute.VirtualMachineListResult{Value: page},
+				}, nil)
+			}
+
+			return resp
 		},
 		Get: func(
 			_ context.Context, rg, name string, opts *armcompute.VirtualMachinesClientGetOptions,
@@ -943,12 +1223,22 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
-			if _, ok := f.vms[key(rg, name)]; !ok {
+			v, ok := f.vms[key(rg, name)]
+			if !ok {
 				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
 				return resp, errResp
 			}
 
 			delete(f.vms, key(rg, name))
+
+			// Azure deletes the VM's OS disk with it if the VM was created
+			// to have it deleted, and keeps it otherwise.
+			if p := v.vm.Properties; p != nil && p.StorageProfile != nil && p.StorageProfile.OSDisk != nil &&
+				p.StorageProfile.OSDisk.DeleteOption != nil &&
+				*p.StorageProfile.OSDisk.DeleteOption == armcompute.DiskDeleteOptionTypesDelete {
+				delete(f.disks, key(rg, name+"_OsDisk_1"))
+			}
+
 			resp.SetTerminalResponse(http.StatusOK, armcompute.VirtualMachinesClientDeleteResponse{}, nil)
 
 			return resp, errResp
@@ -956,33 +1246,13 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 	}
 }
 
-// hasOSDisk reports whether the box's VM's OS disk exists.
-func (f *fakeAzure) hasOSDisk(rg string) bool {
+// hasOSDisk reports whether the OS disk of the VM vmName in the group rg
+// exists.
+func (f *fakeAzure) hasOSDisk(rg, vmName string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.disks[key(rg, resourceName+"_OsDisk_1")]
-}
-
-func (f *fakeAzure) diskServer() computefake.DisksServer {
-	return computefake.DisksServer{
-		BeginDelete: func(
-			_ context.Context, rg, name string, _ *armcompute.DisksClientBeginDeleteOptions,
-		) (resp azfake.PollerResponder[armcompute.DisksClientDeleteResponse], errResp azfake.ErrorResponder) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-
-			if !f.disks[key(rg, name)] {
-				errResp.SetResponseError(http.StatusNotFound, "ResourceNotFound")
-				return resp, errResp
-			}
-
-			delete(f.disks, key(rg, name))
-			resp.SetTerminalResponse(http.StatusOK, armcompute.DisksClientDeleteResponse{}, nil)
-
-			return resp, errResp
-		},
-	}
+	return f.disks[key(rg, vmName+"_OsDisk_1")]
 }
 
 // skuServer lists the SKUs in f.skus offered in a location, as Azure does
@@ -1032,79 +1302,15 @@ func (f *fakeAzure) skuServer() computefake.ResourceSKUsServer {
 	}
 }
 
-// vmSettings returns the box's VM's location and size.
-func (f *fakeAzure) vmSettings(rg string) (location, size string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+// vmSettings returns the location and size of box's VM.
+func (f *fakeAzure) vmSettings(t *testing.T, box *provider.Box) (location, size string) {
+	t.Helper()
 
-	v, ok := f.vms[key(rg, resourceName)]
-	if !ok {
-		return "", ""
-	}
+	vm := f.model(t, box.Resources[KeyResourceGroup], box.Resources[KeyVMName])
 
-	if v.vm.Location != nil {
-		location = *v.vm.Location
-	}
-
-	if p := v.vm.Properties; p != nil && p.HardwareProfile != nil && p.HardwareProfile.VMSize != nil {
+	if p := vm.Properties; p != nil && p.HardwareProfile != nil && p.HardwareProfile.VMSize != nil {
 		size = string(*p.HardwareProfile.VMSize)
 	}
 
-	return location, size
-}
-
-// vmImageID returns the community gallery image the box's VM was created from.
-func (f *fakeAzure) vmImageID(rg string) string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	v, ok := f.vms[key(rg, resourceName)]
-	if !ok || v.vm.Properties == nil || v.vm.Properties.StorageProfile == nil ||
-		v.vm.Properties.StorageProfile.ImageReference == nil ||
-		v.vm.Properties.StorageProfile.ImageReference.CommunityGalleryImageID == nil {
-		return ""
-	}
-
-	return *v.vm.Properties.StorageProfile.ImageReference.CommunityGalleryImageID
-}
-
-// osDiskDeleteOption returns what the box's VM was created to do with its OS
-// disk when the VM is deleted.
-func (f *fakeAzure) osDiskDeleteOption(rg string) armcompute.DiskDeleteOptionTypes {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	v, ok := f.vms[key(rg, resourceName)]
-	if !ok || v.vm.Properties == nil || v.vm.Properties.StorageProfile == nil ||
-		v.vm.Properties.StorageProfile.OSDisk == nil || v.vm.Properties.StorageProfile.OSDisk.DeleteOption == nil {
-		return ""
-	}
-
-	return *v.vm.Properties.StorageProfile.OSDisk.DeleteOption
-}
-
-// deleteVM removes the box's VM, as if deleted out of band.
-func (f *fakeAzure) deleteVM(rg string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	delete(f.vms, key(rg, resourceName))
-}
-
-// resourceGroupTags returns a stored group's tags as plain strings.
-func (f *fakeAzure) resourceGroupTags(name string) map[string]string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	out := map[string]string{}
-
-	if rg, ok := f.rgs[key(name)]; ok {
-		for k, v := range rg.Tags {
-			if v != nil {
-				out[k] = *v
-			}
-		}
-	}
-
-	return out
+	return deref(vm.Location), size
 }

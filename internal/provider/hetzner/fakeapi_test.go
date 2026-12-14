@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,6 +68,10 @@ type fakeAPI struct {
 	lingerAfterDelete int
 	lingering         map[int64]int
 
+	// staleAttachments keeps a deleted server's firewalls attached to it,
+	// for the deletion to detach them.
+	staleAttachments bool
+
 	// shutdownPolls is how many GETs a server sent an ACPI shutdown keeps
 	// its status before it is off, as a guest takes time to stop. A
 	// negative value is a guest that ignores the request.
@@ -77,6 +82,10 @@ type fakeAPI struct {
 	// them. stuckCommands names commands whose actions never finish.
 	actions       map[int64]schema.Action
 	stuckCommands map[string]bool
+
+	// pageSize is the most a list returns on a page, whatever the client
+	// asks for: small, so that every list is read across pages.
+	pageSize int
 }
 
 // fakeRequest is one request the fake received.
@@ -100,6 +109,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 		lingering:    map[int64]int{},
 		shuttingDown: map[int64]int{},
 		actions:      map[int64]schema.Action{},
+		pageSize:     2,
 	}
 
 	f.routes()
@@ -236,11 +246,13 @@ func (f *fakeAPI) routes() {
 	f.mux.HandleFunc("GET /ssh_keys", f.listSSHKeys)
 	f.mux.HandleFunc("POST /ssh_keys", f.createSSHKey)
 	f.mux.HandleFunc("GET /ssh_keys/{id}", f.getSSHKey)
+	f.mux.HandleFunc("PUT /ssh_keys/{id}", f.updateSSHKey)
 	f.mux.HandleFunc("DELETE /ssh_keys/{id}", f.deleteSSHKey)
 
 	f.mux.HandleFunc("GET /firewalls", f.listFirewalls)
 	f.mux.HandleFunc("POST /firewalls", f.createFirewall)
 	f.mux.HandleFunc("GET /firewalls/{id}", f.getFirewall)
+	f.mux.HandleFunc("PUT /firewalls/{id}", f.updateFirewall)
 	f.mux.HandleFunc("DELETE /firewalls/{id}", f.deleteFirewall)
 	f.mux.HandleFunc("POST /firewalls/{id}/actions/set_rules", f.setFirewallRules)
 	f.mux.HandleFunc("POST /firewalls/{id}/actions/apply_to_resources", f.applyFirewall)
@@ -253,6 +265,7 @@ func (f *fakeAPI) routes() {
 	f.mux.HandleFunc("GET /servers", f.listServers)
 	f.mux.HandleFunc("POST /servers", f.createServer)
 	f.mux.HandleFunc("GET /servers/{id}", f.getServer)
+	f.mux.HandleFunc("PUT /servers/{id}", f.updateServer)
 	f.mux.HandleFunc("DELETE /servers/{id}", f.deleteServer)
 	f.mux.HandleFunc("POST /servers/{id}/actions/{action}", f.serverAction)
 }
@@ -268,6 +281,85 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, schema.ErrorResponse{Error: schema.Error{Code: code, Message: msg}})
+}
+
+// selects reports whether labels match selector, as the API's label
+// selectors do: "k=v", "k==v", "k!=v", "k" and "!k", joined by commas, all
+// of which must match.
+func selects(selector string, labels map[string]string) bool {
+	if selector == "" {
+		return true
+	}
+
+	for _, term := range strings.Split(selector, ",") {
+		var ok bool
+
+		switch k, v, found := strings.Cut(term, "!="); {
+		case found:
+			ok = labels[k] != v
+		case strings.Contains(term, "="):
+			k, v, _ := strings.Cut(strings.Replace(term, "==", "=", 1), "=")
+			got, has := labels[k]
+			ok = has && got == v
+		case strings.HasPrefix(term, "!"):
+			_, has := labels[term[1:]]
+			ok = !has
+		default:
+			_, ok = labels[term]
+		}
+
+		if !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+// page returns the page of items r asks for, by ID, and the pagination the
+// API reports with it. A page holds no more than f.pageSize items.
+func page[T any](f *fakeAPI, r *http.Request, items []T, id func(T) int64) ([]T, schema.Meta) {
+	slices.SortFunc(items, func(a, b T) int { return int(id(a) - id(b)) })
+
+	size := f.pageSize
+	if per, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && per > 0 && per < size {
+		size = per
+	}
+
+	n, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || n < 1 {
+		n = 1
+	}
+
+	last := max(1, (len(items)+size-1)/size)
+	meta := schema.MetaPagination{Page: n, PerPage: size, LastPage: last, TotalEntries: len(items)}
+
+	if n < last {
+		meta.NextPage = n + 1
+	}
+
+	start, end := min((n-1)*size, len(items)), min(n*size, len(items))
+
+	return items[start:end], schema.Meta{Pagination: &meta}
+}
+
+// labelsUpdate reads the labels of an update request, which replace a
+// resource's own; it returns nil if the request has none.
+func labelsUpdate(w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+	var req struct {
+		Labels *map[string]string `json:"labels"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
+		return nil, false
+	}
+
+	if req.Labels == nil {
+		return nil, true
+	}
+
+	return *req.Labels, true
 }
 
 // pathID parses the {id} path segment; an unparsable ID matches nothing.
@@ -375,24 +467,43 @@ func (f *fakeAPI) listSSHKeys(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	name := r.URL.Query().Get("name")
-	fp := r.URL.Query().Get("fingerprint")
-
+	q := r.URL.Query()
 	out := []schema.SSHKey{}
 
 	for _, k := range f.sshKeys {
-		if name != "" && k.Name != name {
-			continue
-		}
-
-		if fp != "" && k.Fingerprint != fp {
+		if (q.Has("name") && k.Name != q.Get("name")) || (q.Has("fingerprint") && k.Fingerprint != q.Get("fingerprint")) ||
+			!selects(q.Get("label_selector"), k.Labels) {
 			continue
 		}
 
 		out = append(out, *k)
 	}
 
-	writeJSON(w, http.StatusOK, schema.SSHKeyListResponse{SSHKeys: out})
+	out, meta := page(f, r, out, func(k schema.SSHKey) int64 { return k.ID })
+
+	writeJSON(w, http.StatusOK, map[string]any{"ssh_keys": out, "meta": meta})
+}
+
+func (f *fakeAPI) updateSSHKey(w http.ResponseWriter, r *http.Request) {
+	labels, ok := labelsUpdate(w, r)
+	if !ok {
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	k, found := f.sshKeys[pathID(r)]
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "ssh key not found")
+		return
+	}
+
+	if labels != nil {
+		k.Labels = labels
+	}
+
+	writeJSON(w, http.StatusOK, schema.SSHKeyUpdateResponse{SSHKey: *k})
 }
 
 func (f *fakeAPI) createSSHKey(w http.ResponseWriter, r *http.Request) {
@@ -506,17 +617,6 @@ func (f *fakeAPI) firewallByName(name string) (schema.Firewall, bool) {
 	return schema.Firewall{}, false
 }
 
-// addRule appends a rule to a stored firewall, as an operator would in the
-// console.
-func (f *fakeAPI) addRule(firewallID int64, rule schema.FirewallRule) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if fw, ok := f.firewalls[firewallID]; ok {
-		fw.Rules = append(fw.Rules, rule)
-	}
-}
-
 func rulesFromRequest(in []schema.FirewallRuleRequest) []schema.FirewallRule {
 	out := make([]schema.FirewallRule, 0, len(in))
 
@@ -531,18 +631,42 @@ func (f *fakeAPI) listFirewalls(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	name := r.URL.Query().Get("name")
+	q := r.URL.Query()
 	out := []schema.Firewall{}
 
 	for _, fw := range f.firewalls {
-		if name != "" && fw.Name != name {
+		if (q.Has("name") && fw.Name != q.Get("name")) || !selects(q.Get("label_selector"), fw.Labels) {
 			continue
 		}
 
 		out = append(out, *fw)
 	}
 
-	writeJSON(w, http.StatusOK, schema.FirewallListResponse{Firewalls: out})
+	out, meta := page(f, r, out, func(fw schema.Firewall) int64 { return fw.ID })
+
+	writeJSON(w, http.StatusOK, map[string]any{"firewalls": out, "meta": meta})
+}
+
+func (f *fakeAPI) updateFirewall(w http.ResponseWriter, r *http.Request) {
+	labels, ok := labelsUpdate(w, r)
+	if !ok {
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	fw, found := f.firewalls[pathID(r)]
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "firewall not found")
+		return
+	}
+
+	if labels != nil {
+		fw.Labels = labels
+	}
+
+	writeJSON(w, http.StatusOK, schema.FirewallUpdateResponse{Firewall: *fw})
 }
 
 func (f *fakeAPI) createFirewall(w http.ResponseWriter, r *http.Request) {
@@ -872,18 +996,59 @@ func (f *fakeAPI) listServers(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	name := r.URL.Query().Get("name")
+	q := r.URL.Query()
 	out := []schema.Server{}
 
 	for _, s := range f.servers {
-		if name != "" && s.Name != name {
+		if (q.Has("name") && s.Name != q.Get("name")) || !selects(q.Get("label_selector"), s.Labels) {
 			continue
 		}
 
-		out = append(out, *s)
+		out = append(out, f.serverViewLocked(s))
 	}
 
-	writeJSON(w, http.StatusOK, schema.ServerListResponse{Servers: out})
+	out, meta := page(f, r, out, func(s schema.Server) int64 { return s.ID })
+
+	writeJSON(w, http.StatusOK, map[string]any{"servers": out, "meta": meta})
+}
+
+// serverViewLocked returns a server as the API reports it, with the
+// firewalls applied to it. f.mu must be held.
+func (f *fakeAPI) serverViewLocked(s *schema.Server) schema.Server {
+	out := *s
+	out.PublicNet.Firewalls = nil
+
+	for _, fw := range f.firewalls {
+		if slices.ContainsFunc(fw.AppliedTo, func(a schema.FirewallResource) bool {
+			return a.Server != nil && a.Server.ID == s.ID
+		}) {
+			out.PublicNet.Firewalls = append(out.PublicNet.Firewalls, schema.ServerFirewall{ID: fw.ID, Status: "applied"})
+		}
+	}
+
+	return out
+}
+
+func (f *fakeAPI) updateServer(w http.ResponseWriter, r *http.Request) {
+	labels, ok := labelsUpdate(w, r)
+	if !ok {
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	s, found := f.servers[pathID(r)]
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "server not found")
+		return
+	}
+
+	if labels != nil {
+		s.Labels = labels
+	}
+
+	writeJSON(w, http.StatusOK, schema.ServerUpdateResponse{Server: f.serverViewLocked(s)})
 }
 
 func (f *fakeAPI) createServer(w http.ResponseWriter, r *http.Request) {
@@ -911,6 +1076,7 @@ func (f *fakeAPI) createServer(w http.ResponseWriter, r *http.Request) {
 	id := f.addServerLocked(req.Name, "running", labels)
 	f.servers[id].ServerType = schema.ServerType{Name: req.ServerType.Name}
 	f.servers[id].Location = schema.Location{Name: req.Location}
+	f.servers[id].Image = &schema.Image{Name: &req.Image.Name}
 
 	for _, fwReq := range req.Firewalls {
 		if fw, ok := f.firewalls[fwReq.Firewall]; ok {
@@ -919,7 +1085,7 @@ func (f *fakeAPI) createServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, schema.ServerCreateResponse{
-		Server:      *f.servers[id],
+		Server:      f.serverViewLocked(f.servers[id]),
 		Action:      f.newActionLocked("create_server", ""),
 		NextActions: []schema.Action{f.newActionLocked("start_server", f.nextActionStatus)},
 	})
@@ -960,7 +1126,7 @@ func (f *fakeAPI) getServer(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, schema.ServerGetResponse{Server: *s})
+	writeJSON(w, http.StatusOK, schema.ServerGetResponse{Server: f.serverViewLocked(s)})
 }
 
 func (f *fakeAPI) deleteServer(w http.ResponseWriter, r *http.Request) {
@@ -975,7 +1141,9 @@ func (f *fakeAPI) deleteServer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, fw := range f.firewalls {
-		f.detachLocked(fw, id)
+		if !f.staleAttachments {
+			f.detachLocked(fw, id)
+		}
 	}
 
 	if f.lingerAfterDelete > 0 {
@@ -1031,15 +1199,5 @@ func (f *fakeAPI) attach(firewallID, serverID int64) {
 
 	if fw, ok := f.firewalls[firewallID]; ok {
 		f.attachLocked(fw, serverID)
-	}
-}
-
-// detach removes a stored firewall from a stored server.
-func (f *fakeAPI) detach(firewallID, serverID int64) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if fw, ok := f.firewalls[firewallID]; ok {
-		f.detachLocked(fw, serverID)
 	}
 }

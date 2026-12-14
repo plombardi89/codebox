@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"gopkg.in/yaml.v3"
 )
@@ -19,19 +20,37 @@ type Profile struct {
 	Packages []string `yaml:"packages"`
 }
 
+// namePattern matches a profile's name: letters, digits, '.', '_' and '-',
+// starting and ending with a letter or digit, up to 63 characters. Every
+// resource of a box records its profile's name, in a label, and that is what
+// every provider's labels can hold.
+var namePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?$`)
+
+// ValidateName refuses a name no profile can have.
+func ValidateName(name string) error {
+	if !namePattern.MatchString(name) {
+		return fmt.Errorf("invalid profile name %q: a profile's name has letters, digits, '.', '_' and '-', "+
+			"starts and ends with a letter or digit, and has at most 63 characters", name)
+	}
+
+	return nil
+}
+
 // Load reads and parses a named profile from the data directory.
-// The file is expected at <dataDir>/profiles/<name>.yaml.
+// The file is expected at <dataDir>/profiles/<name>.yaml, and its name must
+// be valid (see ValidateName).
 //
 // Parsing is strict: an unknown top-level key is an error rather than being
 // silently ignored, so a typo such as "packagess:" is reported instead of
 // yielding a profile with no packages.
 func Load(dataDir, name string) (*Profile, error) {
+	if err := ValidateName(name); err != nil {
+		return nil, err
+	}
+
 	path := filepath.Join(dataDir, "profiles", name+".yaml")
 
-	// The name is the user's own --profile choice, read with the user's own
-	// permissions, so a name that reaches outside the profiles directory
-	// crosses no boundary; it simply fails to load.
-	data, err := os.ReadFile(path) //nolint:gosec // G304: a path the user chose, read as the user.
+	data, err := os.ReadFile(path) //nolint:gosec // G304: a validated name in the user's own data directory.
 	if err != nil {
 		return nil, fmt.Errorf("reading profile %q: %w", name, err)
 	}

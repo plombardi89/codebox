@@ -4,181 +4,218 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/datadir"
+	"github.com/plombardi89/codebox/internal/lock"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/sshkey"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
-// errNoSuchBox is returned when a box has no local state.
+// errNoSuchBox reports a box that no provider configured here has.
 var errNoSuchBox = errors.New("no such codebox")
 
-// errDeletedBox explains that a box's cloud resources were deleted with
-// 'rm --keep-local', so there is nothing in the cloud to act on.
-func errDeletedBox(name string) error {
-	return fmt.Errorf("codebox %q has no cloud resources: they were deleted with 'rm --keep-local'; "+
-		"'codebox up %s' creates it again", name, name)
+// errNotSearched reports that a provider configured here could not be
+// searched for a box, so whether it has the box is not known.
+var errNotSearched = errors.New("a provider could not be searched")
+
+// lookup is what findBox learned of a box from every provider.
+type lookup struct {
+	name string
+
+	// p is the provider that has the box, or the one --provider names if
+	// none has it, and cfg its configuration; box is the box, or nil.
+	p   provider.Provider
+	cfg provider.Config
+	box *provider.Box
+
+	// searched names the providers that were searched, and failed says
+	// why each that could not be was not.
+	searched []string
+	failed   []error
 }
 
-// noSuchBox reports that a box has no local state.
-func noSuchBox(name string) error {
-	return fmt.Errorf("%w %q (run 'codebox ls' to see available boxes)", errNoSuchBox, name)
-}
-
-// loadBoxByName reads a box's state from the data directory, reporting a
-// missing box in terms the user can act on rather than as a missing file.
-func loadBoxByName(dataDir, name string) (*state.Box, error) {
-	st, err := state.LoadBox(dataDir, name)
-
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil, noSuchBox(name)
-	case err != nil:
-		return nil, fmt.Errorf("loading state for %q: %w", name, err)
+// notFound returns the error for a box that no provider has: one that says
+// where it was looked for, and where it could not be.
+func (l *lookup) notFound() error {
+	where := "no provider is configured on this machine"
+	if len(l.searched) > 0 {
+		where = "searched " + strings.Join(l.searched, ", ")
 	}
 
-	return st, nil
-}
+	err := fmt.Errorf("%w %q (%s; 'codebox ls' lists the boxes there are)", errNoSuchBox, l.name, where)
 
-// loadRunningBox resolves a box and requires it to be running. The error
-// names the box's status and the command that starts it.
-func loadRunningBox(dataDir, name string) (*state.Box, error) {
-	st, err := loadBoxByName(dataDir, name)
-	if err != nil {
-		return nil, err
-	}
-
-	if st.Status != state.StatusUp {
-		return nil, fmt.Errorf("codebox %q is not running (status: %s); start it with 'codebox up %s'",
-			name, st.Status, name)
-	}
-
-	return st, nil
-}
-
-// lockBox takes a box's lock, failing at once if another codebox process
-// holds it. The returned release logs a failure to unlock; it may be called
-// early, and again by a deferred call.
-func lockBox(dataDir, name string, log *slog.Logger) (release func(), err error) {
-	unlock, err := state.LockBox(dataDir, name)
-	if err != nil {
-		return nil, err
-	}
-
-	return releaser(unlock, log), nil
-}
-
-// lockBoxWait is lockBox, but waits while another codebox process holds the
-// lock, until ctx is done.
-func lockBoxWait(ctx context.Context, dataDir, name string, log *slog.Logger) (release func(), err error) {
-	unlock, err := state.LockBoxWait(ctx, dataDir, name)
-	if err != nil {
-		return nil, err
-	}
-
-	return releaser(unlock, log), nil
-}
-
-func releaser(unlock state.Unlock, log *slog.Logger) func() {
-	return sync.OnceFunc(func() {
-		if err := unlock(); err != nil {
-			log.Warn("releasing box lock", "error", err)
-		}
-	})
-}
-
-// boxKey returns the public key of a box's key pair, and the key ID that
-// marks the box's cloud resources as the box's (see provider.KeyID).
-//
-// The key is read from the box's public key file or, if that is missing or
-// unreadable, derived from its private key: a box is identified by its key
-// pair, not by the file that happens to hold half of it.
-func boxKey(dataDir, name string) (pub, keyID string, err error) {
-	sshDir := datadir.SSHDir(dataDir, name)
-
-	pub, pubErr := sshkey.ReadPublicKey(sshDir)
-	if pubErr == nil {
-		if keyID, pubErr = provider.KeyID(pub); pubErr == nil {
-			return pub, keyID, nil
-		}
-	}
-
-	privPEM, err := os.ReadFile(sshkey.PrivateKeyPath(sshDir))
-	if err == nil {
-		var derived []byte
-
-		if derived, err = sshkey.DerivePublicKey(privPEM); err == nil {
-			pub = strings.TrimSpace(string(derived))
-			keyID, err = provider.KeyID(pub)
-		}
-	}
-
-	if err != nil {
-		return "", "", fmt.Errorf("box %q has no usable key pair in %s (public key: %w; private key: %w)",
-			name, sshDir, pubErr, err)
-	}
-
-	return pub, keyID, nil
-}
-
-// existingBoxRequest builds the request for a provider call on a box that
-// already exists: the box, the provider's configuration, and the box's key.
-//
-// A provider checks the box's cloud resources against the key before acting
-// on them -- box names are unique only per data directory, so another
-// machine's box can share the name -- and refuses to touch them without it.
-// So a box whose key pair cannot be read is refused here, before anything is
-// asked of the provider.
-func existingBoxRequest(dataDir string, st *state.Box, cfg provider.Config) (provider.Request, error) {
-	pub, keyID, err := boxKey(dataDir, st.Name)
-	if err != nil {
-		return provider.Request{}, fmt.Errorf("%w; codebox tells the box's cloud resources from any others by its "+
-			"key pair, and will not act on them without it. If the key pair is lost, 'codebox rm %s --forget' "+
-			"drops the box's local record, and its cloud resources must be removed by hand", err, st.Name)
-	}
-
-	return provider.Request{Box: st, Config: cfg, SSHPublicKey: pub, KeyID: keyID}, nil
-}
-
-// explainRefusal adds to a provider's refusal to act on a box's cloud
-// resources why it refused and what the user can do about it. Every command
-// that acts on a box's resources reports one this way.
-func explainRefusal(name string, err error) error {
-	switch {
-	case errors.Is(err, provider.ErrNotOwned):
-		return fmt.Errorf("%w; codebox acts only on cloud resources marked as the box's own, so it has left them "+
-			"alone. If this box's resources were deleted and their names taken since, "+
-			"'codebox rm %s --forget' drops its stale local record", err, name)
-
-	case errors.Is(err, provider.ErrNothingFound):
-		return fmt.Errorf("%w; the provider's credentials may be for another account than the box's, and if so, "+
-			"use the box's. If its resources really are gone, 'codebox up %s --recreate' creates the box afresh, "+
-			"or 'codebox rm %s --forget' drops its local record", err, name, name)
+	if len(l.failed) > 0 {
+		err = fmt.Errorf("%w; and %w: %w", err, errNotSearched, errors.Join(l.failed...))
 	}
 
 	return err
 }
 
-// boxProvider returns a box's provider, and its configuration as given by the
-// command's flags.
-func boxProvider(cmd *cobra.Command, reg *provider.Registry, st *state.Box) (provider.Provider, provider.Config, error) {
-	p, err := reg.Get(st.Provider)
+// searchResult is what one provider answered.
+type searchResult struct {
+	p   provider.Provider
+	cfg provider.Config
+	box *provider.Box
+	err error
+}
+
+// findBox asks every registered provider, at once, for the box name, as the
+// command's flags configure each, and returns what they say.
+//
+// A box is its provider's alone, and found in one, it is that provider's
+// box; found in more than one, or in one while another configured here
+// could not be searched, which may have it too, it is refused -- unless
+// --provider names the one it was found in. Not found, it is no provider's,
+// as far as those that could be searched say; lookup.failed says which
+// could not. A box an earlier codebox made, or one that two resources of a
+// kind claim, is refused outright.
+func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.Logger) (*lookup, error) {
+	results, err := searchProviders(cmd, reg, func(ctx context.Context, p provider.Provider, cfg provider.Config) (
+		*provider.Box, error,
+	) {
+		return p.Find(ctx, cfg, name)
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("getting provider: %w", err)
+		return nil, err
 	}
 
-	cfg, err := p.ParseConfig(cmd.Flags())
-	if err != nil {
-		return nil, nil, err
+	l := &lookup{name: name}
+
+	var found []searchResult
+
+	for _, r := range results {
+		switch {
+		case errors.Is(r.err, provider.ErrNotConfigured):
+			log.Debug("provider not configured; not searched", "provider", r.p.Name(), "error", r.err)
+
+		case errors.Is(r.err, provider.ErrLegacy):
+			return nil, fmt.Errorf("%s: %w; this codebox does not act on it: delete it with the earlier "+
+				"release ('codebox rm %s'), or in the %s console", r.p.Name(), r.err, name, r.p.Name())
+
+		case errors.Is(r.err, provider.ErrConflict):
+			return nil, fmt.Errorf("%s: %w", r.p.Name(), r.err)
+
+		case r.err != nil:
+			l.failed = append(l.failed, fmt.Errorf("%s: %w", r.p.Name(), r.err))
+
+		default:
+			l.searched = append(l.searched, r.p.Name())
+
+			if r.box != nil {
+				found = append(found, r)
+			}
+		}
 	}
 
-	return p, cfg, nil
+	chosen := ""
+	if cmd.Flags().Changed("provider") {
+		chosen = stringFlag(cmd, "provider")
+	}
+
+	switch len(found) {
+	case 0:
+		return l, nil
+
+	case 1:
+		l.p, l.cfg, l.box = found[0].p, found[0].cfg, found[0].box
+
+	default:
+		names := make([]string, 0, len(found))
+		for _, r := range found {
+			names = append(names, r.p.Name())
+		}
+
+		return nil, fmt.Errorf("%s each have a box called %q; codebox does not guess which is meant: delete "+
+			"the one that is not in its provider's console", strings.Join(names, " and "), name)
+	}
+
+	switch has := l.p.Name(); {
+	case chosen != "" && chosen != has:
+		return nil, fmt.Errorf("box %q is a %s box, not %s", name, has, chosen)
+
+	case chosen == "" && len(l.failed) > 0:
+		return nil, fmt.Errorf("box %q is a %s box, but %w, and may have a box of that name too: %w; pass "+
+			"--provider %s to act on %s's", name, has, errNotSearched, errors.Join(l.failed...), has, has)
+	}
+
+	return l, nil
+}
+
+// searchProviders runs search on every registered provider at once, with
+// its configuration as the command's flags give it, and returns what each
+// answered, by provider name.
+func searchProviders(
+	cmd *cobra.Command, reg *provider.Registry,
+	search func(context.Context, provider.Provider, provider.Config) (*provider.Box, error),
+) ([]searchResult, error) {
+	all := reg.All()
+	results := make([]searchResult, len(all))
+
+	for i, p := range all {
+		cfg, err := p.ParseConfig(cmd.Flags())
+		if err != nil {
+			return nil, err
+		}
+
+		results[i] = searchResult{p: p, cfg: cfg}
+	}
+
+	var wg sync.WaitGroup
+
+	for i := range results {
+		r := &results[i]
+
+		wg.Go(func() { r.box, r.err = search(cmd.Context(), r.p, r.cfg) })
+	}
+
+	wg.Wait()
+
+	return results, nil
+}
+
+// requireBox returns the box l found, or the error that it found none.
+func (l *lookup) requireBox() error {
+	if l.box == nil {
+		return l.notFound()
+	}
+
+	return nil
+}
+
+// lockBox takes a box's lock, failing at once if another codebox process
+// holds it. The returned release logs a failure to unlock; it may be called
+// early, and again by a deferred call.
+func lockBox(name string, log *slog.Logger) (release func(), err error) {
+	unlock, err := lock.Box(name)
+	if err != nil {
+		return nil, err
+	}
+
+	return sync.OnceFunc(func() {
+		if err := unlock(); err != nil {
+			log.Warn("releasing box lock", "error", err)
+		}
+	}), nil
+}
+
+// explainRefusal adds to a provider's refusal to act on a box's resources
+// why it refused and what the user can do about it. Every command that acts
+// on a box's resources reports one this way.
+func explainRefusal(name string, err error) error {
+	switch {
+	case errors.Is(err, provider.ErrNotOwned):
+		return fmt.Errorf("%w; it was relabeled, or deleted and its name taken, since the box was looked up: "+
+			"codebox has left it alone. Run 'codebox ls', and the command again", err)
+
+	case errors.Is(err, provider.ErrForeign):
+		return fmt.Errorf("%w; choose another name for the box", err)
+
+	case errors.Is(err, provider.ErrConflict):
+		return fmt.Errorf("%w; 'codebox ls' shows box %s as it is now", err, name)
+	}
+
+	return err
 }

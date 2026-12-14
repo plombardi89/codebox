@@ -2,38 +2,24 @@
 // implementations.
 //
 // Every provider must behave the same way in the situations the suite sets
-// up: what a box's lifecycle does, which resources an operation may act on,
-// and, for a provider whose boxes have a cloud firewall, what the firewall
-// operations report. Each provider runs the suite against its own fake cloud,
-// through a Harness its tests implement, so a policy is written down once and
-// a provider that drifts from it fails.
+// up: how a box is found, what its lifecycle does, and which resources an
+// operation may act on. Each provider runs the suite against its own fake
+// cloud, through a Harness its tests implement, so a policy is written down
+// once and a provider that drifts from it fails.
 package providertest
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
-	"fmt"
-	"maps"
 	"slices"
-	"strconv"
-	"strings"
-	"sync"
 	"testing"
-	"time"
-
-	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/state"
 )
 
 // Harness adapts a provider and its fake cloud to the suite.
 type Harness interface {
-	// New returns a provider wired to a fresh fake cloud, and that cloud. If
-	// the provider implements provider.FirewallStore, the cloud must
-	// implement FirewallCloud.
+	// New returns a provider wired to a fresh fake cloud, and that cloud.
 	New(t *testing.T) (provider.Provider, Cloud)
 }
 
@@ -50,7 +36,8 @@ const (
 // Cloud is a provider's fake cloud, as the suite drives and observes it.
 //
 // The methods that set up a situation act out of band, as someone using the
-// cloud's console would, never through the provider.
+// cloud's console would, or another machine's codebox, never through the
+// provider.
 type Cloud interface {
 	// Config returns the provider configuration a box is created with.
 	Config() provider.Config
@@ -63,62 +50,46 @@ type Cloud interface {
 	// has sent so far.
 	Writes() int
 
-	// OnWrite makes the cloud call fn as each later request that changes
-	// something arrives, before it acts on it, until it is called with nil.
-	OnWrite(t *testing.T, fn func())
+	// VM reports the state of the VM labeled as the box name's.
+	VM(t *testing.T, name string) VMState
 
-	// VM reports the state of the box's VM.
-	VM(t *testing.T, box *state.Box) VMState
+	// HasResources reports whether any resource labeled as the box name's
+	// exists.
+	HasResources(t *testing.T, name string) bool
 
-	// HasResources reports whether any cloud resource marked as created for
-	// the box called name, with the key pair keyID, exists.
-	HasResources(t *testing.T, name, keyID string) bool
+	// StopVM stops the box's VM, and DeleteVM deletes it, leaving the rest
+	// of its resources.
+	StopVM(t *testing.T, name string)
+	DeleteVM(t *testing.T, name string)
 
-	// StopVM stops the box's VM, as from the cloud's console.
-	StopVM(t *testing.T, box *state.Box)
+	// GiveAway labels every resource of the box name's as the box
+	// "someone-else"'s, as if the box's resources had been deleted and their
+	// names taken by another.
+	GiveAway(t *testing.T, name string)
 
-	// DeleteVM deletes the box's VM, leaving the rest of its resources.
-	DeleteVM(t *testing.T, box *state.Box)
+	// MakeLegacy labels every resource of the box name's as an earlier
+	// codebox labeled its boxes'.
+	MakeLegacy(t *testing.T, name string)
 
-	// GiveToAnotherBox marks every resource the box's state records as the
-	// resources of the box of the same name with the key pair keyID, or,
-	// with keyID "", strips their marks, as if the box's resources had been
-	// deleted and their names taken by another box's.
-	GiveToAnotherBox(t *testing.T, box *state.Box, keyID string)
+	// Duplicate makes a second VM labeled as the box name's, as two
+	// machines creating the box at once could.
+	Duplicate(t *testing.T, name string)
 
-	// DeleteEverything deletes all of the box's resources, as if the box
-	// were looked for with credentials for another account.
-	DeleteEverything(t *testing.T, box *state.Box)
+	// Occupy makes a resource that is not the box name's under a name the
+	// box's create needs, and reports whether there is such a name: a
+	// provider whose creates need none returns false.
+	Occupy(t *testing.T, name string) bool
 }
 
-// FirewallCloud is the fake cloud of a provider whose boxes have a cloud
-// firewall, as the suite drives it out of band.
-type FirewallCloud interface {
-	// DetachFirewall detaches the box's firewall from everything it
-	// protects, leaving the firewall itself.
-	DetachFirewall(t *testing.T, box *state.Box)
-
-	// ShareFirewall attaches the box's firewall to something besides the
-	// box's VM, such as another VM.
-	ShareFirewall(t *testing.T, box *state.Box)
-
-	// DeleteFirewall deletes the box's firewall.
-	DeleteFirewall(t *testing.T, box *state.Box)
-
-	// FailFirewallWrites makes every later change to a firewall's rules
-	// fail.
-	FailFirewallWrites(t *testing.T)
-
-	// FailFirewallAttach makes every later attempt to attach a firewall
-	// fail, until RestoreFirewallAttach.
-	FailFirewallAttach(t *testing.T)
-
-	// RestoreFirewallAttach undoes FailFirewallAttach.
-	RestoreFirewallAttach(t *testing.T)
+// ImmutableSurvivors is implemented by a Cloud whose provider cannot change
+// the labels of what survives of a box once its VM is destroyed -- podman's
+// images and networks keep the labels they were made with -- and so records
+// a rebuild's profile only when it creates the new VM.
+type ImmutableSurvivors interface {
+	ImmutableSurvivors()
 }
 
-// Run runs the suite against the provider h builds. Scenarios about the
-// firewall are skipped for a provider without one.
+// Run runs the suite against the provider h builds.
 func Run(t *testing.T, h Harness) {
 	t.Helper()
 
@@ -127,22 +98,7 @@ func Run(t *testing.T, h Harness) {
 			t.Parallel()
 
 			p, c := h.New(t)
-			e := &env{t: t, ctx: context.Background(), p: p, c: c}
-
-			if fw, ok := p.(provider.FirewallStore); ok {
-				fc, ok := c.(FirewallCloud)
-				if !ok {
-					t.Fatalf("%s has a firewall, but its fake cloud %T does not implement FirewallCloud", p.Name(), c)
-				}
-
-				e.fw, e.fc = fw, fc
-			}
-
-			if sc.firewall && e.fw == nil {
-				t.Skipf("%s has no cloud firewall", p.Name())
-			}
-
-			sc.run(e)
+			sc.run(&env{t: t, ctx: context.Background(), p: p, c: c})
 		})
 	}
 }
@@ -152,119 +108,90 @@ func Run(t *testing.T, h Harness) {
 type scenario struct {
 	name string
 	run  func(e *env)
-
-	// firewall marks a scenario about the firewall, which only a provider
-	// with one can be put in.
-	firewall bool
 }
 
 var scenarios = []scenario{
 	{name: "create", run: testCreate},
-	{name: "a create saves what it records before it changes anything more", run: testCreateCheckpoints},
-	{name: "a create stops when it cannot save what it records", run: testCreateCheckpointFails},
-	{name: "create again resumes", run: testCreateAgain},
+	{name: "find tells boxes apart", run: testFindTellsBoxesApart},
+	{name: "a box that does not exist", run: testNoBox},
 	{name: "down and resume", run: testDownAndResume},
+	{name: "resume a running box", run: testResumeRunning},
+	{name: "a create request for a box with a VM resumes it", run: testCreateAgain},
 	{name: "a VM stopped out of band", run: testStoppedOutOfBand},
 	{name: "a VM deleted out of band", run: testVMDeletedOutOfBand},
 	{name: "destroy the VM and rebuild it", run: testDestroyAndRebuild},
 	{name: "delete", run: testDelete},
-	{name: "delete finds unrecorded resources", run: testDeleteFindsUnrecorded},
-	{name: "firewall allow, revoke and list", run: testFirewallAllowRevokeList, firewall: true},
-	{name: "firewall allow re-attaches a detached firewall", run: testFirewallReattach, firewall: true},
-	{name: "firewall allow reports a rule it wrote before failing", run: testFirewallFailedAttach, firewall: true},
-	{
-		name: "a revoke retried after its attach failed leaves the box protected", run: testFirewallRevokeRetried,
-		firewall: true,
-	},
-	{name: "a request without the box's key identity is refused", run: testKeyIdentityRequired},
-	{name: "resources recorded for the box that another box owns are refused", run: testNotOwnedRefused},
-	{name: "none of the box's recorded resources found is refused", run: testNothingFoundRefused},
-	{name: "every operation finds unrecorded resources", run: testUnrecordedFound},
-	{name: "a box without a VM", run: testBoxWithoutVM},
-	{name: "a box whose create made nothing", run: testNothingCreated},
-	{name: "a box of the same name on another machine is left alone", run: testSameNameElsewhere},
-	{name: "a box whose firewall is gone", run: testFirewallMissing, firewall: true},
-	{name: "a firewall shared with something else is not changed", run: testFirewallShared, firewall: true},
-	{name: "firewall changes report a write that failed", run: testFirewallFailedWrite, firewall: true},
+	{name: "an incomplete box", run: testIncompleteBox},
+	{name: "operations on a box found before it was rebuilt leave the new VM alone", run: testStaleBox},
+	{name: "resources no longer labeled as the box's are refused", run: testNotOwnedRefused},
+	{name: "an earlier codebox's box is refused", run: testLegacy},
+	{name: "a box two VMs claim is refused", run: testConflict},
+	{name: "a resource holding a name the create needs blocks it", run: testOccupied},
 	{name: "rebuild settings are checked before anything is destroyed", run: testCheckRebuild},
-	{
-		name: "a rebuild behind a shared firewall is refused before anything is destroyed", run: testRebuildShared,
-		firewall: true,
-	},
 	{name: "the VM's identity changes when it is rebuilt", run: testVMIdentity},
+	{name: "the profile is recorded, and a rebuild records its own", run: testProfile},
 }
 
-// env is one scenario's provider and cloud, and, for a provider with a cloud
-// firewall, that firewall and the cloud's control of it; nil otherwise.
+// env is one scenario's provider and cloud.
 type env struct {
 	t   *testing.T
 	ctx context.Context
 	p   provider.Provider
 	c   Cloud
-	fw  provider.FirewallStore
-	fc  FirewallCloud
 }
 
-// box is a box under test, with its own key pair.
-type box struct {
-	st    *state.Box
-	pub   string
-	keyID string
+// newBox returns the box called name as the caller has it before it is
+// created: its name, provider and profile alone.
+func (e *env) newBox(name string) *provider.Box {
+	return &provider.Box{Name: name, Provider: e.p.Name(), Profile: "python"}
 }
 
-// newBox returns a box called name, with a fresh key pair, that has not been
-// created yet.
-func (e *env) newBox(name string) *box {
-	e.t.Helper()
-
-	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		e.t.Fatalf("generating key: %v", err)
-	}
-
-	sshPub, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		e.t.Fatalf("converting key: %v", err)
-	}
-
-	b := &box{
-		st: &state.Box{
-			Name: name, Provider: e.p.Name(), Status: state.StatusProvisioning,
-			SSHPort: state.DefaultSSHPort, Network: state.NetworkTailscale,
-			CreatedAt: time.Now(), UpdatedAt: time.Now(),
-		},
-		pub: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))),
-	}
-
-	if b.keyID, err = provider.KeyID(b.pub); err != nil {
-		e.t.Fatalf("KeyID: %v", err)
-	}
-
-	return b
+// existing returns the request for acting on b as it exists.
+func (e *env) existing(b *provider.Box) provider.Request {
+	return provider.Request{Box: b, Config: e.c.Config()}
 }
 
-// createdBox returns a box called "mybox" whose VM has been created.
-func (e *env) createdBox() *box {
-	e.t.Helper()
-
-	b := e.newBox("mybox")
-	e.mustUp(b.create(e))
-
-	return b
-}
-
-// existing returns the request for acting on the box as it exists.
-func (b *box) existing(e *env) provider.Request {
-	return provider.Request{Box: b.st, Config: e.c.Config(), SSHPublicKey: b.pub, KeyID: b.keyID}
-}
-
-// create returns the request for creating the box's VM.
-func (b *box) create(e *env) provider.Request {
-	req := b.existing(e)
+// create returns the request for creating b's VM.
+func (e *env) create(b *provider.Box) provider.Request {
+	req := e.existing(b)
 	req.UserData = provider.NewSecret("#cloud-config\n")
 	req.TailscaleAuthKey = provider.NewSecret("tskey-auth-conformance")
 
 	return req
+}
+
+// find returns the box called name, as Find finds it, failing the test if
+// Find fails.
+func (e *env) find(name string) *provider.Box {
+	e.t.Helper()
+
+	b, err := e.p.Find(e.ctx, e.c.Config(), name)
+	if err != nil {
+		e.t.Fatalf("Find(%s): %v", name, err)
+	}
+
+	return b
+}
+
+// found returns the box called name, which must exist.
+func (e *env) found(name string) *provider.Box {
+	e.t.Helper()
+
+	b := e.find(name)
+	if b == nil {
+		e.t.Fatalf("Find(%s) found nothing", name)
+	}
+
+	return b
+}
+
+// createdBox creates the box called name, and returns it as Find finds it.
+func (e *env) createdBox(name string) *provider.Box {
+	e.t.Helper()
+
+	e.mustUp(e.create(e.newBox(name)))
+
+	return e.found(name)
 }
 
 func (e *env) mustUp(req provider.Request) {
@@ -299,325 +226,187 @@ func (e *env) mustDelete(req provider.Request) {
 	}
 }
 
-// expectVM checks the state of the box's VM in the cloud and as recorded. A
-// running box of a provider with a cloud firewall has a public address, which
-// the firewall protects; one without, reached only over the tailnet, has none.
-func (e *env) expectVM(b *box, want VMState) {
+// expect checks the state of the VM of the box "mybox" in the cloud, and the
+// box's status as Find reports it, and returns the box as Find found it.
+func (e *env) expect(vm VMState, status string) *provider.Box {
 	e.t.Helper()
 
-	if got := e.c.VM(e.t, b.st); got != want {
-		e.t.Errorf("VM is %s, want %s", got, want)
+	if got := e.c.VM(e.t, "mybox"); got != vm {
+		e.t.Errorf("VM is %s, want %s", got, vm)
 	}
 
-	switch want {
-	case VMRunning:
-		if b.st.Status != state.StatusUp || (e.fw != nil) != (b.st.IP != "") {
-			e.t.Errorf("box recorded as %q at %q, want up, with a public address if it has a firewall",
-				b.st.Status, b.st.IP)
-		}
-	case VMStopped:
-		if b.st.Status != state.StatusDown {
-			e.t.Errorf("box recorded as %q, want down", b.st.Status)
-		}
+	b := e.found("mybox")
+	if b.Status != status {
+		e.t.Errorf("Find reports the box %q, want %q", b.Status, status)
 	}
+
+	if (b.VMID == "") != (vm == VMAbsent) {
+		e.t.Errorf("Find reports VMID %q for a VM that is %s", b.VMID, vm)
+	}
+
+	return b
 }
 
-// expectStatus checks what Status reports for the box.
-func (e *env) expectStatus(b *box, want string) {
-	e.t.Helper()
-
-	if err := e.p.Status(e.ctx, b.existing(e)); err != nil {
-		e.t.Fatalf("Status: %v", err)
-	}
-
-	if b.st.Status != want {
-		e.t.Errorf("Status reported %q, want %q", b.st.Status, want)
-	}
-}
-
-func testCreate(e *env) {
-	b := e.createdBox()
-
-	e.expectVM(b, VMRunning)
-	e.expectStatus(b, state.StatusUp)
-
-	if !e.c.HasResources(e.t, b.st.Name, b.keyID) {
-		e.t.Error("the box's resources are not marked as created for its key pair")
-	}
-
-	if len(b.st.ProviderData) == 0 {
-		e.t.Error("nothing was recorded about the box's resources")
-	}
-}
-
-// testCreateCheckpoints covers a create killed outright (SIGKILL), which
-// saves nothing on its way out: whatever is on disk then is all a later
-// command has to find what the create made. So whenever the create changes
-// something in the cloud, everything it has recorded so far -- the account
-// it creates the box in, its resources' IDs -- has been saved through the
-// request's Checkpoint, and all of it once Up returns. That holds for a
-// rebuild too.
-func testCreateCheckpoints(e *env) {
-	for _, rebuild := range []bool{false, true} {
-		b := e.newBox("checkpoints-" + strconv.FormatBool(rebuild))
-
-		if rebuild {
-			e.mustUp(b.create(e))
-			e.mustDestroyVM(b.existing(e))
-		}
-
-		// The caller saved the box before calling Up.
-		var (
-			mu          sync.Mutex
-			saved       = maps.Clone(b.st.ProviderData)
-			checkpoints int
-			unsaved     []string
-		)
-
-		req := b.create(e)
-		req.Checkpoint = func() error {
-			mu.Lock()
-			defer mu.Unlock()
-
-			saved = maps.Clone(b.st.ProviderData)
-			checkpoints++
-
-			return nil
-		}
-
-		e.c.OnWrite(e.t, func() {
-			mu.Lock()
-			defer mu.Unlock()
-
-			if !maps.Equal(b.st.ProviderData, saved) {
-				unsaved = append(unsaved, fmt.Sprintf("recorded %v, saved %v", b.st.ProviderData, saved))
-			}
-		})
-
-		writes := e.c.Writes()
-		err := e.p.Up(e.ctx, req)
-
-		e.c.OnWrite(e.t, nil)
-
-		if err != nil {
-			e.t.Fatalf("Up (rebuild %v): %v", rebuild, err)
-		}
-
-		mu.Lock()
-
-		for _, u := range unsaved {
-			e.t.Errorf("rebuild %v: the create changed something in the cloud with what it recorded unsaved: %s",
-				rebuild, u)
-		}
-
-		if checkpoints == 0 || e.c.Writes() == writes {
-			e.t.Errorf("rebuild %v: the create saved the box %d times, over %d changes in the cloud; want both",
-				rebuild, checkpoints, e.c.Writes()-writes)
-		}
-
-		if !maps.Equal(b.st.ProviderData, saved) {
-			e.t.Errorf("rebuild %v: the create returned with %v recorded, but only %v saved",
-				rebuild, b.st.ProviderData, saved)
-		}
-
-		mu.Unlock()
-	}
-}
-
-// testCreateCheckpointFails covers a create whose Checkpoint fails, at each
-// point the create calls it in turn: it stops there, with the failure, and
-// changes nothing more in the cloud, whose changes would be unrecorded.
-func testCreateCheckpointFails(e *env) {
-	errCheckpoint := errors.New("injected checkpoint failure")
-
-	for n := 1; ; n++ {
-		if n > 20 {
-			e.t.Fatal("the create saved the box more than 20 times")
-		}
-
-		b := e.newBox("checkpoint-" + strconv.Itoa(n))
-
-		var calls, writesAtFailure int
-
-		req := b.create(e)
-		req.Checkpoint = func() error {
-			calls++
-
-			if calls < n {
-				return nil
-			}
-
-			writesAtFailure = e.c.Writes()
-
-			return errCheckpoint
-		}
-
-		err := e.p.Up(e.ctx, req)
-
-		// The create saved the box fewer than n times, and finished.
-		if calls < n {
-			if err != nil {
-				e.t.Fatalf("Up: %v", err)
-			}
-
-			if n == 1 {
-				e.t.Error("the create never saved the box")
-			}
-
-			return
-		}
-
-		if !errors.Is(err, errCheckpoint) {
-			e.t.Errorf("Up with checkpoint %d failing = %v, want the failure", n, err)
-		}
-
-		if calls != n {
-			e.t.Errorf("Up saved the box %d more times after checkpoint %d failed", calls-n, n)
-		}
-
-		if e.c.Writes() != writesAtFailure {
-			e.t.Errorf("Up changed something in the cloud after checkpoint %d failed", n)
-		}
-	}
-}
-
-// operation is something a provider does to a box's resources, called as
-// the CLI calls it with req, the request for the box as it exists.
-type operation struct {
+// operations are the operations that act on a box as it was found.
+var operations = []struct {
 	name string
-	run  func(e *env, req provider.Request) error
-
-	// firewall marks an operation on the box's firewall, which only a
-	// provider with one supports.
-	firewall bool
+	run  func(e *env, b *provider.Box) error
+}{
+	{"resuming Up", func(e *env, b *provider.Box) error { return e.p.Up(e.ctx, e.existing(b)) }},
+	{"creating Up", func(e *env, b *provider.Box) error { return e.p.Up(e.ctx, e.create(b)) }},
+	{"Down", func(e *env, b *provider.Box) error { return e.p.Down(e.ctx, e.existing(b)) }},
+	{"DestroyVM", func(e *env, b *provider.Box) error { return e.p.DestroyVM(e.ctx, e.existing(b)) }},
+	{"Delete", func(e *env, b *provider.Box) error { return e.p.Delete(e.ctx, e.existing(b)) }},
+	{"CheckRebuild", func(e *env, b *provider.Box) error { return e.p.CheckRebuild(e.ctx, e.create(b)) }},
 }
 
-// operations are every operation that acts on a box's resources.
-var operations = []operation{
-	{"resuming Up", func(e *env, req provider.Request) error { return e.p.Up(e.ctx, req) }, false},
-	{"creating Up", func(e *env, req provider.Request) error {
-		req.UserData = provider.NewSecret("#cloud-config\n")
+// testCreate covers creating a box: Find then finds it, up, with the profile
+// it was created with.
+func testCreate(e *env) {
+	b := e.newBox("mybox")
+	e.mustUp(e.create(b))
 
-		return e.p.Up(e.ctx, req)
-	}, false},
-	{"Down", func(e *env, req provider.Request) error { return e.p.Down(e.ctx, req) }, false},
-	{"DestroyVM", func(e *env, req provider.Request) error { return e.p.DestroyVM(e.ctx, req) }, false},
-	{"Delete", func(e *env, req provider.Request) error { return e.p.Delete(e.ctx, req) }, false},
-	{"Status", func(e *env, req provider.Request) error { return e.p.Status(e.ctx, req) }, false},
-	{"AllowSSH", func(e *env, req provider.Request) error {
-		_, err := provider.AllowSSH(e.ctx, e.fw, req, "192.0.2.1")
-
-		return err
-	}, true},
-	{"RevokeSSH", func(e *env, req provider.Request) error {
-		_, err := provider.RevokeSSH(e.ctx, e.fw, req, rangeA)
-
-		return err
-	}, true},
-	{"RevokeAllSSH", func(e *env, req provider.Request) error {
-		_, err := provider.RevokeAllSSH(e.ctx, e.fw, req)
-
-		return err
-	}, true},
-	{"ListSSHRules", func(e *env, req provider.Request) error {
-		_, err := provider.ListSSHRules(e.ctx, e.fw, req)
-
-		return err
-	}, true},
-}
-
-// operations returns the operations the provider supports: all of them, or,
-// for a provider without a firewall, all but the firewall's.
-func (e *env) operations() []operation {
-	if e.fw != nil {
-		return operations
+	if b.Status != provider.StatusUp || b.VMID == "" {
+		e.t.Errorf("Up left the box %q with VMID %q, want it up, with its VM's", b.Status, b.VMID)
 	}
 
-	return slices.DeleteFunc(slices.Clone(operations), func(op operation) bool { return op.firewall })
+	found := e.expect(VMRunning, provider.StatusUp)
+
+	if found.Name != "mybox" || found.Provider != e.p.Name() || found.Profile != "python" || found.VMID != b.VMID {
+		e.t.Errorf("Find = %+v, want mybox of %s, with profile python and VMID %q", found, e.p.Name(), b.VMID)
+	}
+
+	if !e.c.HasResources(e.t, "mybox") {
+		e.t.Error("the box's resources are not labeled as the box's")
+	}
 }
 
-// expectRefused runs every operation on the box with req, but those named in
-// except, and checks that each fails with an error matching want, having
-// changed nothing: in the cloud, or in the box's record.
-func (e *env) expectRefused(b *box, req provider.Request, want error, except ...string) {
-	e.t.Helper()
+// testFindTellsBoxesApart covers two boxes in one account: each is found by
+// its own name, and List finds both, sorted.
+func testFindTellsBoxesApart(e *env) {
+	two, one := e.createdBox("two"), e.createdBox("one")
 
-	writes := e.c.Writes()
-	before := *b.st
-	before.ProviderData = maps.Clone(b.st.ProviderData)
+	if one.VMID == two.VMID {
+		e.t.Errorf("both boxes have VM %q", one.VMID)
+	}
 
-	for _, op := range e.operations() {
-		if slices.Contains(except, op.name) {
-			continue
-		}
+	boxes, err := e.p.List(e.ctx, e.c.Config())
+	if err != nil {
+		e.t.Fatalf("List: %v", err)
+	}
 
-		if err := op.run(e, req); !errors.Is(err, want) {
-			e.t.Errorf("%s: error = %v, want %v", op.name, err, want)
+	var names []string
+
+	for _, b := range boxes {
+		names = append(names, b.Name)
+
+		if b.Status != provider.StatusUp || b.Provider != e.p.Name() {
+			e.t.Errorf("List reports %s as %q of %q, want up, of %s", b.Name, b.Status, b.Provider, e.p.Name())
 		}
 	}
 
-	if e.c.Writes() != writes {
-		e.t.Errorf("refused operations changed something in the cloud")
-	}
-
-	if b.st.Status != before.Status || b.st.IP != before.IP || !maps.Equal(b.st.ProviderData, before.ProviderData) {
-		e.t.Errorf("refused operations changed the box's record to %+v, from %+v", b.st, &before)
+	if !slices.Equal(names, []string{"one", "two"}) {
+		e.t.Errorf("List = %v, want one and two", names)
 	}
 }
 
-// testCreateAgain covers a create request for a box whose VM exists, as when
-// a create is retried after its VM was made: the VM is resumed, not built
-// again.
-func testCreateAgain(e *env) {
-	b := e.createdBox()
-	e.c.StopVM(e.t, b.st)
+// testNoBox covers a box with no resources: Find finds nothing, and a
+// resuming Up asks for a create, having changed nothing.
+func testNoBox(e *env) {
+	if b := e.find("mybox"); b != nil {
+		e.t.Errorf("Find in an empty account = %+v", b)
+	}
 
-	e.mustUp(b.create(e))
-	e.expectVM(b, VMRunning)
+	if err := e.p.Up(e.ctx, e.existing(e.newBox("mybox"))); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Errorf("resuming Up of a box that does not exist = %v, want ErrNeedsCreate", err)
+	}
+
+	if e.c.Writes() != 0 {
+		e.t.Error("resuming a box that does not exist changed something in the cloud")
+	}
 }
 
 // testDownAndResume covers stopping a box, which is safe to repeat, and
 // starting it again, which needs no create request.
 func testDownAndResume(e *env) {
-	b := e.createdBox()
+	b := e.createdBox("mybox")
 
-	e.mustDown(b.existing(e))
-	e.expectVM(b, VMStopped)
-	e.expectStatus(b, state.StatusDown)
+	e.mustDown(e.existing(b))
 
-	e.mustDown(b.existing(e))
-	e.expectVM(b, VMStopped)
+	if b.Status != provider.StatusDown {
+		e.t.Errorf("Down left the box %q, want down", b.Status)
+	}
 
-	e.mustUp(b.existing(e))
-	e.expectVM(b, VMRunning)
+	e.expect(VMStopped, provider.StatusDown)
+
+	e.mustDown(e.existing(b))
+
+	b = e.found("mybox")
+	e.mustUp(e.existing(b))
+
+	if b.Status != provider.StatusUp {
+		e.t.Errorf("Up left the box %q, want up", b.Status)
+	}
+
+	e.expect(VMRunning, provider.StatusUp)
+}
+
+// testResumeRunning covers 'up' of a box that is running: it is left
+// running, as it is.
+func testResumeRunning(e *env) {
+	b := e.createdBox("mybox")
+	vm := b.VMID
+
+	e.mustUp(e.existing(b))
+
+	if found := e.expect(VMRunning, provider.StatusUp); found.VMID != vm || b.VMID != vm {
+		e.t.Errorf("VMID = %q, found %q, want %q kept", b.VMID, found.VMID, vm)
+	}
+}
+
+// testCreateAgain covers a create request for a box whose VM exists, as
+// when a create is retried after its VM was made: the VM is resumed, not
+// built again.
+func testCreateAgain(e *env) {
+	b := e.createdBox("mybox")
+	vm := b.VMID
+
+	e.c.StopVM(e.t, "mybox")
+
+	b = e.found("mybox")
+	e.mustUp(e.create(b))
+
+	if found := e.expect(VMRunning, provider.StatusUp); found.VMID != vm {
+		e.t.Errorf("VMID = %q, want %q: the VM was built again", found.VMID, vm)
+	}
 }
 
 // testStoppedOutOfBand covers a VM stopped from the cloud's console: it is
-// reported stopped, stopping it again succeeds, and it can be started.
+// found stopped, stopping it again succeeds, and it can be started.
 func testStoppedOutOfBand(e *env) {
-	b := e.createdBox()
-	e.c.StopVM(e.t, b.st)
+	e.createdBox("mybox")
+	e.c.StopVM(e.t, "mybox")
 
-	e.expectStatus(b, state.StatusDown)
+	b := e.expect(VMStopped, provider.StatusDown)
 
-	e.mustDown(b.existing(e))
-	e.expectVM(b, VMStopped)
-
-	e.mustUp(b.existing(e))
-	e.expectVM(b, VMRunning)
+	e.mustDown(e.existing(b))
+	e.mustUp(e.existing(b))
+	e.expect(VMRunning, provider.StatusUp)
 }
 
 // testVMDeletedOutOfBand covers a VM deleted from the cloud's console. The
-// rest of the box is still there, so the box is in the right place and only
-// its VM is gone: resuming asks for a create, which builds a new one, and
-// stopping or destroying it has nothing to do.
+// rest of the box is there, and it is found incomplete: resuming asks for a
+// create, which builds a new VM, and stopping or destroying it has nothing
+// to do.
 func testVMDeletedOutOfBand(e *env) {
-	b := e.createdBox()
-	e.c.DeleteVM(e.t, b.st)
+	e.createdBox("mybox")
+	e.c.DeleteVM(e.t, "mybox")
+
+	b := e.expect(VMAbsent, provider.StatusIncomplete)
 
 	writes := e.c.Writes()
 
-	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+	if err := e.p.Up(e.ctx, e.existing(b)); !errors.Is(err, provider.ErrNeedsCreate) {
 		e.t.Fatalf("resuming Up: %v, want ErrNeedsCreate", err)
 	}
 
@@ -625,299 +414,184 @@ func testVMDeletedOutOfBand(e *env) {
 		e.t.Error("resuming a box without a VM changed something in the cloud")
 	}
 
-	e.mustDown(b.existing(e))
+	e.mustDown(e.existing(b))
+	e.mustDestroyVM(e.existing(b))
 
-	if b.st.Status != state.StatusDown {
-		e.t.Errorf("box recorded as %q after Down, want down", b.st.Status)
-	}
-
-	e.mustDestroyVM(b.existing(e))
-
-	e.mustUp(b.create(e))
-	e.expectVM(b, VMRunning)
+	e.mustUp(e.create(b))
+	e.expect(VMRunning, provider.StatusUp)
 }
 
 // testDestroyAndRebuild covers 'up --recreate': the VM goes, the rest of the
 // box stays, and a create request builds the VM again.
 func testDestroyAndRebuild(e *env) {
-	b := e.createdBox()
+	b := e.createdBox("mybox")
 
-	e.mustDestroyVM(b.existing(e))
-	e.expectVM(b, VMAbsent)
+	e.mustDestroyVM(e.existing(b))
 
-	if !e.c.HasResources(e.t, b.st.Name, b.keyID) {
-		e.t.Error("DestroyVM deleted more than the VM")
+	if b.VMID != "" {
+		e.t.Errorf("VMID = %q once the VM was destroyed, want it cleared", b.VMID)
 	}
 
-	e.mustDestroyVM(b.existing(e))
+	e.expect(VMAbsent, provider.StatusIncomplete)
 
-	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
+	e.mustDestroyVM(e.existing(b))
+
+	if err := e.p.Up(e.ctx, e.existing(b)); !errors.Is(err, provider.ErrNeedsCreate) {
 		e.t.Fatalf("resuming Up after DestroyVM: %v, want ErrNeedsCreate", err)
 	}
 
-	e.mustUp(b.create(e))
-	e.expectVM(b, VMRunning)
+	e.mustUp(e.create(b))
+	e.expect(VMRunning, provider.StatusUp)
 }
 
 // testDelete covers deleting a box, which is safe to repeat.
 func testDelete(e *env) {
-	b := e.createdBox()
+	b := e.createdBox("mybox")
 
-	e.mustDelete(b.existing(e))
-	e.expectVM(b, VMAbsent)
+	e.mustDelete(e.existing(b))
 
-	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
+	if e.c.HasResources(e.t, "mybox") {
 		e.t.Error("Delete left some of the box's resources")
 	}
 
-	e.mustDelete(b.existing(e))
+	if found := e.find("mybox"); found != nil {
+		e.t.Errorf("Find after Delete = %+v", found)
+	}
+
+	e.mustDelete(e.existing(b))
 }
 
-// testDeleteFindsUnrecorded covers a create cut short by a forced exit, which
-// saves none of what it made: Delete must still find the box's resources by
-// what marks them as the box's, or they are left running and billed.
-func testDeleteFindsUnrecorded(e *env) {
-	b := e.createdBox()
-	b.st.ProviderData = nil
+// testIncompleteBox covers a box whose create was cut short, or whose VM was
+// destroyed to rebuild it: it is stopped, as it is, and deleted, all of it.
+func testIncompleteBox(e *env) {
+	b := e.createdBox("mybox")
+	e.mustDestroyVM(e.existing(b))
 
-	e.mustDelete(b.existing(e))
+	b = e.found("mybox")
 
-	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
-		e.t.Error("Delete left the box's unrecorded resources")
+	writes := e.c.Writes()
+
+	e.mustDown(e.existing(b))
+
+	if e.c.Writes() != writes {
+		e.t.Error("stopping a box without a VM changed something in the cloud")
+	}
+
+	e.mustDelete(e.existing(b))
+
+	if e.c.HasResources(e.t, "mybox") {
+		e.t.Error("Delete left some of the incomplete box's resources")
 	}
 }
 
-// testKeyIdentityRequired covers a request that does not say which key pair
-// the box has. The key is what tells the box's resources from those of a box
-// of the same name on another machine; without it, any operation could act
-// on that box's. Every operation refuses, before it changes anything.
-func testKeyIdentityRequired(e *env) {
-	b := e.createdBox()
+// testStaleBox covers a box found before its VM was deleted, and a new one
+// made, as by another machine's 'codebox up'. Operations act on what Find
+// found, and nothing found since: stopping or destroying the box as it was
+// found leaves the new VM alone.
+func testStaleBox(e *env) {
+	stale := e.createdBox("mybox")
 
-	if e.fw != nil {
-		e.mustAllow(b, rangeA, true)
+	e.c.DeleteVM(e.t, "mybox")
+	e.mustUp(e.create(e.found("mybox")))
+
+	vm := e.found("mybox").VMID
+
+	_ = e.p.Down(e.ctx, e.existing(stale))      //nolint:errcheck // Either outcome; only the VM matters.
+	_ = e.p.DestroyVM(e.ctx, e.existing(stale)) //nolint:errcheck // Either outcome; only the VM matters.
+
+	if found := e.expect(VMRunning, provider.StatusUp); found.VMID != vm {
+		e.t.Errorf("VMID = %q, want the new VM, %q, untouched", found.VMID, vm)
 	}
-
-	for _, keyID := range []string{"", "not-a-key-id"} {
-		req := b.existing(e)
-		req.KeyID = keyID
-
-		e.expectRefused(b, req, provider.ErrNoKeyID)
-	}
-
-	e.expectVM(b, VMRunning)
 }
 
-// otherKeyID is the key ID of a box of the same name on another machine.
-const otherKeyID = "0123456789abcdef"
-
-// testNotOwnedRefused covers resources the box recorded that are no longer
-// marked as its own: the box's resources were deleted and their names taken
-// by a box of the same name on another machine, or their marks were
-// removed. Acting on them would act on that other box -- start or stop its
-// VM, delete it, open or close its firewall -- so every operation refuses,
-// having changed nothing.
+// testNotOwnedRefused covers resources found as the box's that are no longer
+// labeled as its own when an operation comes to act on them: the box's
+// resources were deleted and their names taken by another box, or their
+// labels changed. Acting on them would act on that other box, so every
+// operation refuses, having changed nothing.
 func testNotOwnedRefused(e *env) {
-	for _, keyID := range []string{otherKeyID, ""} {
-		b := e.newBox("mybox-" + strconv.Itoa(len(keyID)))
-		e.mustUp(b.create(e))
-
-		if e.fw != nil {
-			e.mustAllow(b, rangeA, true)
-		}
-
-		e.c.GiveToAnotherBox(e.t, b.st, keyID)
-
-		e.expectRefused(b, b.existing(e), provider.ErrNotOwned)
-
-		if keyID != "" && !e.c.HasResources(e.t, b.st.Name, keyID) {
-			e.t.Error("another box's resources were deleted")
-		}
-
-		if e.c.VM(e.t, b.st) != VMRunning {
-			e.t.Error("another box's VM was stopped or deleted")
-		}
-	}
-}
-
-// testNothingFoundRefused covers a box none of whose recorded resources
-// exist, as when the provider's credentials are for another account. Taking
-// that as the box being gone would create a duplicate VM, or forget one that
-// is still running, so every operation refuses, having changed nothing --
-// except a create, which is how the box is deliberately created afresh.
-func testNothingFoundRefused(e *env) {
-	b := e.createdBox()
-	e.c.DeleteEverything(e.t, b.st)
-
-	e.expectRefused(b, b.existing(e), provider.ErrNothingFound, "creating Up")
-
-	e.mustUp(b.create(e))
-	e.expectVM(b, VMRunning)
-
-	if !e.c.HasResources(e.t, b.st.Name, b.keyID) {
-		e.t.Error("the box was not created afresh")
-	}
-
-	e.mustDelete(b.existing(e))
-
-	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
-		e.t.Error("the box created afresh was not recorded: Delete left some of it")
-	}
-}
-
-// testUnrecordedFound covers a create cut short by a forced exit, which
-// saves none of what it made. Every operation finds the box's resources by
-// what marks them as the box's and records them: otherwise 'down' would
-// report a running VM stopped, '--recreate' would leave the old VM in place,
-// and 'up' could not find what it made.
-func testUnrecordedFound(e *env) {
-	forget := func(b *box) {
-		b.st.ProviderData = nil
-		b.st.Status = state.StatusProvisioning
-	}
-
-	resumed := e.newBox("resumed")
-	e.mustUp(resumed.create(e))
-	forget(resumed)
+	b := e.createdBox("mybox")
+	e.c.GiveAway(e.t, "mybox")
 
 	writes := e.c.Writes()
 
-	e.mustUp(resumed.existing(e))
-	e.expectVM(resumed, VMRunning)
-
-	if e.c.Writes() != writes {
-		e.t.Error("resuming the running VM changed something in the cloud")
-	}
-
-	stopped := e.newBox("stopped")
-	e.mustUp(stopped.create(e))
-	forget(stopped)
-
-	e.mustDown(stopped.existing(e))
-	e.expectVM(stopped, VMStopped)
-
-	destroyed := e.newBox("destroyed")
-	e.mustUp(destroyed.create(e))
-	forget(destroyed)
-
-	e.mustDestroyVM(destroyed.existing(e))
-	e.expectVM(destroyed, VMAbsent)
-
-	e.mustUp(destroyed.create(e))
-	e.expectVM(destroyed, VMRunning)
-
-	listed := e.newBox("listed")
-	e.mustUp(listed.create(e))
-
-	if e.fw != nil {
-		e.mustAllow(listed, rangeA, true)
-	}
-
-	forget(listed)
-
-	e.expectStatus(listed, state.StatusUp)
-
-	if e.fw != nil {
-		e.mustList(listed, rangeA)
-	}
-
-	for _, b := range []*box{resumed, stopped, destroyed, listed} {
-		if len(b.st.ProviderData) == 0 {
-			e.t.Errorf("%s's resources were not recorded again", b.st.Name)
-		}
-
-		e.mustDelete(b.existing(e))
-
-		if e.c.HasResources(e.t, b.st.Name, b.keyID) {
-			e.t.Errorf("Delete left some of %s's resources", b.st.Name)
-		}
-	}
-}
-
-// testBoxWithoutVM covers a box whose VM was deleted out of band. Its status
-// and its firewall, if it has one, are those of a VM it does not have, so each
-// asks for the VM to be created.
-func testBoxWithoutVM(e *env) {
-	b := e.createdBox()
-
-	if e.fw != nil {
-		e.mustAllow(b, rangeA, true)
-	}
-
-	e.c.DeleteVM(e.t, b.st)
-
-	writes := e.c.Writes()
-	asksForACreate := []string{"resuming Up", "Status", "AllowSSH", "RevokeSSH", "RevokeAllSSH", "ListSSHRules"}
-
-	for _, op := range e.operations() {
-		if !slices.Contains(asksForACreate, op.name) {
-			continue
-		}
-
-		if err := op.run(e, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
-			e.t.Errorf("%s = %v, want ErrNeedsCreate", op.name, err)
+	for _, op := range operations {
+		if err := op.run(e, b); !errors.Is(err, provider.ErrNotOwned) {
+			e.t.Errorf("%s: error = %v, want ErrNotOwned", op.name, err)
 		}
 	}
 
 	if e.c.Writes() != writes {
-		e.t.Error("operations on a box without a VM changed something in the cloud")
+		e.t.Error("refused operations changed something in the cloud")
+	}
+
+	if e.c.VM(e.t, "someone-else") != VMRunning {
+		e.t.Error("another box's VM was stopped or deleted")
+	}
+
+	if found := e.find("mybox"); found != nil {
+		e.t.Errorf("Find = %+v for a box whose resources are another's", found)
 	}
 }
 
-// testNothingCreated covers a box whose create failed before it made
-// anything: there is nothing to stop, destroy or delete, which is not an
-// error, and resuming it asks for a create.
-func testNothingCreated(e *env) {
-	b := e.newBox("mybox")
+// testLegacy covers a box an earlier codebox created, which kept a record of
+// its resources on the machine that created it: Find refuses it, and List
+// reports it.
+func testLegacy(e *env) {
+	e.createdBox("mybox")
+	e.c.MakeLegacy(e.t, "mybox")
 
-	e.mustDown(b.existing(e))
-	e.mustDestroyVM(b.existing(e))
-
-	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
-		e.t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
+	if b, err := e.p.Find(e.ctx, e.c.Config(), "mybox"); !errors.Is(err, provider.ErrLegacy) {
+		e.t.Errorf("Find = %+v, %v; want ErrLegacy", b, err)
 	}
 
-	if err := e.p.Status(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
-		e.t.Errorf("Status = %v, want ErrNeedsCreate", err)
+	expectListed(e, "mybox", provider.StatusLegacy)
+}
+
+// testConflict covers a box two VMs claim, as two machines creating it at
+// once could leave it: which is the box's is not for codebox to guess, so
+// Find refuses it, and List reports it.
+func testConflict(e *env) {
+	e.createdBox("mybox")
+	e.c.Duplicate(e.t, "mybox")
+
+	if b, err := e.p.Find(e.ctx, e.c.Config(), "mybox"); !errors.Is(err, provider.ErrConflict) {
+		e.t.Errorf("Find = %+v, %v; want ErrConflict", b, err)
 	}
 
-	e.mustDelete(b.existing(e))
+	expectListed(e, "mybox", provider.StatusConflict)
+}
 
-	if e.c.Writes() != 0 {
-		e.t.Error("operations on a box with no resources changed something in the cloud")
+// expectListed checks that List reports the box name, and with status.
+func expectListed(e *env, name, status string) {
+	e.t.Helper()
+
+	boxes, err := e.p.List(e.ctx, e.c.Config())
+	if err != nil {
+		e.t.Fatalf("List: %v", err)
+	}
+
+	if len(boxes) != 1 || boxes[0].Name != name || boxes[0].Status != status {
+		e.t.Errorf("List = %v, want %s, %s", boxes, name, status)
 	}
 }
 
-// testSameNameElsewhere covers a box with the name of another machine's box,
-// whose resources have the names this box's would. They are not this box's,
-// so this box has none: its create is refused rather than take them over,
-// and the rest leave them alone, above all its VM.
-func testSameNameElsewhere(e *env) {
-	other := e.createdBox()
-	b := e.newBox(other.st.Name)
+// testOccupied covers a box whose create needs a name another resource has,
+// such as one of a box of the same name in someone else's codebox: it is not
+// the box's, and the create is refused before it changes anything.
+func testOccupied(e *env) {
+	if !e.c.Occupy(e.t, "mybox") {
+		e.t.Skip("the provider's creates need no fixed names")
+	}
 
 	writes := e.c.Writes()
 
-	if err := e.p.Up(e.ctx, b.create(e)); err == nil {
-		e.t.Error("Up created the box among another box's resources")
+	if err := e.p.Up(e.ctx, e.create(e.newBox("mybox"))); !errors.Is(err, provider.ErrForeign) {
+		e.t.Errorf("Up = %v, want ErrForeign", err)
 	}
-
-	if err := e.p.Up(e.ctx, b.existing(e)); !errors.Is(err, provider.ErrNeedsCreate) {
-		e.t.Errorf("resuming Up = %v, want ErrNeedsCreate", err)
-	}
-
-	e.mustDown(b.existing(e))
-	e.mustDestroyVM(b.existing(e))
-	e.mustDelete(b.existing(e))
 
 	if e.c.Writes() != writes {
-		e.t.Error("operations on the box changed another box's resources")
-	}
-
-	e.expectVM(other, VMRunning)
-
-	if !e.c.HasResources(e.t, other.st.Name, other.keyID) {
-		e.t.Error("another box's resources were deleted")
+		e.t.Error("the refused create changed something in the cloud")
 	}
 }
 
@@ -926,10 +600,10 @@ func testSameNameElsewhere(e *env) {
 // CheckRebuild must refuse such settings first, changing nothing -- and the
 // create must refuse them too, before it changes anything.
 func testCheckRebuild(e *env) {
-	b := e.createdBox()
+	b := e.createdBox("mybox")
 	writes := e.c.Writes()
 
-	if err := e.p.CheckRebuild(e.ctx, b.create(e)); err != nil {
+	if err := e.p.CheckRebuild(e.ctx, e.create(b)); err != nil {
 		e.t.Fatalf("CheckRebuild of the settings the box was created with: %v", err)
 	}
 
@@ -939,7 +613,7 @@ func testCheckRebuild(e *env) {
 	}
 
 	for name, cfg := range invalid {
-		req := b.create(e)
+		req := e.create(b)
 		req.Config = cfg
 
 		if err := e.p.CheckRebuild(e.ctx, req); err == nil {
@@ -951,13 +625,12 @@ func testCheckRebuild(e *env) {
 		e.t.Error("CheckRebuild changed something in the cloud")
 	}
 
-	e.expectVM(b, VMRunning)
-	e.mustDestroyVM(b.existing(e))
+	e.mustDestroyVM(e.existing(b))
 
 	writes = e.c.Writes()
 
 	for name, cfg := range invalid {
-		req := b.create(e)
+		req := e.create(e.found("mybox"))
 		req.Config = cfg
 
 		if err := e.p.Up(e.ctx, req); err == nil {
@@ -970,358 +643,73 @@ func testCheckRebuild(e *env) {
 	}
 }
 
-// testRebuildShared covers 'up --recreate' of a box whose firewall is
-// shared with something else, out of band. Creating the VM rewrites
-// codebox's rule to admit what the new VM is created with -- with
-// --no-tailscale, a public range -- and attaches the firewall to it, which
-// would change who can reach that something else, as 'firewall allow' will
-// not. CheckRebuild refuses it, before the VM is destroyed, and a create
-// refuses it before it changes anything.
-func testRebuildShared(e *env) {
-	b := e.createdBox()
-	e.fc.ShareFirewall(e.t, b.st)
-
-	req := b.create(e)
-	req.AllowedSSHCIDRs = []string{rangeA}
-
-	writes := e.c.Writes()
-
-	if err := e.p.CheckRebuild(e.ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
-		e.t.Errorf("CheckRebuild = %v, want ErrSharedFirewall", err)
-	}
-
-	if e.c.Writes() != writes {
-		e.t.Error("CheckRebuild changed something in the cloud")
-	}
-
-	e.expectVM(b, VMRunning)
-	e.expectFirewall(b, provider.FirewallShared)
-
-	// The VM goes all the same, as when the firewall is shared once
-	// CheckRebuild has passed: the create refuses too.
-	e.mustDestroyVM(b.existing(e))
-
-	writes = e.c.Writes()
-
-	if err := e.p.Up(e.ctx, req); !errors.Is(err, provider.ErrSharedFirewall) {
-		e.t.Errorf("creating Up = %v, want ErrSharedFirewall", err)
-	}
-
-	if e.c.Writes() != writes {
-		e.t.Error("a create behind a shared firewall changed something in the cloud before refusing it")
-	}
-
-	e.expectVM(b, VMAbsent)
-}
-
 // testVMIdentity covers what tells a box's VMs apart: a VM stopped and started
 // is the same VM, and keeps its identity; one rebuilt, even with the same
-// settings, is not, and gets a new one. Waiting for SSH relies on it, to
-// tell whether the VM it reached is the one the box still has.
+// settings, is not, and gets a new one.
 func testVMIdentity(e *env) {
-	b := e.createdBox()
+	b := e.createdBox("mybox")
 
-	first := b.st.VMID
+	first := b.VMID
 	if first == "" {
-		e.t.Fatal("the VM's identity was not recorded when it was created")
+		e.t.Fatal("Find reports no VMID for the box's VM")
 	}
 
-	e.mustDown(b.existing(e))
-	e.mustUp(b.existing(e))
-	e.expectStatus(b, state.StatusUp)
+	e.mustDown(e.existing(b))
+	e.mustUp(e.existing(e.found("mybox")))
 
-	if b.st.VMID != first {
-		e.t.Errorf("VMID = %q after a stop and a start, want %q kept", b.st.VMID, first)
+	if found := e.found("mybox"); found.VMID != first {
+		e.t.Errorf("VMID = %q after a stop and a start, want %q kept", found.VMID, first)
 	}
 
-	e.mustDestroyVM(b.existing(e))
+	b = e.found("mybox")
+	e.mustDestroyVM(e.existing(b))
+	e.mustUp(e.create(b))
 
-	if b.st.VMID != "" {
-		e.t.Errorf("VMID = %q once the VM was destroyed, want it cleared", b.st.VMID)
+	if b.VMID == "" || b.VMID == first {
+		e.t.Errorf("VMID = %q after a rebuild, want a new one, not %q", b.VMID, first)
 	}
 
-	e.mustUp(b.create(e))
-
-	rebuilt := b.st.VMID
-	if rebuilt == "" || rebuilt == first {
-		e.t.Errorf("VMID = %q after a rebuild, want a new one, not %q", rebuilt, first)
-	}
-
-	// Found again when a forced exit left nothing recorded.
-	b.st.VMID, b.st.ProviderData = "", nil
-
-	e.mustUp(b.existing(e))
-
-	if b.st.VMID != rebuilt {
-		e.t.Errorf("VMID = %q for the VM found again, want %q", b.st.VMID, rebuilt)
+	if found := e.found("mybox"); found.VMID != b.VMID {
+		e.t.Errorf("Find reports VMID %q for the rebuilt VM, want %q", found.VMID, b.VMID)
 	}
 }
 
-// Source ranges the firewall scenarios allow.
-const (
-	rangeA = "203.0.113.7/32"
-	rangeB = "198.51.100.0/24"
-)
+// testProfile covers the profile a box was created with, which only its
+// resources record: what survives of the box when its VM is destroyed still
+// says it, and a rebuild with another profile records that one -- as soon
+// as the VM is destroyed, so that a rebuild cut short there is finished with
+// it, unless what survives cannot be relabeled (see ImmutableSurvivors).
+func testProfile(e *env) {
+	b := e.createdBox("mybox")
 
-func (e *env) allow(b *box, cidr string) (bool, error) {
-	return provider.AllowSSH(e.ctx, e.fw, b.existing(e), cidr)
-}
+	e.mustDestroyVM(e.existing(b))
 
-func (e *env) mustAllow(b *box, cidr string, wantAdded bool) {
-	e.t.Helper()
-
-	added, err := e.allow(b, cidr)
-	if err != nil || added != wantAdded {
-		e.t.Fatalf("AllowSSH(%s) = (%v, %v), want added %v", cidr, added, err, wantAdded)
-	}
-}
-
-func (e *env) revoke(b *box, cidr string) (bool, error) {
-	return provider.RevokeSSH(e.ctx, e.fw, b.existing(e), cidr)
-}
-
-func (e *env) mustRevoke(b *box, cidr string, wantRemoved bool) {
-	e.t.Helper()
-
-	removed, err := e.revoke(b, cidr)
-	if err != nil || removed != wantRemoved {
-		e.t.Fatalf("RevokeSSH(%s) = (%v, %v), want removed %v", cidr, removed, err, wantRemoved)
-	}
-}
-
-func (e *env) revokeAll(b *box) ([]string, error) {
-	removed, err := provider.RevokeAllSSH(e.ctx, e.fw, b.existing(e))
-	slices.Sort(removed)
-
-	return removed, err
-}
-
-// expectFirewall checks what ListSSHRules reports for the box's firewall.
-func (e *env) expectFirewall(b *box, attachment provider.Attachment, sources ...string) {
-	e.t.Helper()
-
-	st, err := provider.ListSSHRules(e.ctx, e.fw, b.existing(e))
-	if err != nil {
-		e.t.Fatalf("ListSSHRules: %v", err)
+	if found := e.found("mybox"); found.Profile != "python" {
+		e.t.Errorf("Find reports profile %q once the VM was destroyed, want python", found.Profile)
 	}
 
-	slices.Sort(st.Sources)
-	slices.Sort(sources)
+	b = e.found("mybox")
+	e.mustUp(e.create(b))
 
-	if st.Attachment != attachment || !slices.Equal(st.Sources, sources) {
-		e.t.Errorf("ListSSHRules = attachment %v, sources %v; want %v, %v", st.Attachment, st.Sources, attachment, sources)
-	}
-}
+	// A rebuild destroys the VM and creates the new one with one request,
+	// as 'up --recreate' does.
+	b = e.found("mybox")
+	b.Profile = "go"
+	e.mustDestroyVM(e.existing(b))
 
-// mustList checks that the box's firewall is attached to it, and that
-// codebox's rule admits exactly want.
-func (e *env) mustList(b *box, want ...string) {
-	e.t.Helper()
-
-	e.expectFirewall(b, provider.FirewallAttached, want...)
-}
-
-// testFirewallAllowRevokeList drives the firewall as 'codebox firewall' does.
-// Each operation reports whether it changed anything, and a range is the same
-// range whether given as an address or a prefix.
-func testFirewallAllowRevokeList(e *env) {
-	b := e.createdBox()
-
-	e.mustList(b)
-
-	e.mustAllow(b, "203.0.113.7", true)
-	e.mustAllow(b, rangeA, false)
-	e.mustAllow(b, rangeB, true)
-	e.mustList(b, rangeA, rangeB)
-
-	e.mustRevoke(b, "192.0.2.1", false)
-	e.mustRevoke(b, "203.0.113.7", true)
-	e.mustRevoke(b, rangeA, false)
-	e.mustList(b, rangeB)
-
-	e.mustAllow(b, rangeA, true)
-
-	if removed, err := e.revokeAll(b); err != nil || !slices.Equal(removed, []string{rangeB, rangeA}) {
-		e.t.Errorf("RevokeAllSSH = (%v, %v), want both ranges removed", removed, err)
+	want := "go"
+	if _, ok := e.c.(ImmutableSurvivors); ok {
+		want = "python"
 	}
 
-	if removed, err := e.revokeAll(b); err != nil || len(removed) != 0 {
-		e.t.Errorf("RevokeAllSSH again = (%v, %v), want nothing removed", removed, err)
+	if found := e.found("mybox"); found.Profile != want {
+		e.t.Errorf("Find reports profile %q once the VM was destroyed for a rebuild with go, want %s",
+			found.Profile, want)
 	}
 
-	e.mustList(b)
-}
+	e.mustUp(e.create(b))
 
-// testFirewallReattach covers a firewall detached from the box out of band.
-// It is listed as detached, with its rules, which apply to nothing. Allowing
-// a range it already holds adds nothing, but attaches it, since an allowance
-// in a firewall that protects nothing restricts nothing.
-func testFirewallReattach(e *env) {
-	b := e.createdBox()
-
-	e.mustAllow(b, rangeA, true)
-	e.fc.DetachFirewall(e.t, b.st)
-
-	e.expectFirewall(b, provider.FirewallDetached, rangeA)
-
-	e.mustAllow(b, rangeA, false)
-	e.mustList(b, rangeA)
-}
-
-// testFirewallMissing covers a box whose firewall was deleted out of band.
-// It is listed as missing, there is nothing to revoke, and allowing a range
-// creates a firewall that admits only it, attached to the box.
-func testFirewallMissing(e *env) {
-	b := e.createdBox()
-
-	e.mustAllow(b, rangeA, true)
-	e.fc.DetachFirewall(e.t, b.st)
-	e.fc.DeleteFirewall(e.t, b.st)
-
-	e.expectFirewall(b, provider.FirewallMissing)
-
-	e.mustRevoke(b, rangeA, false)
-
-	if removed, err := e.revokeAll(b); err != nil || len(removed) != 0 {
-		e.t.Errorf("RevokeAllSSH = (%v, %v), want nothing removed", removed, err)
-	}
-
-	e.mustAllow(b, rangeB, true)
-	e.mustList(b, rangeB)
-
-	// The new firewall is the box's, recorded as such.
-	e.mustRevoke(b, rangeB, true)
-	e.mustDelete(b.existing(e))
-
-	if e.c.HasResources(e.t, b.st.Name, b.keyID) {
-		e.t.Error("Delete left the new firewall")
-	}
-}
-
-// testFirewallShared covers the box's firewall attached to something else
-// too, out of band. Its rules decide who can reach that other thing, so no
-// operation changes them, nor attaches it; it is listed as shared.
-func testFirewallShared(e *env) {
-	b := e.createdBox()
-
-	e.mustAllow(b, rangeA, true)
-	e.fc.ShareFirewall(e.t, b.st)
-
-	writes := e.c.Writes()
-
-	for _, cidr := range []string{rangeA, rangeB} {
-		if added, err := e.allow(b, cidr); !errors.Is(err, provider.ErrSharedFirewall) || added {
-			e.t.Errorf("AllowSSH(%s) = (%v, %v), want ErrSharedFirewall", cidr, added, err)
-		}
-	}
-
-	if removed, err := e.revoke(b, rangeA); !errors.Is(err, provider.ErrSharedFirewall) || removed {
-		e.t.Errorf("RevokeSSH = (%v, %v), want ErrSharedFirewall", removed, err)
-	}
-
-	if removed, err := e.revokeAll(b); !errors.Is(err, provider.ErrSharedFirewall) || len(removed) != 0 {
-		e.t.Errorf("RevokeAllSSH = (%v, %v), want ErrSharedFirewall", removed, err)
-	}
-
-	if e.c.Writes() != writes {
-		e.t.Error("a shared firewall was changed")
-	}
-
-	e.expectFirewall(b, provider.FirewallShared, rangeA)
-}
-
-// testFirewallFailedWrite covers a change to the firewall's rules that
-// fails. It may have taken effect anyway -- the request may have been
-// carried out, and only the reply lost -- so it is reported as made, for a
-// caller granting access for a while to roll back.
-func testFirewallFailedWrite(e *env) {
-	b := e.createdBox()
-
-	e.mustAllow(b, rangeA, true)
-	e.fc.FailFirewallWrites(e.t)
-
-	if added, err := e.allow(b, rangeB); err == nil || !added {
-		e.t.Errorf("AllowSSH = (%v, %v), want it reported added, with the failure", added, err)
-	}
-
-	if removed, err := e.revoke(b, rangeA); err == nil || !removed {
-		e.t.Errorf("RevokeSSH = (%v, %v), want it reported removed, with the failure", removed, err)
-	}
-
-	if added, err := e.allow(b, rangeA); err != nil || added {
-		e.t.Errorf("AllowSSH of a range already allowed = (%v, %v), want nothing to write", added, err)
-	}
-}
-
-// testFirewallFailedAttach covers an allow that fails once it has written the
-// rule: it reports the rule as added, so a caller granting access for a while
-// knows to revoke it. One that adds nothing says so even when it fails, so
-// that caller does not revoke an allowance someone else made.
-func testFirewallFailedAttach(e *env) {
-	b := e.createdBox()
-
-	e.mustAllow(b, rangeA, true)
-	e.fc.DetachFirewall(e.t, b.st)
-	e.fc.FailFirewallAttach(e.t)
-
-	if added, err := e.allow(b, rangeB); err == nil || !added {
-		e.t.Errorf("AllowSSH of a new range = (%v, %v), want it added and the attach's failure", added, err)
-	}
-
-	if added, err := e.allow(b, rangeA); err == nil || added {
-		e.t.Errorf("AllowSSH of a range already allowed = (%v, %v), want nothing added and the attach's failure",
-			added, err)
-	}
-}
-
-// testFirewallRevokeRetried covers a revoke on a detached firewall whose
-// attach fails, retried. Where a VM with no firewall attached accepts all
-// traffic, the removal takes effect only once the firewall is attached, so
-// the revoke fails until it is -- the retry too, which finds nothing left to
-// remove -- and succeeds once it has attached it: a revoke never reports
-// success while the box is open to everyone. Where such a VM accepts none,
-// the firewall is left detached, and the revoke succeeds.
-func testFirewallRevokeRetried(e *env) {
-	b := e.createdBox()
-
-	e.mustAllow(b, rangeA, true)
-	e.fc.DetachFirewall(e.t, b.st)
-
-	st, err := provider.ListSSHRules(e.ctx, e.fw, b.existing(e))
-	if err != nil {
-		e.t.Fatalf("ListSSHRules: %v", err)
-	}
-
-	open := st.OpenWhenUnprotected
-
-	e.fc.FailFirewallAttach(e.t)
-
-	if removed, err := e.revoke(b, rangeA); !removed || (err != nil) != open {
-		e.t.Errorf("RevokeSSH with a failed attach = (%v, %v), want it removed, and a failure if and only if "+
-			"the VM is open without the firewall (%v)", removed, err, open)
-	}
-
-	if removed, err := e.revoke(b, rangeA); removed || (err != nil) != open {
-		e.t.Errorf("RevokeSSH retried while the attach fails = (%v, %v), want nothing removed, and a failure if "+
-			"and only if the VM is open without the firewall (%v)", removed, err, open)
-	}
-
-	if removed, err := e.revokeAll(b); len(removed) != 0 || (err != nil) != open {
-		e.t.Errorf("RevokeAllSSH while the attach fails = (%v, %v), want nothing removed, and a failure if and "+
-			"only if the VM is open without the firewall (%v)", removed, err, open)
-	}
-
-	e.fc.RestoreFirewallAttach(e.t)
-
-	e.mustRevoke(b, rangeA, false)
-
-	if open {
-		e.mustList(b)
-	} else {
-		e.expectFirewall(b, provider.FirewallDetached)
-	}
-
-	if removed, err := e.revokeAll(b); err != nil || len(removed) != 0 {
-		e.t.Errorf("RevokeAllSSH once the box is protected = (%v, %v), want nothing removed", removed, err)
+	if found := e.found("mybox"); found.Profile != "go" {
+		e.t.Errorf("Find reports profile %q for the rebuilt box, want go", found.Profile)
 	}
 }

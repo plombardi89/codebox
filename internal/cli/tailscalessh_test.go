@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,86 +22,14 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
-	"github.com/plombardi89/codebox/internal/datadir"
-	"github.com/plombardi89/codebox/internal/hostkey"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/sshkey"
-	"github.com/plombardi89/codebox/internal/state"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-// startTailscaleSSHServer runs an SSH server that, as Tailscale SSH does, logs
-// anyone in with no key, and presents hostKey. It answers the boot check with
-// what boot returns, which may block while the box is booting.
-func startTailscaleSSHServer(t *testing.T, hostKey ssh.Signer, boot func() (string, uint32)) *testSSHServer {
-	t.Helper()
-
-	cfg := &ssh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(hostKey)
-
-	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
-		switch command {
-		case bootCheck:
-			return boot()
-		case setupCheck:
-			return setUp()
-		}
-
-		return "", 0
-	})
-}
-
-// setUp is cloud-init's answer on a box it has set up.
-func setUp() (string, uint32) {
-	return `{"status": "done", "extended_status": "done", "errors": []}`, 0
-}
-
-// booted is a boot check's answer on a box that has finished booting.
-func booted() (string, uint32) { return "running\n", 0 }
-
-// asReady reports whether got are the commands a box is asked as it becomes
-// ready: the boot check, the setup check, then each of its services'
-// health, all at once.
-func asReady(got []string) bool {
-	want := readyChecks()
-
-	return len(got) == len(want) && slices.Equal(got[:2], want[:2]) &&
-		slices.Equal(slices.Sorted(slices.Values(got[2:])), slices.Sorted(slices.Values(want[2:])))
-}
-
-// readyChecks are the commands a ready box is asked: the boot check, the
-// setup check, then each of its services' health.
-func readyChecks() []string {
-	checks := []string{bootCheck, setupCheck}
-
-	for _, svc := range boxsetup.Services() {
-		checks = append(checks, serviceCheck(svc.Health))
-	}
-
-	return checks
-}
-
-// tailscaleSSHAccess is how a box reached with Tailscale SSH, from a test
-// server on port, is reached.
-func tailscaleSSHAccess(port int) sshconfig.Access {
-	return sshconfig.Access{Port: port, TailscaleSSH: true}
-}
-
-// noKey is the path of a key that does not exist.
-func noKey(t *testing.T) string {
-	t.Helper()
-
-	return filepath.Join(t.TempDir(), "id_ed25519")
-}
-
-// at127 is a box address lookup that finds the box on 127.0.0.1.
-func at127(context.Context) (string, error) { return "127.0.0.1", nil }
-
 // TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot: Tailscale SSH answers as
-// soon as the box is on the tailnet, so a box reached with it is ready only
-// once it has finished booting; one with a failed service has. No key is
-// read, or offered.
+// soon as the box is on the tailnet, so a box is ready only once it has
+// finished booting; one with a failed service has. No key is offered.
 func TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot(t *testing.T) {
 	for name, answer := range map[string]struct {
 		out    string
@@ -121,24 +50,18 @@ func TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot(t *testing.T) {
 				return answer.out, answer.status
 			})
 
-			hostKeys := hostkey.NewVerifier(t.TempDir(), "mybox")
-
-			host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostKeys, tailscaleSSHAccess(srv.port),
-				true, 5*time.Second, discardLog(), at127)
+			peer, err := waitForSSH(t.Context(), io.Discard, 5*time.Second, discardLog(), machineAt(t, srv))
 			if err != nil {
 				t.Fatalf("waitForSSH: %v", err)
 			}
 
-			if host != "127.0.0.1" || time.Since(start) < 100*time.Millisecond {
-				t.Errorf("ready at %q after %s, want 127.0.0.1 once the box has booted", host, time.Since(start))
+			if peer.Address() != "127.0.0.1" || time.Since(start) < 100*time.Millisecond {
+				t.Errorf("ready at %q after %s, want 127.0.0.1 once the box has booted", peer.Address(),
+					time.Since(start))
 			}
 
 			if got := srv.Commands(); !asReady(got) {
 				t.Errorf("the box was asked %q, want the boot check, then each service's", got)
-			}
-
-			if hostKeys.Unpinned() == nil {
-				t.Error("the host key the box presented was not checked")
 			}
 		})
 	}
@@ -183,8 +106,7 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 
 			srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { return tt.boot(stop) })
 
-			_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-				tailscaleSSHAccess(srv.port), true, 300*time.Millisecond, discardLog(), at127)
+			_, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
 			if err == nil || !strings.Contains(err.Error(), "SSH not ready after") || !tt.wantErr(err) {
 				t.Errorf("error = %v, want the box reported not ready, and why", err)
 			}
@@ -203,19 +125,18 @@ func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServe
 
 	t.Cleanup(func() { close(stop) })
 
-	cfg := &ssh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(newHostKey(t))
-
-	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
+	return serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, newHostKey(t), func(command string) (string, uint32) {
 		switch command {
 		case bootCheck:
 			return "running\n", 0
+		case markerCheck:
+			return "", 1
 		case setupCheck:
 			return setUp()
 		}
 
 		for _, svc := range blocked {
-			if command == serviceCheck(svc.Health) {
+			if command == serviceCheck(svc) {
 				started <- svc.Unit
 
 				<-stop
@@ -242,10 +163,8 @@ func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
 
 	log := slog.New(slog.NewTextHandler(&logged, nil))
 
-	host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), true, 300*time.Millisecond, log, at127)
-	if err != nil || host != "127.0.0.1" {
-		t.Fatalf("waitForSSH = %q, %v; want the box ready", host, err)
+	if _, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, log, machineAt(t, srv)); err != nil {
+		t.Fatalf("waitForSSH = %v; want the box ready", err)
 	}
 
 	if !strings.Contains(logged.String(), "not answering yet") || !strings.Contains(logged.String(), "opencode-serve.service") ||
@@ -276,8 +195,7 @@ func TestWaitForSSH_InterruptedWhileWaitingForServices(t *testing.T) {
 
 	var logged bytes.Buffer
 
-	_, err := waitForSSH(ctx, io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), true, time.Minute, slog.New(slog.NewTextHandler(&logged, nil)), at127)
+	_, err := waitForSSH(ctx, io.Discard, time.Minute, slog.New(slog.NewTextHandler(&logged, nil)), machineAt(t, srv))
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("waitForSSH = %v, want the interrupt", err)
 	}
@@ -360,12 +278,8 @@ func TestWaitForSSH_AStalledKeyExchangeIsReported(t *testing.T) {
 		_ = conn.Close()
 	})
 
-	host, port, _ := net.SplitHostPort(addr)
-	portNum, _ := strconv.Atoi(port)
-
-	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(portNum), true, 500*time.Millisecond, discardLog(),
-		func(context.Context) (string, error) { return host, nil })
+	_, err := waitForSSH(t.Context(), io.Discard, 500*time.Millisecond, discardLog(),
+		machineAtAddr(t, addr, newHostKey(t).PublicKey()))
 	if !errors.Is(err, errKeyExchangeStalled) || connections.Load() < 2 {
 		t.Errorf("waitForSSH = %v after %d connections, want the stall reported after the later failures",
 			err, connections.Load())
@@ -382,47 +296,9 @@ func TestWaitForSSH_AShortWaitIsShort(t *testing.T) {
 	srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { <-stop; return "", 0 })
 	start := time.Now()
 
-	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), true, 100*time.Millisecond, discardLog(), at127)
+	_, err := waitForSSH(t.Context(), io.Discard, 100*time.Millisecond, discardLog(), machineAt(t, srv))
 	if !errors.Is(err, errStillBooting) || time.Since(start) > 2*time.Second {
 		t.Errorf("waitForSSH = %v after %s, want the box still booting, at once", err, time.Since(start))
-	}
-}
-
-// TestWaitForSSH_KeyAuthChecksNoBoot: a box reached with its key, on sshd,
-// is ready once SSH logs in: codebox's sshd starts last.
-func TestWaitForSSH_KeyAuthChecksNoBoot(t *testing.T) {
-	env := newTestEnvWithBox(t)
-	sshDir := datadir.SSHDir(env.dataDir, "mybox")
-	srv := startSSHServer(t, sshDir)
-
-	if _, err := waitForSSH(t.Context(), io.Discard, sshkey.PrivateKeyPath(sshDir), hostkey.NewVerifier(sshDir, "mybox"),
-		sshconfig.Access{Port: srv.port}, true, 5*time.Second, discardLog(), at127); err != nil {
-		t.Fatalf("waitForSSH: %v", err)
-	}
-
-	if got := srv.Commands(); len(got) != 0 {
-		t.Errorf("the box was asked %q, want nothing", got)
-	}
-}
-
-func TestSSHAuth(t *testing.T) {
-	if auth, err := sshAuth(noKey(t), tailscaleSSHAccess(22)); auth != nil || err != nil {
-		t.Errorf("Tailscale SSH: auth = %v, err = %v; want no key, and none read", auth, err)
-	}
-
-	if _, err := sshAuth(noKey(t), sshconfig.Access{Port: 2222}); err == nil {
-		t.Error("key auth with no key: want an error")
-	}
-}
-
-func TestSSHNetwork(t *testing.T) {
-	if got := sshNetwork(tailscaleSSHAccess(22)); got != "tcp4" {
-		t.Errorf("Tailscale SSH network = %q, want tcp4", got)
-	}
-
-	if got := sshNetwork(sshconfig.Access{Port: 2222}); got != "tcp" {
-		t.Errorf("key auth network = %q, want tcp", got)
 	}
 }
 
@@ -506,7 +382,7 @@ func TestDialSSH_ReportsAStalledKeyExchange(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := &ssh.ClientConfig{
-				User:            state.DefaultUser,
+				User:            sshconfig.User,
 				HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // G106: a test server's key.
 				Timeout:         time.Second,
 			}
@@ -538,40 +414,19 @@ func TestDialSSH_ReportsAStalledKeyExchange(t *testing.T) {
 	}
 }
 
-// tailscaleSSHBox is a running box reached with Tailscale SSH, on a test
-// server on port, with no public address, as a local container has.
-func tailscaleSSHBox(port int) *state.Box {
-	box := tailnetBox(state.StatusUp)
-	box.IP = ""
-	box.TailscaleSSH = true
-	box.SSHPort = port
-
-	return box
-}
-
-// TestSSH_TailscaleSSHBox: 'codebox ssh' reaches a box with Tailscale SSH
-// with no key, which need not exist: it pins the box's host key, waiting for
-// the box to boot with --wait, and points the box's entry in ssh_config at
-// it, offering no key and connecting over IPv4.
-func TestSSH_TailscaleSSHBox(t *testing.T) {
-	fastPolling(t)
-
+// TestSSH_ReachesTheBoxsMachine: 'codebox ssh' reaches the box's machine on
+// the tailnet, with no key, waiting for the box to boot with --wait: it
+// records the machine's host keys, as the tailnet lists them, and points the
+// box's entry in ssh_config at it, offering no key and connecting over IPv4,
+// before it runs ssh, which connects to the machine's node alias.
+func TestSSH_ReachesTheBoxsMachine(t *testing.T) {
 	for name, args := range map[string][]string{
 		"without --wait": {"ssh", "mybox"},
 		"--wait":         {"ssh", "mybox", "--wait", "5s"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			reachAt127(t)
-
 			env := newTestEnv(t)
-			hostKey := newHostKey(t)
-			srv := startTailscaleSSHServer(t, hostKey, booted)
-
-			writeExistingBox(t, env, tailscaleSSHBox(srv.port))
-
-			if err := os.Remove(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
-				t.Fatalf("removing the box's private key: %v", err)
-			}
+			srv := env.readyBox(t, "mybox", "n1")
 
 			var ran []string
 
@@ -581,12 +436,14 @@ func TestSSH_TailscaleSSHBox(t *testing.T) {
 				t.Fatalf("%v: %v", args, err)
 			}
 
-			if ran == nil {
-				t.Fatal("ssh was not run")
+			if len(ran) == 0 || ran[len(ran)-1] != sshconfig.NodeAlias("mybox", "n1") {
+				t.Fatalf("ssh ran with %q, want the machine's node alias", ran)
 			}
 
-			if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
-				t.Errorf("known_hosts = %q, want the box's key pinned: %q", got, want)
+			hosts, err := os.ReadFile(sshconfig.KnownHostsPath(env.dataDir))
+			if want := sshconfig.NodeAlias("mybox", "n1") + " " + authorizedKey(srv.hostKey) + "\n"; err != nil ||
+				string(hosts) != want {
+				t.Errorf("known_hosts = %q (%v), want the machine's key: %q", hosts, err, want)
 			}
 
 			got := srv.Commands()
@@ -600,8 +457,7 @@ func TestSSH_TailscaleSSHBox(t *testing.T) {
 			}
 
 			for _, want := range []string{
-				"Port " + strconv.Itoa(srv.port) + "\n", "PubkeyAuthentication no\n", "AddressFamily inet\n",
-				"IdentitiesOnly yes\n",
+				"Port 22\n", "PubkeyAuthentication no\n", "AddressFamily inet\n", "IdentitiesOnly yes\n",
 			} {
 				if !strings.Contains(string(entry), want) {
 					t.Errorf("ssh_config = %q, want %q", entry, want)
@@ -615,114 +471,56 @@ func TestSSH_TailscaleSSHBox(t *testing.T) {
 	}
 }
 
-// TestExplainUnreachable_NoBreakGlassWithoutAPublicAddress: the break-glass
-// path opens public SSH to the box's public address, so it is not suggested
-// for a box that has none.
-func TestExplainUnreachable_NoBreakGlassWithoutAPublicAddress(t *testing.T) {
-	err := explainUnreachable(tailscaleSSHBox(22), tailnet.ErrPeerNotOnline)
+// TestExplainUnreachable_SaysWhyTheBoxIsNotOnTheTailnet: a box is reached
+// over the tailnet alone, so that is what an unreachable one's error is
+// about.
+func TestExplainUnreachable_SaysWhyTheBoxIsNotOnTheTailnet(t *testing.T) {
+	err := explainUnreachable("mybox", tailnet.ErrPeerNotOnline)
 
-	if !strings.Contains(err.Error(), "not on the tailnet") || strings.Contains(err.Error(), "firewall allow") {
-		t.Errorf("error = %q, want the hint about the tailnet and no break-glass path", err)
+	if !strings.Contains(err.Error(), "not on the tailnet") || !strings.Contains(err.Error(), "codebox up mybox") {
+		t.Errorf("error = %q, want the hint about the tailnet, and how to start the box", err)
 	}
 
-	if err := explainUnreachable(tailnetBox(state.StatusUp), tailnet.ErrPeerNotOnline); !strings.Contains(
-		err.Error(), "codebox firewall allow mybox") {
-		t.Errorf("error = %q for a box with a public address, want the break-glass path", err)
+	if err := explainUnreachable("mybox", tailnet.ErrUntagged); !strings.Contains(err.Error(), tailnet.TagEnv) {
+		t.Errorf("error = %q, want the box tag's variable named", err)
 	}
 }
 
-// TestUp_TailscaleSSHIsChosenWithTheVM: a tailnet box of a provider that runs
-// Tailscale SSH is reached with it, on port 22; a box it makes reachable
-// over its public address, with its key, on sshd. A rebuild chooses afresh.
-func TestUp_TailscaleSSHIsChosenWithTheVM(t *testing.T) {
-	const cidr = "203.0.113.0/24"
-
+// TestUp_EveryBoxIsReachedWithTailscaleSSH: a box's cloud-init enables
+// Tailscale SSH, whether the box is new or rebuilt.
+func TestUp_EveryBoxIsReachedWithTailscaleSSH(t *testing.T) {
 	for name, tt := range map[string]struct {
-		existing *state.Box
+		existing bool
 		args     []string
-		wantTS   bool
-		wantPort int
 	}{
-		"new tailnet box": {
-			args: []string{"up", "mybox"}, wantTS: true, wantPort: state.TailscaleSSHPort,
-		},
-		"new public box": {
-			args: []string{"up", "mybox", "--no-tailscale", "--ssh-allow-cidr", cidr}, wantPort: state.DefaultSSHPort,
-		},
-		"rebuilt on the tailnet": {
-			existing: tailscaleSSHBox(state.TailscaleSSHPort),
-			args:     []string{"up", "mybox", "--recreate", "--yes"}, wantTS: true, wantPort: state.TailscaleSSHPort,
-		},
-		"rebuilt public": {
-			existing: tailscaleSSHBox(state.TailscaleSSHPort),
-			args:     []string{"up", "mybox", "--recreate", "--yes", "--no-tailscale", "--ssh-allow-cidr", cidr},
-			wantPort: state.DefaultSSHPort,
-		},
+		"new":     {args: []string{"up", "mybox"}},
+		"rebuilt": {existing: true, args: []string{"up", "mybox", "--recreate", "--yes"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
 			env := newTestEnv(t)
-			env.provider.tailscaleSSH = true
 
-			if tt.existing != nil {
-				writeExistingBox(t, env, tt.existing)
+			if tt.existing {
+				env.provider.addBox("mybox", provider.StatusUp)
 			}
 
 			if err := env.run(append(tt.args, "--wait", "0")...); err != nil {
 				t.Fatalf("%v: %v", tt.args, err)
 			}
 
-			st := loadState(t, env, "mybox")
-			if st.TailscaleSSH != tt.wantTS || st.SSHPort != tt.wantPort {
-				t.Errorf("TailscaleSSH = %v on port %d, want %v on %d", st.TailscaleSSH, st.SSHPort, tt.wantTS, tt.wantPort)
-			}
-
-			// The VM's cloud-init enables Tailscale SSH as the box is reached.
 			reqs := env.provider.upRequests
-			if userData := reqs[len(reqs)-1].UserData.Reveal(); strings.Contains(userData, "--ssh=true") != tt.wantTS {
-				t.Errorf("cloud-init enables Tailscale SSH: %v, want %v", !tt.wantTS, tt.wantTS)
-			}
-
-			if !tt.wantTS {
-				return
-			}
-
-			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
-			if err != nil {
-				t.Fatalf("reading ssh_config: %v", err)
-			}
-
-			if !strings.Contains(string(entry), "Port 22\n") || !strings.Contains(string(entry), "PubkeyAuthentication no\n") {
-				t.Errorf("ssh_config = %q, want the box reached with Tailscale SSH", entry)
+			if userData := reqs[len(reqs)-1].UserData.Reveal(); !strings.Contains(userData, " --ssh ") {
+				t.Error("cloud-init does not enable Tailscale SSH")
 			}
 		})
 	}
 }
 
-// TestUp_KeyAuthProviderKeepsSSHD: a provider that does not run Tailscale SSH
-// has its tailnet boxes reached with their key, on sshd.
-func TestUp_KeyAuthProviderKeepsSSHD(t *testing.T) {
-	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
-	env := newTestEnv(t)
-
-	if err := env.run("up", "mybox", "--wait", "0"); err != nil {
-		t.Fatalf("up: %v", err)
-	}
-
-	if st := loadState(t, env, "mybox"); st.TailscaleSSH || st.SSHPort != state.DefaultSSHPort {
-		t.Errorf("TailscaleSSH = %v on port %d, want sshd on %d", st.TailscaleSSH, st.SSHPort, state.DefaultSSHPort)
-	}
-
-	if userData := env.provider.upRequests[0].UserData.Reveal(); !strings.Contains(userData, "--ssh=false") {
-		t.Error("cloud-init enables Tailscale SSH on a box reached with its key")
-	}
-}
-
-// TestOpenSSH_ReachesATailscaleSSHBox: OpenSSH takes the options of a box
-// reached with Tailscale SSH, and logs in offering no key, of which the data
-// directory has none. It still checks the host key strictly.
+// TestOpenSSH_ReachesATailscaleSSHBox: OpenSSH takes the options of a box's
+// entry, and logs in offering no key, of which the data directory has none.
+// It checks the host key strictly, against the box's machine's, as
+// known_hosts records them.
 func TestOpenSSH_ReachesATailscaleSSHBox(t *testing.T) {
 	sshPath, err := exec.LookPath("ssh")
 	if err != nil {
@@ -730,36 +528,25 @@ func TestOpenSSH_ReachesATailscaleSSHBox(t *testing.T) {
 	}
 
 	dataDir := filepath.Join(shortTempDir(t), "it's my data")
-	sshDir := datadir.SSHDir(dataDir, "mybox")
-
-	if err := sshkey.Generate(sshDir, discardLog()); err != nil {
-		t.Fatalf("generating keys: %v", err)
-	}
-
-	if err := os.Remove(sshkey.PrivateKeyPath(sshDir)); err != nil {
-		t.Fatalf("removing the private key: %v", err)
-	}
 
 	boxKey := newHostKey(t)
 	box := startTailscaleSSHServer(t, boxKey, booted)
 	impostor := startTailscaleSSHServer(t, newHostKey(t), booted)
 
-	if err := hostkey.Pin(sshDir, "mybox", boxKey.PublicKey()); err != nil {
-		t.Fatalf("Pin: %v", err)
-	}
-
 	run := func(srv *testSSHServer) (string, error) {
 		t.Helper()
 
-		if err := sshconfig.WriteBoxEntry(dataDir, "mybox", "", "127.0.0.1", tailscaleSSHAccess(srv.port)); err != nil {
-			t.Fatalf("WriteBoxEntry: %v", err)
+		if err := sshconfig.WriteBox(dataDir, "mybox", "127.0.0.1", "n1", []ssh.PublicKey{boxKey.PublicKey()}); err != nil {
+			t.Fatalf("WriteBox: %v", err)
 		}
 
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
+		// The test's server is not on port 22.
 		cmd := exec.CommandContext(ctx, sshPath, "-F", sshconfig.ConfigPath(dataDir), "-o", "BatchMode=yes",
-			"-o", "IdentityAgent=none", "-o", "ConnectTimeout=10", sshconfig.HostAlias("mybox"), "true")
+			"-o", "IdentityAgent=none", "-o", "ConnectTimeout=10", "-p", strconv.Itoa(srv.port),
+			sshconfig.NodeAlias("mybox", "n1"), "true")
 		cmd.Env = []string{"HOME=" + t.TempDir()}
 
 		out, err := cmd.CombinedOutput()
@@ -782,9 +569,9 @@ func TestOpenSSH_ReachesATailscaleSSHBox(t *testing.T) {
 
 // TestUp_ABoxNotOnTheTailnetJoinsAgain: a box whose VM exists but is not on
 // the tailnet is joined again with TAILSCALE_AUTHKEY, the provider asked
-// once more with the key and nothing else: the VM is kept, the box is not
-// taken for one being created, and its pinned host key is kept. Without a
-// key, 'up' says how to give one.
+// once more with the key and nothing else: the VM is kept, and the box is
+// not taken for one being created. Without a key, 'up' says how to give
+// one.
 func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 	for _, withKey := range []bool{true, false} {
 		t.Run(fmt.Sprintf("key %v", withKey), func(t *testing.T) {
@@ -797,10 +584,7 @@ func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 				t.Setenv("TAILSCALE_AUTHKEY", "")
 			}
 
-			writeExistingBox(t, env, tailscaleSSHBox(state.TailscaleSSHPort))
-			pin(t, env, newHostKey(t).PublicKey())
-
-			pinned := readKnownHosts(t, env)
+			found := env.provider.addBox("mybox", provider.StatusUp)
 			err := env.run("up", "mybox", "--wait", "0")
 
 			if !withKey {
@@ -817,192 +601,8 @@ func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 					len(reqs), reqs[len(reqs)-1].TailscaleAuthKey.Reveal() == testAuthKey, !reqs[len(reqs)-1].UserData.IsZero())
 			}
 
-			if got := readKnownHosts(t, env); got != pinned {
-				t.Errorf("known_hosts = %q, want the pin kept: %q", got, pinned)
-			}
-
-			if st := loadState(t, env, "mybox"); withKey && st.Status != state.StatusUp {
-				t.Errorf("box recorded as %q, want up", st.Status)
-			}
-		})
-	}
-}
-
-// breakGlassAt has the break-glass path to a box reached with Tailscale SSH
-// lead to port, where a test sshd listens, for the duration of a test.
-func breakGlassAt(t *testing.T, port int) {
-	t.Helper()
-
-	orig := breakGlassPort
-	breakGlassPort = port
-
-	t.Cleanup(func() { breakGlassPort = orig })
-}
-
-// publicTailscaleSSHBox is a running box reached with Tailscale SSH over the
-// tailnet that has a public address, 127.0.0.1, as a cloud box has.
-func publicTailscaleSSHBox() *state.Box {
-	box := tailscaleSSHBox(state.TailscaleSSHPort)
-	box.IP = "127.0.0.1"
-
-	return box
-}
-
-// TestPublic_ReachesATailscaleSSHBoxOnSSHD: --public reaches a box reached
-// with Tailscale SSH over the tailnet at its public address, by sshd, with
-// its key, on the break-glass port -- with --wait and without, with
-// --manual and with --user-ssh-config -- pinning the key sshd presents if
-// none is pinned, and gives ssh that route on the command line. The box's
-// entry keeps its tailnet route: port 22, and no key.
-func TestPublic_ReachesATailscaleSSHBoxOnSSHD(t *testing.T) {
-	fastPolling(t)
-
-	for name, extra := range map[string][]string{
-		"no wait":           nil,
-		"--wait":            {"--wait", "5s"},
-		"--manual":          {"--manual"},
-		"--user-ssh-config": {"--user-ssh-config"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnv(t)
-			writeExistingBox(t, env, publicTailscaleSSHBox())
-
-			hostKey := newHostKey(t)
-			srv := startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, "mybox"), hostKey)
-			breakGlassAt(t, srv.port)
-			stubTailnet(t, func(context.Context, string) (string, error) {
-				t.Error("--public looked the box up on the tailnet")
-
-				return "", tailnet.ErrNotRunning
-			})
-
-			var ran []string
-
-			stubExecSSH(t, func(args []string) { ran = args })
-
-			if err := env.run(append([]string{"ssh", "mybox", "--public"}, extra...)...); err != nil {
-				t.Fatalf("ssh --public %v: %v", extra, err)
-			}
-
-			if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
-				t.Errorf("known_hosts = %q, want sshd's key pinned: %q", got, want)
-			}
-
-			command := strings.Join(ran, " ")
-			if slices.Contains(extra, "--manual") {
-				command = env.out.String()
-			}
-
-			for _, want := range []string{
-				"HostName=127.0.0.1", "Port=" + strconv.Itoa(srv.port), "PubkeyAuthentication=yes", "IdentityFile=",
-			} {
-				if !strings.Contains(command, want) {
-					t.Errorf("ssh command %q, want %q", command, want)
-				}
-			}
-
-			entry, err := os.ReadFile(sshconfig.ConfigPath(env.dataDir))
-			if err != nil {
-				t.Fatalf("reading ssh_config: %v", err)
-			}
-
-			if !strings.Contains(string(entry), "Port 22\n") || !strings.Contains(string(entry), "PubkeyAuthentication no\n") ||
-				strings.Contains(string(entry), "IdentityFile") {
-				t.Errorf("ssh_config = %q, want the box's tailnet route kept", entry)
-			}
-		})
-	}
-}
-
-// TestPublic_ATailscaleSSHBoxsSSHDMustPresentThePinnedKey: the key sshd
-// presents on the break-glass path is checked against the box's pin, as
-// Tailscale SSH's is: another is refused, and ssh is not run.
-func TestPublic_ATailscaleSSHBoxsSSHDMustPresentThePinnedKey(t *testing.T) {
-	fastPolling(t)
-
-	env := newTestEnv(t)
-	writeExistingBox(t, env, publicTailscaleSSHBox())
-	pin(t, env, newHostKey(t).PublicKey())
-
-	srv := startSSHServerWithHostKey(t, datadir.SSHDir(env.dataDir, "mybox"), newHostKey(t))
-	breakGlassAt(t, srv.port)
-
-	var ran []string
-
-	stubExecSSH(t, func(args []string) { ran = args })
-
-	if err := env.run("ssh", "mybox", "--public", "--wait", "5s"); !errors.Is(err, hostkey.ErrMismatch) || ran != nil {
-		t.Errorf("ssh --public = %v, ran %q; want the key refused, and ssh not run", err, ran)
-	}
-}
-
-// TestRouteAccess: a box is reached as its state records, but for the public
-// address of one reached with Tailscale SSH, which sshd answers, with the
-// box's key.
-func TestRouteAccess(t *testing.T) {
-	ts, key := tailscaleSSHBox(state.TailscaleSSHPort), tailnetBox(state.StatusUp)
-
-	for _, tt := range []struct {
-		box    *state.Box
-		public bool
-		want   sshconfig.Access
-	}{
-		{ts, false, sshconfig.Access{Port: 22, TailscaleSSH: true}},
-		{ts, true, sshconfig.Access{Port: breakGlassPort}},
-		{key, false, sshconfig.Access{Port: 2222}},
-		{key, true, sshconfig.Access{Port: 2222}},
-	} {
-		if got := routeAccess(tt.box, tt.public); got != tt.want {
-			t.Errorf("routeAccess(TailscaleSSH %v, public %v) = %+v, want %+v",
-				tt.box.TailscaleSSH, tt.public, got, tt.want)
-		}
-	}
-}
-
-// tailscaleSSHOnly is a provider whose tailnet boxes are reached with
-// Tailscale SSH, and that gives them no public address.
-type tailscaleSSHOnly struct{ provider.Provider }
-
-func (tailscaleSSHOnly) UsesTailscaleSSH() bool { return true }
-
-// TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey: a VM reached
-// with Tailscale SSH is created without the box's private key, which only
-// its break-glass path, at its public address, takes. Where it has one, the
-// user is told that path will not work from here.
-func TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey(t *testing.T) {
-	for name, tt := range map[string]struct {
-		provider    func(f *fakeProvider) provider.Provider
-		wantWarning bool
-	}{
-		"with a public address":    {provider: func(f *fakeProvider) provider.Provider { return f }, wantWarning: true},
-		"without a public address": {provider: func(f *fakeProvider) provider.Provider { return tailscaleSSHOnly{tailnetOnly{f}} }},
-	} {
-		t.Run(name, func(t *testing.T) {
-			env := newTestEnv(t)
-			env.provider.tailscaleSSH = true
-
-			writeExistingBox(t, env, tailscaleSSHBox(state.TailscaleSSHPort))
-
-			if err := os.Remove(sshkey.PrivateKeyPath(datadir.SSHDir(env.dataDir, "mybox"))); err != nil {
-				t.Fatal(err)
-			}
-
-			up, _, err := env.root.Find([]string{"up"})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			var logged bytes.Buffer
-
-			req, err := buildCreateRequest(up, tt.provider(env.provider), loadState(t, env, "mybox"), env.dataDir,
-				createInputs{network: state.NetworkTailscale, authKey: testAuthKey},
-				slog.New(slog.NewTextHandler(&logged, nil)))
-			if err != nil || !req.Box.TailscaleSSH {
-				t.Fatalf("buildCreateRequest = %v, Tailscale SSH %v; want a VM reached with it", err, req.Box != nil && req.Box.TailscaleSSH)
-			}
-
-			if warned := strings.Contains(logged.String(), "not on its public address"); warned != tt.wantWarning {
-				t.Errorf("logged %q; want a warning about the break-glass path: %v", logged.String(), tt.wantWarning)
+			if got := env.provider.box("mybox"); got.VMID != found.VMID {
+				t.Errorf("box = %+v, want its VM kept", got)
 			}
 		})
 	}
@@ -1015,13 +615,12 @@ func TestBuildCreateRequest_ATailscaleSSHBoxWithoutItsPrivateKey(t *testing.T) {
 func startSetUpServer(t *testing.T, hostKey ssh.Signer, status string, exit uint32, failures string) *testSSHServer {
 	t.Helper()
 
-	cfg := &ssh.ServerConfig{NoClientAuth: true}
-	cfg.AddHostKey(hostKey)
-
-	return serveTestSSH(t, cfg, func(command string) (string, uint32) {
+	return serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, hostKey, func(command string) (string, uint32) {
 		switch command {
 		case bootCheck:
 			return "running\n", 0
+		case markerCheck:
+			return "", 1
 		case setupCheck:
 			return status, exit
 		case setupFailures:
@@ -1065,21 +664,20 @@ func TestWaitForSSH_ASetupThatFailedEndsTheWait(t *testing.T) {
 			srv := startSetUpServer(t, newHostKey(t), tt.status, tt.exit, tt.failures)
 			start := time.Now()
 
-			host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-				tailscaleSSHAccess(srv.port), true, time.Minute, discardLog(), at127)
+			peer, err := waitForSSH(t.Context(), io.Discard, time.Minute, discardLog(), machineAt(t, srv))
 
 			if tt.want == "" {
-				if err != nil || host != "127.0.0.1" {
-					t.Errorf("waitForSSH = %q, %v; want the box ready", host, err)
+				if err != nil || peer == nil {
+					t.Errorf("waitForSSH = %v, %v; want the box ready", peer, err)
 				}
 
 				return
 			}
 
 			if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), tt.want) ||
-				strings.ContainsRune(err.Error(), 0x1b) || host != "127.0.0.1" || time.Since(start) > 10*time.Second {
-				t.Errorf("waitForSSH = %q, %v after %s; want the box's address, and its setup reported failed "+
-					"with %q, at once", host, err, time.Since(start), tt.want)
+				strings.ContainsRune(err.Error(), 0x1b) || peer == nil || time.Since(start) > 10*time.Second {
+				t.Errorf("waitForSSH = %v, %v after %s; want the box's machine, and its setup reported failed "+
+					"with %q, at once", peer, err, time.Since(start), tt.want)
 			}
 		})
 	}
@@ -1113,8 +711,7 @@ func TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			srv := startSetUpServer(t, newHostKey(t), tt.status, tt.exit, "")
 
-			_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-				tailscaleSSHAccess(srv.port), true, 300*time.Millisecond, discardLog(), at127)
+			_, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
 			if err == nil || errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "SSH not ready after") ||
 				!strings.Contains(err.Error(), tt.want) {
 				t.Errorf("waitForSSH = %v, want the box not ready, because of %q", err, tt.want)
@@ -1123,32 +720,28 @@ func TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady(t *testing.T) {
 	}
 }
 
-// TestUp_ReportsAFailedSetup: 'up' of a box whose setup failed records it
-// as up, where it was reached, and its host key, so that it can be looked
-// into, and then fails, saying how to.
+// TestUp_ReportsAFailedSetup: 'up' of a box whose setup failed records its
+// machine, so that it can be looked into, and then fails, saying how to.
 func TestUp_ReportsAFailedSetup(t *testing.T) {
-	reachAt127(t)
-
 	env := newTestEnv(t)
-	hostKey := newHostKey(t)
-	srv := startSetUpServer(t, hostKey, failedSetup, 1, "codebox setup failed: firewalld\n")
+	env.provider.addBox("mybox", provider.StatusDown)
 
-	box := tailscaleSSHBox(srv.port)
-	box.Status = state.StatusDown
-	writeExistingBox(t, env, box)
+	srv := startSetUpServer(t, newHostKey(t), failedSetup, 1, "codebox setup failed: tailscale-join\n")
+	sshPortOf(t, srv)
+
+	peer := boxPeer("mybox", "n1")
+	peer.MagicDNS, peer.IPs = false, []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	peer.HostKeys = []string{authorizedKey(srv.hostKey)}
+	env.tailnet.add(peer)
 
 	err := env.run("up", "mybox", "--wait", "1m")
-	if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "firewalld") ||
-		!strings.Contains(err.Error(), "codebox up mybox --recreate") {
+	if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "tailscale-join") ||
+		!strings.Contains(err.Error(), "add --recreate to the command") {
 		t.Errorf("up = %v, want the failed setup reported, with what to do", err)
 	}
 
-	if got, want := readKnownHosts(t, env), pinnedLine(hostKey.PublicKey()); got != want {
-		t.Errorf("known_hosts = %q, want the box's key pinned: %q", got, want)
-	}
-
-	if st := loadState(t, env, "mybox"); st.Status != state.StatusUp || st.TailscaleHost != "127.0.0.1" {
-		t.Errorf("box recorded as %q, reached at %q; want up, at 127.0.0.1", st.Status, st.TailscaleHost)
+	if hosts, err := os.ReadFile(sshconfig.KnownHostsPath(env.dataDir)); err != nil || len(hosts) == 0 {
+		t.Errorf("known_hosts = %q (%v), want the box's machine recorded", hosts, err)
 	}
 }
 
@@ -1156,11 +749,15 @@ func TestUp_ReportsAFailedSetup(t *testing.T) {
 // a box whose setup failed all the same: it is up, and connecting to it is
 // how to find out why.
 func TestSSH_ConnectsToABoxWhoseSetupFailed(t *testing.T) {
-	reachAt127(t)
-
 	env := newTestEnv(t)
+
 	srv := startSetUpServer(t, newHostKey(t), failedSetup, 1, "")
-	writeExistingBox(t, env, tailscaleSSHBox(srv.port))
+	sshPortOf(t, srv)
+
+	peer := boxPeer("mybox", "n1")
+	peer.MagicDNS, peer.IPs = false, []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	peer.HostKeys = []string{authorizedKey(srv.hostKey)}
+	env.tailnet.add(peer)
 
 	var ran []string
 
@@ -1171,11 +768,10 @@ func TestSSH_ConnectsToABoxWhoseSetupFailed(t *testing.T) {
 	}
 }
 
-// TestWaitForSSH_ALoginTheTailnetRefuses: a box reached with Tailscale SSH
-// that refuses to log this machine in, as Tailscale does -- saying why in an
-// auth banner, and closing the connection -- is said to have, with its
-// reason, at the end of the wait, whatever the last attempt met. A box
-// reached with its key that refuses it is not taken for one.
+// TestWaitForSSH_ALoginTheTailnetRefuses: a box whose Tailscale SSH refuses
+// to log this machine in, as Tailscale does -- saying why in an auth banner,
+// and closing the connection -- is said to have, with its reason, at the
+// end of the wait, whatever the last attempt met.
 func TestWaitForSSH_ALoginTheTailnetRefuses(t *testing.T) {
 	fastPolling(t)
 
@@ -1202,69 +798,57 @@ func TestWaitForSSH_ALoginTheTailnetRefuses(t *testing.T) {
 			return nil, &ssh.PartialSuccessError{}
 		},
 	}
-	cfg.AddHostKey(newHostKey(t))
+	srv := serveTestSSH(t, cfg, newHostKey(t), nil)
 
-	srv := serveTestSSH(t, cfg, nil)
-
-	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), true, 500*time.Millisecond, discardLog(), at127)
+	_, err := waitForSSH(t.Context(), io.Discard, 500*time.Millisecond, discardLog(), machineAt(t, srv))
 	if !errors.Is(err, errLoginRefused) || !strings.Contains(err.Error(), "does not permit you to SSH") ||
 		connections.Load() < 2 {
-		t.Errorf("waitForSSH with no key = %v after %d connections; want errLoginRefused, with the box's "+
-			"reason, after a later attempt failed otherwise", err, connections.Load())
-	}
-
-	env := newTestEnvWithBox(t)
-	keyed := startSSHServer(t, datadir.SSHDir(env.dataDir, "mybox"))
-
-	other := t.TempDir()
-	if err := sshkey.Generate(other, discardLog()); err != nil {
-		t.Fatal(err)
-	}
-
-	_, err = waitForSSH(t.Context(), io.Discard, sshkey.PrivateKeyPath(other), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		sshconfig.Access{Port: keyed.port}, true, 300*time.Millisecond, discardLog(), at127)
-	if err == nil || errors.Is(err, errLoginRefused) {
-		t.Errorf("waitForSSH with another key = %v, want it refused, but not as by a tailnet policy", err)
+		t.Errorf("waitForSSH = %v after %d connections; want errLoginRefused, with the box's reason, after a "+
+			"later attempt failed otherwise", err, connections.Load())
 	}
 }
 
-// TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked: a box set up by its
-// provider rather than by cloud-init -- a podman box -- is ready once
-// booted, whatever a cloud-init on it says: a profile may install one, which
-// set nothing up.
+// TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked: a podman box, set up
+// as its image is built rather than by cloud-init, as the marker its image
+// has says, is ready once booted, whatever a cloud-init on it says: a
+// profile may install one, which set nothing up. Asking whether the box is
+// one that fails is no answer.
 func TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked(t *testing.T) {
-	srv := startSetUpServer(t, newHostKey(t), `{"status": "disabled"}`, 0, "")
+	fastPolling(t)
 
-	host, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(srv.port), false, time.Minute, discardLog(), at127)
-	if err != nil || host != "127.0.0.1" || slices.Contains(srv.Commands(), setupCheck) {
-		t.Errorf("waitForSSH = %q, %v, asking %q; want the box ready, and cloud-init not asked", host, err, srv.Commands())
-	}
-}
+	for name, tt := range map[string]struct {
+		marker  uint32
+		wantErr bool
+	}{
+		"a podman box":       {marker: 0},
+		"no answer about it": {marker: noExitStatus, wantErr: true},
+		"an error asking it": {marker: 255, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, newHostKey(t),
+				func(command string) (string, uint32) {
+					switch command {
+					case bootCheck:
+						return "running\n", 0
+					case markerCheck:
+						return "", tt.marker
+					case setupCheck:
+						return `{"status": "disabled"}`, 0
+					}
 
-// TestSetUpByCloudInit: a box is set up by cloud-init unless its provider
-// sets boxes up itself; a box of a provider not registered is taken for
-// one, so that the wait asks cloud-init rather than take it for ready.
-func TestSetUpByCloudInit(t *testing.T) {
-	fake := &fakeProvider{name: "hetzner"}
-	reg := provider.NewRegistry()
-	reg.MustRegister(fake)
+					return "", 0
+				})
 
-	box := tailscaleSSHBox(state.TailscaleSSHPort)
-	if !setUpByCloudInit(reg, box) {
-		t.Error("a box of a provider that sends cloud-init is not taken for set up by it")
-	}
+			_, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
 
-	fake.selfProvisions = true
+			if slices.Contains(srv.Commands(), setupCheck) {
+				t.Errorf("cloud-init was asked: %q", srv.Commands())
+			}
 
-	if setUpByCloudInit(reg, box) {
-		t.Error("a box of a provider that sets boxes up itself is taken for set up by cloud-init")
-	}
-
-	box.Provider = "gone"
-	if !setUpByCloudInit(reg, box) {
-		t.Error("a box of a provider not registered is not taken for set up by cloud-init")
+			if (err != nil) != tt.wantErr || (tt.wantErr && !strings.Contains(err.Error(), "how it was set up")) {
+				t.Errorf("waitForSSH = %v, want an error: %v", err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -1284,12 +868,10 @@ func TestDialSSH_ABannerThenATimeoutIsNoRefusal(t *testing.T) {
 			return nil, &ssh.PartialSuccessError{}
 		},
 	}
-	cfg.AddHostKey(newHostKey(t))
-
-	srv := serveTestSSH(t, cfg, nil)
+	srv := serveTestSSH(t, cfg, newHostKey(t), nil)
 
 	_, _, err := dialSSH(t.Context(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.port)), &ssh.ClientConfig{
-		User:            state.DefaultUser,
+		User:            sshconfig.User,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // G106: a test server's key.
 		Timeout:         300 * time.Millisecond,
 	})
@@ -1319,7 +901,8 @@ func TestWaitForSSH_ARefusalAndAStallAreBothReported(t *testing.T) {
 			return nil, &ssh.PartialSuccessError{}
 		},
 	}
-	refusing.AddHostKey(newHostKey(t))
+	refusingKey := newHostKey(t)
+	refusing.AddHostKey(refusingKey)
 
 	stop := make(chan struct{})
 
@@ -1342,12 +925,8 @@ func TestWaitForSSH_ARefusalAndAStallAreBothReported(t *testing.T) {
 		_ = conn.Close()
 	})
 
-	host, port, _ := net.SplitHostPort(addr)
-	portNum, _ := strconv.Atoi(port)
-
-	_, err := waitForSSH(t.Context(), io.Discard, noKey(t), hostkey.NewVerifier(t.TempDir(), "mybox"),
-		tailscaleSSHAccess(portNum), true, 500*time.Millisecond, discardLog(),
-		func(context.Context) (string, error) { return host, nil })
+	_, err := waitForSSH(t.Context(), io.Discard, 500*time.Millisecond, discardLog(),
+		machineAtAddr(t, addr, refusingKey.PublicKey()))
 	if !errors.Is(err, errLoginRefused) || !errors.Is(err, errKeyExchangeStalled) {
 		t.Errorf("waitForSSH = %v, want both the refusal and the stall reported", err)
 	}
