@@ -1,0 +1,126 @@
+# Using codebox
+
+Every command has `--help`, which lists all of its flags. This page covers what the help doesn't.
+
+## Creating and starting boxes
+
+```sh
+codebox up mybox                          # create the box, or start it if it exists
+codebox up mybox --profile python         # create it with a profile
+codebox up mybox --recreate               # rebuild it from scratch, erasing its disk
+codebox up mybox --wait 0                 # don't wait for the box to be ready
+```
+
+`up` waits up to 10 minutes for a new box to finish setting up. A cloud box takes a few minutes.
+
+A box's profile and settings, such as its size, apply only when the box is created. To change them, rebuild it with `--recreate`, with a fresh auth key. An Azure box's region can't change: create a new box instead.
+
+An interrupted or failed `up` can leave cloud resources behind, and billing: check `codebox ls`. An `incomplete` box has resources but no VM: run `codebox up` again to finish it, or `codebox rm` to delete it.
+
+If a provider can't be reached, for example because its credentials expired, `up`, `down` and `rm` refuse to act in case that provider has a box with the same name. Pass `--provider` to choose the provider explicitly.
+
+## Listing boxes
+
+`codebox ls` asks every configured provider, and your tailnet, so it's always current. `--json` gives machine-readable output.
+
+| Status | Meaning |
+|---|---|
+| `up`, `down` | Running or stopped |
+| `incomplete` | Creating or rebuilding the box was interrupted: run `up` to finish it, or `rm` |
+| `conflict` | Two resources claim the box: delete the wrong one in the provider's console |
+| `legacy` | Created by an older codebox: delete it in the provider's console |
+| `elsewhere` | On your tailnet, but none of your providers has it: see [TAILSCALE.md](TAILSCALE.md#how-codebox-finds-a-box) |
+| `on the tailnet` | On your tailnet, and a provider that couldn't be searched may have it: see the warnings `ls` prints |
+
+## Connecting
+
+```sh
+codebox ssh mybox                         # open a shell
+codebox ssh mybox --manual                # print the ssh command instead
+codebox ssh mybox --user-ssh-config       # also make plain `ssh codebox-mybox` work
+```
+
+`--user-ssh-config` adds an `Include` of codebox's SSH settings to the top of `~/.ssh/config`, backing it up first. After that, `ssh codebox-mybox` and other SSH-based tools work with the box. Your own SSH settings then apply to boxes too: don't forward your SSH agent to them.
+
+If a box is rebuilt, including from another machine, run any codebox command that connects to it before using plain `ssh` again.
+
+## OpenCode
+
+Every box runs an OpenCode server that keeps running when you disconnect. `codebox opencode` attaches your local OpenCode to it through an SSH tunnel:
+
+```sh
+codebox opencode mybox
+codebox opencode mybox --dir /home/dev/project      # start in a directory
+codebox opencode mybox -s <session-id>              # continue a session
+```
+
+## GitHub
+
+```sh
+codebox auth github mybox                           # log in in your browser
+codebox auth github mybox --with-token < token.txt  # or with a token of your own
+```
+
+The browser login gives the box a GitHub token with the GitHub CLI's usual scopes, which can reach every repository you can. A [fine-grained token](https://github.com/settings/personal-access-tokens) can be limited to the repositories the box needs, and set to expire.
+
+Anything running on the box as `dev`, agents included, can use the login. It survives `down` and `up`, but not `--recreate`. To log the box out, run `gh auth logout` on it.
+
+## File sync
+
+`codebox filesync` syncs local directories with a box, using [mutagen](https://mutagen.io):
+
+```sh
+codebox filesync start mybox ./src:/home/dev/project/src
+codebox filesync ls mybox
+codebox filesync pause mybox
+codebox filesync resume mybox
+codebox filesync stop mybox
+```
+
+Remote paths must be absolute. Sync is two-way by default; `--mode` chooses another mutagen mode.
+
+`codebox down` and `rm` end the box's sessions: after `up`, start them again. After a box is rebuilt, its sessions reach nothing: stop them and start them again. After a reboot of your machine, run any `codebox filesync` command to resume syncing.
+
+codebox runs its own mutagen daemon, separate from yours, so its sessions don't show up in `mutagen sync list`.
+
+## Herdr and Paseo
+
+Both connect over SSH, so first make `ssh codebox-mybox` work:
+
+```sh
+codebox ssh mybox --user-ssh-config
+```
+
+**[Herdr](https://herdr.dev)** runs several agents in one terminal. Add the box as a machine:
+
+```sh
+herdr machine add codebox-mybox
+```
+
+**[Paseo](https://paseo.sh)** drives agents on the box from its desktop, web, mobile and command-line apps. In the desktop app, use **Settings → Add host → Remote SSH**. From the command line:
+
+```sh
+paseo --host ssh://dev@codebox-mybox:22 ls
+```
+
+To use the mobile app, run `paseo daemon pair` on the box.
+
+## Shell completion
+
+Box names complete from your tailnet.
+
+```sh
+codebox completion zsh > "${fpath[1]}/_codebox"
+codebox completion bash > /etc/bash_completion.d/codebox
+```
+
+## When setup fails
+
+On a cloud box, `up` reports which required setup steps failed. Go, the shell setup and profile packages are best effort. To look into it on the box:
+
+```sh
+sudo cloud-init status --long
+sudo grep 'codebox setup failed' /var/log/cloud-init-output.log
+```
+
+Then rebuild the box with `codebox up mybox --recreate`, with a fresh auth key.
