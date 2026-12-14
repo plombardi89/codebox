@@ -10,85 +10,77 @@ permissions:
   contents: read
 
 env:
-  # Must match GOLANGCI_VERSION in the Makefile, which explains why.
-  GOLANGCI_VERSION: 2.15.0
+  # Must match GORELEASER_VERSION in the Makefile, checks.yml and release.yml.
+  GORELEASER_VERSION: v2.20.6
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push cancels a pull request's run, but not main's, which may be
+  # publishing edge: main's runs wait their turn instead.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    name: Build
+  checks:
+    name: Checks
+    uses: ./.github/workflows/checks.yml
+
+  # Every push to main that passes the checks is published as the "edge"
+  # pre-release, which replaces the one before: a build of main, with no
+  # version of its own. Its tag moves with it; .goreleaser.yaml and the
+  # Makefile ignore it.
+  edge:
+    name: Edge release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # GoReleaser versions the build from the tags.
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build all targets
-        run: make codebox
-      - name: Verify go.mod is tidy
+      - name: Build
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --snapshot --clean
+      - name: Attest
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/codebox_linux_amd64.tar.gz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          go mod tidy
-          git diff --exit-code -- go.mod go.sum || {
-            echo "::error::go.mod/go.sum are not tidy. Run 'make tidy' and commit the result."
-            exit 1
-          }
+          # A run of a commit main has moved on from -- one re-run, say --
+          # leaves edge to the newer commit's.
+          head=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "main is at $head now, not $GITHUB_SHA: not publishing edge"
+            exit 0
+          fi
 
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: golangci/golangci-lint-action@v8
-        with:
-          version: v${{ env.GOLANGCI_VERSION }}
-          args: -c .golangci.yaml --timeout=5m
-      # Uses golangci-lint's own formatters at the version pinned above, so
-      # CI and local runs cannot disagree.
-      - name: Verify formatting
-        run: make fmt-check
-      # golangci-lint checks the Go code's spelling; this checks the Markdown.
-      - name: Check Markdown spelling
-        run: make spelling
+          # The release goes, and then the tag moves, before the new release
+          # is made on it: a release is made on an existing tag wherever the
+          # tag points. Only a release that is not there is no failure.
+          if ! out=$(gh release delete edge --yes 2>&1); then
+            case $out in
+              *"release not found"*) ;;
+              *) echo "$out" >&2; exit 1 ;;
+            esac
+          fi
 
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Test with race detector and coverage gate
-        run: make cover GOTEST="go test -race"
-      - name: Upload coverage profile
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage
-          path: tmp/cover.out
-          if-no-files-found: ignore
+          git tag --force edge "$GITHUB_SHA"
+          git push --force origin refs/tags/edge
 
-  vuln:
-    name: Vulnerability scan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      # Pinned for the same reason the linter and formatters are: an
-      # unpinned tool makes the build non-reproducible.
-      - name: govulncheck
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          govulncheck ./...
+          gh release create edge dist/codebox_linux_amd64.tar.gz dist/checksums.txt --verify-tag \
+            --prerelease --title "Edge (main at ${GITHUB_SHA::12})" \
+            --notes "A build of main at $GITHUB_SHA, which the next push to main replaces. It has no version of its own; for a release, see the newest v* release."
