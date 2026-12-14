@@ -10,7 +10,7 @@ Supported on Linux and macOS.
 
 ## Prerequisites
 
-- Go 1.27+ (the build pins toolchain go1.27.4, which Go fetches automatically)
+- Go 1.27+ (the build pins toolchain go1.27.5, which Go fetches automatically)
 - For cloud boxes, a Hetzner API token (`HCLOUD_TOKEN`) or Azure credentials (`AZURE_SUBSCRIPTION_ID` + `az login`); for local boxes, rootless [podman](https://podman.io/) (tested with 5.8 under WSL 2, where SELinux is off: on a host enforcing SELinux, podman's documentation says a container running systemd may need the `container_manage_cgroup` boolean) — see [Local boxes](#local-boxes-podman)
 - A Tailscale auth key (`TAILSCALE_AUTHKEY`) for creating boxes, which gives them the box tag, `tag:codebox` — see [Tailscale keys](#tailscale-keys)
 - This machine connected to the same tailnet, with the `tailscale` command available: codebox reads the tailnet with it to find and reach a box, to check that no machine has a new box's hostname, to list boxes, and to complete box names
