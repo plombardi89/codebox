@@ -328,9 +328,9 @@ func setUpByCloudInit(ctx context.Context, client *ssh.Client) (bool, error) {
 	}
 }
 
-// serviceCheck returns the command that waits until url answers.
-func serviceCheck(url string) string {
-	return "until curl -fsS -o /dev/null " + url + "; do sleep 1; done"
+// serviceCheck returns the command that waits until svc answers.
+func serviceCheck(svc boxsetup.Service) string {
+	return "until " + svc.HealthCheck() + "; do sleep 1; done"
 }
 
 // awaitServices waits, over client, until each service every box runs
@@ -349,7 +349,7 @@ func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
 	var wg sync.WaitGroup
 
 	for i, svc := range services {
-		wg.Go(func() { answered[i] = runOnBox(client, serviceCheck(svc.Health)) == nil })
+		wg.Go(func() { answered[i] = runOnBox(client, serviceCheck(svc)) == nil })
 	}
 
 	wg.Wait()

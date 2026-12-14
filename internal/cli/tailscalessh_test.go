@@ -136,7 +136,7 @@ func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServe
 		}
 
 		for _, svc := range blocked {
-			if command == serviceCheck(svc.Health) {
+			if command == serviceCheck(svc) {
 				started <- svc.Unit
 
 				<-stop

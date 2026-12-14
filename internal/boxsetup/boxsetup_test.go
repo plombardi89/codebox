@@ -3,6 +3,8 @@ package boxsetup_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -379,5 +381,77 @@ func TestPromptStep_AddsTheBoxNameToThePrompt(t *testing.T) {
 
 	if got := s.calls(t); len(got) != 1 || !strings.HasPrefix(got[0], "su - dev -c ") {
 		t.Errorf("calls = %q, want the prompt set as dev", got)
+	}
+}
+
+// TestHealthCheck_GivesUpOnAServiceThatNeverAnswers: a service that is
+// starting can accept a connection and never answer it; the check gives up
+// on it in seconds, rather than hold whatever waits on it forever.
+func TestHealthCheck_GivesUpOnAServiceThatNeverAnswers(t *testing.T) {
+	t.Parallel()
+
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("needs curl")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var lc net.ListenConfig
+
+	l, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = l.Close() })
+
+	accepted := make(chan struct{}, 1)
+
+	// Connections are accepted, and held open, unanswered.
+	go func() {
+		var held []net.Conn
+
+		defer func() {
+			for _, c := range held {
+				_ = c.Close()
+			}
+		}()
+
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+
+			held = append(held, c)
+
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	svc := boxsetup.Service{Name: "silent", Health: "http://" + l.Addr().String() + "/health"}
+
+	// curl goes to the service itself, whatever proxy this machine has.
+	cmd := exec.CommandContext(ctx, "sh", "-c", svc.HealthCheck())
+
+	cmd.Env = append(os.Environ(), "http_proxy=", "HTTP_PROXY=", "all_proxy=", "ALL_PROXY=")
+
+	start := time.Now()
+	err = cmd.Run()
+
+	// curl reports a timeout with exit status 28.
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 28 || ctx.Err() != nil || time.Since(start) > 15*time.Second {
+		t.Errorf("check = %v after %v, want it timed out within seconds", err, time.Since(start).Round(time.Second))
+	}
+
+	select {
+	case <-accepted:
+	default:
+		t.Error("the check never reached the service")
 	}
 }

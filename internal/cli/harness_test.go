@@ -486,7 +486,7 @@ func readyChecks() []string {
 	checks := []string{bootCheck, markerCheck, setupCheck}
 
 	for _, svc := range boxsetup.Services() {
-		checks = append(checks, serviceCheck(svc.Health))
+		checks = append(checks, serviceCheck(svc))
 	}
 
 	return checks

@@ -250,8 +250,8 @@ func TestGenerate_RuncmdWaitsForTheServices(t *testing.T) {
 	}
 
 	for _, health := range []string{
-		"curl -fsS -o /dev/null http://127.0.0.1:4096/global/health",
-		"curl -fsS -o /dev/null http://127.0.0.1:6767/api/health",
+		"curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:4096/global/health",
+		"curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:6767/api/health",
 	} {
 		for fails, want := range map[bool]int{false: 1, true: 30} {
 			var fail []string

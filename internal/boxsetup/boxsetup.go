@@ -88,6 +88,14 @@ type Service struct {
 	Health string
 }
 
+// HealthCheck returns the command, run on the box, that asks s once whether
+// it is up. It gives up on an answer after a few seconds: a service that is
+// starting can accept a connection and never answer it, which would hold a
+// check without a limit, and so whatever waits on it, forever.
+func (s Service) HealthCheck() string {
+	return "curl -fsS --max-time 5 -o /dev/null " + s.Health
+}
+
 // openCodeUnit is the unit of the OpenCode server.
 var openCodeUnit = `[Unit]
 Description=OpenCode headless server

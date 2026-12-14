@@ -88,7 +88,8 @@ const guestAgentPackage = "qemu-guest-agent"
 //     starts each right after the step that installs it. The dev user
 //     lingers first, so that its manager runs from boot. Starting a service
 //     succeeds whether or not its daemon then comes up, so each is asked for
-//     its health until it answers, for a minute at most.
+//     its health until it answers, 30 times, 2 seconds apart, each asking
+//     for an answer within 5 seconds.
 //   - The box's own steps come last: profile packages, installed apart from
 //     the base set, skipping any that are unavailable. Installed together, a
 //     large profile held up everything else, and one unavailable name failed
@@ -199,7 +200,7 @@ func setupEntries(steps []boxsetup.Step) []string {
 		entries = append(entries,
 			failed(svc.Name+"-service", boxsetup.AsUser(
 				"systemctl --user daemon-reload && systemctl --user start "+svc.Unit), true),
-			`attempt=1; until curl -fsS -o /dev/null `+svc.Health+`; do `+
+			`attempt=1; until `+svc.HealthCheck()+`; do `+
 				`if [ "$attempt" -ge `+healthAttempts+` ]; then codebox_failed="$codebox_failed `+svc.Name+`-health"; break; fi; `+
 				`attempt=$((attempt + 1)); sleep `+healthInterval+`; done`,
 		)
