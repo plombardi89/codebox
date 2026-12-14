@@ -3,7 +3,7 @@
 # rolling "edge" pre-release by the edge job in .github/workflows/ci.yml,
 # from a snapshot build. 'make snapshot' builds the same locally, into dist/.
 #
-# The GoReleaser version is pinned in the Makefile and both workflows, as
+# The GoReleaser version is pinned in the Makefile and the workflows, as
 # GORELEASER_VERSION: keep them the same.
 version: 2
 
@@ -14,6 +14,9 @@ git:
   # must neither release it nor take it for the previous release.
   ignore_tags:
     - edge
+  # v0.2.0-rc.1 comes before v0.2.0, as semver has it, when tags are
+  # sorted: the previous release of v0.2.0 is not its own candidate.
+  prerelease_suffix: "-"
 
 builds:
   - id: codebox
@@ -77,3 +80,7 @@ changelog:
 release:
   # A tag such as v0.2.0-rc.1 is a pre-release.
   prerelease: auto
+  # The release workflow publishes the draft once the archive is attested,
+  # and a run of it again replaces a draft one before it left.
+  draft: true
+  replace_existing_draft: true

@@ -20,19 +20,23 @@ Supported on Linux and macOS. Releases are built for Linux on x86-64; elsewhere,
 
 ## Install
 
-Download the newest release, check it, and put `codebox` on your `PATH`:
+Download the newest release, check it, and install `codebox` in `~/.local/bin`, which should be on your `PATH`. The steps stop at the first that fails:
 
 ```sh
-base=https://github.com/plombardi89/codebox/releases/latest/download
-curl -fsSLO "$base/codebox_linux_amd64.tar.gz"
-curl -fsSLO "$base/checksums.txt"
-sha256sum --check checksums.txt
-tar -xzf codebox_linux_amd64.tar.gz codebox
-install -m 0755 codebox ~/.local/bin/codebox
+(
+  set -eu
+  base=https://github.com/plombardi89/codebox/releases/latest/download
+  cd "$(mktemp -d)"
+  curl -fsSLO "$base/codebox_linux_amd64.tar.gz"
+  curl -fsSLO "$base/checksums.txt"
+  sha256sum --check checksums.txt
+  tar -xzf codebox_linux_amd64.tar.gz codebox
+  install -D -m 0755 codebox "$HOME/.local/bin/codebox"
+)
 codebox --version
 ```
 
-`gh attestation verify codebox_linux_amd64.tar.gz --repo plombardi89/codebox` checks, with the GitHub CLI, that the archive was built by this repository's workflows.
+To check too that the archive was built by this repository's workflows, add `gh attestation verify codebox_linux_amd64.tar.gz --repo plombardi89/codebox` after `sha256sum`: it needs the GitHub CLI.
 
 Every push to `main` that passes CI is published too, as the `edge` pre-release, which the next one replaces: for it, set `base=https://github.com/plombardi89/codebox/releases/download/edge`. Its version is the next release's, with `-edge.` and the commit it was built from.
 
@@ -62,7 +66,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The release workflow runs CI's checks on the tag, and then [GoReleaser](https://goreleaser.com), as `.goreleaser.yaml` says, builds the archive and `checksums.txt`, and publishes them as a GitHub release, with notes listing the pull requests merged since the previous release. A tag such as `v0.2.0-rc.1` is a pre-release. The archive is attested, as the `edge` one is. `make snapshot` builds the same into `dist/` without publishing anything, and `make release-check` validates `.goreleaser.yaml`.
+The release workflow runs CI's checks on the tag, and then [GoReleaser](https://goreleaser.com), as `.goreleaser.yaml` says, builds the archive and `checksums.txt` into a draft GitHub release, with notes listing the pull requests merged since the previous release. The archive is attested, as the `edge` one is, and only then is the draft published. If the workflow fails, run it again: it replaces the draft. A tag such as `v0.2.0-rc.1` is a pre-release. `make snapshot` builds the same into `dist/` without publishing anything, and `make release-check` validates `.goreleaser.yaml`.
 
 ## Quick start
 
