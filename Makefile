@@ -3,7 +3,7 @@ GOCMD=go
 GOFMTCMD=golangci-lint fmt -c .golangci.yaml
 GOBUILD=$(GOCMD) build
 GOTEST=$(GOCMD) test
-# Must match GOLANGCI_VERSION in .github/workflows/ci.yml. Formatter and
+# Must match GOLANGCI_VERSION in .github/workflows/checks.yml. Formatter and
 # linter config keys change between minor versions, so a skew shows up as a
 # config-schema failure in CI rather than a lint finding.
 GOLANGCI_VERSION=2.15.0
@@ -12,8 +12,8 @@ GOLINT=golangci-lint run -c .golangci.yaml
 # at a pinned version run with 'go run' so that nothing needs installing.
 MISSPELL=$(GOCMD) run github.com/golangci/misspell/cmd/misspell@v0.8.0
 # Release builds, configured in .goreleaser.yaml. Must match GORELEASER_VERSION
-# in .github/workflows/ci.yml and release.yml. Run with 'go run', as misspell
-# is, so that nothing needs installing.
+# in .github/workflows/checks.yml, ci.yml and release.yml. Run with 'go run', as
+# misspell is, so that nothing needs installing.
 GORELEASER_VERSION=v2.20.6
 GORELEASER=$(GOCMD) run github.com/goreleaser/goreleaser/v2@$(GORELEASER_VERSION)
 

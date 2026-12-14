@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a v* tag releases it: the checks CI runs, then GoReleaser builds
-# the release, as .goreleaser.yaml says, publishes it on GitHub, and the
-# archive is attested. To release: git tag v0.1.0 && git push origin v0.1.0
+# Pushing a v* tag releases it: the checks every change must pass, then
+# GoReleaser builds the release, as .goreleaser.yaml says, as a draft, the
+# archive is attested, and the draft is published. To release:
+#   git tag v0.1.0 && git push origin v0.1.0
 on:
   push:
     tags: ['v*']
@@ -11,24 +12,17 @@ permissions:
   contents: read
 
 env:
-  # Must match GORELEASER_VERSION in the Makefile and ci.yml.
+  # Must match GORELEASER_VERSION in the Makefile, checks.yml and ci.yml.
   GORELEASER_VERSION: v2.20.6
 
 jobs:
-  ci:
-    name: CI
-    uses: ./.github/workflows/ci.yml
-    # A called workflow's jobs may have no more than these, and ci.yml's
-    # edge job asks for them, although it does not run for a tag.
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
+  checks:
+    name: Checks
+    uses: ./.github/workflows/checks.yml
 
   release:
     name: Release
-    needs: ci
+    needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -44,14 +38,24 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Build and publish
-        uses: goreleaser/goreleaser-action@v7
+      # A draft, published once the archive is attested: no release is out
+      # without its provenance, and a run that fails before then can be run
+      # again, replacing the draft.
+      - name: Build, as a draft release
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           version: ${{ env.GORELEASER_VERSION }}
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # The tag pushed, whatever other tags its commit has: a release
+          # candidate's, made final, say.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
       - name: Attest
         uses: actions/attest@v4
         with:
           subject-path: dist/codebox_linux_amd64.tar.gz
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
