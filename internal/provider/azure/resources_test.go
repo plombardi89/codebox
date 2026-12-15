@@ -44,7 +44,7 @@ func TestFind_MapsPowerState(t *testing.T) {
 			f.setPowerState(rg, vmName, power)
 
 			box := found(t, p, defaultConfig(), false).Box
-			if box.Status != want || box.VMID == "" || box.Image != fedoraImage {
+			if box.Status != want || box.VMID == "" || box.Image != DefaultImage {
 				t.Errorf("Find = %+v, want %q, with the VM's ID and image", box, want)
 			}
 

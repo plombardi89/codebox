@@ -13,6 +13,82 @@ import (
 // vmSKUType is the resource type of the SKUs that are VM sizes.
 const vmSKUType = "virtualMachines"
 
+// The capabilities of a VM size's SKU that say what VMs of the size can
+// boot from.
+const (
+	capArch            = "CpuArchitectureType"
+	capGenerations     = "HyperVGenerations"
+	capDiskControllers = "DiskControllerTypes"
+	capAccelNet        = "AcceleratedNetworkingEnabled"
+)
+
+// sizeSpec is what a VM size runs, as its SKU says.
+type sizeSpec struct {
+	// arch is the CPU architecture of its VMs: "x64" or "Arm64".
+	arch string
+
+	// generations are the Hyper-V generations of the VMs it runs, or nil
+	// if its SKU does not say.
+	generations []string
+
+	// diskControllers are the disk controllers its VMs have: "SCSI",
+	// "NVMe", or both. A SKU that names none has SCSI.
+	diskControllers []string
+
+	// accelNet is whether its VMs can have accelerated networking.
+	accelNet bool
+}
+
+// sizeOfSKU returns what sku, a VM size's SKU, says the size runs. A
+// capability the SKU does not have is Azure's default: x64, and SCSI.
+func sizeOfSKU(sku *armcompute.ResourceSKU) *sizeSpec {
+	caps := map[string]string{}
+
+	for _, c := range sku.Capabilities {
+		if c != nil && c.Name != nil && c.Value != nil {
+			caps[strings.ToLower(*c.Name)] = *c.Value
+		}
+	}
+
+	capability := func(name string) string { return caps[strings.ToLower(name)] }
+
+	size := &sizeSpec{
+		arch:            capability(capArch),
+		generations:     listOf(capability(capGenerations)),
+		diskControllers: listOf(capability(capDiskControllers)),
+		accelNet:        strings.EqualFold(capability(capAccelNet), "true"),
+	}
+
+	if size.arch == "" {
+		size.arch = string(armcompute.ArchitectureX64)
+	}
+
+	if len(size.diskControllers) == 0 {
+		size.diskControllers = []string{string(armcompute.DiskControllerTypesSCSI)}
+	}
+
+	return size
+}
+
+// listOf returns the items of a capability's value, a list such as
+// "SCSI, NVMe".
+func listOf(value string) []string {
+	var out []string
+
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+
+	return out
+}
+
+// containsFold reports whether list has item, whatever its case.
+func containsFold(list []string, item string) bool {
+	return slices.ContainsFunc(list, func(s string) bool { return strings.EqualFold(s, item) })
+}
+
 // regionName returns the name of the region location names: Azure takes a
 // region's display name, "Canada Central", for its name, "canadacentral".
 func regionName(location string) (string, error) {
@@ -31,15 +107,15 @@ func regionName(location string) (string, error) {
 // in location: that it is a VM size the region has, and that the
 // subscription may use there. Azure checks neither until it creates the VM,
 // which comes last, and on 'up --recreate' after the box's old VM and its
-// disk are gone.
+// disk are gone. It returns what the size runs, as its SKU says.
 //
 // Sizes are compared as Azure does, whatever their case. A size the
 // subscription may not use in some of the region's availability zones is
 // accepted: a box's VM is in none.
-func checkVMSize(ctx context.Context, c *clients, vmSize, location string) error {
+func checkVMSize(ctx context.Context, c *clients, vmSize, location string) (*sizeSpec, error) {
 	region, err := regionName(location)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	pager := c.skus.NewListPager(&armcompute.ResourceSKUsClientListOptions{
@@ -47,14 +123,15 @@ func checkVMSize(ctx context.Context, c *clients, vmSize, location string) error
 	})
 
 	var (
-		offersVMs, usable bool
-		restricted        []string
+		offersVMs  bool
+		usable     *sizeSpec
+		restricted []string
 	)
 
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return fmt.Errorf("listing the VM sizes Azure offers subscription %s in %s: %w", c.subID, region, err)
+			return nil, fmt.Errorf("listing the VM sizes Azure offers subscription %s in %s: %w", c.subID, region, err)
 		}
 
 		for _, sku := range page.Value {
@@ -69,26 +146,29 @@ func checkVMSize(ctx context.Context, c *clients, vmSize, location string) error
 			}
 
 			reasons := restrictionsIn(sku, region)
-			usable = usable || len(reasons) == 0
+			if len(reasons) == 0 && usable == nil {
+				usable = sizeOfSKU(sku)
+			}
+
 			restricted = append(restricted, reasons...)
 		}
 	}
 
 	switch {
-	case usable:
-		return nil
+	case usable != nil:
+		return usable, nil
 
 	case len(restricted) > 0:
-		return fmt.Errorf("VM size %q is not available to subscription %s in %s (%s); choose another with "+
+		return nil, fmt.Errorf("VM size %q is not available to subscription %s in %s (%s); choose another with "+
 			"--azure-vm-size, or ask Azure support to enable it", vmSize, c.subID, region,
 			strings.Join(slices.Compact(slices.Sorted(slices.Values(restricted))), ", "))
 
 	case !offersVMs:
-		return fmt.Errorf("subscription %s is offered no VM sizes in %q; is --azure-location an Azure region?",
+		return nil, fmt.Errorf("subscription %s is offered no VM sizes in %q; is --azure-location an Azure region?",
 			c.subID, location)
 
 	default:
-		return fmt.Errorf("VM size %q is not offered in %s (--azure-vm-size); 'az vm list-skus --location %s "+
+		return nil, fmt.Errorf("VM size %q is not offered in %s (--azure-vm-size); 'az vm list-skus --location %s "+
 			"--resource-type %s --output table' lists the sizes there", vmSize, region, region, vmSKUType)
 	}
 }

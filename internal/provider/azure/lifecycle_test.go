@@ -122,6 +122,12 @@ func TestUp_CreatesBox(t *testing.T) {
 		t.Errorf("OS disk DeleteOption = %q, want %q so the disk goes with the VM", got, armcompute.DiskDeleteOptionTypesDelete)
 	}
 
+	// Azure would otherwise give the disk the image's size, which a box's
+	// setup all but fills.
+	if got := vm.Properties.StorageProfile.OSDisk.DiskSizeGB; got == nil || *got != 64 {
+		t.Errorf("OS disk size = %v GiB, want 64", got)
+	}
+
 	// Boxes start from a supported Fedora release, published in the Fedora
 	// project's community gallery.
 	const image = "Fedora-Cloud-45-x64"
@@ -875,6 +881,13 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 		"a size the subscription cannot use there": {
 			cfg: &Config{VMSize: restrictedVMSize, VMSizeSet: true}, wantErr: "NotAvailableForSubscription",
 		},
+		"another image": {cfg: &Config{Image: olderImage, ImageSet: true}},
+		"an image the gallery does not have": {
+			cfg: &Config{Image: "Fedora-Cloud-99-x64", ImageSet: true}, wantErr: "is not in the Fedora project's",
+		},
+		"a size the image cannot boot": {
+			cfg: &Config{VMSize: armVMSize, VMSizeSet: true}, wantErr: "same architecture",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1337,6 +1350,17 @@ func TestUp_RefusesSettingsAResumeIgnores(t *testing.T) {
 		"another size, for a VM rebuilt": {
 			cfg: &Config{VMSize: "Standard_D8ads_v6", VMSizeSet: true}, rebuild: true, create: true,
 		},
+		"its own image, in another case": {
+			cfg: &Config{Image: strings.ToLower(DefaultImage), ImageSet: true},
+		},
+		"another image, not given": {cfg: &Config{Image: olderImage}},
+		"another image": {
+			cfg:     &Config{Image: olderImage, ImageSet: true},
+			wantErr: "add --recreate to the command to rebuild the box's VM from image " + olderImage,
+		},
+		"another image, for a VM rebuilt": {
+			cfg: &Config{Image: olderImage, ImageSet: true}, rebuild: true, create: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1370,8 +1394,15 @@ func TestUp_RefusesSettingsAResumeIgnores(t *testing.T) {
 					t.Fatalf("Up: %v", err)
 				}
 
-				if _, size := f.vmSettings(t, req.Box); tc.rebuild && size != tc.cfg.VMSize {
+				if _, size := f.vmSettings(t, req.Box); tc.rebuild && tc.cfg.VMSizeSet && size != tc.cfg.VMSize {
 					t.Errorf("rebuilt VM size = %q, want %q", size, tc.cfg.VMSize)
+				}
+
+				if tc.rebuild && tc.cfg.ImageSet {
+					vm := f.model(t, req.Box.Resources[KeyResourceGroup], req.Box.Resources[KeyVMName])
+					if got := imageOf(&vm); got != tc.cfg.Image || req.Box.Image != tc.cfg.Image {
+						t.Errorf("rebuilt VM image = %q, recorded as %q; want %q", got, req.Box.Image, tc.cfg.Image)
+					}
 				}
 
 				return

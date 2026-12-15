@@ -86,6 +86,10 @@ type fakeAzure struct {
 	// skus are the resource SKUs Azure offers the subscription, as the
 	// ResourceSKUsClient lists them.
 	skus []*armcompute.ResourceSKU
+
+	// images are the images in the Fedora project's community gallery, by
+	// their names, in lower case: in every region.
+	images map[string]*armcompute.CommunityGalleryImage
 }
 
 type fakeVM struct {
@@ -117,11 +121,14 @@ func newFakeAzure() *fakeAzure {
 		hooks:    map[string]func(){},
 		pageSize: 2,
 		skus:     fakeSKUs(),
+		images:   fakeImages(),
 	}
 }
 
 // The regions the fake offers VM sizes in, and the sizes it offers in each
-// of them. Azure names sizes in mixed case; codebox's flags take any.
+// of them. Azure names sizes in mixed case; codebox's flags take any. Each
+// runs x64 VMs of Hyper-V generation 2, with NVMe disk controllers alone,
+// and accelerated networking, as Azure's v6 sizes do.
 var (
 	fakeRegions = []string{DefaultLocation, "eastus", "westus2", "westeurope"}
 	fakeVMSizes = []string{"Standard_D2ads_v6", "Standard_D4ads_v6", "Standard_D8ads_v6"}
@@ -138,12 +145,60 @@ const (
 	// need.
 	zoneRestrictedVMSize = "Standard_E4ads_v6"
 
-	// eastOnlyVMSize is offered in eastus alone.
+	// eastOnlyVMSize is offered in eastus alone. Its SKU says nothing of
+	// what it runs.
 	eastOnlyVMSize = "Standard_HB176rs_v4"
 
 	// diskSKU is a SKU of another resource type, not a VM size.
 	diskSKU = "Premium_LRS"
+
+	// scsiVMSize has SCSI disk controllers alone, and runs VMs of both
+	// Hyper-V generations.
+	scsiVMSize = "Standard_D2s_v5"
+
+	// armVMSize runs Arm64 VMs.
+	armVMSize = "Standard_D2pds_v6"
+
+	// gen1VMSize runs Hyper-V generation 1 VMs alone, and has no
+	// accelerated networking.
+	gen1VMSize = "Standard_A2_v2"
 )
+
+// Images the fake's gallery has besides DefaultImage, which is built for x64
+// VMs of Hyper-V generation 2, has drivers for SCSI and NVMe, and supports
+// accelerated networking, as the Fedora images do.
+const (
+	// armImage is DefaultImage, built for Arm64.
+	armImage = "Fedora-Cloud-45-Arm64"
+
+	// olderImage is an earlier release of DefaultImage's, which boots as it
+	// does.
+	olderImage = "Fedora-Cloud-44-x64"
+
+	// scsiImage has drivers for SCSI alone, and does not say it supports
+	// accelerated networking.
+	scsiImage = "Fedora-Cloud-Old-x64"
+
+	// bareImage says nothing of what boots it.
+	bareImage = "Fedora-Cloud-Bare-x64"
+)
+
+// capabilities returns the capabilities of a SKU, from names and values in
+// turn.
+func capabilities(kv ...string) []*armcompute.ResourceSKUCapabilities {
+	var out []*armcompute.ResourceSKUCapabilities
+
+	for pair := range slices.Chunk(kv, 2) {
+		out = append(out, &armcompute.ResourceSKUCapabilities{Name: to.Ptr(pair[0]), Value: to.Ptr(pair[1])})
+	}
+
+	return out
+}
+
+// v6Capabilities are those of a v6 size of Azure's, such as DefaultVMSize.
+func v6Capabilities() []*armcompute.ResourceSKUCapabilities {
+	return capabilities(capArch, "x64", capGenerations, "V2", capDiskControllers, "NVMe", capAccelNet, "True")
+}
 
 // fakeSKUs returns the resource SKUs the fake offers the subscription.
 func fakeSKUs() []*armcompute.ResourceSKU {
@@ -155,6 +210,11 @@ func fakeSKUs() []*armcompute.ResourceSKU {
 			LocationInfo: []*armcompute.ResourceSKULocationInfo{{Location: to.Ptr(region)}},
 			Restrictions: restrictions,
 		}
+	}
+
+	withCaps := func(s *armcompute.ResourceSKU, caps []*armcompute.ResourceSKUCapabilities) *armcompute.ResourceSKU {
+		s.Capabilities = caps
+		return s
 	}
 
 	restriction := func(kind armcompute.ResourceSKURestrictionsType, zones ...string) *armcompute.ResourceSKURestrictions {
@@ -173,7 +233,7 @@ func fakeSKUs() []*armcompute.ResourceSKU {
 
 	for _, region := range fakeRegions {
 		for _, size := range fakeVMSizes {
-			skus = append(skus, sku("virtualMachines", size, region))
+			skus = append(skus, withCaps(sku("virtualMachines", size, region), v6Capabilities()))
 		}
 
 		skus = append(skus, sku("disks", diskSKU, region))
@@ -183,10 +243,61 @@ func fakeSKUs() []*armcompute.ResourceSKU {
 		sku("virtualMachines", restrictedVMSize, DefaultLocation,
 			restriction(armcompute.ResourceSKURestrictionsTypeLocation)),
 		sku("virtualMachines", restrictedVMSize, "eastus"),
-		sku("virtualMachines", zoneRestrictedVMSize, DefaultLocation,
-			restriction(armcompute.ResourceSKURestrictionsTypeZone, "1", "3")),
+		withCaps(sku("virtualMachines", zoneRestrictedVMSize, DefaultLocation,
+			restriction(armcompute.ResourceSKURestrictionsTypeZone, "1", "3")), v6Capabilities()),
 		sku("virtualMachines", eastOnlyVMSize, "eastus"),
+		withCaps(sku("virtualMachines", scsiVMSize, DefaultLocation),
+			capabilities(capArch, "x64", capGenerations, "V1,V2", capAccelNet, "True")),
+		withCaps(sku("virtualMachines", armVMSize, DefaultLocation),
+			capabilities(capArch, "Arm64", capGenerations, "V2", capDiskControllers, "NVMe", capAccelNet, "True")),
+		withCaps(sku("virtualMachines", gen1VMSize, DefaultLocation),
+			capabilities(capArch, "x64", capGenerations, "V1", capAccelNet, "False")),
 	)
+}
+
+// fakeImages returns the images the fake's gallery has, by their names in
+// lower case.
+func fakeImages() map[string]*armcompute.CommunityGalleryImage {
+	image := func(name string, props *armcompute.CommunityGalleryImageProperties) *armcompute.CommunityGalleryImage {
+		return &armcompute.CommunityGalleryImage{
+			Name:       to.Ptr(name),
+			Properties: props,
+			Identifier: &armcompute.CommunityGalleryIdentifier{UniqueID: to.Ptr(fedoraGallery + "/Images/" + name)},
+		}
+	}
+
+	fedora := func(arch armcompute.Architecture, features ...*armcompute.GalleryImageFeature) *armcompute.CommunityGalleryImageProperties {
+		return &armcompute.CommunityGalleryImageProperties{
+			Architecture:     to.Ptr(arch),
+			HyperVGeneration: to.Ptr(armcompute.HyperVGenerationV2),
+			OSType:           to.Ptr(armcompute.OperatingSystemTypesLinux),
+			Features:         features,
+		}
+	}
+
+	feature := func(name, value string) *armcompute.GalleryImageFeature {
+		return &armcompute.GalleryImageFeature{Name: to.Ptr(name), Value: to.Ptr(value)}
+	}
+
+	modern := []*armcompute.GalleryImageFeature{
+		feature("IsAcceleratedNetworkSupported", "True"),
+		feature("DiskControllerTypes", "SCSI, NVMe"),
+		feature("SecurityType", "TrustedLaunchSupported"),
+	}
+
+	images := map[string]*armcompute.CommunityGalleryImage{}
+
+	for _, img := range []*armcompute.CommunityGalleryImage{
+		image(DefaultImage, fedora(armcompute.ArchitectureX64, modern...)),
+		image(olderImage, fedora(armcompute.ArchitectureX64, modern...)),
+		image(armImage, fedora(armcompute.ArchitectureArm64, modern...)),
+		image(scsiImage, fedora(armcompute.ArchitectureX64)),
+		image(bareImage, &armcompute.CommunityGalleryImageProperties{}),
+	} {
+		images[strings.ToLower(*img.Name)] = img
+	}
+
+	return images
 }
 
 // newTestProvider returns an Azure provider wired to a fresh fake. The test
@@ -315,8 +426,9 @@ type routingTransport struct {
 
 func (f *fakeAzure) transport() *routingTransport {
 	compute := computefake.NewServerFactoryTransport(&computefake.ServerFactory{
-		VirtualMachinesServer: f.vmServer(),
-		ResourceSKUsServer:    f.skuServer(),
+		VirtualMachinesServer:        f.vmServer(),
+		ResourceSKUsServer:           f.skuServer(),
+		CommunityGalleryImagesServer: f.imageServer(),
 	})
 	network := networkfake.NewServerFactoryTransport(&networkfake.ServerFactory{
 		VirtualNetworksServer:   f.vnetServer(),
@@ -328,12 +440,13 @@ func (f *fakeAzure) transport() *routingTransport {
 	})
 
 	return &routingTransport{f: f, byClient: map[string]policy.Transporter{
-		"VirtualMachinesClient":   compute,
-		"ResourceSKUsClient":      compute,
-		"VirtualNetworksClient":   network,
-		"PublicIPAddressesClient": network,
-		"InterfacesClient":        network,
-		"ResourceGroupsClient":    resources,
+		"VirtualMachinesClient":        compute,
+		"ResourceSKUsClient":           compute,
+		"CommunityGalleryImagesClient": compute,
+		"VirtualNetworksClient":        network,
+		"PublicIPAddressesClient":      network,
+		"InterfacesClient":             network,
+		"ResourceGroupsClient":         resources,
 	}}
 }
 
@@ -762,6 +875,24 @@ func (f *fakeAzure) networkTags(t *testing.T, rg, kind string) map[string]string
 	return plainTags(*held)
 }
 
+// nicAccelNet reports whether the box's NIC in the group rg has accelerated
+// networking.
+func (f *fakeAzure) nicAccelNet(t *testing.T, rg string) bool {
+	t.Helper()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	nic, ok := f.nics[key(rg, resourceName)]
+	if !ok {
+		t.Fatalf("group %s has no NIC", rg)
+	}
+
+	p := nic.Properties
+
+	return p != nil && p.EnableAcceleratedNetworking != nil && *p.EnableAcceleratedNetworking
+}
+
 func (f *fakeAzure) vnetServer() networkfake.VirtualNetworksServer {
 	return networkfake.VirtualNetworksServer{
 		BeginCreateOrUpdate: func(
@@ -1063,6 +1194,11 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 				return resp, errResp
 			}
 
+			if code := f.bootProblemLocked(params); code != "" {
+				errResp.SetResponseError(http.StatusBadRequest, code)
+				return resp, errResp
+			}
+
 			params.ID = to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name))
 			params.Name = to.Ptr(name)
 
@@ -1253,6 +1389,98 @@ func (f *fakeAzure) hasOSDisk(rg, vmName string) bool {
 	defer f.mu.Unlock()
 
 	return f.disks[key(rg, vmName+"_OsDisk_1")]
+}
+
+// skuLocked returns the SKU of the VM size name in region, or nil if the
+// fake offers none. f.mu must be held.
+func (f *fakeAzure) skuLocked(name, region string) *armcompute.ResourceSKU {
+	for _, sku := range f.skus {
+		if strings.EqualFold(deref(sku.ResourceType), vmSKUType) && strings.EqualFold(deref(sku.Name), name) &&
+			slices.ContainsFunc(sku.Locations, func(l *string) bool { return strings.EqualFold(*l, region) }) {
+			return sku
+		}
+	}
+
+	return nil
+}
+
+// bootProblemLocked returns the code of the error Azure refuses to create vm
+// with because of what a VM of its size boots with, or "" if it has none:
+// a disk controller the size does not have, which is SCSI unless the VM
+// says otherwise, or a NIC with accelerated networking on a size without
+// it. f.mu must be held.
+func (f *fakeAzure) bootProblemLocked(vm armcompute.VirtualMachine) string {
+	p := vm.Properties
+	if p == nil || p.HardwareProfile == nil || p.HardwareProfile.VMSize == nil {
+		return ""
+	}
+
+	sku := f.skuLocked(string(*p.HardwareProfile.VMSize), deref(vm.Location))
+	if sku == nil {
+		return ""
+	}
+
+	caps := map[string]string{}
+
+	for _, c := range sku.Capabilities {
+		caps[*c.Name] = *c.Value
+	}
+
+	controllers := listOf(caps[capDiskControllers])
+	if len(controllers) == 0 {
+		controllers = []string{"SCSI"}
+	}
+
+	controller := "SCSI"
+	if p.StorageProfile != nil && p.StorageProfile.DiskControllerType != nil {
+		controller = string(*p.StorageProfile.DiskControllerType)
+	}
+
+	if !containsFold(controllers, controller) {
+		return "InvalidParameter"
+	}
+
+	if p.NetworkProfile != nil && caps[capAccelNet] != "True" {
+		for _, ref := range p.NetworkProfile.NetworkInterfaces {
+			id := deref(ref.ID)
+
+			if nic, ok := f.nics[key(resourceGroupOf(id), id[strings.LastIndex(id, "/")+1:])]; ok &&
+				nic.Properties != nil && nic.Properties.EnableAcceleratedNetworking != nil &&
+				*nic.Properties.EnableAcceleratedNetworking {
+				return "VMSizeIsNotPermittedToEnableAcceleratedNetworking"
+			}
+		}
+	}
+
+	return ""
+}
+
+// imageServer answers for the images in f.images, in the Fedora project's
+// community gallery, in every region the fake has: any other is not found.
+func (f *fakeAzure) imageServer() computefake.CommunityGalleryImagesServer {
+	return computefake.CommunityGalleryImagesServer{
+		Get: func(
+			_ context.Context, location, gallery, name string, _ *armcompute.CommunityGalleryImagesClientGetOptions,
+		) (resp azfake.Responder[armcompute.CommunityGalleryImagesClientGetResponse], errResp azfake.ErrorResponder) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			img, ok := f.images[strings.ToLower(name)]
+			if !ok || !strings.EqualFold(gallery, fedoraGalleryName) || !slices.Contains(fakeRegions, location) {
+				errResp.SetResponseError(http.StatusNotFound, "GalleryImageNotFound")
+				return resp, errResp
+			}
+
+			found := *img
+			found.Location = to.Ptr(location)
+
+			resp.SetResponse(http.StatusOK, armcompute.CommunityGalleryImagesClientGetResponse{
+				CommunityGalleryImage: found,
+			}, nil)
+
+			return resp, errResp
+		},
+	}
 }
 
 // skuServer lists the SKUs in f.skus offered in a location, as Azure does

@@ -57,6 +57,13 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 		"a SKU that is not a VM size": &Config{
 			VMSize: diskSKU, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
 		},
+		"an image the gallery does not have": &Config{
+			VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription,
+			Image: "Fedora-Cloud-99-x64", ImageSet: true,
+		},
+		"a VM size that cannot boot the image": &Config{
+			VMSize: armVMSize, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
+		},
 		"another provider's configuration": struct{}{},
 	}
 }
