@@ -440,22 +440,26 @@ func startTailscaleSSHServer(t *testing.T, hostKey ssh.Signer, boot func() (stri
 	t.Helper()
 
 	return serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, hostKey, func(command string) (string, uint32) {
-		switch command {
-		case bootCheck:
+		if command == bootCheck {
 			return boot()
-		case markerCheck:
-			return "", 1
-		case setupCheck:
-			return setUp()
 		}
 
-		return "", 0
+		return readyVMAnswer(command)
 	})
 }
 
-// setUp is cloud-init's answer on a box it has set up.
-func setUp() (string, uint32) {
-	return `{"status": "done", "extended_status": "done", "errors": []}`, 0
+// readyVMAnswer supplies the usual responses for checks a test doesn't override.
+func readyVMAnswer(command string) (string, uint32) {
+	switch command {
+	case bootCheck:
+		return booted()
+	case markerCheck:
+		return "", 1
+	case setupCheck:
+		return `{"status": "done", "extended_status": "done", "errors": []}`, 0
+	default:
+		return "", 0
+	}
 }
 
 // booted is a boot check's answer on a box that has finished booting.
@@ -506,10 +510,10 @@ func sshPortOf(t *testing.T, srv *testSSHServer) {
 
 // localPeer returns the online machine id of the box name, reached at
 // 127.0.0.1, whose host key is hostKey.
-func localPeer(name, id string, hostKey ssh.Signer) *tailnet.Peer {
+func localPeer(name, id string, hostKey ssh.PublicKey) *tailnet.Peer {
 	p := boxPeer(name, id)
 	p.MagicDNS, p.IPs = false, []netip.Addr{netip.MustParseAddr("127.0.0.1")}
-	p.HostKeys = []string{authorizedKey(hostKey.PublicKey())}
+	p.HostKeys = []string{authorizedKey(hostKey)}
 
 	return p
 }
@@ -522,11 +526,10 @@ func (e *testEnv) readyMachine(t *testing.T, name, id string) (*testSSHServer, *
 
 	fastPolling(t)
 
-	hostKey := newHostKey(t)
-	srv := startTailscaleSSHServer(t, hostKey, booted)
+	srv := startTailscaleSSHServer(t, newHostKey(t), booted)
 	sshPortOf(t, srv)
 
-	return srv, localPeer(name, id, hostKey)
+	return srv, localPeer(name, id, srv.hostKey)
 }
 
 // readyBox puts the box name's machine, id, on the tailnet, as readyMachine
@@ -564,9 +567,7 @@ func machineAt(t *testing.T, srv *testSSHServer) func(context.Context) (*tailnet
 
 	sshPortOf(t, srv)
 
-	peer := boxPeer("mybox", "n1")
-	peer.MagicDNS, peer.IPs = false, []netip.Addr{netip.MustParseAddr("127.0.0.1")}
-	peer.HostKeys = []string{authorizedKey(srv.hostKey)}
+	peer := localPeer("mybox", "n1", srv.hostKey)
 
 	return func(context.Context) (*tailnet.Peer, error) { return peer, nil }
 }
