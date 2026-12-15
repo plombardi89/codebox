@@ -76,11 +76,10 @@ const resourceName = "codebox"
 // to never.
 const groupNameAttempts = 3
 
-// fedoraImage is the community gallery image every box is created from.
-const fedoraImage = "Fedora-Cloud-45-x64"
-
-// fedoraGallery is the community gallery fedoraImage is published in.
-const fedoraGallery = "/CommunityGalleries/Fedora-5e266ba4-2250-406d-adad-5d73860d958f"
+// osDiskSizeGB is the size of every box's OS disk, in GiB. Azure otherwise
+// gives a VM a disk the size of its image, which for Fedora's is 5 GiB, most
+// of which a box's setup takes.
+const osDiskSizeGB = 64
 
 // tagsOf returns a resource's tags as plain strings, as provider.OwnedBy
 // reads them. Azure takes a tag's name whatever its case, so the names of
@@ -291,7 +290,7 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 	rg := box.Resources[KeyResourceGroup]
 
 	a.log.Info("creating the box's VM", "name", box.Name, "vm_size", vmSize, "location", location,
-		"settings_from", settingsSource(cfg, box))
+		"image", plan.image, "settings_from", settingsSource(cfg, box))
 
 	// What survives of the box says what it is created with, from the
 	// start.
@@ -321,12 +320,12 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 		return err
 	}
 
-	nicID, err := a.createNIC(ctx, c, rg, location, subnetID, pipID, keepOthers(labels, plan.nic))
+	nicID, err := a.createNIC(ctx, c, rg, location, subnetID, pipID, plan.accelNet, keepOthers(labels, plan.nic))
 	if err != nil {
 		return err
 	}
 
-	if err := a.createVM(ctx, c, req, rg, location, vmSize, nicID, labels); err != nil {
+	if err := a.createVM(ctx, c, req, rg, nicID, plan, labels); err != nil {
 		return err
 	}
 
@@ -374,9 +373,9 @@ func settingsFor(cfg *Config, box *provider.Box) (vmSize, location string, err e
 	return vmSize, location, nil
 }
 
-// checkResume refuses to resume the box's VM, in res, with a size or region
-// cfg gives explicitly that is not the VM's: a VM has those it was created
-// with, and a resume would pass over the flags in silence.
+// checkResume refuses to resume the box's VM, in res, with a size, region or
+// image cfg gives explicitly that is not the VM's: a VM has those it was
+// created with, and a resume would pass over the flags in silence.
 func checkResume(cfg *Config, box *provider.Box, res *boxResources) error {
 	// The VM's own size, which may have been changed in the portal since
 	// its tag recorded it.
@@ -392,6 +391,16 @@ func checkResume(cfg *Config, box *provider.Box, res *boxResources) error {
 
 	if region := deref(res.group.Location); cfg.LocationSet && !strings.EqualFold(cfg.Location, region) {
 		return errCannotMove(box.Name, region, cfg.Location)
+	}
+
+	if image := imageOf(res.vm); cfg.ImageSet && !strings.EqualFold(cfg.Image, image) {
+		if image == "" {
+			image = "one that is not in the Fedora project's community gallery"
+		}
+
+		return fmt.Errorf("box %q has a VM created from image %s, and --azure-image applies only when the VM is "+
+			"created; add --recreate to the command to rebuild the box's VM from image %s", box.Name, image,
+			cfg.Image)
 	}
 
 	return nil
@@ -423,10 +432,11 @@ func settingsSource(cfg *Config, box *provider.Box) string {
 // CheckRebuild implements provider.Provider. It returns the error Up would
 // return for creating the box's VM with req's settings -- a config of the
 // wrong type, another subscription, another region, an empty size, a size
-// the subscription cannot have in the box's region, a resource of the box's
-// that is no longer tagged as its own, a resource group deleted since --
-// reading what it needs from Azure, and changing nothing there or in
-// req.Box.
+// the subscription cannot have in the box's region, an image the gallery
+// does not have there, or one a VM of the size cannot boot, a resource of
+// the box's that is no longer tagged as its own, a resource group deleted
+// since -- reading what it needs from Azure, and changing nothing there or
+// in req.Box.
 func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
 	cfg, c, res, err := a.open(ctx, req)
 	if err != nil {
@@ -443,6 +453,16 @@ func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) 
 type createPlan struct {
 	vmSize, location string
 
+	// image is the name of the image the VM is created from, in the Fedora
+	// project's community gallery.
+	image string
+
+	// diskController is the VM's disk controller: "" for Azure's default.
+	diskController armcompute.DiskControllerTypes
+
+	// accelNet is whether the VM's NIC has accelerated networking.
+	accelNet bool
+
 	// vnet, pip and nic are the tags of the box's VNet, public IP and NIC,
 	// of those it has already, which the create updates; nil for those it
 	// creates.
@@ -453,7 +473,8 @@ type createPlan struct {
 // captured found them are res, needs before anything is created, and
 // returns what to create it with: that the box's resource group, if Find
 // found one, is still there, that the box is not moved to another region,
-// that the subscription can have a VM of the size there, and that the
+// that the subscription can have a VM of the size there, that the image is
+// in the gallery there, and that a VM of the size can boot it, and that the
 // network resources in the group, which the create updates, are the box's.
 // Up calls it before it creates anything, and CheckRebuild before 'up
 // --recreate' destroys the VM.
@@ -475,6 +496,11 @@ func checkCreate(
 		}
 	}
 
+	image, err := imageFor(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	// An existing group's region is the one its resources must use.
 	if g := res.group; g != nil && g.Location != nil && !strings.EqualFold(*g.Location, location) {
 		if cfg.LocationSet {
@@ -484,11 +510,29 @@ func checkCreate(
 		location = *g.Location
 	}
 
-	if err := checkVMSize(ctx, c, vmSize, location); err != nil {
+	size, err := checkVMSize(ctx, c, vmSize, location)
+	if err != nil {
 		return nil, err
 	}
 
-	plan := &createPlan{vmSize: vmSize, location: location}
+	region, err := regionName(location)
+	if err != nil {
+		return nil, err
+	}
+
+	img, err := lookUpImage(ctx, c, image, region)
+	if err != nil {
+		return nil, err
+	}
+
+	controller, accelNet, err := fit(vmSize, size, img)
+	if err != nil {
+		return nil, err
+	}
+
+	plan := &createPlan{
+		vmSize: vmSize, location: location, image: image, diskController: controller, accelNet: accelNet,
+	}
 
 	// A group this create makes has nothing in it yet.
 	if res.group != nil {
@@ -933,16 +977,17 @@ func (a *azureProvider) createPublicIP(
 }
 
 // createNIC creates a network interface attached to the given subnet and
-// public IP, and returns its ID.
+// public IP, with accelerated networking if accelNet, and returns its ID.
 func (a *azureProvider) createNIC(
-	ctx context.Context, c *clients, rgName, location, subnetID, pipID string, tags map[string]string,
+	ctx context.Context, c *clients, rgName, location, subnetID, pipID string, accelNet bool, tags map[string]string,
 ) (string, error) {
-	a.log.Info("creating NIC", "name", resourceName, "resource_group", rgName)
+	a.log.Info("creating NIC", "name", resourceName, "resource_group", rgName, "accelerated_networking", accelNet)
 
 	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.Interface{
 		Location: to.Ptr(location),
 		Tags:     azureTags(tags),
 		Properties: &armnetwork.InterfacePropertiesFormat{
+			EnableAcceleratedNetworking: to.Ptr(accelNet),
 			IPConfigurations: []*armnetwork.InterfaceIPConfiguration{
 				{
 					Name: to.Ptr("ipconfig1"),
@@ -964,7 +1009,8 @@ func (a *azureProvider) createNIC(
 	return requireID(resp.ID, "network interface")
 }
 
-// createVM creates the box's VM, tagged with labels, in resource group rg.
+// createVM creates the box's VM, as plan says, tagged with labels, in
+// resource group rg, with the NIC nicID.
 //
 // The VM's name is new each time the box's VM is created, and the VM is
 // created only if no VM has the name (If-None-Match): Azure creates a VM by
@@ -976,7 +1022,7 @@ func (a *azureProvider) createNIC(
 // request, before waiting for provisioning, which takes minutes: a box whose
 // wait failed has the VM, and its caller knows so.
 func (a *azureProvider) createVM(
-	ctx context.Context, c *clients, req provider.Request, rg, location, vmSize, nicID string, labels map[string]string,
+	ctx context.Context, c *clients, req provider.Request, rg, nicID string, plan *createPlan, labels map[string]string,
 ) error {
 	box := req.Box
 
@@ -995,34 +1041,42 @@ func (a *azureProvider) createVM(
 		return err
 	}
 
-	a.log.Info("creating VM", "name", vmName, "resource_group", rg, "vm_size", vmSize)
+	a.log.Info("creating VM", "name", vmName, "resource_group", rg, "vm_size", plan.vmSize, "image", plan.image,
+		"disk_controller", plan.diskController)
+
+	storage := &armcompute.StorageProfile{
+		ImageReference: &armcompute.ImageReference{
+			CommunityGalleryImageID: to.Ptr(imageID(plan.image)),
+		},
+		OSDisk: &armcompute.OSDisk{
+			CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage),
+			DiskSizeGB:   to.Ptr[int32](osDiskSizeGB),
+			// Azure deletes the disk with the VM, so an interrupted
+			// DestroyVM cannot leave an orphaned disk still billed.
+			DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDelete),
+			ManagedDisk: &armcompute.ManagedDiskParameters{
+				StorageAccountType: to.Ptr(armcompute.StorageAccountTypesStandardSSDLRS),
+			},
+		},
+	}
+
+	if plan.diskController != "" {
+		storage.DiskControllerType = to.Ptr(plan.diskController)
+	}
 
 	vmPoller, err := c.vms.BeginCreateOrUpdate(ctx, rg, vmName, armcompute.VirtualMachine{
-		Location: to.Ptr(location),
+		Location: to.Ptr(plan.location),
 		Tags:     azureTags(labels),
 		Properties: &armcompute.VirtualMachineProperties{
 			HardwareProfile: &armcompute.HardwareProfile{
-				VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(vmSize)),
+				VMSize: to.Ptr(armcompute.VirtualMachineSizeTypes(plan.vmSize)),
 			},
 			DiagnosticsProfile: &armcompute.DiagnosticsProfile{
 				BootDiagnostics: &armcompute.BootDiagnostics{
 					Enabled: to.Ptr(true),
 				},
 			},
-			StorageProfile: &armcompute.StorageProfile{
-				ImageReference: &armcompute.ImageReference{
-					CommunityGalleryImageID: to.Ptr(fedoraGallery + "/Images/" + fedoraImage + "/Versions/latest"),
-				},
-				OSDisk: &armcompute.OSDisk{
-					CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage),
-					// Azure deletes the disk with the VM, so an interrupted
-					// DestroyVM cannot leave an orphaned disk still billed.
-					DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDelete),
-					ManagedDisk: &armcompute.ManagedDiskParameters{
-						StorageAccountType: to.Ptr(armcompute.StorageAccountTypesStandardSSDLRS),
-					},
-				},
-			},
+			StorageProfile: storage,
 			OSProfile: &armcompute.OSProfile{
 				ComputerName:  to.Ptr(resourceName),
 				AdminUsername: to.Ptr(boxsetup.User),
@@ -1067,7 +1121,7 @@ func (a *azureProvider) createVM(
 	}
 
 	box.VMID = vmIDOf(&resp.VirtualMachine)
-	box.Image = fedoraImage
+	box.Image = plan.image
 	box.Status = provider.StatusUp
 
 	return nil

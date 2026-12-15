@@ -18,6 +18,7 @@ import (
 const (
 	DefaultVMSize   = "standard_d2ads_v6"
 	DefaultLocation = "canadacentral"
+	DefaultImage    = "Fedora-Cloud-45-x64"
 )
 
 // Config is the parsed Azure-specific configuration.
@@ -26,11 +27,19 @@ type Config struct {
 	Location       string
 	SubscriptionID string
 
+	// Image is the image the VM is created from, by its name in the Fedora
+	// project's community gallery.
+	Image string
+
 	// VMSizeSet and LocationSet record whether the values were given
 	// explicitly rather than defaulted, so an existing box's recorded
 	// settings win over defaults but not over a deliberate choice.
 	VMSizeSet   bool
 	LocationSet bool
+
+	// ImageSet records whether Image was given explicitly: a resume, which
+	// keeps the VM's own image, refuses one that is not the VM's.
+	ImageSet bool
 }
 
 // Name implements provider.Provider.
@@ -40,6 +49,7 @@ func (a *azureProvider) Name() string { return Name }
 func (a *azureProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String("azure-vm-size", DefaultVMSize, "Azure VM size")
 	fs.String("azure-location", DefaultLocation, "Azure region")
+	fs.String("azure-image", DefaultImage, "Azure image, by its name in the Fedora project's community gallery")
 	fs.String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
 }
 
@@ -53,6 +63,7 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 	}{
 		{"azure-vm-size", &cfg.VMSize},
 		{"azure-location", &cfg.Location},
+		{"azure-image", &cfg.Image},
 		{"azure-subscription-id", &cfg.SubscriptionID},
 	} {
 		v, err := fs.GetString(f.name)
@@ -65,6 +76,7 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 
 	cfg.VMSizeSet = fs.Changed("azure-vm-size")
 	cfg.LocationSet = fs.Changed("azure-location")
+	cfg.ImageSet = fs.Changed("azure-image")
 
 	return cfg, nil
 }
@@ -73,7 +85,7 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 // when a caller supplied none.
 func configOf(cfg provider.Config) (*Config, error) {
 	if cfg == nil {
-		return &Config{VMSize: DefaultVMSize, Location: DefaultLocation}, nil
+		return &Config{VMSize: DefaultVMSize, Location: DefaultLocation, Image: DefaultImage}, nil
 	}
 
 	c, ok := cfg.(*Config)
@@ -129,6 +141,7 @@ type clients struct {
 	groups *armresources.ResourceGroupsClient
 	vms    *armcompute.VirtualMachinesClient
 	skus   *armcompute.ResourceSKUsClient
+	images *armcompute.CommunityGalleryImagesClient
 	vnets  *armnetwork.VirtualNetworksClient
 	pips   *armnetwork.PublicIPAddressesClient
 	nics   *armnetwork.InterfacesClient
@@ -171,6 +184,7 @@ func (a *azureProvider) clientsFor(cfg *Config, box *provider.Box) (*clients, er
 		groups: resources.NewResourceGroupsClient(),
 		vms:    compute.NewVirtualMachinesClient(),
 		skus:   compute.NewResourceSKUsClient(),
+		images: compute.NewCommunityGalleryImagesClient(),
 		vnets:  network.NewVirtualNetworksClient(),
 		pips:   network.NewPublicIPAddressesClient(),
 		nics:   network.NewInterfacesClient(),

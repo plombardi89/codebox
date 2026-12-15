@@ -85,6 +85,8 @@ codebox up mybox --provider hetzner --hetzner-server-type cx43 --hetzner-locatio
 codebox up mybox --provider podman
 ```
 
+An Azure box runs a Fedora image from the [Fedora project's community gallery](https://docs.fedoraproject.org/en-US/cloud/azure/), on a 64 GiB disk. `--azure-image` picks another image there by its name, such as `Fedora-Cloud-45-Arm64` for an Arm64 VM size. codebox checks that the VM size can run the image before it creates anything.
+
 ## Commands
 
 | Command | What it does |

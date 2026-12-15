@@ -123,4 +123,12 @@ sudo cloud-init status --long
 sudo grep 'codebox setup failed' /var/log/cloud-init-output.log
 ```
 
+An Azure box that never joins your tailnet can't be reached to look. Its serial console log shows how its setup went:
+
+```sh
+rg=$(az group list --tag codebox-box=mybox --query '[0].name' -o tsv)
+vm=$(az vm list --resource-group "$rg" --query '[0].name' -o tsv)
+curl -fsS "$(az vm boot-diagnostics get-boot-log-uris --resource-group "$rg" --name "$vm" --query serialConsoleLogBlobUri -o tsv)"
+```
+
 Then rebuild the box with `codebox up mybox --recreate`, with a fresh auth key.

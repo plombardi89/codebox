@@ -82,12 +82,34 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 		t.Fatalf("ParseConfig returned %T", raw)
 	}
 
-	if !cfg.VMSizeSet || cfg.LocationSet {
-		t.Errorf("VMSizeSet=%v LocationSet=%v, want true and false", cfg.VMSizeSet, cfg.LocationSet)
+	if !cfg.VMSizeSet || cfg.LocationSet || cfg.ImageSet {
+		t.Errorf("VMSizeSet=%v LocationSet=%v ImageSet=%v, want true, false and false", cfg.VMSizeSet,
+			cfg.LocationSet, cfg.ImageSet)
 	}
 
-	if cfg.Location != DefaultLocation {
-		t.Errorf("Location = %q, want the default", cfg.Location)
+	if cfg.Location != DefaultLocation || cfg.Image != DefaultImage {
+		t.Errorf("Location = %q, Image = %q; want the defaults", cfg.Location, cfg.Image)
+	}
+}
+
+func TestParseConfig_RecordsAnExplicitImage(t *testing.T) {
+	t.Parallel()
+
+	p := &azureProvider{}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	p.RegisterFlags(fs)
+
+	if err := fs.Parse([]string{"--azure-image", armImage}); err != nil {
+		t.Fatalf("parsing flags: %v", err)
+	}
+
+	raw, err := p.ParseConfig(fs)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+
+	if cfg, ok := raw.(*Config); !ok || !cfg.ImageSet || cfg.Image != armImage || cfg.VMSizeSet {
+		t.Errorf("ParseConfig = %+v, want image %q, set explicitly, and nothing else", raw, armImage)
 	}
 }
 

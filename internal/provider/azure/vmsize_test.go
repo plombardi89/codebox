@@ -81,3 +81,50 @@ func TestVMSizeSKUs(t *testing.T) {
 		})
 	}
 }
+
+// TestSizeOfSKU covers what a SKU says a VM size runs, as Azure may write
+// it: lists with or without spaces, names in any case, and capabilities the
+// SKU does not have, which take Azure's defaults.
+func TestSizeOfSKU(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		caps []*armcompute.ResourceSKUCapabilities
+		want sizeSpec
+	}{
+		"a v6 size": {
+			caps: v6Capabilities(),
+			want: sizeSpec{arch: "x64", generations: []string{"V2"}, diskControllers: []string{"NVMe"}, accelNet: true},
+		},
+		"lists, with and without spaces": {
+			caps: capabilities(capGenerations, "V1,V2", capDiskControllers, "SCSI, NVMe"),
+			want: sizeSpec{arch: "x64", generations: []string{"V1", "V2"}, diskControllers: []string{"SCSI", "NVMe"}},
+		},
+		"names in another case": {
+			caps: capabilities("cpuarchitecturetype", "Arm64", "ACCELERATEDNETWORKINGENABLED", "true"),
+			want: sizeSpec{arch: "Arm64", diskControllers: []string{"SCSI"}, accelNet: true},
+		},
+		"no capabilities": {
+			want: sizeSpec{arch: "x64", diskControllers: []string{"SCSI"}},
+		},
+		"capabilities without names or values": {
+			caps: []*armcompute.ResourceSKUCapabilities{nil, {Name: to.Ptr(capArch)}, {Value: to.Ptr("Arm64")}},
+			want: sizeSpec{arch: "x64", diskControllers: []string{"SCSI"}},
+		},
+		"empty lists": {
+			caps: capabilities(capGenerations, " , ", capDiskControllers, ""),
+			want: sizeSpec{arch: "x64", diskControllers: []string{"SCSI"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got := sizeOfSKU(&armcompute.ResourceSKU{Capabilities: tc.caps})
+
+			if got.arch != tc.want.arch || !slices.Equal(got.generations, tc.want.generations) ||
+				!slices.Equal(got.diskControllers, tc.want.diskControllers) || got.accelNet != tc.want.accelNet {
+				t.Errorf("sizeOfSKU = %+v, want %+v", *got, tc.want)
+			}
+		})
+	}
+}
