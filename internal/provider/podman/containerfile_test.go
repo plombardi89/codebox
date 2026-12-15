@@ -31,17 +31,6 @@ func instructions(t *testing.T, cfg boxsetup.Config) []string {
 	return lines
 }
 
-// runs returns the RUN instruction of each step.
-func runs(steps []boxsetup.Step) []string {
-	out := make([]string, len(steps))
-
-	for i, s := range steps {
-		out[i] = "RUN " + s.Script
-	}
-
-	return out
-}
-
 // TestContainerfile_BuildsEveryBoxSetupStep: a box's image is built from the
 // base image with every step every box has, in order, then its own, each a
 // RUN of its own, and runs systemd, which stops on the signal it takes for a
@@ -59,8 +48,12 @@ func TestContainerfile_BuildsEveryBoxSetupStep(t *testing.T) {
 		t.Errorf("first line = %q, want FROM %s", lines[0], baseImage)
 	}
 
-	steps := runs(slices.Concat(boxsetup.Steps(), boxSteps))
-	tail := append(slices.Clone(steps), "STOPSIGNAL SIGRTMIN+3", `CMD ["/sbin/init"]`)
+	var tail []string
+	for _, step := range append(boxsetup.Steps(), boxSteps...) {
+		tail = append(tail, "RUN "+step.Script)
+	}
+
+	tail = append(tail, "STOPSIGNAL SIGRTMIN+3", `CMD ["/sbin/init"]`)
 
 	if len(lines) < len(tail) || !slices.Equal(lines[len(lines)-len(tail):], tail) {
 		t.Errorf("Containerfile ends\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(tail, "\n"))
@@ -81,8 +74,9 @@ func TestContainerfile_BoxesShareEverythingButTheirOwnSteps(t *testing.T) {
 			strings.Join(plain[:shared], "\n"), strings.Join(named[:shared], "\n"))
 	}
 
-	if !slices.Contains(plain, runs(boxsetup.Steps())[len(boxsetup.Steps())-1]) {
-		t.Error("the shared instructions do not include every box's steps")
+	steps := boxsetup.Steps()
+	if plain[shared-1] != "RUN "+steps[len(steps)-1].Script {
+		t.Error("the shared layers should end with the last common setup step")
 	}
 }
 
@@ -91,13 +85,11 @@ func TestContainerfile_BoxesShareEverythingButTheirOwnSteps(t *testing.T) {
 // carries, started at boot; the dev user's manager started at boot, to run
 // OpenCode; and none of the units that fail in a container.
 func TestContainerfile_SetsUpTheBox(t *testing.T) {
-	out, err := containerfile(boxsetup.Config{})
-	if err != nil {
-		t.Fatalf("containerfile: %v", err)
-	}
+	out := strings.Join(instructions(t, boxsetup.Config{}), "\n")
+	packages := slices.Concat(boxsetup.Packages, imagePackages)
 
 	for _, want := range []string{
-		"dnf -y install " + strings.Join(slices.Concat(boxsetup.Packages, imagePackages), " "),
+		"dnf -y install " + strings.Join(packages, " "),
 		"https://pkgs.tailscale.com/stable/fedora/tailscale.repo",
 		"useradd -m -s /bin/bash -G wheel dev",
 		"'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev",
@@ -113,7 +105,7 @@ func TestContainerfile_SetsUpTheBox(t *testing.T) {
 		}
 	}
 
-	for _, pkg := range slices.Concat(boxsetup.Packages, imagePackages) {
+	for _, pkg := range packages {
 		if err := boxsetup.ValidatePackage(pkg); err != nil {
 			t.Errorf("image package: %v", err)
 		}
