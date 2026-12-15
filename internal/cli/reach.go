@@ -153,33 +153,35 @@ func waitForSSH(
 	// A key exchange that stalled, or a login the box refused, is reported
 	// even if a later attempt failed otherwise: it says what is wrong, where
 	// a refused or timed out connection does not.
-	var lastErr, stalled, refused error
+	var stalled, refused error
 
 	writeProgress(progress, "Waiting for SSH to become ready...")
 	defer writeProgress(progress, "\n")
 
 	for attempt := 1; ; attempt++ {
-		peer, err := readyAttempt(ctx, attempt, attemptDeadline(deadline, timeout), log, find)
-
-		// A box reached as the command was interrupted is not ready: the
-		// wait for its services, which may run to its end, is not required.
-		if err == nil && ctx.Err() == nil {
-			writeProgress(progress, " ready")
-
-			return peer, nil
-		}
+		peer, err := readyAttempt(ctx, attempt, attemptDeadline(time.Now(), deadline, timeout), log, find)
 
 		if errors.Is(err, errHostKeyNotListed) {
 			return nil, err
 		}
 
-		if errors.Is(err, errSetupFailed) && ctx.Err() == nil {
+		// A box reached as the command was interrupted is not ready: the
+		// wait for its services, which may run to its end, is not required.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		if err == nil {
+			writeProgress(progress, " ready")
+
+			return peer, nil
+		}
+
+		if errors.Is(err, errSetupFailed) {
 			writeProgress(progress, " up, but its setup failed")
 
 			return peer, err
 		}
-
-		lastErr = err
 
 		if errors.Is(err, errKeyExchangeStalled) {
 			stalled = err
@@ -189,18 +191,14 @@ func waitForSSH(
 			refused = err
 		}
 
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-
 		if time.Now().After(deadline) {
 			for _, earlier := range []struct{ err, kind error }{{refused, errLoginRefused}, {stalled, errKeyExchangeStalled}} {
-				if earlier.err != nil && !errors.Is(lastErr, earlier.kind) {
-					lastErr = fmt.Errorf("%w; before that, %w", lastErr, earlier.err)
+				if earlier.err != nil && !errors.Is(err, earlier.kind) {
+					err = fmt.Errorf("%w; before that, %w", err, earlier.err)
 				}
 			}
 
-			return nil, fmt.Errorf("SSH not ready after %s: %w", timeout, lastErr)
+			return nil, fmt.Errorf("SSH not ready after %s: %w", timeout, err)
 		}
 
 		writeProgress(progress, ".")
@@ -215,16 +213,16 @@ func waitForSSH(
 
 // bootGrace is how long an attempt to reach a box that starts as the wait
 // for it ends is given, at the most: the box may answer in that time, as
-// its connection did. A variable for tests.
-var bootGrace = 5 * time.Second
+// its connection did.
+const bootGrace = 5 * time.Second
 
 // attemptDeadline returns when an attempt to reach a box that starts now
 // must end: as the wait does, at deadline, or, for an attempt that starts
 // as the wait ends, a moment after -- no more than bootGrace, nor than the
 // whole wait, timeout, after deadline, however late it starts.
-func attemptDeadline(deadline time.Time, timeout time.Duration) time.Time {
+func attemptDeadline(now, deadline time.Time, timeout time.Duration) time.Time {
 	grace := min(bootGrace, timeout)
-	end := time.Now().Add(grace)
+	end := now.Add(grace)
 
 	switch latest := deadline.Add(grace); {
 	case end.After(latest):
@@ -260,7 +258,18 @@ func readyAttempt(
 	addr := net.JoinHostPort(peer.Address(), strconv.Itoa(boxSSHPort))
 	log.Debug("waitForSSH attempt", "attempt", attempt, "addr", addr, "node", peer.ID)
 
-	if err := probeReady(ctx, addr, sshClientConfig(peer, keys), log); err != nil {
+	client, closeClient, err := dialSSH(ctx, addr, sshClientConfig(peer, keys))
+	if err != nil {
+		return nil, err
+	}
+
+	defer closeClient()
+
+	if err := awaitBoot(ctx, client, log); err != nil {
+		return nil, err
+	}
+
+	if err := checkSetup(client); err != nil {
 		if errors.Is(err, errSetupFailed) {
 			return peer, err
 		}
@@ -268,64 +277,9 @@ func readyAttempt(
 		return nil, err
 	}
 
-	return peer, nil
-}
-
-// probeReady makes one SSH connection to the box at addr, and waits until
-// ctx is done for the box to finish booting, checks how its setup went, if
-// cloud-init set it up, and waits for its services.
-func probeReady(ctx context.Context, addr string, cfg *ssh.ClientConfig, log *slog.Logger) error {
-	client, stop, err := dialSSH(ctx, "tcp4", addr, cfg)
-	if err != nil {
-		return err
-	}
-
-	defer stop()
-
-	if err := awaitBoot(ctx, client, log); err != nil {
-		ignoreErr(client.Close())
-
-		return err
-	}
-
-	cloudInit, err := setUpByCloudInit(ctx, client)
-	if err == nil && cloudInit {
-		err = checkSetup(ctx, client)
-	}
-
-	if err != nil {
-		ignoreErr(client.Close())
-
-		return err
-	}
-
-	// The box is up: its services are waited for, but not required, and the
-	// connection's end, whenever the wait closed it, is not.
 	awaitServices(ctx, client, log)
-	ignoreErr(client.Close())
 
-	return nil
-}
-
-// setUpByCloudInit asks the box, over client, whether cloud-init set it up:
-// whether it is not a podman box. It is decided on the box, so that a box
-// only the tailnet knows of is waited for as any other.
-func setUpByCloudInit(ctx context.Context, client *ssh.Client) (bool, error) {
-	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
-	defer stop()
-
-	err := runOnBox(client, "test -e "+boxsetup.PodmanMarker)
-
-	exit, exited := errors.AsType[*ssh.ExitError](err)
-
-	switch {
-	case err == nil:
-		return false, nil
-	case exited && exit.ExitStatus() == 1:
-		return true, nil
-	default:
-		return false, fmt.Errorf("asking the box how it was set up: %w", err)
-	}
+	return peer, nil
 }
 
 // serviceCheck returns the command that waits until svc answers.
@@ -340,16 +294,16 @@ func serviceCheck(svc boxsetup.Service) string {
 // some seconds after a box boots. Each is asked at once, so that one that
 // never answers costs another none of the wait.
 func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
-	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
-	defer stop()
-
 	services := boxsetup.Services()
 	answered := make([]bool, len(services))
 
 	var wg sync.WaitGroup
 
 	for i, svc := range services {
-		wg.Go(func() { answered[i] = runOnBox(client, serviceCheck(svc)) == nil })
+		wg.Go(func() {
+			_, err := outputOnBox(client, serviceCheck(svc))
+			answered[i] = err == nil
+		})
 	}
 
 	wg.Wait()
@@ -367,18 +321,6 @@ func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
 	}
 }
 
-// runOnBox runs command over client, in a session of its own.
-func runOnBox(client *ssh.Client, command string) error {
-	session, err := client.NewSession()
-	if err != nil {
-		return err
-	}
-
-	defer func() { ignoreErr(session.Close()) }()
-
-	return session.Run(command)
-}
-
 // bootCheck is the command that waits for a box to finish booting, and then
 // reports how it went.
 const bootCheck = "systemctl is-system-running --wait"
@@ -391,17 +333,7 @@ var errStillBooting = errors.New("the box answered over Tailscale SSH, but had n
 // is done, which closes client. A box with a service that failed to start
 // has booted, and is ready: a warning says which command lists them.
 func awaitBoot(ctx context.Context, client *ssh.Client, log *slog.Logger) error {
-	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
-	defer stop()
-
-	session, err := client.NewSession()
-	if err != nil {
-		return fmt.Errorf("opening a session to check the box has booted: %w", err)
-	}
-
-	defer func() { ignoreErr(session.Close()) }()
-
-	out, err := session.Output(bootCheck)
+	out, err := outputOnBox(client, bootCheck)
 
 	switch system := strings.TrimSpace(string(out)); {
 	case system == "running":
@@ -418,6 +350,9 @@ func awaitBoot(ctx context.Context, client *ssh.Client, log *slog.Logger) error 
 
 	case system != "":
 		return fmt.Errorf("the box reports its system as %q rather than running", system)
+
+	case err == nil:
+		return fmt.Errorf("no boot status from %q", bootCheck)
 
 	default:
 		return fmt.Errorf("checking the box has booted with %q: %w", bootCheck, err)
@@ -439,15 +374,17 @@ const setupFailures = "sudo -n grep -h 'codebox setup failed' /var/log/cloud-ini
 // tailnet be unavailable, may be missing.
 var errSetupFailed = errors.New("the box is up, but its setup failed")
 
-// checkSetup asks the box, over client, how cloud-init set it up, once it has
-// booted, waiting for cloud-init to be done, and reports a setup that failed
-// as an errSetupFailed, with the steps that failed, where the box says. Any
-// other answer than one that it is done -- none, one that cannot be read,
-// another status, or one its exit status contradicts -- is an error, and the
-// box is asked again: it is not taken for set up.
-func checkSetup(ctx context.Context, client *ssh.Client) error {
-	stop := context.AfterFunc(ctx, func() { ignoreErr(client.Close()) })
-	defer stop()
+// checkSetup skips cloud-init only when the box has the Podman marker.
+// The tailnet alone may be all we know about the box.
+func checkSetup(client *ssh.Client) error {
+	_, err := outputOnBox(client, "test -e "+boxsetup.PodmanMarker)
+	if err == nil {
+		return nil
+	}
+
+	if exit, ok := errors.AsType[*ssh.ExitError](err); !ok || exit.ExitStatus() != 1 {
+		return fmt.Errorf("asking the box how it was set up: %w", err)
+	}
 
 	out, err := outputOnBox(client, setupCheck)
 
@@ -463,6 +400,20 @@ func checkSetup(ctx context.Context, client *ssh.Client) error {
 		code = exit.ExitStatus()
 	}
 
+	err = parseCloudInitStatus(out, code)
+	if errors.Is(err, errSetupFailed) {
+		// Prefer the names of the failed steps to cloud-init's generic error.
+		if failures, readErr := outputOnBox(client, setupFailures); readErr == nil && len(bytes.TrimSpace(failures)) > 0 {
+			return setupFailure(failures)
+		}
+	}
+
+	return err
+}
+
+// parseCloudInitStatus returns nil for completed setup and errSetupFailed
+// for a reported failure. Every other error is retryable.
+func parseCloudInitStatus(out []byte, code int) error {
 	var status struct {
 		Status string   `json:"status"`
 		Errors []string `json:"errors"`
@@ -478,17 +429,15 @@ func checkSetup(ctx context.Context, client *ssh.Client) error {
 	case status.Status == "done" && (code == 0 || code == 2):
 		return nil
 	case status.Status == "error":
+		return setupFailure([]byte(strings.Join(status.Errors, "; ")))
 	default:
 		return fmt.Errorf("cloud-init reports the box's setup as %q, and exits with %d", fromBox([]byte(status.Status)), code)
 	}
+}
 
-	detail := strings.Join(status.Errors, "; ")
-	if failures, err := outputOnBox(client, setupFailures); err == nil && len(bytes.TrimSpace(failures)) > 0 {
-		detail = string(failures)
-	}
-
+func setupFailure(detail []byte) error {
 	return fmt.Errorf("%w: %s; /var/log/cloud-init-output.log on the box says why", errSetupFailed,
-		cmp.Or(fromBox([]byte(detail)), "cloud-init reports an error"))
+		cmp.Or(fromBox(detail), "cloud-init reports an error"))
 }
 
 // fromBoxLimit is how much of what a box says codebox repeats.
@@ -524,16 +473,16 @@ func outputOnBox(client *ssh.Client, command string) ([]byte, error) {
 	session.Stdout = &out
 	err = session.Run(command)
 
-	return out.Bytes(), err
+	return out, err
 }
 
 // limitedBuffer keeps the first outputLimit bytes written to it, and takes
 // the rest without keeping them, so that what writes them is not held up.
-type limitedBuffer struct{ bytes.Buffer }
+type limitedBuffer []byte
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if room := outputLimit - b.Len(); room > 0 {
-		b.Buffer.Write(p[:min(room, len(p))])
+	if room := outputLimit - len(*b); room > 0 {
+		*b = append(*b, p[:min(room, len(p))]...)
 	}
 
 	return len(p), nil
@@ -630,17 +579,17 @@ func (c *heardConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// dialSSH opens an SSH client connection on network, "tcp" or "tcp4". Unlike
-// ssh.Dial it honors ctx, so an interrupt does not wait out the dial or the
-// handshake. A handshake that times out after the box has answered, but
+// dialSSH opens an IPv4 SSH connection and returns its cleanup function.
+// Cancellation closes the connection during the handshake or any later
+// session. A handshake that times out after the box has answered, but
 // before it has presented its host key, is an errKeyExchangeStalled, whether
 // its own timeout ended it or ctx's deadline did. A login with no key, to a
 // box reached with Tailscale SSH, that the box refuses, saying why in an auth
 // banner, is an errLoginRefused.
-func dialSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) (*ssh.Client, func(), error) {
+func dialSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig) (*ssh.Client, func(), error) {
 	dialer := net.Dialer{Timeout: cfg.Timeout}
 
-	raw, err := dialer.DialContext(ctx, network, addr)
+	raw, err := dialer.DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -711,5 +660,10 @@ func dialSSH(ctx context.Context, network, addr string, cfg *ssh.ClientConfig) (
 		return nil, nil, errors.Join(err, conn.Close())
 	}
 
-	return ssh.NewClient(c, chans, reqs), func() { stop() }, nil
+	client := ssh.NewClient(c, chans, reqs)
+
+	return client, func() {
+		stop()
+		ignoreErr(client.Close())
+	}, nil
 }

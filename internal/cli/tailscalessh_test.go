@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -72,13 +71,6 @@ func TestWaitForSSH_TailscaleSSHWaitsForTheBoxToBoot(t *testing.T) {
 // end of the wait is not ready, and the error says why; so is one that
 // reports anything but running.
 func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
-	fastPolling(t)
-
-	grace := bootGrace
-	bootGrace = 50 * time.Millisecond
-
-	t.Cleanup(func() { bootGrace = grace })
-
 	for name, tt := range map[string]struct {
 		boot    func(stop <-chan struct{}) (string, uint32)
 		wantErr func(error) bool
@@ -99,16 +91,16 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 			boot:    func(<-chan struct{}) (string, uint32) { return "", 1 },
 			wantErr: func(err error) bool { return strings.Contains(err.Error(), bootCheck) },
 		},
+		"empty successful answer": {
+			boot:    func(<-chan struct{}) (string, uint32) { return "", 0 },
+			wantErr: func(err error) bool { return strings.Contains(err.Error(), "no boot status") },
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			stop := make(chan struct{})
+			srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { return tt.boot(t.Context().Done()) })
 
-			t.Cleanup(func() { close(stop) })
-
-			srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { return tt.boot(stop) })
-
-			_, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
-			if err == nil || !strings.Contains(err.Error(), "SSH not ready after") || !tt.wantErr(err) {
+			_, err := readyAttempt(t.Context(), 1, time.Now().Add(300*time.Millisecond), discardLog(), machineAt(t, srv))
+			if err == nil || !tt.wantErr(err) {
 				t.Errorf("error = %v, want the box reported not ready, and why", err)
 			}
 		})
@@ -121,21 +113,10 @@ func TestWaitForSSH_TailscaleSSHBoxNotBooted(t *testing.T) {
 func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServer, <-chan string) {
 	t.Helper()
 
-	stop := make(chan struct{})
+	stop := t.Context().Done()
 	started := make(chan string, len(blocked))
 
-	t.Cleanup(func() { close(stop) })
-
 	return serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, newHostKey(t), func(command string) (string, uint32) {
-		switch command {
-		case bootCheck:
-			return "running\n", 0
-		case markerCheck:
-			return "", 1
-		case setupCheck:
-			return setUp()
-		}
-
 		for _, svc := range blocked {
 			if command == serviceCheck(svc) {
 				started <- svc.Unit
@@ -144,7 +125,7 @@ func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServe
 			}
 		}
 
-		return "", 0
+		return readyVMAnswer(command)
 	}), started
 }
 
@@ -153,11 +134,6 @@ func startBootedServer(t *testing.T, blocked ...boxsetup.Service) (*testSSHServe
 // that does not may still be starting. It is warned of, and only it: one
 // that never answers costs the others none of the wait.
 func TestWaitForSSH_ServicesNotAnsweringAreOnlyWarnedOf(t *testing.T) {
-	grace := bootGrace
-	bootGrace = 50 * time.Millisecond
-
-	t.Cleanup(func() { bootGrace = grace })
-
 	srv, _ := startBootedServer(t, boxsetup.OpenCode)
 
 	var logged bytes.Buffer
@@ -216,35 +192,20 @@ func TestWaitForSSH_InterruptedWhileWaitingForServices(t *testing.T) {
 // bootGrace, nor than the wait itself, after the wait's end, however late it
 // starts.
 func TestAttemptDeadline(t *testing.T) {
-	now := time.Now()
+	now := time.Unix(0, 0)
 
 	for name, tt := range map[string]struct {
-		deadline         time.Time
-		timeout          time.Duration
-		earliest, latest time.Time
+		remaining, timeout, want time.Duration
 	}{
-		"well before the end": {
-			deadline: now.Add(time.Minute), timeout: time.Minute,
-			earliest: now.Add(time.Minute), latest: now.Add(time.Minute),
-		},
-		"as the wait ends": {
-			deadline: now.Add(time.Second), timeout: time.Minute,
-			earliest: now.Add(bootGrace), latest: now.Add(time.Second + bootGrace),
-		},
-		"long after the end": {
-			deadline: now.Add(-time.Hour), timeout: time.Minute,
-			earliest: now.Add(-time.Hour + bootGrace), latest: now.Add(-time.Hour + bootGrace),
-		},
-		"a wait shorter than the grace": {
-			deadline: now.Add(-time.Hour), timeout: time.Second,
-			earliest: now.Add(-time.Hour + time.Second), latest: now.Add(-time.Hour + time.Second),
-		},
+		"well before the end":           {time.Minute, time.Minute, time.Minute},
+		"as the wait ends":              {time.Second, time.Minute, bootGrace},
+		"long after the end":            {-time.Hour, time.Minute, -time.Hour + bootGrace},
+		"a wait shorter than the grace": {-time.Hour, time.Second, -time.Hour + time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := attemptDeadline(tt.deadline, tt.timeout)
-			if got.Before(tt.earliest) || got.After(tt.latest.Add(time.Second)) {
-				t.Errorf("attemptDeadline = now%+v, want between now%+v and now%+v",
-					got.Sub(now), tt.earliest.Sub(now), tt.latest.Sub(now))
+			got := attemptDeadline(now, now.Add(tt.remaining), tt.timeout)
+			if got.Sub(now) != tt.want {
+				t.Errorf("attemptDeadline = now + %s, want now + %s", got.Sub(now), tt.want)
 			}
 		})
 	}
@@ -261,9 +222,7 @@ func TestWaitForSSH_AStalledKeyExchangeIsReported(t *testing.T) {
 
 	t.Cleanup(func() { sshHandshakeTimeout = timeout })
 
-	stop := make(chan struct{})
-
-	t.Cleanup(func() { close(stop) })
+	stop := t.Context().Done()
 
 	var connections atomic.Int32
 
@@ -290,9 +249,7 @@ func TestWaitForSSH_AStalledKeyExchangeIsReported(t *testing.T) {
 // TestWaitForSSH_AShortWaitIsShort: an attempt that starts as the wait ends
 // is given a moment more, but never more than the wait itself.
 func TestWaitForSSH_AShortWaitIsShort(t *testing.T) {
-	stop := make(chan struct{})
-
-	t.Cleanup(func() { close(stop) })
+	stop := t.Context().Done()
 
 	srv := startTailscaleSSHServer(t, newHostKey(t), func() (string, uint32) { <-stop; return "", 0 })
 	start := time.Now()
@@ -336,9 +293,7 @@ func listenRaw(t *testing.T, handle func(net.Conn)) string {
 // the error says so. A box that does not answer at all, or that is slow only
 // to log codebox in, is not reported as one.
 func TestDialSSH_ReportsAStalledKeyExchange(t *testing.T) {
-	stop := make(chan struct{})
-
-	t.Cleanup(func() { close(stop) })
+	stop := t.Context().Done()
 
 	hold := func(conn net.Conn) {
 		<-stop
@@ -399,7 +354,7 @@ func TestDialSSH_ReportsAStalledKeyExchange(t *testing.T) {
 				cfg.Timeout = 300 * time.Millisecond
 			}
 
-			_, _, err := dialSSH(ctx, "tcp", tt.addr, cfg)
+			_, _, err := dialSSH(ctx, tt.addr, cfg)
 			if err == nil {
 				t.Fatal("dialSSH succeeded")
 			}
@@ -614,22 +569,18 @@ func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 // whose cloud-init reports status, exiting with exit, as cloud-init does --
 // 0 when it is done, 1 for an error, 2 for a setup that is done but degraded
 // -- and, asked which steps failed, says failures.
-func startSetUpServer(t *testing.T, hostKey ssh.Signer, status string, exit uint32, failures string) *testSSHServer {
+func startSetUpServer(t *testing.T, status string, exit uint32, failures string) *testSSHServer {
 	t.Helper()
 
-	return serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, hostKey, func(command string) (string, uint32) {
+	return serveTestSSH(t, &ssh.ServerConfig{NoClientAuth: true}, newHostKey(t), func(command string) (string, uint32) {
 		switch command {
-		case bootCheck:
-			return "running\n", 0
-		case markerCheck:
-			return "", 1
 		case setupCheck:
 			return status, exit
 		case setupFailures:
 			return failures, 0
+		default:
+			return readyVMAnswer(command)
 		}
-
-		return "", 0
 	})
 }
 
@@ -663,10 +614,9 @@ func TestWaitForSSH_ASetupThatFailedEndsTheWait(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := startSetUpServer(t, newHostKey(t), tt.status, tt.exit, tt.failures)
-			start := time.Now()
+			srv := startSetUpServer(t, tt.status, tt.exit, tt.failures)
 
-			peer, err := waitForSSH(t.Context(), io.Discard, time.Minute, discardLog(), machineAt(t, srv))
+			peer, err := waitForSSH(t.Context(), io.Discard, 5*time.Second, discardLog(), machineAt(t, srv))
 
 			if tt.want == "" {
 				if err != nil || peer == nil {
@@ -677,27 +627,17 @@ func TestWaitForSSH_ASetupThatFailedEndsTheWait(t *testing.T) {
 			}
 
 			if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), tt.want) ||
-				strings.ContainsRune(err.Error(), 0x1b) || peer == nil || time.Since(start) > 10*time.Second {
-				t.Errorf("waitForSSH = %v, %v after %s; want the box's machine, and its setup reported failed "+
-					"with %q, at once", peer, err, time.Since(start), tt.want)
+				strings.ContainsRune(err.Error(), 0x1b) || peer == nil ||
+				!slices.Equal(srv.Commands(), []string{bootCheck, markerCheck, setupCheck, setupFailures}) {
+				t.Errorf("waitForSSH = %v, %v; commands %q; want the machine and %q without retrying", peer, err, srv.Commands(), tt.want)
 			}
 		})
 	}
 }
 
-// TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady: a box whose cloud-init
-// cannot be heard -- its session ends without an exit status, or it says
-// what cannot be read, or nothing -- or that reports neither done nor an
-// error, or done while failing, is not taken for set up: it is asked again,
-// until the wait ends, which says why.
+// Inconclusive cloud-init reports are retryable. Exercise the actual retry
+// loop for a dropped session, which has no exit code or report to parse.
 func TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady(t *testing.T) {
-	fastPolling(t)
-
-	grace := bootGrace
-	bootGrace = 50 * time.Millisecond
-
-	t.Cleanup(func() { bootGrace = grace })
-
 	for name, tt := range map[string]struct {
 		status string
 		exit   uint32
@@ -711,12 +651,23 @@ func TestWaitForSSH_ASetupNotKnownToBeDoneIsNotReady(t *testing.T) {
 		"done, failing":       {status: `{"status": "done"}`, exit: 1, want: `"done", and exits with 1`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := startSetUpServer(t, newHostKey(t), tt.status, tt.exit, "")
+			var err error
 
-			_, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
-			if err == nil || errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "SSH not ready after") ||
-				!strings.Contains(err.Error(), tt.want) {
-				t.Errorf("waitForSSH = %v, want the box not ready, because of %q", err, tt.want)
+			if tt.exit == noExitStatus {
+				fastPolling(t)
+				srv := startSetUpServer(t, tt.status, tt.exit, "")
+
+				_, err = waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
+				if err == nil || !strings.Contains(err.Error(), "SSH not ready after") ||
+					strings.Count(strings.Join(srv.Commands(), "\n"), setupCheck) < 2 {
+					t.Fatalf("expected retries until timeout, got %v after %q", err, srv.Commands())
+				}
+			} else {
+				err = parseCloudInitStatus([]byte(tt.status), int(tt.exit))
+			}
+
+			if err == nil || errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got %v, want a retryable error mentioning %q", err, tt.want)
 			}
 		})
 	}
@@ -728,13 +679,9 @@ func TestUp_ReportsAFailedSetup(t *testing.T) {
 	env := newTestEnv(t)
 	env.provider.addBox("mybox", provider.StatusDown)
 
-	srv := startSetUpServer(t, newHostKey(t), failedSetup, 1, "codebox setup failed: tailscale-join\n")
+	srv := startSetUpServer(t, failedSetup, 1, "codebox setup failed: tailscale-join\n")
 	sshPortOf(t, srv)
-
-	peer := boxPeer("mybox", "n1")
-	peer.MagicDNS, peer.IPs = false, []netip.Addr{netip.MustParseAddr("127.0.0.1")}
-	peer.HostKeys = []string{authorizedKey(srv.hostKey)}
-	env.tailnet.add(peer)
+	env.tailnet.add(localPeer("mybox", "n1", srv.hostKey))
 
 	err := env.run("up", "mybox", "--wait", "1m")
 	if !errors.Is(err, errSetupFailed) || !strings.Contains(err.Error(), "tailscale-join") ||
@@ -753,13 +700,9 @@ func TestUp_ReportsAFailedSetup(t *testing.T) {
 func TestSSH_ConnectsToABoxWhoseSetupFailed(t *testing.T) {
 	env := newTestEnv(t)
 
-	srv := startSetUpServer(t, newHostKey(t), failedSetup, 1, "")
+	srv := startSetUpServer(t, failedSetup, 1, "")
 	sshPortOf(t, srv)
-
-	peer := boxPeer("mybox", "n1")
-	peer.MagicDNS, peer.IPs = false, []netip.Addr{netip.MustParseAddr("127.0.0.1")}
-	peer.HostKeys = []string{authorizedKey(srv.hostKey)}
-	env.tailnet.add(peer)
+	env.tailnet.add(localPeer("mybox", "n1", srv.hostKey))
 
 	var ran []string
 
@@ -816,8 +759,6 @@ func TestWaitForSSH_ALoginTheTailnetRefuses(t *testing.T) {
 // profile may install one, which set nothing up. Asking whether the box is
 // one that fails is no answer.
 func TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked(t *testing.T) {
-	fastPolling(t)
-
 	for name, tt := range map[string]struct {
 		marker  uint32
 		wantErr bool
@@ -841,14 +782,14 @@ func TestWaitForSSH_ABoxCloudInitDidNotSetUpIsNotAsked(t *testing.T) {
 					return "", 0
 				})
 
-			_, err := waitForSSH(t.Context(), io.Discard, 300*time.Millisecond, discardLog(), machineAt(t, srv))
+			_, err := readyAttempt(t.Context(), 1, time.Now().Add(5*time.Second), discardLog(), machineAt(t, srv))
 
 			if slices.Contains(srv.Commands(), setupCheck) {
 				t.Errorf("cloud-init was asked: %q", srv.Commands())
 			}
 
 			if (err != nil) != tt.wantErr || (tt.wantErr && !strings.Contains(err.Error(), "how it was set up")) {
-				t.Errorf("waitForSSH = %v, want an error: %v", err, tt.wantErr)
+				t.Errorf("readyAttempt = %v, want an error: %v", err, tt.wantErr)
 			}
 		})
 	}
@@ -872,7 +813,7 @@ func TestDialSSH_ABannerThenATimeoutIsNoRefusal(t *testing.T) {
 	}
 	srv := serveTestSSH(t, cfg, newHostKey(t), nil)
 
-	_, _, err := dialSSH(t.Context(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.port)), &ssh.ClientConfig{
+	_, _, err := dialSSH(t.Context(), net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.port)), &ssh.ClientConfig{
 		User:            sshconfig.User,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), //nolint:gosec // G106: a test server's key.
 		Timeout:         300 * time.Millisecond,
@@ -906,9 +847,7 @@ func TestWaitForSSH_ARefusalAndAStallAreBothReported(t *testing.T) {
 	refusingKey := newHostKey(t)
 	refusing.AddHostKey(refusingKey)
 
-	stop := make(chan struct{})
-
-	t.Cleanup(func() { close(stop) })
+	stop := t.Context().Done()
 
 	var connections atomic.Int32
 
@@ -945,8 +884,15 @@ func TestLimitedBuffer(t *testing.T) {
 		}
 	}
 
-	if b.Len() != outputLimit {
-		t.Errorf("kept %d bytes, want %d", b.Len(), outputLimit)
+	if len(b) != outputLimit {
+		t.Errorf("kept %d bytes, want %d", len(b), outputLimit)
+	}
+
+	// SSH copies stdout with io.Copy. It must drain even a full buffer
+	// without bypassing Write through an embedded ReaderFrom method.
+	src := io.LimitReader(strings.NewReader("more"), 4)
+	if n, err := io.Copy(&b, src); err != nil || n != 4 || len(b) != outputLimit {
+		t.Errorf("copied %d bytes (%v), kept %d; want all read and none added", n, err, len(b))
 	}
 }
 
