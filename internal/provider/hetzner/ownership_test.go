@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
@@ -506,7 +505,7 @@ func TestDown_RechecksTheServerBeforeCuttingItsPower(t *testing.T) {
 
 	p, api := newTestProvider(t)
 	api.shutdownPolls = -1
-	p.timing.shutdownDeadline = 10 * time.Millisecond
+	p.timing.statusPoll = p.timing.shutdownDeadline
 
 	id := api.addServer("mybox", "running", ownLabels("mybox"))
 

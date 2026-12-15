@@ -3,9 +3,7 @@
 //
 // Every provider must behave the same way in the situations the suite sets
 // up: how a box is found, what its lifecycle does, and which resources an
-// operation may act on. Each provider runs the suite against its own fake
-// cloud, through a Harness its tests implement, so a policy is written down
-// once and a provider that drifts from it fails.
+// operation may act on. Each scenario gets a fresh provider and fake cloud.
 package providertest
 
 import (
@@ -16,12 +14,6 @@ import (
 
 	"github.com/plombardi89/codebox/internal/provider"
 )
-
-// Harness adapts a provider and its fake cloud to the suite.
-type Harness interface {
-	// New returns a provider wired to a fresh fake cloud, and that cloud.
-	New(t *testing.T) (provider.Provider, Cloud)
-}
 
 // VMState is what the fake cloud holds for a box's VM.
 type VMState string
@@ -51,25 +43,16 @@ type Cloud interface {
 	Writes() int
 
 	// VM reports the state of the VM labeled as the box name's.
-	VM(t *testing.T, name string) VMState
+	VM(name string) VMState
 
-	// HasResources reports whether any resource labeled as the box name's
-	// exists.
-	HasResources(t *testing.T, name string) bool
+	// VisitLabels calls visit on each resource's labels under the fake's
+	// lock. Changes made by visit persist in the fake.
+	VisitLabels(visit func(map[string]string))
 
 	// StopVM stops the box's VM, and DeleteVM deletes it, leaving the rest
 	// of its resources.
 	StopVM(t *testing.T, name string)
 	DeleteVM(t *testing.T, name string)
-
-	// GiveAway labels every resource of the box name's as the box
-	// "someone-else"'s, as if the box's resources had been deleted and their
-	// names taken by another.
-	GiveAway(t *testing.T, name string)
-
-	// MakeLegacy labels every resource of the box name's as an earlier
-	// codebox labeled its boxes'.
-	MakeLegacy(t *testing.T, name string)
 
 	// Duplicate makes a second VM labeled as the box name's, as two
 	// machines creating the box at once could.
@@ -78,7 +61,7 @@ type Cloud interface {
 	// Occupy makes a resource that is not the box name's under a name the
 	// box's create needs, and reports whether there is such a name: a
 	// provider whose creates need none returns false.
-	Occupy(t *testing.T, name string) bool
+	Occupy(name string) bool
 }
 
 // ImmutableSurvivors is implemented by a Cloud whose provider cannot change
@@ -89,16 +72,16 @@ type ImmutableSurvivors interface {
 	ImmutableSurvivors()
 }
 
-// Run runs the suite against the provider h builds.
-func Run(t *testing.T, h Harness) {
+// Run runs every scenario with an independent fake cloud.
+func Run(t *testing.T, newProvider func(*testing.T) (provider.Provider, Cloud)) {
 	t.Helper()
 
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 
-			p, c := h.New(t)
-			sc.run(&env{t: t, ctx: context.Background(), p: p, c: c})
+			p, c := newProvider(t)
+			sc.run(&env{t: t, ctx: t.Context(), p: p, c: c})
 		})
 	}
 }
@@ -138,6 +121,24 @@ type env struct {
 	ctx context.Context
 	p   provider.Provider
 	c   Cloud
+}
+
+// visitBox finds resources by their labels, including those from earlier
+// releases. Read the fake directly so a bug in Find cannot hide leftovers.
+func (e *env) visitBox(name string, visit func(map[string]string)) {
+	e.c.VisitLabels(func(labels map[string]string) {
+		if labels[provider.LabelManaged] == "true" && labels[provider.LabelBox] == name {
+			visit(labels)
+		}
+	})
+}
+
+func (e *env) hasResources(name string) bool {
+	found := false
+
+	e.visitBox(name, func(map[string]string) { found = true })
+
+	return found
 }
 
 // newBox returns the box called name as the caller has it before it is
@@ -230,7 +231,7 @@ func (e *env) mustDelete(req provider.Request) {
 func (e *env) expect(vm VMState, status string) *provider.Box {
 	e.t.Helper()
 
-	if got := e.c.VM(e.t, "mybox"); got != vm {
+	if got := e.c.VM("mybox"); got != vm {
 		e.t.Errorf("VM is %s, want %s", got, vm)
 	}
 
@@ -275,7 +276,7 @@ func testCreate(e *env) {
 		e.t.Errorf("Find = %+v, want mybox of %s, with profile python and VMID %q", found, e.p.Name(), b.VMID)
 	}
 
-	if !e.c.HasResources(e.t, "mybox") {
+	if !e.hasResources("mybox") {
 		e.t.Error("the box's resources are not labeled as the box's")
 	}
 }
@@ -457,7 +458,7 @@ func testDelete(e *env) {
 
 	e.mustDelete(e.existing(b))
 
-	if e.c.HasResources(e.t, "mybox") {
+	if e.hasResources("mybox") {
 		e.t.Error("Delete left some of the box's resources")
 	}
 
@@ -486,7 +487,7 @@ func testIncompleteBox(e *env) {
 
 	e.mustDelete(e.existing(b))
 
-	if e.c.HasResources(e.t, "mybox") {
+	if e.hasResources("mybox") {
 		e.t.Error("Delete left some of the incomplete box's resources")
 	}
 }
@@ -518,7 +519,7 @@ func testStaleBox(e *env) {
 // operation refuses, having changed nothing.
 func testNotOwnedRefused(e *env) {
 	b := e.createdBox("mybox")
-	e.c.GiveAway(e.t, "mybox")
+	e.visitBox("mybox", func(labels map[string]string) { labels[provider.LabelBox] = "someone-else" })
 
 	writes := e.c.Writes()
 
@@ -532,7 +533,7 @@ func testNotOwnedRefused(e *env) {
 		e.t.Error("refused operations changed something in the cloud")
 	}
 
-	if e.c.VM(e.t, "someone-else") != VMRunning {
+	if e.c.VM("someone-else") != VMRunning {
 		e.t.Error("another box's VM was stopped or deleted")
 	}
 
@@ -546,7 +547,10 @@ func testNotOwnedRefused(e *env) {
 // reports it.
 func testLegacy(e *env) {
 	e.createdBox("mybox")
-	e.c.MakeLegacy(e.t, "mybox")
+	e.visitBox("mybox", func(labels map[string]string) {
+		delete(labels, provider.LabelSchema)
+		labels["codebox-key"] = "0123456789abcdef"
+	})
 
 	if b, err := e.p.Find(e.ctx, e.c.Config(), "mybox"); !errors.Is(err, provider.ErrLegacy) {
 		e.t.Errorf("Find = %+v, %v; want ErrLegacy", b, err)
@@ -587,7 +591,7 @@ func expectListed(e *env, name, status string) {
 // such as one of a box of the same name in someone else's codebox: it is not
 // the box's, and the create is refused before it changes anything.
 func testOccupied(e *env) {
-	if !e.c.Occupy(e.t, "mybox") {
+	if !e.c.Occupy("mybox") {
 		e.t.Skip("the provider's creates need no fixed names")
 	}
 
@@ -623,7 +627,7 @@ func testCheckRebuild(e *env) {
 
 	invalid := e.c.InvalidRebuilds()
 	if len(invalid) == 0 {
-		e.t.Fatal("the harness offers no invalid rebuild settings")
+		e.t.Fatal("the fake cloud offers no invalid rebuild settings")
 	}
 
 	for name, cfg := range invalid {

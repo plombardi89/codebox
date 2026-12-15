@@ -12,7 +12,9 @@ import (
 func TestConformance(t *testing.T) {
 	t.Parallel()
 
-	providertest.Run(t, harness{})
+	providertest.Run(t, func(*testing.T) (provider.Provider, providertest.Cloud) {
+		return newTestProvider()
+	})
 }
 
 // newTestProvider returns a provider that runs boxes on a fake podman, which
@@ -28,74 +30,43 @@ func newTestProvider() (*podmanProvider, *fakeEngine) {
 	}, e
 }
 
-// harness runs the conformance suite against a fake podman.
-type harness struct{}
+func (f *fakeEngine) Config() provider.Config { return &Config{} }
 
-func (harness) New(t *testing.T) (provider.Provider, providertest.Cloud) {
-	t.Helper()
-
-	p, e := newTestProvider()
-
-	return p, &cloud{e: e}
-}
-
-// cloud is the fake podman, as the conformance suite sees it.
-type cloud struct {
-	e *fakeEngine
-}
-
-func (c *cloud) Config() provider.Config { return &Config{} }
-
-func (c *cloud) InvalidRebuilds() map[string]provider.Config {
+func (f *fakeEngine) InvalidRebuilds() map[string]provider.Config {
 	return map[string]provider.Config{"another provider's configuration": struct{}{}}
 }
 
-func (c *cloud) Writes() int { return c.e.writeCount() }
+func (f *fakeEngine) Writes() int { return f.writeCount() }
 
 // ImmutableSurvivors implements providertest.ImmutableSurvivors: podman does
 // not change the labels of an image or a network once it is made.
-func (c *cloud) ImmutableSurvivors() {}
+func (f *fakeEngine) ImmutableSurvivors() {}
 
-var _ providertest.ImmutableSurvivors = (*cloud)(nil)
+func (f *fakeEngine) VisitLabels(visit func(map[string]string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-// labeledAs reports whether labels mark a resource as the box name's,
-// by this codebox or an earlier one.
-func labeledAs(labels map[string]string, name string) bool {
-	return labels[provider.LabelManaged] == "true" && labels[provider.LabelBox] == name
-}
-
-// relabelLocked calls fn with the labels of every resource labeled as the
-// box name's, and replaces them with what it returns. c.e.mu must be held.
-func (c *cloud) relabelLocked(name string, fn func(map[string]string) map[string]string) {
-	for _, ctr := range c.e.ctrs {
-		if labeledAs(ctr.labels, name) {
-			ctr.labels = fn(ctr.labels)
-		}
+	for _, ctr := range f.ctrs {
+		visit(ctr.labels)
 	}
 
-	for _, v := range c.e.vols {
-		if labeledAs(v.labels, name) {
-			v.labels = fn(v.labels)
-		}
+	for _, v := range f.vols {
+		visit(v.labels)
 	}
 
-	for _, img := range c.e.imgs {
-		if labeledAs(img.labels, name) {
-			img.labels = fn(img.labels)
-		}
+	for _, img := range f.imgs {
+		visit(img.labels)
 	}
 
-	for _, n := range c.e.nets {
-		if labeledAs(n.labels, name) {
-			n.labels = fn(n.labels)
-		}
+	for _, n := range f.nets {
+		visit(n.labels)
 	}
 }
 
 // boxContainerLocked returns the container labeled as the box name's, or
-// nil. c.e.mu must be held.
-func (c *cloud) boxContainerLocked(name string) *container {
-	for _, ctr := range c.e.ctrs {
+// nil. f.mu must be held.
+func (f *fakeEngine) boxContainerLocked(name string) *container {
+	for _, ctr := range f.ctrs {
 		if ownedAs(ctr.labels, name, kindContainer) {
 			return ctr
 		}
@@ -105,11 +76,11 @@ func (c *cloud) boxContainerLocked(name string) *container {
 }
 
 // mustBoxContainerLocked returns the box name's container, failing the test
-// if it has none. c.e.mu must be held.
-func (c *cloud) mustBoxContainerLocked(t *testing.T, name string) *container {
+// if it has none. f.mu must be held.
+func (f *fakeEngine) mustBoxContainerLocked(t *testing.T, name string) *container {
 	t.Helper()
 
-	ctr := c.boxContainerLocked(name)
+	ctr := f.boxContainerLocked(name)
 	if ctr == nil {
 		t.Fatalf("box %s has no container", name)
 	}
@@ -117,13 +88,11 @@ func (c *cloud) mustBoxContainerLocked(t *testing.T, name string) *container {
 	return ctr
 }
 
-func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
-	t.Helper()
+func (f *fakeEngine) VM(name string) providertest.VMState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
-
-	switch ctr := c.boxContainerLocked(name); {
+	switch ctr := f.boxContainerLocked(name); {
 	case ctr == nil:
 		return providertest.VMAbsent
 	case ctr.running():
@@ -133,65 +102,24 @@ func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
 	}
 }
 
-func (c *cloud) HasResources(t *testing.T, name string) bool {
+func (f *fakeEngine) StopVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	found := false
-
-	c.relabelLocked(name, func(labels map[string]string) map[string]string {
-		found = true
-
-		return labels
-	})
-
-	return found
+	f.mustBoxContainerLocked(t, name).status = "exited"
 }
 
-func (c *cloud) StopVM(t *testing.T, name string) {
+func (f *fakeEngine) DeleteVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.mustBoxContainerLocked(t, name).status = "exited"
-}
-
-func (c *cloud) DeleteVM(t *testing.T, name string) {
-	t.Helper()
-
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
-
-	id := c.mustBoxContainerLocked(t, name).id
-
-	delete(c.e.ctrs, id)
-	delete(c.e.uses, id)
-}
-
-func (c *cloud) GiveAway(t *testing.T, name string) {
-	t.Helper()
-
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
-
-	c.relabelLocked(name, func(labels map[string]string) map[string]string {
-		out := maps.Clone(labels)
-		out[provider.LabelBox] = "someone-else"
-
-		return out
-	})
-}
-
-func (c *cloud) MakeLegacy(t *testing.T, name string) {
-	t.Helper()
-
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
-
-	c.relabelLocked(name, legacyLabels)
+	id := f.mustBoxContainerLocked(t, name).id
+	delete(f.ctrs, id)
+	delete(f.uses, id)
 }
 
 // legacyLabels returns labels as an earlier codebox labeled a resource: with
@@ -209,29 +137,27 @@ func legacyLabels(labels map[string]string) map[string]string {
 	return out
 }
 
-func (c *cloud) Duplicate(t *testing.T, name string) {
+func (f *fakeEngine) Duplicate(t *testing.T, name string) {
 	t.Helper()
 
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	ctr := c.mustBoxContainerLocked(t, name)
+	ctr := f.mustBoxContainerLocked(t, name)
 
-	if _, err := c.e.createContainerLocked(containerSpec{
+	if _, err := f.createContainerLocked(containerSpec{
 		name: ctr.name + "-copy", image: ctr.image, labels: maps.Clone(ctr.labels),
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (c *cloud) Occupy(t *testing.T, name string) bool {
-	t.Helper()
-
-	c.e.mu.Lock()
-	defer c.e.mu.Unlock()
+func (f *fakeEngine) Occupy(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
 	id := "occupier"
-	c.e.ctrs[id] = &container{
+	f.ctrs[id] = &container{
 		id: id, name: resourceNames(name).container, status: "running", labels: map[string]string{"owner": "someone"},
 	}
 

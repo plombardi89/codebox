@@ -421,7 +421,8 @@ func TestDown_ShutsTheGuestDown(t *testing.T) {
 			p.log = slog.New(slog.NewTextHandler(&logs, nil))
 
 			if tc.shutdownPolls < 0 {
-				p.timing.shutdownDeadline = 10 * time.Millisecond
+				// One poll is enough for a guest that never stops.
+				p.timing.statusPoll = p.timing.shutdownDeadline
 			}
 
 			id := api.addServer("mybox", "running", ownLabels("mybox"))
@@ -620,23 +621,16 @@ func TestDown_BoundsTheWholeGracePeriod(t *testing.T) {
 
 			p, api := newTestProvider(t)
 			api.shutdownPolls = tc.shutdownPolls
-			api.stuckCommands = map[string]bool{"shutdown": true}
-			p.timing.shutdownDeadline = 50 * time.Millisecond
+			api.stallShutdown = true
 
 			id := api.addServer("mybox", "running", ownLabels("mybox"))
 			req := existingBox(id)
 
-			done := make(chan error, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
 
-			go func() { done <- p.Down(context.Background(), req) }()
-
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("Down: %v", err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("Down waited on the shutdown action past the grace period")
+			if err := p.Down(ctx, req); err != nil {
+				t.Fatalf("Down should finish within the shutdown grace period: %v", err)
 			}
 
 			if got := api.serverActions(); !slices.Equal(got, tc.wantActions) {
@@ -658,17 +652,23 @@ func TestDown_KeepsTheCallersCancellationApart(t *testing.T) {
 
 	p, api := newTestProvider(t)
 	api.shutdownPolls = -1
-	api.stuckCommands = map[string]bool{"shutdown": true}
+	api.stallShutdown = true
+	api.blockOn("GET /actions")
+
 	p.timing.shutdownDeadline = time.Hour
 
 	id := api.addServer("mybox", "running", ownLabels("mybox"))
 	req := existingBox(id)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	if err := p.Down(ctx, req); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Down error = %v, want the caller's deadline", err)
+	}
+
+	if len(api.requestsFor("GET /actions")) == 0 {
+		t.Fatal("the caller's deadline expired before the shutdown action was polled")
 	}
 
 	if got := api.serverActions(); !slices.Equal(got, []string{"shutdown"}) {

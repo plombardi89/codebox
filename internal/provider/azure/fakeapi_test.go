@@ -1194,11 +1194,6 @@ func (f *fakeAzure) vmServer() computefake.VirtualMachinesServer {
 				return resp, errResp
 			}
 
-			if code := f.bootProblemLocked(params); code != "" {
-				errResp.SetResponseError(http.StatusBadRequest, code)
-				return resp, errResp
-			}
-
 			params.ID = to.Ptr(armID(rg, "Microsoft.Compute/virtualMachines", name))
 			params.Name = to.Ptr(name)
 
@@ -1389,70 +1384,6 @@ func (f *fakeAzure) hasOSDisk(rg, vmName string) bool {
 	defer f.mu.Unlock()
 
 	return f.disks[key(rg, vmName+"_OsDisk_1")]
-}
-
-// skuLocked returns the SKU of the VM size name in region, or nil if the
-// fake offers none. f.mu must be held.
-func (f *fakeAzure) skuLocked(name, region string) *armcompute.ResourceSKU {
-	for _, sku := range f.skus {
-		if strings.EqualFold(deref(sku.ResourceType), vmSKUType) && strings.EqualFold(deref(sku.Name), name) &&
-			slices.ContainsFunc(sku.Locations, func(l *string) bool { return strings.EqualFold(*l, region) }) {
-			return sku
-		}
-	}
-
-	return nil
-}
-
-// bootProblemLocked returns the code of the error Azure refuses to create vm
-// with because of what a VM of its size boots with, or "" if it has none:
-// a disk controller the size does not have, which is SCSI unless the VM
-// says otherwise, or a NIC with accelerated networking on a size without
-// it. f.mu must be held.
-func (f *fakeAzure) bootProblemLocked(vm armcompute.VirtualMachine) string {
-	p := vm.Properties
-	if p == nil || p.HardwareProfile == nil || p.HardwareProfile.VMSize == nil {
-		return ""
-	}
-
-	sku := f.skuLocked(string(*p.HardwareProfile.VMSize), deref(vm.Location))
-	if sku == nil {
-		return ""
-	}
-
-	caps := map[string]string{}
-
-	for _, c := range sku.Capabilities {
-		caps[*c.Name] = *c.Value
-	}
-
-	controllers := listOf(caps[capDiskControllers])
-	if len(controllers) == 0 {
-		controllers = []string{"SCSI"}
-	}
-
-	controller := "SCSI"
-	if p.StorageProfile != nil && p.StorageProfile.DiskControllerType != nil {
-		controller = string(*p.StorageProfile.DiskControllerType)
-	}
-
-	if !containsFold(controllers, controller) {
-		return "InvalidParameter"
-	}
-
-	if p.NetworkProfile != nil && caps[capAccelNet] != "True" {
-		for _, ref := range p.NetworkProfile.NetworkInterfaces {
-			id := deref(ref.ID)
-
-			if nic, ok := f.nics[key(resourceGroupOf(id), id[strings.LastIndex(id, "/")+1:])]; ok &&
-				nic.Properties != nil && nic.Properties.EnableAcceleratedNetworking != nil &&
-				*nic.Properties.EnableAcceleratedNetworking {
-				return "VMSizeIsNotPermittedToEnableAcceleratedNetworking"
-			}
-		}
-	}
-
-	return ""
 }
 
 // imageServer answers for the images in f.images, in the Fedora project's
