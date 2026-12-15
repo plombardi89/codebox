@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"text/template"
@@ -31,17 +30,6 @@ type Config struct {
 	// Unsent is set when the document goes to no cloud's API, whose limit
 	// on its size, MaxUserDataBytes, then does not apply.
 	Unsent bool
-}
-
-// TailscaleHostname returns the MagicDNS hostname a box joins the tailnet
-// under.
-//
-// It is derived from the box name, which is validated as a DNS label, so the
-// resulting hostname is always resolvable. Clients reach a box by this name
-// rather than by public IP, which is what allows the cloud firewall to deny
-// inbound SSH entirely.
-func TailscaleHostname(boxName string) string {
-	return boxname.HostPrefix + boxName
 }
 
 // authKeyPath is where the Tailscale auth key is written for 'tailscale up'.
@@ -238,7 +226,7 @@ const MaxUserDataBytes = 32 * 1024
 // Generate renders cloud-init user-data YAML from the given config.
 // It returns an error if TailScaleAuth is empty, a profile package is not a
 // package name, or the rendered output is not valid YAML.
-func Generate(cfg Config, log *slog.Logger) (string, error) {
+func Generate(cfg Config) (string, error) {
 	if cfg.TailScaleAuth == "" {
 		return "", errors.New("a Tailscale auth key is required: the box is reached over the tailnet alone")
 	}
@@ -268,7 +256,7 @@ func Generate(cfg Config, log *slog.Logger) (string, error) {
 		Setup             []string
 	}{
 		Config:            cfg,
-		TailscaleHostname: TailscaleHostname(cfg.BoxName),
+		TailscaleHostname: boxname.Hostname(cfg.BoxName),
 		BasePackages:      boxsetup.Packages,
 		User:              boxsetup.User,
 		UserSudo:          boxsetup.UserSudo,

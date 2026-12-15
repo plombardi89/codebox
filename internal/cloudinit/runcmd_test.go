@@ -181,7 +181,7 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			userData, err := cloudinit.Generate(tt.cfg, discardLogger())
+			userData, err := cloudinit.Generate(tt.cfg)
 			if err != nil {
 				t.Fatalf("Generate: %v", err)
 			}
@@ -244,7 +244,7 @@ func TestGenerate_RuncmdWaitsForTheServices(t *testing.T) {
 		t.Skip("needs a POSIX sh and scripts that run by their #! line")
 	}
 
-	userData, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey}, discardLogger())
+	userData, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}

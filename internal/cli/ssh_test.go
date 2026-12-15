@@ -337,7 +337,7 @@ func TestOpenSSH_ConnectsOnlyToTheMachinesKeys(t *testing.T) {
 			command: func(t *testing.T, dataDir string, _ int) []string {
 				t.Helper()
 
-				target, err := boxSSHTarget(dataDir, "mybox", machine, sshRoute{})
+				target, err := boxSSHTarget(dataDir, "mybox", machine, false)
 				if err != nil {
 					t.Fatalf("boxSSHTarget: %v", err)
 				}
@@ -350,7 +350,7 @@ func TestOpenSSH_ConnectsOnlyToTheMachinesKeys(t *testing.T) {
 			command: func(t *testing.T, dataDir string, port int) []string {
 				t.Helper()
 
-				target, err := boxSSHTarget(dataDir, "mybox", machine, sshRoute{userConfig: true})
+				target, err := boxSSHTarget(dataDir, "mybox", machine, true)
 				if err != nil {
 					t.Fatalf("boxSSHTarget: %v", err)
 				}

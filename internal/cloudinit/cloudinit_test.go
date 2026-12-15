@@ -2,7 +2,6 @@ package cloudinit_test
 
 import (
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -13,8 +12,6 @@ import (
 )
 
 const authKey = "tskey-auth-example"
-
-func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // TestGenerate_Order pins the steps that depend on the ones before them.
 // The host keys are made before Tailscale SSH presents them, and sshd is
@@ -35,7 +32,7 @@ func TestGenerate_Order(t *testing.T) {
 		ExtraPackages: []string{"python3"},
 	}
 
-	out, err := cloudinit.Generate(cfg, discardLogger())
+	out, err := cloudinit.Generate(cfg)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -85,7 +82,7 @@ func TestGenerate_Order(t *testing.T) {
 // or stalls nor another package keeps it from the VM; any other VM does not.
 func TestGenerate_GuestAgent(t *testing.T) {
 	for _, agent := range []bool{true, false} {
-		out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey, GuestAgent: agent}, discardLogger())
+		out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey, GuestAgent: agent})
 		if err != nil {
 			t.Fatalf("Generate (guest agent %v): %v", agent, err)
 		}
@@ -116,7 +113,7 @@ func TestGenerate_GuestAgent(t *testing.T) {
 // document neither sets sshd up nor authorizes a key for it, and turns it
 // off, socket and all, reporting a failure to.
 func TestGenerate_NoSSHD(t *testing.T) {
-	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey}, discardLogger())
+	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -175,7 +172,7 @@ func TestGenerate_AuthKeyIsOpaque(t *testing.T) {
 			TailScaleAuth: key,
 		}
 
-		out, err := cloudinit.Generate(cfg, discardLogger())
+		out, err := cloudinit.Generate(cfg)
 		if err != nil {
 			t.Errorf("Generate with key %q: %v", key, err)
 			continue
@@ -228,7 +225,7 @@ func TestGenerate_AuthKeyIsOpaque(t *testing.T) {
 // TestGenerate_NeedsAnAuthKey: a VM is reached over the tailnet alone, so
 // one that would not join it is not set up.
 func TestGenerate_NeedsAnAuthKey(t *testing.T) {
-	if _, err := cloudinit.Generate(cloudinit.Config{BoxName: "mybox"}, discardLogger()); err == nil {
+	if _, err := cloudinit.Generate(cloudinit.Config{BoxName: "mybox"}); err == nil {
 		t.Fatal("expected an error for no auth key, got nil")
 	}
 }
@@ -239,7 +236,7 @@ func TestGenerate_WithExtraPackages(t *testing.T) {
 		ExtraPackages: []string{"nodejs", "@development-tools", "gcc-c++"},
 	}
 
-	out, err := cloudinit.Generate(cfg, discardLogger())
+	out, err := cloudinit.Generate(cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -271,7 +268,7 @@ func TestGenerate_RejectsUnsafePackageNames(t *testing.T) {
 			ExtraPackages: []string{pkg},
 		}
 
-		if _, err := cloudinit.Generate(cfg, discardLogger()); err == nil {
+		if _, err := cloudinit.Generate(cfg); err == nil {
 			t.Errorf("Generate accepted package %q", pkg)
 		}
 	}
@@ -297,7 +294,7 @@ func TestGenerate_WithBoxName(t *testing.T) {
 		BoxName:       "mybox",
 	}
 
-	out, err := cloudinit.Generate(cfg, discardLogger())
+	out, err := cloudinit.Generate(cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -315,7 +312,7 @@ func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
 
 	out, err := cloudinit.Generate(cloudinit.Config{
 		TailScaleAuth: authKey, BoxName: box.BoxName, ExtraPackages: box.ExtraPackages,
-	}, discardLogger())
+	})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -348,7 +345,7 @@ func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
 // TestGenerate_MinimalConfigOmitsOptionalBlocks covers a box with no name
 // and no profile.
 func TestGenerate_MinimalConfigOmitsOptionalBlocks(t *testing.T) {
-	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey}, discardLogger())
+	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -370,7 +367,7 @@ func TestGenerate_HasNoComments(t *testing.T) {
 		ExtraPackages: []string{"python3"},
 	}
 
-	out, err := cloudinit.Generate(cfg, discardLogger())
+	out, err := cloudinit.Generate(cfg)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -397,7 +394,7 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 		ExtraPackages: packages,
 	}
 
-	_, err := cloudinit.Generate(cfg, discardLogger())
+	_, err := cloudinit.Generate(cfg)
 	if err == nil {
 		t.Fatal("Generate accepted an oversized document, want an error")
 	}
@@ -409,7 +406,7 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 	// A document that goes to no cloud's API is not held to its limit.
 	cfg.Unsent = true
 
-	if out, err := cloudinit.Generate(cfg, discardLogger()); err != nil || len(out) <= cloudinit.MaxUserDataBytes {
+	if out, err := cloudinit.Generate(cfg); err != nil || len(out) <= cloudinit.MaxUserDataBytes {
 		t.Errorf("Generate of an unsent document = %d bytes, %v; want it all", len(out), err)
 	}
 }
@@ -426,7 +423,7 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 		ExtraPackages: []string{"python3"},
 	}
 
-	out, err := cloudinit.Generate(cfg, discardLogger())
+	out, err := cloudinit.Generate(cfg)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}

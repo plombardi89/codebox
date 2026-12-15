@@ -103,21 +103,16 @@ func regionName(location string) (string, error) {
 	return name, nil
 }
 
-// checkVMSize checks that Azure offers the VM size vmSize to c's subscription
-// in location: that it is a VM size the region has, and that the
-// subscription may use there. Azure checks neither until it creates the VM,
+// checkVMSize checks whether Azure offers vmSize to c's subscription in
+// region (as returned by regionName) and returns the size's capabilities.
+// Azure checks availability only when it creates the VM,
 // which comes last, and on 'up --recreate' after the box's old VM and its
-// disk are gone. It returns what the size runs, as its SKU says.
+// disk are gone.
 //
 // Sizes are compared as Azure does, whatever their case. A size the
 // subscription may not use in some of the region's availability zones is
 // accepted: a box's VM is in none.
-func checkVMSize(ctx context.Context, c *clients, vmSize, location string) (*sizeSpec, error) {
-	region, err := regionName(location)
-	if err != nil {
-		return nil, err
-	}
-
+func checkVMSize(ctx context.Context, c *clients, vmSize, region string) (*sizeSpec, error) {
 	pager := c.skus.NewListPager(&armcompute.ResourceSKUsClientListOptions{
 		Filter: to.Ptr("location eq '" + region + "'"),
 	})
@@ -165,7 +160,7 @@ func checkVMSize(ctx context.Context, c *clients, vmSize, location string) (*siz
 
 	case !offersVMs:
 		return nil, fmt.Errorf("subscription %s is offered no VM sizes in %q; is --azure-location an Azure region?",
-			c.subID, location)
+			c.subID, region)
 
 	default:
 		return nil, fmt.Errorf("VM size %q is not offered in %s (--azure-vm-size); 'az vm list-skus --location %s "+

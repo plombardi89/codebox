@@ -22,7 +22,7 @@ func fullDocument(t *testing.T) string {
 		TailScaleAuth: authKey,
 		BoxName:       "mybox",
 		ExtraPackages: []string{"python3"},
-	}, discardLogger())
+	})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}

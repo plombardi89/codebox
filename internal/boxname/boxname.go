@@ -33,6 +33,11 @@ const MaxLen = 55
 // resource names.
 const HostPrefix = "codebox-"
 
+// Hostname is both the hostname a box joins the tailnet with and its SSH alias.
+func Hostname(name string) string {
+	return HostPrefix + name
+}
+
 // pattern permits lowercase alphanumerics and interior hyphens only. Requiring
 // the first and last characters to be alphanumeric keeps the name a valid DNS
 // label and prevents names such as "-rf" being read as a command-line flag.

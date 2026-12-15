@@ -1,5 +1,5 @@
 // Package lock serializes codebox processes on this machine: on a box, on a
-// data directory's ssh_config, and on its mutagen daemon.
+// data directory's ssh_config and mutagen daemon, and on the user's SSH config.
 //
 // The locks are advisory and cooperative: they only exclude other codebox
 // processes. Each is released when its Unlock is called or when the process
@@ -64,9 +64,17 @@ func tryLock(dir, file, label string) (Unlock, error) {
 		return nil, fmt.Errorf("creating lock directory: %w", err)
 	}
 
-	lockPath := filepath.Join(dir, file)
+	return tryFile(filepath.Join(dir, file), label)
+}
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: path is derived from a validated box name.
+// FileWait locks a file in an existing directory, waiting until ctx is done
+// if another process holds it. The caller chooses the lock file's location.
+func FileWait(ctx context.Context, path string) (Unlock, error) {
+	return waitForLock(ctx, path, func() (Unlock, error) { return tryFile(path, path) })
+}
+
+func tryFile(lockPath, label string) (Unlock, error) {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G304: codebox chooses the lock file.
 	if err != nil {
 		return nil, fmt.Errorf("opening lock file: %w", err)
 	}
@@ -88,20 +96,9 @@ func tryLock(dir, file, label string) (Unlock, error) {
 
 	// Unlock is idempotent so a caller that releases early can still run its
 	// deferred release without producing a spurious error.
-	var (
-		once      sync.Once
-		unlockErr error
-	)
-
-	return func() error {
-		once.Do(func() {
-			// Closing the descriptor releases the flock; unlocking first
-			// makes the intent explicit and surfaces errors separately.
-			unlockErr = errors.Join(unix.Flock(fd, unix.LOCK_UN), f.Close())
-		})
-
-		return unlockErr
-	}, nil
+	return sync.OnceValue(func() error {
+		return errors.Join(unix.Flock(fd, unix.LOCK_UN), f.Close())
+	}), nil
 }
 
 // BoxWait acquires a box's lock, retrying while another codebox process

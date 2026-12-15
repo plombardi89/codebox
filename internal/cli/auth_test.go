@@ -221,7 +221,7 @@ func TestAuthGitHub_WithToken(t *testing.T) {
 	fakeGitHub(t, time.Now().Add(90*24*time.Hour+time.Hour).UTC().Format("2006-01-02 15:04:05 -0700"))
 	ssh := fakeLoginSSH(t, []string{"✓ Logged in to github.com account octocat"}, 0)
 
-	env.root.SetIn(strings.NewReader("  good-token\n"))
+	env.in = strings.NewReader("  good-token\n")
 
 	if err := env.run("auth", "github", "mybox", "--with-token"); err != nil {
 		t.Fatalf("auth github --with-token: %v\n%s", err, env.errOut)
@@ -264,7 +264,7 @@ func TestAuthGitHub_ARefusedTokenNeverReachesTheBox(t *testing.T) {
 	fakeGitHub(t, "")
 	ssh := fakeLoginSSH(t, nil, 0)
 
-	env.root.SetIn(strings.NewReader("bad-token\n"))
+	env.in = strings.NewReader("bad-token\n")
 
 	err := env.run("auth", "github", "mybox", "--with-token")
 	if err == nil || !strings.Contains(err.Error(), "GitHub refused the token") ||
@@ -298,7 +298,7 @@ func TestAuthGitHub_TokenInput(t *testing.T) {
 			calls := fakeGitHub(t, "")
 			ssh := fakeLoginSSH(t, nil, 0)
 
-			env.root.SetIn(strings.NewReader(tt.input))
+			env.in = strings.NewReader(tt.input)
 
 			err := env.run("auth", "github", "mybox", "--with-token")
 
@@ -583,7 +583,7 @@ func TestAuthGitHub_ShowsTheBoxsOutputAsPlainText(t *testing.T) {
 				"\u009b2K and \x9b too",
 			}, 0)
 
-			env.root.SetIn(strings.NewReader("good-token\n"))
+			env.in = strings.NewReader("good-token\n")
 
 			if err := env.run(args...); err != nil {
 				t.Fatalf("auth github: %v\n%s", err, env.errOut)
@@ -677,7 +677,7 @@ func TestAuthGitHub_APipeLeftOpenDoesNotHang(t *testing.T) {
 		t.Fatalf("writing the token: %v", err)
 	}
 
-	env.root.SetIn(r)
+	env.in = r
 
 	start := time.Now()
 

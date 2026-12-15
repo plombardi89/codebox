@@ -424,19 +424,23 @@ func TestUp_CreatesWithTheProviderChosen(t *testing.T) {
 	env := newTestEnvWith(t, hetzner, podman)
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 
-	// Flags keep their values from one run of the command tree to the
-	// next, so the default is run first.
+	if err := env.run("up", "one", "--wait", "0", "--provider", "podman", "--podman-size", "large"); err != nil {
+		t.Fatalf("up --provider podman: %v", err)
+	}
+
 	if err := env.run("up", "two", "--wait", "0"); err != nil {
 		t.Fatalf("up: %v", err)
 	}
 
-	if err := env.run("up", "one", "--wait", "0", "--provider", "podman"); err != nil {
-		t.Fatalf("up --provider podman: %v", err)
+	if podman.box("one") == nil || hetzner.box("two") == nil || len(hetzner.findCalls) != 2 {
+		t.Fatalf("podman has one: %v; hetzner has two: %v, asked %d times; want both, each provider asked of "+
+			"each", podman.box("one") != nil, hetzner.box("two") != nil, len(hetzner.findCalls))
 	}
 
-	if podman.box("one") == nil || hetzner.box("two") == nil || len(hetzner.findCalls) != 2 {
-		t.Errorf("podman has one: %v; hetzner has two: %v, asked %d times; want both, each provider asked of "+
-			"each", podman.box("one") != nil, hetzner.box("two") != nil, len(hetzner.findCalls))
+	for p, want := range map[*fakeProvider]string{podman: "large", hetzner: "small"} {
+		if cfg, ok := p.upRequests[0].Config.(*fakeConfig); !ok || cfg.size != want {
+			t.Errorf("%s received config %+v, want size %s", p.Name(), cfg, want)
+		}
 	}
 }
 
@@ -451,8 +455,6 @@ func TestUp_CreatesWhileAProviderCouldNotBeSearchedOnlyWhereItIsTold(t *testing.
 
 	podman.findErr = errFakeProvider
 
-	// Flags keep their values from one run of the command tree to the
-	// next, so the default is run first.
 	for _, args := range [][]string{{"up", "mybox", "--wait", "0"}, {"up", "mybox", "--wait", "0", "--provider", "podman"}} {
 		err := env.run(args...)
 		if !errors.Is(err, errNotSearched) || !errors.Is(err, errFakeProvider) || !strings.Contains(err.Error(), "--provider") {

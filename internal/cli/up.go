@@ -68,11 +68,6 @@ var errAborted = errors.New("aborted")
 // provider here has.
 var errNamesake = errors.New("a machine on the tailnet has the box's hostname")
 
-// createOnlyFlags configure a box when it is created. Starting an existing
-// box refuses them unless they ask for what it already has: applied to it,
-// they would change nothing of the box.
-var createOnlyFlags = []string{"profile"}
-
 // upRun is one 'codebox up'.
 type upRun struct {
 	cmd     *cobra.Command
@@ -166,12 +161,7 @@ func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
 			"provider", p.Name(), "error", errors.Join(found.failed...))
 	}
 
-	cfg, err := p.ParseConfig(u.cmd.Flags())
-	if err != nil {
-		return err
-	}
-
-	u.p, u.cfg = p, cfg
+	u.p = p
 
 	in, err := resolveCreateInputs(u.cmd, u.dataDir, "", u.log)
 	if err != nil {
@@ -270,12 +260,9 @@ func (u *upRun) recreate() error {
 // cloud-init: those apply only to creating a VM, and a provider that finds
 // the VM gone asks for them with ErrNeedsCreate.
 func (u *upRun) resume() error {
-	for _, flag := range createOnlyFlags {
-		if u.cmd.Flags().Changed(flag) && stringFlag(u.cmd, flag) != u.box.Profile {
-			return fmt.Errorf(
-				"--%s applies only when a box is created, and %q already exists with a different setting; "+
-					"add --recreate to the command to rebuild it with the new one", flag, u.name)
-		}
+	if u.cmd.Flags().Changed("profile") && stringFlag(u.cmd, "profile") != u.box.Profile {
+		return fmt.Errorf("--profile applies only when a box is created, and %q already exists with a different setting; "+
+			"add --recreate to the command to rebuild it with the new one", u.name)
 	}
 
 	req := provider.Request{Box: u.box, Config: u.cfg}
@@ -481,7 +468,7 @@ func (u *upRun) createRequest(in createInputs) (provider.Request, error) {
 		BoxName:       u.name,
 		GuestAgent:    hasAgent && agent.UsesGuestAgent(),
 		Unsent:        ok && self.ProvisionsBoxes(),
-	}, u.log)
+	})
 	if err != nil {
 		return provider.Request{}, fmt.Errorf("generating cloud-init: %w", err)
 	}
