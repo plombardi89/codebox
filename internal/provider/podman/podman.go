@@ -17,7 +17,6 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/boxsetup"
-	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/provider"
 )
 
@@ -227,14 +226,14 @@ const repositoryPrefix = "localhost/" + boxname.HostPrefix
 const tagIDLength = 12
 
 func resourceNames(box string) names {
-	base := boxname.HostPrefix + box
+	base := boxname.Hostname(box)
 
 	return names{
 		container:       base,
 		homeVolume:      base + "-home",
 		tailscaleVolume: base + "-tailscale",
 		network:         base,
-		hostname:        cloudinit.TailscaleHostname(box),
+		hostname:        base,
 		repository:      repositoryPrefix + box,
 	}
 }
@@ -255,10 +254,6 @@ func shortID(id string) string {
 func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 	box := req.Box
 	box.EnsureResources()
-
-	if err := p.ready(ctx); err != nil {
-		return err
-	}
 
 	res, err := p.captured(ctx, box)
 	if err != nil {
@@ -336,7 +331,7 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 				"before it joined, or Tailscale removed its machine: %w", box.Name, login, provider.ErrNeedsJoin)
 		}
 
-		if err := p.join(ctx, box, c.id, cloudinit.TailscaleHostname(box.Name), req.TailscaleAuthKey); err != nil {
+		if err := p.join(ctx, box, c.id, boxname.Hostname(box.Name), req.TailscaleAuthKey); err != nil {
 			return err
 		}
 
@@ -593,10 +588,6 @@ func (p *podmanProvider) checkKeptOff(ctx context.Context, box *provider.Box, c 
 // would, and what would stop the box's container and volumes being removed
 // first, changing nothing in podman or in req.Box.
 func (p *podmanProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
-	if err := p.ready(ctx); err != nil {
-		return err
-	}
-
 	res, err := p.captured(ctx, req.Box)
 	if err != nil {
 		return err
@@ -920,10 +911,6 @@ func (p *podmanProvider) join(ctx context.Context, box *provider.Box, id, hostna
 func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 	box := req.Box
 
-	if err := p.ready(ctx); err != nil {
-		return err
-	}
-
 	res, err := p.captured(ctx, box)
 	if err != nil {
 		return err
@@ -969,10 +956,6 @@ func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 func (p *podmanProvider) DestroyVM(ctx context.Context, req provider.Request) error {
 	box := req.Box
 	box.EnsureResources()
-
-	if err := p.ready(ctx); err != nil {
-		return err
-	}
 
 	res, err := p.captured(ctx, box)
 	if err != nil {
@@ -1047,10 +1030,6 @@ func (p *podmanProvider) destroyContainer(ctx context.Context, box *provider.Box
 func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error {
 	box := req.Box
 	box.EnsureResources()
-
-	if err := p.ready(ctx); err != nil {
-		return err
-	}
 
 	res, err := p.captured(ctx, box)
 	if err != nil {

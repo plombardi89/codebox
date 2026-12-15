@@ -126,23 +126,7 @@ func runAuthGitHub(
 		reportGitHubToken(cmd.ErrOrStderr(), info, time.Now())
 	}
 
-	timeout, err := waitTimeout(cmd)
-	if err != nil {
-		return err
-	}
-
-	// First, so a data directory ssh cannot be pointed into fails before
-	// any wait.
-	if _, err := sshConfigFile(dataDir); err != nil {
-		return err
-	}
-
-	peer, err := connectBox(cmd, dataDir, name, timeout, log)
-	if err != nil {
-		return err
-	}
-
-	target, err := boxSSHTarget(dataDir, name, peer, sshRoute{})
+	target, err := prepareSSHTarget(cmd, dataDir, name, false, log)
 	if err != nil {
 		return err
 	}

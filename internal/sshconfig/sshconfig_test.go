@@ -864,7 +864,7 @@ func TestNodeAlias_ReachesItsOwnBox(t *testing.T) {
 		t.Errorf("dev's node alias leads to %s, want dev's address 192.0.2.1", got)
 	}
 
-	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), sshconfig.HostAlias("dev-"+hash))["hostname"]; got != "192.0.2.2" {
+	if got := sshG(t, "-F", sshconfig.ConfigPath(dataDir), "codebox-dev-"+hash)["hostname"]; got != "192.0.2.2" {
 		t.Errorf("dev-%s's alias leads to %s, want its address 192.0.2.2", hash, got)
 	}
 }
@@ -891,7 +891,7 @@ func TestWriteBox_OnlyThePinVouchesForTheBox(t *testing.T) {
 		t.Fatalf("writing config: %v", err)
 	}
 
-	for _, alias := range []string{sshconfig.HostAlias("mybox"), testAlias} {
+	for _, alias := range []string{"codebox-mybox", testAlias} {
 		config := sshG(t, "-F", path, alias)
 
 		for keyword, want := range onlyThePin("192.0.2.1") {

@@ -56,27 +56,7 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
 
-	manual := boolFlag(cmd, "manual")
-	route := sshRoute{userConfig: boolFlag(cmd, "user-ssh-config")}
-
-	// --wait: poll until SSH is reachable before connecting.
-	timeout, err := waitTimeout(cmd)
-	if err != nil {
-		return err
-	}
-
-	// First, so a data directory ssh cannot be pointed into fails before
-	// any wait.
-	if _, err := sshConfigFile(dataDir); err != nil {
-		return err
-	}
-
-	peer, err := connectBox(cmd, dataDir, name, timeout, log)
-	if err != nil {
-		return err
-	}
-
-	target, err := boxSSHTarget(dataDir, name, peer, route)
+	target, err := prepareSSHTarget(cmd, dataDir, name, boolFlag(cmd, "user-ssh-config"), log)
 	if err != nil {
 		return err
 	}
@@ -85,7 +65,7 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
-	if manual {
+	if boolFlag(cmd, "manual") {
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), shellJoin(sshArgs))
 
 		return err
@@ -104,17 +84,29 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 // execSSH replaces this process with ssh. A variable for tests.
 var execSSH = syscall.Exec
 
-// sshConfigFile returns the absolute path of codebox's own ssh_config in
-// dataDir, for ssh's -F. A data directory whose paths that file cannot hold
-// is refused; see sshconfig.QuotePath.
-func sshConfigFile(dataDir string) (string, error) {
-	path := sshconfig.ConfigPath(dataDir)
-
-	if _, err := sshconfig.QuotePath(path); err != nil {
-		return "", err
+// prepareSSHTarget validates the SSH config path before waiting for the box,
+// then pins the command to the machine connectBox found and recorded.
+func prepareSSHTarget(cmd *cobra.Command, dataDir, name string, userConfig bool, log *slog.Logger) (sshTarget, error) {
+	timeout, err := waitTimeout(cmd)
+	if err != nil {
+		return sshTarget{}, err
 	}
 
-	return filepath.Abs(path)
+	dir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return sshTarget{}, err
+	}
+
+	if _, err := sshconfig.QuotePath(sshconfig.ConfigPath(dir)); err != nil {
+		return sshTarget{}, err
+	}
+
+	peer, err := connectBox(cmd, dir, name, timeout, log)
+	if err != nil {
+		return sshTarget{}, err
+	}
+
+	return boxSSHTarget(dir, name, peer, userConfig)
 }
 
 // sshTarget is how ssh is run to reach a box: the options it is given, and
@@ -129,16 +121,8 @@ func (t sshTarget) args(extra ...string) []string {
 	return slices.Concat(t.options, extra, []string{t.destination})
 }
 
-// sshRoute is how ssh is to reach a box.
-type sshRoute struct {
-	// userConfig is set when ssh reads the user's own configuration, made
-	// to include codebox's ssh_config, rather than that file alone.
-	userConfig bool
-}
-
-// boxSSHTarget returns how ssh reaches the box name's machine, peer, by
-// route, once its entry in codebox's ssh_config, and its host keys in
-// codebox's known_hosts, have been written for it (see recordMachine).
+// boxSSHTarget returns how ssh reaches peer once recordMachine has written
+// its entry and host keys in the absolute directory dataDir.
 //
 // ssh connects to the machine's node alias, which no other machine has, and
 // is told on its command line where the machine is, and which host keys it
@@ -151,20 +135,16 @@ type sshRoute struct {
 // ssh_config -- so nothing but the box's entry decides how the box is reached
 // or which host key it must present; see sshconfig.Options.
 //
-// With route.userConfig, ssh reads the user's configuration, which is made to
+// With userConfig, ssh reads the user's configuration, which is made to
 // include codebox's ssh_config first. Every option of the box's entry is
 // passed on the command line, where it wins over whatever the user's
 // configuration says, wherever it says it: only what the entry leaves unset
 // is the user's to set.
-func boxSSHTarget(dataDir, name string, peer *tailnet.Peer, route sshRoute) (sshTarget, error) {
-	configFile, err := sshConfigFile(dataDir)
-	if err != nil {
-		return sshTarget{}, err
-	}
-
+func boxSSHTarget(dataDir, name string, peer *tailnet.Peer, userConfig bool) (sshTarget, error) {
+	configFile := sshconfig.ConfigPath(dataDir)
 	destination := sshconfig.NodeAlias(name, peer.ID)
 
-	if !route.userConfig {
+	if !userConfig {
 		hostName, err := sshconfig.HostName(peer.Address())
 		if err != nil {
 			return sshTarget{}, err

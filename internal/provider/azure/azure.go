@@ -510,12 +510,12 @@ func checkCreate(
 		location = *g.Location
 	}
 
-	size, err := checkVMSize(ctx, c, vmSize, location)
+	region, err := regionName(location)
 	if err != nil {
 		return nil, err
 	}
 
-	region, err := regionName(location)
+	size, err := checkVMSize(ctx, c, vmSize, region)
 	if err != nil {
 		return nil, err
 	}

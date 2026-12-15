@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -25,8 +24,8 @@ var errNotSearched = errors.New("a provider could not be searched")
 type lookup struct {
 	name string
 
-	// p is the provider that has the box, or the one --provider names if
-	// none has it, and cfg its configuration; box is the box, or nil.
+	// p and box are nil if no provider has the box. In that case cfg is
+	// the configuration parsed for the provider selected for creation.
 	p   provider.Provider
 	cfg provider.Config
 	box *provider.Box
@@ -73,20 +72,21 @@ type searchResult struct {
 // could not. A box an earlier codebox made, or one that two resources of a
 // kind claim, is refused outright.
 func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.Logger) (*lookup, error) {
-	results, err := searchProviders(cmd, reg, func(ctx context.Context, p provider.Provider, cfg provider.Config) (
-		*provider.Box, error,
-	) {
-		return p.Find(ctx, cfg, name)
-	})
+	results, err := searchProviders(cmd, reg, name)
 	if err != nil {
 		return nil, err
 	}
 
 	l := &lookup{name: name}
+	requested := stringFlag(cmd, "provider")
 
 	var found []searchResult
 
 	for _, r := range results {
+		if r.p.Name() == requested {
+			l.cfg = r.cfg
+		}
+
 		switch {
 		case errors.Is(r.err, provider.ErrNotConfigured):
 			log.Debug("provider not configured; not searched", "provider", r.p.Name(), "error", r.err)
@@ -112,7 +112,7 @@ func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.
 
 	chosen := ""
 	if cmd.Flags().Changed("provider") {
-		chosen = stringFlag(cmd, "provider")
+		chosen = requested
 	}
 
 	switch len(found) {
@@ -144,13 +144,9 @@ func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.
 	return l, nil
 }
 
-// searchProviders runs search on every registered provider at once, with
-// its configuration as the command's flags give it, and returns what each
-// answered, by provider name.
-func searchProviders(
-	cmd *cobra.Command, reg *provider.Registry,
-	search func(context.Context, provider.Provider, provider.Config) (*provider.Box, error),
-) ([]searchResult, error) {
+// searchProviders looks for name on all providers concurrently, returning
+// their answers in provider name order.
+func searchProviders(cmd *cobra.Command, reg *provider.Registry, name string) ([]searchResult, error) {
 	all := reg.All()
 	results := make([]searchResult, len(all))
 
@@ -168,7 +164,7 @@ func searchProviders(
 	for i := range results {
 		r := &results[i]
 
-		wg.Go(func() { r.box, r.err = search(cmd.Context(), r.p, r.cfg) })
+		wg.Go(func() { r.box, r.err = r.p.Find(cmd.Context(), r.cfg, name) })
 	}
 
 	wg.Wait()

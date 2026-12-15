@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
@@ -27,20 +26,19 @@ import (
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
-// testEnv is a temporary data directory plus a root command wired to it, a
-// fake provider, and a fake tailnet.
+// testEnv holds the files, providers and tailnet shared by test commands.
 type testEnv struct {
 	dataDir  string
 	home     string
-	root     *cobra.Command
+	reg      *provider.Registry
+	in       io.Reader
 	out      *bytes.Buffer
 	errOut   *bytes.Buffer
 	provider *fakeProvider
 	tailnet  *fakeTailnet
 }
 
-// newTestEnv builds a root command with one fake provider, named "hetzner",
-// over an empty temporary data directory and an empty tailnet.
+// newTestEnv starts with one fake provider, named "hetzner".
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
@@ -52,10 +50,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	return env
 }
 
-// newTestEnvWith builds a root command with the given providers over an empty
-// temporary data directory and an empty tailnet, with output captured so
-// assertions can be made on what the user would see. The caller sets
-// env.provider.
+// newTestEnvWith starts with the given providers, an empty temporary data
+// directory and an empty tailnet. The caller sets env.provider.
 func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 	t.Helper()
 
@@ -76,24 +72,15 @@ func newTestEnvWith(t *testing.T, providers ...provider.Provider) *testEnv {
 		reg.MustRegister(p)
 	}
 
-	root := NewRootCommand(reg, slog.New(slog.DiscardHandler), new(slog.LevelVar))
-
-	env := &testEnv{
+	return &testEnv{
 		dataDir: shortTempDir(t),
 		home:    home,
-		root:    root,
+		reg:     reg,
+		in:      strings.NewReader(""), // Non-terminal: prompts refuse rather than block.
 		out:     &bytes.Buffer{},
 		errOut:  &bytes.Buffer{},
 		tailnet: stubTailnet(t),
 	}
-
-	root.SetOut(env.out)
-	root.SetErr(env.errOut)
-	// Commands that prompt must see a non-terminal, so they refuse rather
-	// than block.
-	root.SetIn(strings.NewReader(""))
-
-	return env
 }
 
 // shortTempDir returns a temporary directory with a short path. One from
@@ -116,14 +103,23 @@ func shortTempDir(t *testing.T) string {
 	return dir
 }
 
-// run executes the command tree with --data-dir pointed at the test directory.
-func (e *testEnv) run(args ...string) error {
+// Each invocation gets a fresh command tree, as it would in a new process.
+// In particular, Cobra keeps flag values and Changed bits across executions.
+func (e *testEnv) execute(args []string) error {
 	e.out.Reset()
 	e.errOut.Reset()
 
-	e.root.SetArgs(append(args, "--data-dir", e.dataDir))
+	root := NewRootCommand(e.reg, discardLog(), new(slog.LevelVar))
+	root.SetIn(e.in)
+	root.SetOut(e.out)
+	root.SetErr(e.errOut)
+	root.SetArgs(args)
 
-	return e.root.ExecuteContext(context.Background())
+	return root.ExecuteContext(context.Background())
+}
+
+func (e *testEnv) run(args ...string) error {
+	return e.execute(append(args, "--data-dir", e.dataDir))
 }
 
 // runComplete drives cobra's completion machinery.
@@ -131,18 +127,13 @@ func (e *testEnv) run(args ...string) error {
 // The final argument is the word being completed, so --data-dir has to be
 // inserted before it rather than appended as run does.
 func (e *testEnv) runComplete(args ...string) error {
-	e.out.Reset()
-	e.errOut.Reset()
-
 	last := args[len(args)-1]
 	head := args[:len(args)-1]
 
 	full := append([]string{"__complete"}, head...)
 	full = append(full, "--data-dir", e.dataDir, last)
 
-	e.root.SetArgs(full)
-
-	return e.root.ExecuteContext(context.Background())
+	return e.execute(full)
 }
 
 // --- the tailnet ------------------------------------------------------------

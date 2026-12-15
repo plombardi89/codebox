@@ -75,11 +75,6 @@ func Tag() string {
 	return DefaultTag
 }
 
-// Hostname returns the hostname the box name joins the tailnet with.
-func Hostname(name string) string {
-	return boxname.HostPrefix + name
-}
-
 // macOSAppCLI is where the Mac App Store and standalone apps install the CLI,
 // which is not on PATH by default.
 const macOSAppCLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
@@ -262,7 +257,7 @@ func parse(raw []byte) (*Status, error) {
 // Namesakes returns the machines that have the hostname the box name joins
 // with, and have not expired, whatever their tags, online or not.
 func (s *Status) Namesakes(name string) []*Peer {
-	hostname := Hostname(name)
+	hostname := boxname.Hostname(name)
 
 	var out []*Peer
 
@@ -279,7 +274,7 @@ func (s *Status) Namesakes(name string) []*Peer {
 // hostname and tag, and none of the IDs in exclude -- machines a create
 // found before it made the box's, which are not the box's new one.
 func (s *Status) Box(name, tag string, exclude []string) (*Peer, error) {
-	hostname := Hostname(name)
+	hostname := boxname.Hostname(name)
 
 	var online, offline, untagged []*Peer
 

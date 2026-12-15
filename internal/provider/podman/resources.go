@@ -36,10 +36,6 @@ type labeled struct {
 // network labeled as the box's, and every image in the repository of its
 // builds.
 func (p *podmanProvider) Find(ctx context.Context, _ provider.Config, name string) (*provider.Box, error) {
-	if err := p.ready(ctx); err != nil {
-		return nil, err
-	}
-
 	boxes, err := p.listLabeled(ctx, provider.LabelBox+"="+name, resourceNames(name).repository)
 	if err != nil {
 		return nil, err
@@ -55,10 +51,6 @@ func (p *podmanProvider) Find(ctx context.Context, _ provider.Config, name strin
 
 // List implements provider.Provider.
 func (p *podmanProvider) List(ctx context.Context, _ provider.Config) ([]*provider.Box, error) {
-	if err := p.ready(ctx); err != nil {
-		return nil, err
-	}
-
 	boxes, err := p.listLabeled(ctx, provider.LabelManaged+"=true", repositoryPrefix+"*")
 	if err != nil {
 		return nil, err
@@ -94,6 +86,10 @@ func (p *podmanProvider) List(ctx context.Context, _ provider.Config) ([]*provid
 // it: one named otherwise has the box's labels because it was made from the
 // box's image, as by 'podman commit', or 'podman build' of an image FROM it.
 func (p *podmanProvider) listLabeled(ctx context.Context, label, reference string) (map[string]*labeled, error) {
+	if err := p.ready(ctx); err != nil {
+		return nil, err
+	}
+
 	containers, err := p.engine.containers(ctx, label)
 	if err != nil {
 		return nil, fmt.Errorf("listing containers: %w", err)
@@ -352,6 +348,10 @@ func notOwned(what, name, why string) error {
 // podman, run by hand, making one labeled as the box's -- and that one would
 // be taken for the box's.
 func (p *podmanProvider) captured(ctx context.Context, box *provider.Box) (*boxResources, error) {
+	if err := p.ready(ctx); err != nil {
+		return nil, err
+	}
+
 	res := &boxResources{}
 
 	if id := box.Resources[KeyContainerID]; id != "" {

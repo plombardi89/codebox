@@ -43,12 +43,6 @@ const configPerm = 0o600
 // a user-owned SSH config.
 const backupSuffix = ".codebox-backup"
 
-// HostAlias returns the SSH config host alias for a box name: the one to type,
-// as in 'ssh codebox-<name>'.
-func HostAlias(name string) string {
-	return boxname.HostPrefix + name
-}
-
 // NodeAlias returns the box's other SSH config host alias, which names its
 // machine on the tailnet, nodeID: twelve hex digits of a hash of the
 // machine's stable node ID.
@@ -61,11 +55,11 @@ func HostAlias(name string) string {
 // that replaced it.
 //
 // The hash is joined with a dot, which no box name can contain, so this is
-// never another box's HostAlias.
+// never another box's hostname.
 func NodeAlias(name, nodeID string) string {
 	sum := sha256.Sum256([]byte(nodeID))
 
-	return HostAlias(name) + "." + hex.EncodeToString(sum[:])[:12]
+	return boxname.Hostname(name) + "." + hex.EncodeToString(sum[:])[:12]
 }
 
 // ConfigPath returns the path to the codebox SSH config file.
@@ -228,7 +222,7 @@ func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) (err err
 	}
 
 	configPath := ConfigPath(dataDir)
-	alias := HostAlias(name)
+	alias := boxname.Hostname(name)
 	entry := formatEntry(alias+" "+NodeAlias(name, nodeID), opts)
 
 	existing, err := readIfExists(configPath)
@@ -260,7 +254,7 @@ func RemoveBox(dataDir, name string) (err error) {
 	}
 
 	configPath := ConfigPath(dataDir)
-	alias := HostAlias(name)
+	alias := boxname.Hostname(name)
 
 	existing, err := readIfExists(configPath)
 	if err != nil {
@@ -278,6 +272,17 @@ func RemoveBox(dataDir, name string) (err error) {
 	}
 
 	return nil
+}
+
+// Every data directory edits the same user config. Lock a file beside it:
+// each edit replaces the config, so locking the config itself would not work.
+func lockUserConfig(ctx context.Context, path string) (lock.Unlock, error) {
+	unlock, err := lock.FileWait(ctx, path+".codebox-lock")
+	if errors.Is(err, lock.ErrLocked) {
+		return nil, fmt.Errorf("waiting for another codebox process to finish editing %s: %w", path, ctx.Err())
+	}
+
+	return unlock, err
 }
 
 // EnsureInclude ensures that ~/.ssh/config contains an Include directive for

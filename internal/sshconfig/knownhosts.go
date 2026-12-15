@@ -52,7 +52,7 @@ func writeKnownHosts(dataDir, name, alias string, keys []ssh.PublicKey) error {
 				return fmt.Errorf("line %d of %s is not one codebox wrote, which it holds alone: remove it", i+1,
 					path)
 			}
-		case strings.HasPrefix(fields[0], HostAlias(name)+"."):
+		case strings.HasPrefix(fields[0], boxname.Hostname(name)+"."):
 			continue
 		}
 
