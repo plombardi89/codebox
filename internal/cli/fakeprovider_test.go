@@ -61,9 +61,6 @@ type fakeProvider struct {
 	destroyRequests []provider.Request
 	rebuildRequests []provider.Request
 
-	// selfProvisions is what ProvisionsBoxes reports.
-	selfProvisions bool
-
 	// deleteWarning is what DeleteWarning reports, after the box's group.
 	deleteWarning string
 }
@@ -124,8 +121,6 @@ func (f *fakeProvider) DeleteWarning(box *provider.Box) string {
 
 	return box.Resources["group"] + " " + f.deleteWarning
 }
-
-func (f *fakeProvider) ProvisionsBoxes() bool { return f.selfProvisions }
 
 func (f *fakeProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String(f.name+"-size", "small", "fake size")
@@ -226,7 +221,7 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 	}
 
 	if b != nil && b.VMID == req.Box.VMID && b.VMID != "" {
-		if f.needsJoin && req.TailscaleAuthKey.IsZero() {
+		if f.needsJoin && req.RejoinKey.IsZero() && req.Create == nil {
 			return fmt.Errorf("box %q: %w", req.Box.Name, provider.ErrNeedsJoin)
 		}
 
@@ -236,7 +231,7 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 		return nil
 	}
 
-	if req.UserData.IsZero() {
+	if req.Create == nil {
 		return provider.ErrNeedsCreate
 	}
 

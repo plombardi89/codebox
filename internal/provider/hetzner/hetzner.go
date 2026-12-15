@@ -252,12 +252,6 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 
 	box.VMID = ""
 
-	// No server -- create from scratch, which needs the full create request
-	// the caller only builds when told to.
-	if req.UserData.IsZero() {
-		return provider.ErrNeedsCreate
-	}
-
 	return h.create(ctx, client, req, res)
 }
 
@@ -305,7 +299,7 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 		Image:      &hcloud.Image{Name: image},
 		SSHKeys:    []*hcloud.SSHKey{sshKey},
 		Firewalls:  []*hcloud.ServerCreateFirewall{{Firewall: hcloud.Firewall{ID: fw.ID}}},
-		UserData:   req.UserData.Reveal(),
+		UserData:   settings.userData.Reveal(),
 		Labels:     labels,
 	})
 	if err != nil {

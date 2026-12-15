@@ -53,9 +53,9 @@ func defaultConfig() *Config {
 // createRequest builds a request for creating a new box.
 func createRequest(name string) provider.Request {
 	return provider.Request{
-		Box:      &provider.Box{Name: name, Provider: Name},
-		Config:   defaultConfig(),
-		UserData: provider.NewSecret("#cloud-config\n"),
+		Box:    &provider.Box{Name: name, Provider: Name},
+		Config: defaultConfig(),
+		Create: &provider.CreateInputs{AuthKey: provider.NewSecret("test-key")},
 	}
 }
 
@@ -71,7 +71,7 @@ func found(t *testing.T, p *hetznerProvider, cfg *Config, create bool) provider.
 
 	req := provider.Request{Box: box, Config: cfg}
 	if create {
-		req.UserData = provider.NewSecret("#cloud-config\n")
+		req.Create = createRequest(box.Name).Create
 	}
 
 	return req
@@ -541,8 +541,15 @@ func TestCheckRebuild_SaysWhatIsWrong(t *testing.T) {
 		})
 	}
 
-	// A lookup that fails is no answer, and is reported as such.
 	p, api := newTestProvider(t)
+	req := createRequest("mybox")
+	req.Create.Packages = []string{strings.Repeat("a", 64<<10)}
+
+	if err := p.CheckRebuild(t.Context(), req); err == nil || !strings.Contains(err.Error(), "exceeds") || api.writeCount() != 0 {
+		t.Errorf("CheckRebuild = %v, want oversized cloud-init refused before any writes", err)
+	}
+
+	// A lookup that fails is no answer, and is reported as such.
 	api.failOn("GET /server_types", http.StatusServiceUnavailable, "unavailable")
 
 	if err := p.CheckRebuild(context.Background(), createRequest("mybox")); err == nil {

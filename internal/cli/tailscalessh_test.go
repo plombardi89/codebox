@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/tailnet"
@@ -510,8 +511,10 @@ func TestUp_EveryBoxIsReachedWithTailscaleSSH(t *testing.T) {
 			}
 
 			reqs := env.provider.upRequests
-			if userData := reqs[len(reqs)-1].UserData.Reveal(); !strings.Contains(userData, " --ssh ") {
-				t.Error("cloud-init does not enable Tailscale SSH")
+
+			data, err := cloudinit.ForVM(reqs[len(reqs)-1], true)
+			if err != nil || !strings.Contains(data.Reveal(), " --ssh ") {
+				t.Errorf("cloud-init does not enable Tailscale SSH: %v", err)
 			}
 		})
 	}
@@ -596,9 +599,8 @@ func TestUp_ABoxNotOnTheTailnetJoinsAgain(t *testing.T) {
 			}
 
 			reqs := env.provider.upRequests
-			if withKey && (len(reqs) != 2 || reqs[1].TailscaleAuthKey.Reveal() != testAuthKey || !reqs[1].UserData.IsZero()) {
-				t.Errorf("the provider was asked %d times, the second with key %v and a create %v; want the key alone",
-					len(reqs), reqs[len(reqs)-1].TailscaleAuthKey.Reveal() == testAuthKey, !reqs[len(reqs)-1].UserData.IsZero())
+			if withKey && (len(reqs) != 2 || reqs[1].RejoinKey.Reveal() != testAuthKey || reqs[1].Create != nil) {
+				t.Error("expected a second request with the rejoin key alone")
 			}
 
 			if got := env.provider.box("mybox"); got.VMID != found.VMID {

@@ -201,8 +201,6 @@ func (p *podmanProvider) checkMachine(ctx context.Context) error {
 		"'podman machine init' and 'podman machine start'", errEngine)
 }
 
-var _ provider.SelfProvisioner = (*podmanProvider)(nil)
-
 func (p *podmanProvider) Name() string { return Name }
 
 func (p *podmanProvider) RegisterFlags(*pflag.FlagSet) {}
@@ -210,8 +208,6 @@ func (p *podmanProvider) RegisterFlags(*pflag.FlagSet) {}
 func (p *podmanProvider) ParseConfig(*pflag.FlagSet) (provider.Config, error) {
 	return &Config{}, nil
 }
-
-func (p *podmanProvider) ProvisionsBoxes() bool { return true }
 
 // names are the names of a box's resources, which are unique on the machine,
 // and the repository of its builds (see isBuild).
@@ -273,10 +269,6 @@ func (p *podmanProvider) Up(ctx context.Context, req provider.Request) error {
 
 	box.VMID = ""
 
-	if req.UserData.IsZero() {
-		return provider.ErrNeedsCreate
-	}
-
 	return p.create(ctx, req, res)
 }
 
@@ -326,12 +318,17 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 	case "Running":
 
 	case "NeedsLogin", "Stopped":
-		if req.TailscaleAuthKey.IsZero() {
+		key := req.RejoinKey
+		if req.Create != nil {
+			key = req.Create.AuthKey
+		}
+
+		if key.IsZero() {
 			return fmt.Errorf("box %q is not on the tailnet (Tailscale on it reports %s): its create stopped "+
 				"before it joined, or Tailscale removed its machine: %w", box.Name, login, provider.ErrNeedsJoin)
 		}
 
-		if err := p.join(ctx, box, c.id, boxname.Hostname(box.Name), req.TailscaleAuthKey); err != nil {
+		if err := p.join(ctx, box, c.id, boxname.Hostname(box.Name), key); err != nil {
 			return err
 		}
 
@@ -355,16 +352,20 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 // image. Up calls it before it creates anything, and CheckRebuild before 'up
 // --recreate' destroys the container.
 func (p *podmanProvider) checkCreate(ctx context.Context, req provider.Request, res *boxResources) (string, error) {
+	if req.Create == nil {
+		return "", provider.ErrNeedsCreate
+	}
+
 	if _, ok := req.Config.(*Config); !ok {
 		return "", fmt.Errorf("the podman provider was given another provider's configuration (%T)", req.Config)
 	}
 
-	if req.TailscaleAuthKey.IsZero() {
+	if req.Create.AuthKey.IsZero() {
 		return "", fmt.Errorf("box %q: a podman box is reached only over the tailnet, and joins it with "+
 			"TAILSCALE_AUTHKEY, which is not set", req.Box.Name)
 	}
 
-	file, err := containerfile(boxsetup.Config{BoxName: req.Box.Name, ExtraPackages: req.ExtraPackages})
+	file, err := containerfile(boxsetup.Config{BoxName: req.Box.Name, ExtraPackages: req.Create.Packages})
 	if err != nil {
 		return "", err
 	}
@@ -685,7 +686,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return fmt.Errorf("starting container %s: %w", n.container, err)
 	}
 
-	if err := p.join(ctx, box, id, n.hostname, req.TailscaleAuthKey); err != nil {
+	if err := p.join(ctx, box, id, n.hostname, req.Create.AuthKey); err != nil {
 		return err
 	}
 

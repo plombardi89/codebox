@@ -464,7 +464,7 @@ func TestDestroyVM_RechecksWhatTheRebuildNeeds(t *testing.T) {
 				t.Fatalf("Up: %v", err)
 			}
 
-			req := found(t, p, defaultConfig(), false)
+			req := found(t, p, defaultConfig(), true)
 			serverID, _ := capturedID(req.Box, KeyServerID)
 			fwID, _ := capturedID(req.Box, KeyFirewallID)
 

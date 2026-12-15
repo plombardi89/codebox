@@ -65,7 +65,7 @@ func TestUp_Resume(t *testing.T) {
 		t.Fatalf("up: %v", err)
 	}
 
-	if len(env.provider.upRequests) != 1 || !env.provider.upRequests[0].UserData.IsZero() ||
+	if len(env.provider.upRequests) != 1 || env.provider.upRequests[0].Create != nil ||
 		env.provider.upRequests[0].Box.VMID != found.VMID {
 		t.Error("resume did not call Up with a plain resume request, of the box as found")
 	}
@@ -144,7 +144,7 @@ func TestUp_ResumeRecreatesAMissingVM(t *testing.T) {
 		t.Fatalf("Up called %d times, want a resume then a create", len(env.provider.upRequests))
 	}
 
-	if req := env.provider.upRequests[1]; req.UserData.IsZero() || req.Box.Profile != "python" {
+	if req := env.provider.upRequests[1]; req.Create == nil || req.Box.Profile != "python" {
 		t.Errorf("the second Up = %+v, want a create, with the box's profile", req.Box)
 	}
 }
@@ -191,7 +191,7 @@ func TestUp_FinishesAnIncompleteBox(t *testing.T) {
 				t.Fatalf("up: %v", err)
 			}
 
-			if len(env.provider.upRequests) != 1 || env.provider.upRequests[0].UserData.IsZero() {
+			if len(env.provider.upRequests) != 1 || env.provider.upRequests[0].Create == nil {
 				t.Fatalf("Up requests = %d, want one create", len(env.provider.upRequests))
 			}
 
@@ -245,8 +245,8 @@ func TestUp_RecreateWithYes(t *testing.T) {
 		t.Errorf("DestroyVM was given %+v, want the box as found, rebuilt with profile go", req.Box)
 	}
 
-	if env.provider.upRequests[0].UserData.IsZero() {
-		t.Error("the recreated VM got no cloud-init document")
+	if env.provider.upRequests[0].Create == nil {
+		t.Error("the rebuilt VM got no creation inputs")
 	}
 
 	if got := env.provider.box("mybox"); got.VMID == old.VMID || got.Profile != "go" {
@@ -363,11 +363,11 @@ func TestUp_RecreateAsksTheProviderAboutTheNewVM(t *testing.T) {
 		t.Fatalf("up --recreate: %v", err)
 	}
 
-	if len(env.provider.rebuildRequests) != 1 || env.provider.rebuildRequests[0].UserData.IsZero() {
+	if len(env.provider.rebuildRequests) != 1 || env.provider.rebuildRequests[0].Create == nil {
 		t.Fatalf("CheckRebuild requests = %+v, want the create request", env.provider.rebuildRequests)
 	}
 
-	if got, want := env.provider.rebuildRequests[0].UserData, env.provider.upRequests[0].UserData; got != want {
+	if got, want := env.provider.rebuildRequests[0].Create, env.provider.upRequests[0].Create; got != want {
 		t.Error("CheckRebuild was given a different request from the one the VM was created with")
 	}
 }
@@ -412,8 +412,8 @@ func TestUp_PassesTheAuthKeyThrough(t *testing.T) {
 		t.Fatalf("up: %v", err)
 	}
 
-	if !strings.Contains(env.provider.upRequests[0].UserData.Reveal(), testAuthKey) {
-		t.Error("the cloud-init document does not carry the auth key")
+	if in := env.provider.upRequests[0].Create; in == nil || in.AuthKey.Reveal() != testAuthKey {
+		t.Error("the creation inputs do not carry the auth key")
 	}
 }
 
@@ -592,22 +592,24 @@ func TestUp_AHugeProfileIsRefused(t *testing.T) {
 
 	env.provider.addBox("mybox", provider.StatusIncomplete)
 	env.provider.boxes["mybox"].Profile = "huge"
+	env.provider.onCreate = func(req provider.Request) error {
+		_, err := cloudinit.ForVM(req, true)
+		return err
+	}
 
 	if err := env.run("up", "mybox", "--wait", "0"); err == nil || !strings.Contains(err.Error(), "cloud-init") {
 		t.Fatalf("up error = %v, want the cloud-init document refused as too large", err)
 	}
 
-	if len(env.provider.upRequests) != 0 {
-		t.Error("the provider was asked to create the VM")
+	if env.provider.box("mybox").VMID != "" {
+		t.Error("the provider created the VM")
 	}
 }
 
-// TestUp_AHugeProfileForAProviderThatProvisionsBoxes: a provider that sets a
-// box up itself sends the cloud-init document to no cloud, whose limit on
-// its size does not then apply.
+// A provider that builds its own image gets every package, regardless of
+// how large a cloud-init document they would make.
 func TestUp_AHugeProfileForAProviderThatProvisionsBoxes(t *testing.T) {
 	env := newTestEnv(t)
-	env.provider.selfProvisions = true
 
 	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
 	hugeProfile(t, env)
@@ -616,7 +618,7 @@ func TestUp_AHugeProfileForAProviderThatProvisionsBoxes(t *testing.T) {
 		t.Fatalf("up: %v", err)
 	}
 
-	if got := len(env.provider.upRequests[0].ExtraPackages); got != cloudinit.MaxUserDataBytes/16 {
+	if got := len(env.provider.upRequests[0].Create.Packages); got != cloudinit.MaxUserDataBytes/16 {
 		t.Errorf("the provider was given %d packages", got)
 	}
 }
