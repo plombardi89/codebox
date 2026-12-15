@@ -1,10 +1,10 @@
 package boxsetup_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/boxsetup/setuptest"
 )
 
 // fullBox is a box with everything a box can have of its own.
@@ -129,31 +130,12 @@ func TestValidatePackage(t *testing.T) {
 	}
 }
 
-// sandbox runs steps' scripts with sh. Every command a script runs is a stub
-// that records its call, and PATH holds nothing else; su runs the script it
-// is given with sh, in home.
-type sandbox struct {
-	shell, root, home, log string
-	env                    []string
-}
-
-func newSandbox(t *testing.T, env ...string) *sandbox {
+// userShell runs only the file-writing steps as dev, in a temporary home.
+func userShell(t *testing.T) *setuptest.Shell {
 	t.Helper()
 
-	shell, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skip("needs a POSIX sh")
-	}
-
-	root := t.TempDir()
-	s := &sandbox{shell: shell, root: root, home: filepath.Join(root, "home"), log: filepath.Join(root, "calls")}
-
-	record := `printf '%s\n' "${0##*/} $*" >> "$STUB_LOG"` + "\n"
-	stubs := map[string]string{
-		"curl": record, "tar": record, "rm": record, "systemctl": record, "dnf": record, "usermod": record,
-		"uname": record + `printf '%s\n' "$UNAME_M"` + "\n",
-		"su":    record + `exec "$SH" -c "$4"` + "\n",
-	}
+	s := setuptest.New(t)
+	s.Stub(t, "su", `exec "$SH" -c "$4"`)
 
 	// mkdir and ln do their work, under the sandbox's home.
 	for _, name := range []string{"mkdir", "ln"} {
@@ -162,78 +144,12 @@ func newSandbox(t *testing.T, env ...string) *sandbox {
 			t.Skipf("needs %s", name)
 		}
 
-		stubs[name] = record + `exec ` + real + ` "$@"` + "\n"
+		if err := os.Symlink(real, filepath.Join(s.Root, "bin", name)); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	for name, body := range stubs {
-		writeFile(t, filepath.Join(root, "bin", name), "#!"+shell+"\n"+body, 0o755)
-	}
-
-	if err := os.MkdirAll(s.home, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	s.env = append([]string{
-		"PATH=" + filepath.Join(root, "bin"), "HOME=" + s.home, "STUB_LOG=" + s.log, "SH=" + shell,
-	}, env...)
 
 	return s
-}
-
-// run runs script, with the absolute paths in paths moved under the sandbox,
-// and returns whether it succeeded.
-func (s *sandbox) run(t *testing.T, script string, paths ...string) bool {
-	t.Helper()
-
-	for _, path := range paths {
-		script = strings.ReplaceAll(script, path, s.path(t, path))
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
-
-	var stderr bytes.Buffer
-
-	cmd := exec.CommandContext(ctx, s.shell, "-c", script)
-	cmd.Dir = s.root
-	cmd.Env = s.env
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	if err != nil {
-		t.Logf("script failed: %v: %s", err, stderr.String())
-	}
-
-	return err == nil
-}
-
-// path returns where the absolute path is in the sandbox.
-func (s *sandbox) path(t *testing.T, path string) string {
-	t.Helper()
-
-	moved := filepath.Join(s.root, "fs", path)
-
-	if err := os.MkdirAll(filepath.Dir(moved), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	return moved
-}
-
-// calls returns the stubbed commands run so far, as "command args".
-func (s *sandbox) calls(t *testing.T) []string {
-	t.Helper()
-
-	data, err := os.ReadFile(s.log)
-	if os.IsNotExist(err) {
-		return nil
-	}
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 }
 
 func readFile(t *testing.T, path string) string {
@@ -247,18 +163,6 @@ func readFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-func writeFile(t *testing.T, path, content string, perm os.FileMode) {
-	t.Helper()
-
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(path, []byte(content), perm); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // TestGoStep_InstallsForTheBoxsArchitecture: Go is downloaded for the
 // architecture the box reports, and put on every login shell's PATH. A box
 // of an architecture Go is not known for here gets none, rather than one
@@ -268,30 +172,31 @@ func TestGoStep_InstallsForTheBoxsArchitecture(t *testing.T) {
 
 	for machine, goarch := range map[string]string{"x86_64": "amd64", "aarch64": "arm64", "riscv64": ""} {
 		t.Run(machine, func(t *testing.T) {
-			s := newSandbox(t, "UNAME_M="+machine)
+			s := setuptest.New(t)
+			s.Stub(t, "uname", "echo "+machine)
 
-			ok := s.run(t, step(t, boxsetup.Config{}, "go").Script, profile)
-			if ok != (goarch != "") {
-				t.Fatalf("step succeeded: %v, want %v", ok, goarch != "")
+			run := s.Run(t, step(t, boxsetup.Config{}, "go").Script)
+			if (run.Err == nil) != (goarch != "") {
+				t.Fatalf("Go setup for %s: %v: %s", machine, run.Err, run.Stderr)
 			}
 
 			download := "curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +
 				"https://go.dev/dl/go" + boxsetup.GoVersion + ".linux-" + goarch + ".tar.gz"
 
 			if goarch == "" {
-				if slices.ContainsFunc(s.calls(t), func(c string) bool { return strings.HasPrefix(c, "curl ") }) {
-					t.Errorf("Go was downloaded: %q", s.calls(t))
+				if slices.ContainsFunc(run.Calls, func(c string) bool { return strings.HasPrefix(c, "curl ") }) {
+					t.Errorf("Go was downloaded: %q", run.Calls)
 				}
 
 				return
 			}
 
 			want := []string{"uname -m", download, "tar -C /usr/local -xzf /tmp/go.tar.gz", "rm -f /tmp/go.tar.gz"}
-			if got := s.calls(t); !slices.Equal(got, want) {
+			if got := run.Calls; !slices.Equal(got, want) {
 				t.Errorf("calls = %q, want %q", got, want)
 			}
 
-			if got := readFile(t, s.path(t, profile)); got != `export PATH="/usr/local/go/bin:$PATH"`+"\n" {
+			if got := readFile(t, filepath.Join(s.Root, profile)); got != `export PATH="/usr/local/go/bin:$PATH"`+"\n" {
 				t.Errorf("%s = %q", profile, got)
 			}
 		})
@@ -333,13 +238,14 @@ WantedBy=default.target
 `},
 	} {
 		t.Run(tt.step, func(t *testing.T) {
-			s := newSandbox(t)
+			s := userShell(t)
 
-			if !s.run(t, step(t, boxsetup.Config{}, tt.step).Script) {
-				t.Fatal("step failed")
+			run := s.Run(t, step(t, boxsetup.Config{}, tt.step).Script)
+			if run.Err != nil {
+				t.Fatalf("%s: %v: %s", tt.step, run.Err, run.Stderr)
 			}
 
-			units := filepath.Join(s.home, ".config", "systemd", "user")
+			units := filepath.Join(s.Home, ".config", "systemd", "user")
 
 			if got := readFile(t, filepath.Join(units, tt.unit)); got != tt.want {
 				t.Errorf("unit = %q, want %q", got, tt.want)
@@ -350,7 +256,7 @@ WantedBy=default.target
 				t.Errorf("the unit is enabled by a link to %q (%v), want ../%s", link, err, tt.unit)
 			}
 
-			for _, call := range s.calls(t) {
+			for _, call := range run.Calls {
 				if strings.HasPrefix(call, "systemctl ") {
 					t.Errorf("ran %q, which needs a running systemd", call)
 				}
@@ -362,24 +268,29 @@ WantedBy=default.target
 // TestPromptStep_AddsTheBoxNameToThePrompt: the prompt is set, as the dev
 // user, in a file of its own that .zshrc sources, after whatever .zshrc set.
 func TestPromptStep_AddsTheBoxNameToThePrompt(t *testing.T) {
-	s := newSandbox(t)
-	writeFile(t, filepath.Join(s.home, ".zshrc"), "ZSH_THEME=\"aphrodite\"\n", 0o600)
+	s := userShell(t)
 
-	if !s.run(t, step(t, fullBox, "prompt").Script) {
-		t.Fatal("step failed")
+	zshrc := filepath.Join(s.Home, ".zshrc")
+	if err := os.WriteFile(zshrc, []byte("ZSH_THEME=\"aphrodite\"\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	if got, want := readFile(t, filepath.Join(s.home, ".codebox-prompt.zsh")),
+	run := s.Run(t, step(t, fullBox, "prompt").Script)
+	if run.Err != nil {
+		t.Fatalf("prompt: %v: %s", run.Err, run.Stderr)
+	}
+
+	if got, want := readFile(t, filepath.Join(s.Home, ".codebox-prompt.zsh")),
 		`PROMPT="[codebox:mybox] ${PROMPT}"`+"\n"; got != want {
 		t.Errorf(".codebox-prompt.zsh = %q, want %q", got, want)
 	}
 
-	if got, want := readFile(t, filepath.Join(s.home, ".zshrc")),
+	if got, want := readFile(t, zshrc),
 		"ZSH_THEME=\"aphrodite\"\nsource ~/.codebox-prompt.zsh\n"; got != want {
 		t.Errorf(".zshrc = %q, want %q", got, want)
 	}
 
-	if got := s.calls(t); len(got) != 1 || !strings.HasPrefix(got[0], "su - dev -c ") {
+	if got := run.Calls; len(got) != 1 || !strings.HasPrefix(got[0], "su - dev -c ") {
 		t.Errorf("calls = %q, want the prompt set as dev", got)
 	}
 }
@@ -397,43 +308,19 @@ func TestHealthCheck_GivesUpOnAServiceThatNeverAnswers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var lc net.ListenConfig
-
-	l, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() { _ = l.Close() })
-
 	accepted := make(chan struct{}, 1)
 
-	// Connections are accepted, and held open, unanswered.
-	go func() {
-		var held []net.Conn
-
-		defer func() {
-			for _, c := range held {
-				_ = c.Close()
-			}
-		}()
-
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-
-			held = append(held, c)
-
-			select {
-			case accepted <- struct{}{}:
-			default:
-			}
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case accepted <- struct{}{}:
+		default:
 		}
-	}()
 
-	svc := boxsetup.Service{Name: "silent", Health: "http://" + l.Addr().String() + "/health"}
+		<-r.Context().Done() // Leave the request unanswered until curl gives up.
+	}))
+	defer srv.Close()
+
+	svc := boxsetup.Service{Name: "silent", Health: srv.URL + "/health"}
 
 	// curl goes to the service itself, whatever proxy this machine has.
 	cmd := exec.CommandContext(ctx, "sh", "-c", svc.HealthCheck())
@@ -441,7 +328,7 @@ func TestHealthCheck_GivesUpOnAServiceThatNeverAnswers(t *testing.T) {
 	cmd.Env = append(os.Environ(), "http_proxy=", "HTTP_PROXY=", "all_proxy=", "ALL_PROXY=")
 
 	start := time.Now()
-	err = cmd.Run()
+	err := cmd.Run()
 
 	// curl reports a timeout with exit status 28.
 	var exit *exec.ExitError

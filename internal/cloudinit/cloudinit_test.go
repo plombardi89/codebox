@@ -8,34 +8,14 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/cloudinit"
-	"gopkg.in/yaml.v3"
 )
 
 const authKey = "tskey-auth-example"
 
-// TestGenerate_Order pins the steps that depend on the ones before them.
-// The host keys are made before Tailscale SSH presents them, and sshd is
-// turned off once the tailnet join is done; OpenCode must be installed, and its binary found, before its unit is
-// enabled, and the unit enabled before the dev user's manager is started by
-// its lingering, which starts the unit, and before the unit is started;
-// Herdr's OpenCode integration needs OpenCode's config directory, and
-// Paseo's daemon runs OpenCode, so both come after it, each installed and
-// its binary found before it is used; profile packages come after OpenCode,
-// Herdr and Paseo so that a bad one cannot hold them up; the
-// upgrade starts after the rest, and the failed steps are reported once every
-// step has run. The theme and prompt are set in the .zshrc oh-my-zsh writes,
-// after it is written.
+// The VM joins the tailnet before the slow installs. OpenCode must be ready
+// for Herdr and Paseo before profile packages and the deferred upgrade.
 func TestGenerate_Order(t *testing.T) {
-	cfg := cloudinit.Config{
-		TailScaleAuth: authKey,
-		BoxName:       "mybox",
-		ExtraPackages: []string{"python3"},
-	}
-
-	out, err := cloudinit.Generate(cfg)
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
+	out := runScript(t, fullConfig())
 
 	assertOrder(t, out,
 		"ssh-keygen -A",
@@ -56,9 +36,7 @@ func TestGenerate_Order(t *testing.T) {
 		"dnf install -y nodejs npm",
 		"npm config set prefix ~/.local && npm install -g @getpaseo/cli",
 		"test -x ~/.local/bin/paseo",
-		"> ~/.config/systemd/user/paseo.service",
-		"systemctl --user start paseo.service",
-		"curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:6767/api/health",
+		"paseo-unit",
 		"dnf install -y --skip-unavailable",
 		"systemd-run --unit=codebox-upgrade",
 		"codebox setup failed",
@@ -82,10 +60,7 @@ func TestGenerate_Order(t *testing.T) {
 // or stalls nor another package keeps it from the VM; any other VM does not.
 func TestGenerate_GuestAgent(t *testing.T) {
 	for _, agent := range []bool{true, false} {
-		out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey, GuestAgent: agent})
-		if err != nil {
-			t.Fatalf("Generate (guest agent %v): %v", agent, err)
-		}
+		out := runScript(t, cloudinit.Config{TailScaleAuth: authKey, GuestAgent: agent})
 
 		if !agent {
 			if strings.Contains(out, "qemu-guest-agent") {
@@ -113,10 +88,7 @@ func TestGenerate_GuestAgent(t *testing.T) {
 // document neither sets sshd up nor authorizes a key for it, and turns it
 // off, socket and all, reporting a failure to.
 func TestGenerate_NoSSHD(t *testing.T) {
-	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey})
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
+	out := generate(t, cloudinit.Config{TailScaleAuth: authKey})
 
 	for _, gone := range []string{"ssh_authorized_keys", "2222", "fail2ban", "firewall-cmd", "semanage", "sshd_config"} {
 		if strings.Contains(out, gone) {
@@ -168,29 +140,7 @@ func TestGenerate_AuthKeyIsOpaque(t *testing.T) {
 		"non-ASCII: ключ <&>",
 		"tskey-auth-abc?ephemeral=false&preauthorized=true",
 	} {
-		cfg := cloudinit.Config{
-			TailScaleAuth: key,
-		}
-
-		out, err := cloudinit.Generate(cfg)
-		if err != nil {
-			t.Errorf("Generate with key %q: %v", key, err)
-			continue
-		}
-
-		var doc struct {
-			WriteFiles []struct {
-				Path        string `yaml:"path"`
-				Permissions string `yaml:"permissions"`
-				Content     string `yaml:"content"`
-			} `yaml:"write_files"`
-			RunCmd []string `yaml:"runcmd"`
-		}
-
-		if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
-			t.Errorf("key %q: output is not valid YAML: %v", key, err)
-			continue
-		}
+		doc := documentFor(t, cloudinit.Config{TailScaleAuth: key})
 
 		var keyFiles int
 
@@ -236,10 +186,7 @@ func TestGenerate_WithExtraPackages(t *testing.T) {
 		ExtraPackages: []string{"nodejs", "@development-tools", "gcc-c++"},
 	}
 
-	out, err := cloudinit.Generate(cfg)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	out := runScript(t, cfg)
 
 	// Profile packages are installed separately, after the rest is set
 	// up, and an unavailable one is skipped: installed with the base set,
@@ -289,15 +236,7 @@ func findLine(t *testing.T, out, substr string) string {
 }
 
 func TestGenerate_WithBoxName(t *testing.T) {
-	cfg := cloudinit.Config{
-		TailScaleAuth: authKey,
-		BoxName:       "mybox",
-	}
-
-	out, err := cloudinit.Generate(cfg)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	out := runScript(t, cloudinit.Config{TailScaleAuth: authKey, BoxName: "mybox"})
 
 	if !strings.Contains(out, `[codebox:mybox]`) {
 		t.Error("output should contain PROMPT with box name")
@@ -308,24 +247,10 @@ func TestGenerate_WithBoxName(t *testing.T) {
 // box has, and its own, each as it is, a required one recording its failure,
 // and a best-effort one not.
 func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
-	box := boxsetup.Config{BoxName: "mybox", ExtraPackages: []string{"python3"}}
+	cfg := fullConfig()
+	doc := documentFor(t, cfg)
 
-	out, err := cloudinit.Generate(cloudinit.Config{
-		TailScaleAuth: authKey, BoxName: box.BoxName, ExtraPackages: box.ExtraPackages,
-	})
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
-
-	var doc struct {
-		RunCmd []string `yaml:"runcmd"`
-	}
-
-	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
-		t.Fatalf("parsing user-data: %v", err)
-	}
-
-	boxSteps, err := boxsetup.BoxSteps(box)
+	boxSteps, err := boxsetup.BoxSteps(boxsetup.Config{BoxName: cfg.BoxName, ExtraPackages: cfg.ExtraPackages})
 	if err != nil {
 		t.Fatalf("BoxSteps: %v", err)
 	}
@@ -345,10 +270,7 @@ func TestGenerate_RunsEveryBoxSetupStep(t *testing.T) {
 // TestGenerate_MinimalConfigOmitsOptionalBlocks covers a box with no name
 // and no profile.
 func TestGenerate_MinimalConfigOmitsOptionalBlocks(t *testing.T) {
-	out, err := cloudinit.Generate(cloudinit.Config{TailScaleAuth: authKey})
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
+	out := generate(t, cloudinit.Config{TailScaleAuth: authKey})
 
 	for _, block := range []string{".codebox-prompt", "--skip-unavailable"} {
 		if strings.Contains(out, block) {
@@ -361,16 +283,7 @@ func TestGenerate_MinimalConfigOmitsOptionalBlocks(t *testing.T) {
 // in the template ships in every box's user-data and counts against
 // MaxUserDataBytes.
 func TestGenerate_HasNoComments(t *testing.T) {
-	cfg := cloudinit.Config{
-		TailScaleAuth: authKey,
-		BoxName:       "mybox",
-		ExtraPackages: []string{"python3"},
-	}
-
-	out, err := cloudinit.Generate(cfg)
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
+	out := generate(t, fullConfig())
 
 	for i, line := range strings.Split(out, "\n")[1:] {
 		if strings.HasPrefix(strings.TrimSpace(line), "#") {
@@ -410,16 +323,8 @@ func TestGenerate_RejectsOversizedUserData(t *testing.T) {
 // the slow setup, and cloud-init runs its package modules to completion before
 // any runcmd, so using them would delay the join whatever runcmd's order.
 func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
-	cfg := cloudinit.Config{
-		BoxName:       "mybox",
-		TailScaleAuth: authKey,
-		ExtraPackages: []string{"python3"},
-	}
-
-	out, err := cloudinit.Generate(cfg)
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
+	doc := documentFor(t, fullConfig())
+	out := strings.Join(doc.RunCmd, "\n")
 
 	for _, want := range []string{
 		"--auth-key=file:/run/codebox/ts-authkey",
@@ -434,11 +339,6 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 		}
 	}
 
-	tailscale := strings.Index(out, "tailscale up")
-	if tailscale < 0 {
-		t.Fatal("tailscale up is missing from the rendered document")
-	}
-
 	for _, slow := range []string{
 		"dnf install",
 		"go.dev/dl/",
@@ -448,24 +348,11 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 		"@getpaseo/cli",
 		"codebox-upgrade",
 	} {
-		at := strings.Index(out, slow)
-		if at < 0 {
-			t.Errorf("expected %q in the rendered document", slow)
-			continue
-		}
-
-		if at < tailscale {
-			t.Errorf("%q runs before 'tailscale up'; the box is unreachable until the tailnet is joined", slow)
-		}
-	}
-
-	var doc map[string]any
-	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
-		t.Fatalf("parsing output: %v", err)
+		assertOrder(t, out, "tailscale up", slow)
 	}
 
 	for _, module := range []string{"packages", "package_update", "package_upgrade"} {
-		if _, ok := doc[module]; ok {
+		if _, ok := doc.Other[module]; ok {
 			t.Errorf("the %s module runs before runcmd and delays the tailnet join", module)
 		}
 	}
