@@ -24,6 +24,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/provider"
 )
 
@@ -262,16 +263,6 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 
 	box.VMID = ""
 
-	// No VM -- create one, which needs the full create request the caller
-	// only builds when told to, unless there is nowhere to create it.
-	if req.UserData.IsZero() {
-		if err := checkGroupGone(box, res); err != nil {
-			return err
-		}
-
-		return provider.ErrNeedsCreate
-	}
-
 	return a.create(ctx, c, cfg, req, res)
 }
 
@@ -280,7 +271,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req provider.Request, res *boxResources) error {
 	box := req.Box
 
-	plan, err := checkCreate(ctx, c, cfg, box, res)
+	plan, err := checkCreate(ctx, c, cfg, req, res)
 	if err != nil {
 		return err
 	}
@@ -325,7 +316,7 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 		return err
 	}
 
-	if err := a.createVM(ctx, c, req, rg, nicID, plan, labels); err != nil {
+	if err := a.createVM(ctx, c, box, rg, nicID, plan, labels); err != nil {
 		return err
 	}
 
@@ -443,7 +434,7 @@ func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) 
 		return err
 	}
 
-	_, err = checkCreate(ctx, c, cfg, req.Box, res)
+	_, err = checkCreate(ctx, c, cfg, req, res)
 
 	return err
 }
@@ -452,6 +443,7 @@ func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) 
 // finds it.
 type createPlan struct {
 	vmSize, location string
+	userData         provider.Secret
 
 	// image is the name of the image the VM is created from, in the Fedora
 	// project's community gallery.
@@ -479,9 +471,15 @@ type createPlan struct {
 // Up calls it before it creates anything, and CheckRebuild before 'up
 // --recreate' destroys the VM.
 func checkCreate(
-	ctx context.Context, c *clients, cfg *Config, box *provider.Box, res *boxResources,
+	ctx context.Context, c *clients, cfg *Config, req provider.Request, res *boxResources,
 ) (*createPlan, error) {
+	box := req.Box
 	if err := checkGroupGone(box, res); err != nil {
+		return nil, err
+	}
+
+	userData, err := cloudinit.ForVM(req, false)
+	if err != nil {
 		return nil, err
 	}
 
@@ -532,6 +530,7 @@ func checkCreate(
 
 	plan := &createPlan{
 		vmSize: vmSize, location: location, image: image, diskController: controller, accelNet: accelNet,
+		userData: userData,
 	}
 
 	// A group this create makes has nothing in it yet.
@@ -1018,14 +1017,12 @@ func (a *azureProvider) createNIC(
 // Another machine's rebuild of the box makes its own VM, then, never this
 // one, and an operation on the VM Find found, by its name, acts on it alone.
 //
-// The VM's name is recorded in req's box as soon as Azure accepts the
+// The VM's name is recorded in box as soon as Azure accepts the
 // request, before waiting for provisioning, which takes minutes: a box whose
 // wait failed has the VM, and its caller knows so.
 func (a *azureProvider) createVM(
-	ctx context.Context, c *clients, req provider.Request, rg, nicID string, plan *createPlan, labels map[string]string,
+	ctx context.Context, c *clients, box *provider.Box, rg, nicID string, plan *createPlan, labels map[string]string,
 ) error {
-	box := req.Box
-
 	suffix, err := randomSuffix()
 	if err != nil {
 		return err
@@ -1084,7 +1081,7 @@ func (a *azureProvider) createVM(
 				// given on its first boot alone. Azure serves user data to
 				// the guest for as long as the VM exists, and the document
 				// holds the credentials the box joins the tailnet with.
-				CustomData: to.Ptr(base64.StdEncoding.EncodeToString([]byte(req.UserData.Reveal()))),
+				CustomData: to.Ptr(base64.StdEncoding.EncodeToString([]byte(plan.userData.Reveal()))),
 				LinuxConfiguration: &armcompute.LinuxConfiguration{
 					DisablePasswordAuthentication: to.Ptr(true),
 					SSH: &armcompute.SSHConfiguration{

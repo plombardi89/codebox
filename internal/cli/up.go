@@ -12,8 +12,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/boxsetup"
-	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
@@ -163,47 +161,31 @@ func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
 
 	u.p = p
 
-	in, err := resolveCreateInputs(u.cmd, u.dataDir, "", u.log)
-	if err != nil {
-		return err
-	}
-
-	if u.exclude, err = namesakes(u.cmd.Context(), u.name, !boolFlag(u.cmd, "new")); err != nil {
-		return err
-	}
-
-	u.log.Info("creating new box", "name", u.name, "provider", p.Name())
-
-	u.box = &provider.Box{Name: u.name, Provider: p.Name()}
-
-	req, err := u.createRequest(in)
-	if err != nil {
-		return err
-	}
-
-	return u.up(req)
+	return u.finishCreate()
 }
 
-// finishCreate creates the VM of a box that has none: one whose create was
-// cut short, or whose VM was destroyed to rebuild it, or deleted out of
-// band. It is created with what the box was created with, unless the flags
-// say otherwise.
+// finishCreate creates a new box or finishes one whose VM is missing. Only
+// a new box needs --new to share its hostname with an existing machine.
 func (u *upRun) finishCreate() error {
-	in, err := resolveCreateInputs(u.cmd, u.dataDir, u.box.Profile, u.log)
+	fresh := u.box == nil
+	if fresh {
+		u.box = &provider.Box{Name: u.name, Provider: u.p.Name()}
+	}
+
+	req, err := u.createRequest()
 	if err != nil {
 		return err
 	}
 
-	if u.exclude, err = namesakes(u.cmd.Context(), u.name, false); err != nil {
+	if u.exclude, err = namesakes(u.cmd.Context(), u.name, fresh && !boolFlag(u.cmd, "new")); err != nil {
 		return err
 	}
 
-	u.log.Warn("the box has no VM; creating it, with what the box was created with but for what the flags "+
-		"choose", "name", u.name, "profile", in.profile)
-
-	req, err := u.createRequest(in)
-	if err != nil {
-		return err
+	if fresh {
+		u.log.Info("creating new box", "name", u.name, "provider", u.p.Name())
+	} else {
+		u.log.Warn("the box has no VM; creating it, with what the box was created with but for what the flags "+
+			"choose", "name", u.name, "profile", u.box.Profile)
 	}
 
 	return u.up(req)
@@ -216,12 +198,7 @@ func (u *upRun) finishCreate() error {
 // A typo in --profile or a missing TAILSCALE_AUTHKEY thus fails before
 // anything on the disk is lost.
 func (u *upRun) recreate() error {
-	in, err := resolveCreateInputs(u.cmd, u.dataDir, u.box.Profile, u.log)
-	if err != nil {
-		return err
-	}
-
-	req, err := u.createRequest(in)
+	req, err := u.createRequest()
 	if err != nil {
 		return fmt.Errorf("recreate: %w; nothing was destroyed", err)
 	}
@@ -272,7 +249,14 @@ func (u *upRun) resume() error {
 	err := u.p.Up(u.cmd.Context(), req)
 
 	if errors.Is(err, provider.ErrNeedsJoin) {
-		err = rejoin(u.cmd.Context(), u.p, req, u.name, err, u.log)
+		req.RejoinKey = provider.NewSecret(os.Getenv("TAILSCALE_AUTHKEY"))
+		if req.RejoinKey.IsZero() {
+			return fmt.Errorf("bringing up box: %w; set TAILSCALE_AUTHKEY to a pre-authorized auth key, and run the command "+
+				"again: box %q keeps its VM, and joins the tailnet with the key", err, u.name)
+		}
+
+		u.log.Warn("the box is not on the tailnet; joining it again", "name", u.name)
+		err = u.p.Up(u.cmd.Context(), req)
 	}
 
 	if errors.Is(err, provider.ErrNeedsCreate) {
@@ -386,100 +370,33 @@ func namesakes(ctx context.Context, name string, guard bool) ([]string, error) {
 	return ids, nil
 }
 
-// rejoin calls Up again for a box whose VM is not on the tailnet, as
-// needsJoin, the provider's ErrNeedsJoin, says, with TAILSCALE_AUTHKEY to
-// join it with. Nothing else of the request changes: the VM is kept.
-func rejoin(
-	ctx context.Context, p provider.Provider, req provider.Request, name string, needsJoin error, log *slog.Logger,
-) error {
+// createRequest loads the inputs only creation needs. The provider validates
+// the packages as it prepares the VM or container, before any writes.
+func (u *upRun) createRequest() (provider.Request, error) {
 	key := os.Getenv("TAILSCALE_AUTHKEY")
 	if key == "" {
-		return fmt.Errorf("%w; set TAILSCALE_AUTHKEY to a pre-authorized auth key, and run the command "+
-			"again: box %q keeps its VM, and joins the tailnet with the key", needsJoin, name)
-	}
-
-	log.Warn("the box is not on the tailnet; joining it again", "name", name)
-
-	req.TailscaleAuthKey = provider.NewSecret(key)
-
-	return p.Up(ctx, req)
-}
-
-// createInputs are the settings a box is created with.
-type createInputs struct {
-	authKey  string
-	profile  string
-	packages []string
-}
-
-// resolveCreateInputs determines and validates everything needed to create a
-// box's VM, before anything is created or destroyed.
-//
-// prevProfile is the profile the box was created with, if it exists, which
-// applies unless --profile chooses another, so a VM rebuilt without
-// repeating the original flags is the same kind of box.
-func resolveCreateInputs(cmd *cobra.Command, dataDir, prevProfile string, log *slog.Logger) (createInputs, error) {
-	var in createInputs
-
-	in.authKey = os.Getenv("TAILSCALE_AUTHKEY")
-	if in.authKey == "" {
-		return in, errors.New(
+		return provider.Request{}, errors.New(
 			"TAILSCALE_AUTHKEY is not set. A codebox joins your tailnet, and is reached over it alone: " +
 				"set TAILSCALE_AUTHKEY to a pre-authorized, tagged auth key",
 		)
 	}
 
-	// An explicit --profile= asks for none.
-	in.profile = stringFlag(cmd, "profile")
-	if !cmd.Flags().Changed("profile") {
-		in.profile = prevProfile
+	// Keep the recorded profile unless overridden. --profile= clears it.
+	if u.cmd.Flags().Changed("profile") {
+		u.box.Profile = stringFlag(u.cmd, "profile")
 	}
 
-	if in.profile != "" {
-		prof, err := profile.Load(dataDir, in.profile)
+	in := &provider.CreateInputs{AuthKey: provider.NewSecret(key)}
+
+	if u.box.Profile != "" {
+		prof, err := profile.Load(u.dataDir, u.box.Profile)
 		if err != nil {
-			return in, fmt.Errorf("loading profile: %w", err)
+			return provider.Request{}, fmt.Errorf("loading profile: %w", err)
 		}
 
-		for _, pkg := range prof.Packages {
-			if err := boxsetup.ValidatePackage(pkg); err != nil {
-				return in, fmt.Errorf("profile %q: %w", in.profile, err)
-			}
-		}
-
-		in.packages = prof.Packages
-
-		log.Info("using box profile", "profile", in.profile, "packages", prof.Packages)
+		in.Packages = prof.Packages
+		u.log.Info("using box profile", "profile", u.box.Profile, "packages", in.Packages)
 	}
 
-	return in, nil
-}
-
-// createRequest assembles the provider request for creating the box's VM
-// from in: the rendered cloud-init document, and the provider's own typed
-// configuration. It records the box's profile in u.box.
-func (u *upRun) createRequest(in createInputs) (provider.Request, error) {
-	self, ok := u.p.(provider.SelfProvisioner)
-	agent, hasAgent := u.p.(provider.GuestAgent)
-
-	userData, err := cloudinit.Generate(cloudinit.Config{
-		TailScaleAuth: in.authKey,
-		ExtraPackages: in.packages,
-		BoxName:       u.name,
-		GuestAgent:    hasAgent && agent.UsesGuestAgent(),
-		Unsent:        ok && self.ProvisionsBoxes(),
-	})
-	if err != nil {
-		return provider.Request{}, fmt.Errorf("generating cloud-init: %w", err)
-	}
-
-	u.box.Profile = in.profile
-
-	return provider.Request{
-		Box:              u.box,
-		Config:           u.cfg,
-		UserData:         provider.NewSecret(userData),
-		TailscaleAuthKey: provider.NewSecret(in.authKey),
-		ExtraPackages:    in.packages,
-	}, nil
+	return provider.Request{Box: u.box, Config: u.cfg, Create: in}, nil
 }

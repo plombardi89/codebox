@@ -39,9 +39,9 @@ func ownTags(name string) map[string]string {
 // createRequest builds a request for creating a new box.
 func createRequest(name string) provider.Request {
 	return provider.Request{
-		Box:      &provider.Box{Name: name, Provider: Name},
-		Config:   defaultConfig(),
-		UserData: provider.NewSecret("#cloud-config\n"),
+		Box:    &provider.Box{Name: name, Provider: Name},
+		Config: defaultConfig(),
+		Create: &provider.CreateInputs{AuthKey: provider.NewSecret("test-key")},
 	}
 }
 
@@ -69,7 +69,7 @@ func found(t *testing.T, p *azureProvider, cfg *Config, create bool) provider.Re
 
 	req := provider.Request{Box: box, Config: cfg}
 	if create {
-		req.UserData = provider.NewSecret("#cloud-config\n")
+		req.Create = createRequest(box.Name).Create
 	}
 
 	return req
@@ -173,7 +173,7 @@ func TestUp_PassesTheCloudInitDocumentAsCustomData(t *testing.T) {
 
 	p, f := newTestProvider(t)
 	req := createRequest("mybox")
-	req.UserData = provider.NewSecret("#cloud-config\nruncmd: [tailscale up --auth-key=tskey-auth-secret]\n")
+	req.Create.Packages = []string{"python3"}
 
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
@@ -182,8 +182,10 @@ func TestUp_PassesTheCloudInitDocumentAsCustomData(t *testing.T) {
 	vm := f.model(t, req.Box.Resources[KeyResourceGroup], req.Box.Resources[KeyVMName])
 	os := vm.Properties.OSProfile
 
-	if got, err := base64.StdEncoding.DecodeString(deref(os.CustomData)); err != nil || string(got) != req.UserData.Reveal() {
-		t.Errorf("custom data = %q (%v), want the document", got, err)
+	data, err := base64.StdEncoding.DecodeString(deref(os.CustomData))
+	if err != nil || !strings.HasPrefix(string(data), "#cloud-config\n") ||
+		!strings.Contains(string(data), req.Create.AuthKey.Reveal()) || !strings.Contains(string(data), "'python3'") {
+		t.Errorf("want cloud-init with the join key and profile packages in custom data (decode error: %v)", err)
 	}
 
 	if vm.Properties.UserData != nil {
@@ -296,8 +298,8 @@ func TestUp_NeverRecreatesAGroupDeletedSinceItWasFound(t *testing.T) {
 
 	writes := f.writeCount()
 
-	for _, userData := range []provider.Secret{req.UserData, {}} {
-		req.UserData = userData
+	for _, inputs := range []*provider.CreateInputs{req.Create, nil} {
+		req.Create = inputs
 
 		if err := p.Up(context.Background(), req); err == nil || !strings.Contains(err.Error(), "was deleted since") ||
 			!strings.Contains(err.Error(), "run the command again") {
@@ -858,9 +860,11 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		cfg     provider.Config
-		wantErr string
+		cfg      provider.Config
+		packages []string
+		wantErr  string
 	}{
+		"oversized cloud-init":      {packages: []string{strings.Repeat("a", 64<<10)}, wantErr: "exceeds"},
 		"no flags":                  {cfg: nil},
 		"a region not asked for":    {cfg: &Config{VMSize: DefaultVMSize, Location: "eastus"}},
 		"the box's own region":      {cfg: &Config{Location: strings.ToUpper(DefaultLocation), LocationSet: true}},
@@ -897,6 +901,7 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 
 			req := found(t, p, defaultConfig(), true)
 			req.Config = tc.cfg
+			req.Create.Packages = tc.packages
 
 			writes := f.writeCount()
 

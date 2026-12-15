@@ -35,7 +35,7 @@ var ErrConflict = errors.New("more than one resource claims to be the box's")
 var ErrForeign = errors.New("a resource the box needs the name of is not the box's")
 
 // ErrNeedsCreate is returned by Provider.Up when it finds no VM to resume and
-// the request carries no cloud-init document to create one with.
+// the request carries no creation inputs.
 //
 // Resuming a box needs neither a Tailscale auth key nor a profile, so the
 // caller does not prepare them -- until the provider reports that the VM is
@@ -47,7 +47,7 @@ var ErrNeedsCreate = errors.New("the box has no VM to resume and must be created
 // on the tailnet -- it never joined, or its machine was removed from the
 // tailnet -- and the request carries no auth key to join it with.
 //
-// The caller calls Up again with Request.TailscaleAuthKey set, and nothing
+// The caller calls Up again with Request.RejoinKey set, and nothing
 // else changed: the VM, and everything on it, is kept, and joined again.
 var ErrNeedsJoin = errors.New("the box's VM is not on the tailnet, and must join it again")
 
@@ -181,19 +181,18 @@ type Request struct {
 	// Config is the provider's own parsed configuration.
 	Config Config
 
-	// UserData is the rendered cloud-init document. It embeds bootstrap
-	// credentials, so it is treated as a secret.
-	//
-	// It is empty when resuming an existing box. A provider that then finds
-	// it must create a VM returns ErrNeedsCreate instead.
-	UserData Secret
+	// Create is nil on resume. Only a request with these inputs may create
+	// a missing VM, even if a rejoin supplies an auth key.
+	Create *CreateInputs
 
-	// TailscaleAuthKey is the auth key the box joins the tailnet with, and
-	// ExtraPackages the packages of its profile, for a provider that sets a
-	// box up itself rather than with UserData. They are set with UserData,
-	// and empty when resuming a box -- but for the key, after ErrNeedsJoin.
-	TailscaleAuthKey Secret
-	ExtraPackages    []string
+	// RejoinKey is set only when retrying a resume after ErrNeedsJoin.
+	RejoinKey Secret
+}
+
+// CreateInputs are what the provider needs to set up a new VM or container.
+type CreateInputs struct {
+	AuthKey  Secret
+	Packages []string
 }
 
 // Provider manages the lifecycle of a box on one cloud backend.
@@ -234,8 +233,8 @@ type Provider interface {
 	List(ctx context.Context, cfg Config) ([]*Box, error)
 
 	// Up starts the box's VM if it has one, or creates it, and whatever
-	// else of the box is missing, if req.UserData is set. It returns
-	// ErrNeedsCreate if a VM must be created but req.UserData is empty.
+	// else of the box is missing, if req.Create is set. It returns
+	// ErrNeedsCreate if a VM must be created but req.Create is nil.
 	Up(ctx context.Context, req Request) error
 
 	// Down stops the box, leaving its resources in place. It is idempotent:
@@ -249,7 +248,7 @@ type Provider interface {
 
 	// DestroyVM deletes only the VM and its boot disk, leaving networks,
 	// keys and other infrastructure intact so a later Up can recreate the
-	// VM with fresh cloud-init configuration.
+	// VM with fresh settings.
 	DestroyVM(ctx context.Context, req Request) error
 
 	// CheckRebuild tells, before a box's VM is destroyed, whether it can be
@@ -262,24 +261,6 @@ type Provider interface {
 	// at all. CheckRebuild changes nothing, and returns the error Up would,
 	// explaining what to do differently.
 	CheckRebuild(ctx context.Context, req Request) error
-}
-
-// GuestAgent is implemented by a provider whose VMs have their root password
-// reset, for the cloud's web console, through the QEMU guest agent: the way
-// into a VM that cannot join the tailnet, short of rebuilding it. Their
-// cloud-init document installs the agent.
-type GuestAgent interface {
-	// UsesGuestAgent reports whether the provider's VMs need the agent.
-	UsesGuestAgent() bool
-}
-
-// SelfProvisioner is implemented by a provider that sets a box up itself,
-// from internal/boxsetup, rather than with Request.UserData, which tells it
-// only that a request creates the box. The document then goes to no cloud's
-// API, whose limit on its size does not apply.
-type SelfProvisioner interface {
-	// ProvisionsBoxes reports whether the provider sets boxes up itself.
-	ProvisionsBoxes() bool
 }
 
 // DeleteWarner is implemented by a provider whose Delete deletes more than

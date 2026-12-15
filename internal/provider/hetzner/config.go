@@ -43,10 +43,6 @@ type Config struct {
 // Name implements provider.Provider.
 func (h *hetznerProvider) Name() string { return Name }
 
-// UsesGuestAgent implements provider.GuestAgent: Hetzner resets a server's
-// root password, for its web console, through the QEMU guest agent.
-func (h *hetznerProvider) UsesGuestAgent() bool { return true }
-
 // RegisterFlags implements provider.Provider.
 func (h *hetznerProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String("hetzner-server-type", DefaultServerType, "Hetzner server type")

@@ -7,6 +7,7 @@ import (
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 
+	"github.com/plombardi89/codebox/internal/cloudinit"
 	"github.com/plombardi89/codebox/internal/provider"
 )
 
@@ -62,6 +63,7 @@ type serverSettings struct {
 	serverType *hcloud.ServerType
 	location   *hcloud.Location
 	image      *hcloud.Image
+	userData   provider.Secret
 }
 
 // resolveSettings works out what to create the box's server with, and checks
@@ -75,6 +77,13 @@ type serverSettings struct {
 // left.
 func resolveSettings(ctx context.Context, client *hcloud.Client, req provider.Request) (serverSettings, error) {
 	var s serverSettings
+
+	// Hetzner resets the root password for its web console through the
+	// QEMU guest agent, so the cloud-init document installs it.
+	var err error
+	if s.userData, err = cloudinit.ForVM(req, true); err != nil {
+		return s, err
+	}
 
 	cfg, ok := req.Config.(*Config)
 	if !ok {
@@ -90,8 +99,6 @@ func resolveSettings(ctx context.Context, client *hcloud.Client, req provider.Re
 			return s, fmt.Errorf("%s must not be empty", f.flag)
 		}
 	}
-
-	var err error
 
 	if s.serverType, _, err = client.ServerType.GetByName(ctx, serverType); err != nil {
 		return s, fmt.Errorf("looking up server type %q: %w", serverType, err)

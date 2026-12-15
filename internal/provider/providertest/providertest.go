@@ -154,8 +154,7 @@ func (e *env) existing(b *provider.Box) provider.Request {
 // create returns the request for creating b's VM.
 func (e *env) create(b *provider.Box) provider.Request {
 	req := e.existing(b)
-	req.UserData = provider.NewSecret("#cloud-config\n")
-	req.TailscaleAuthKey = provider.NewSecret("tskey-auth-conformance")
+	req.Create = &provider.CreateInputs{AuthKey: provider.NewSecret("test-key")}
 
 	return req
 }
@@ -410,6 +409,14 @@ func testVMDeletedOutOfBand(e *env) {
 		e.t.Fatalf("resuming Up: %v, want ErrNeedsCreate", err)
 	}
 
+	// A VM can disappear between a resume and the retry with a rejoin key.
+	rejoin := e.existing(b)
+	rejoin.RejoinKey = provider.NewSecret("test-key")
+
+	if err := e.p.Up(e.ctx, rejoin); !errors.Is(err, provider.ErrNeedsCreate) {
+		e.t.Fatalf("rejoining a missing VM: %v, want ErrNeedsCreate", err)
+	}
+
 	if e.c.Writes() != writes {
 		e.t.Error("resuming a box without a VM changed something in the cloud")
 	}
@@ -605,6 +612,13 @@ func testCheckRebuild(e *env) {
 
 	if err := e.p.CheckRebuild(e.ctx, e.create(b)); err != nil {
 		e.t.Fatalf("CheckRebuild of the settings the box was created with: %v", err)
+	}
+
+	bad := e.create(b)
+	bad.Create.Packages = []string{"bad package"}
+
+	if err := e.p.CheckRebuild(e.ctx, bad); err == nil {
+		e.t.Error("CheckRebuild accepted an invalid package")
 	}
 
 	invalid := e.c.InvalidRebuilds()

@@ -76,7 +76,13 @@ func TestNotConfiguredWithoutAToken(t *testing.T) {
 func TestUsesGuestAgent(t *testing.T) {
 	t.Parallel()
 
-	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.GuestAgent); !ok || !p.UsesGuestAgent() {
+	p, api := newTestProvider(t)
+	if err := p.Up(t.Context(), createRequest("mybox")); err != nil {
+		t.Fatal(err)
+	}
+
+	creates := api.requestsFor("POST /servers")
+	if len(creates) != 1 || !strings.Contains(string(creates[0].Body), "qemu-guest-agent") {
 		t.Error("the provider's VMs are not given the guest agent")
 	}
 }

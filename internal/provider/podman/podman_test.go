@@ -23,25 +23,21 @@ const testAuthKey = "tskey-auth-test"
 // profile python, whose packages are python3.
 func newRequest() provider.Request {
 	return provider.Request{
-		Box:              &provider.Box{Name: "mybox", Provider: Name, Profile: "python"},
-		Config:           &Config{},
-		UserData:         provider.NewSecret("#cloud-config\n"),
-		TailscaleAuthKey: provider.NewSecret(testAuthKey),
-		ExtraPackages:    []string{"python3"},
+		Box:    &provider.Box{Name: "mybox", Provider: Name, Profile: "python"},
+		Config: &Config{},
+		Create: &provider.CreateInputs{AuthKey: provider.NewSecret(testAuthKey), Packages: []string{"python3"}},
 	}
 }
 
 // existing returns req as it acts on the box as it exists.
 func existing(req provider.Request) provider.Request {
-	req.UserData, req.TailscaleAuthKey, req.ExtraPackages = provider.Secret{}, provider.Secret{}, nil
-
-	return req
+	return provider.Request{Box: req.Box, Config: req.Config}
 }
 
 // withKey returns req with an auth key, as the CLI calls Up again after
 // provider.ErrNeedsJoin.
 func withKey(req provider.Request) provider.Request {
-	req.TailscaleAuthKey = provider.NewSecret(testAuthKey)
+	req.RejoinKey = provider.NewSecret(testAuthKey)
 
 	return req
 }
@@ -147,6 +143,29 @@ func TestCreate_BuildsJoinsAndRecords(t *testing.T) {
 	}
 }
 
+// The package list alone would exceed a cloud's user-data limit. Only the
+// packages go into the image; the key is for the running container.
+func TestCreate_LargeProfile(t *testing.T) {
+	req := newRequest()
+	for i := range 4000 {
+		req.Create.Packages = append(req.Create.Packages, fmt.Sprintf("some-rather-long-package-name-%05d", i))
+	}
+
+	p, e := newTestProvider()
+	if err := p.CheckRebuild(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Up(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(e.builds) != 1 || !strings.Contains(e.builds[0], "some-rather-long-package-name-03999") ||
+		strings.Contains(e.builds[0], testAuthKey) {
+		t.Error("expected one build with the full package list and no auth key")
+	}
+}
+
 func TestJoinScript_KeepsTheKeyOffTheCommandLine(t *testing.T) {
 	for _, want := range []string{
 		"cat > " + authKeyPath, "--auth-key=file:" + authKeyPath, `--hostname="$1"`, "--ssh",
@@ -215,7 +234,7 @@ func TestCreate_AFailedJoinNeverReportsTheKey(t *testing.T) {
 	e.fail["exec"] = fmt.Errorf("podman exec: exit status 1: bad key %s", testAuthKey)
 
 	req := newRequest()
-	req.TailscaleAuthKey = provider.NewSecret(testAuthKey + "\n")
+	req.Create.AuthKey = provider.NewSecret(testAuthKey + "\n")
 
 	if err := p.Up(t.Context(), req); err == nil || strings.Contains(err.Error(), testAuthKey) {
 		t.Errorf("Up = %v, want the failure without the key", err)
@@ -228,8 +247,8 @@ func TestCreate_AFailedJoinNeverReportsTheKey(t *testing.T) {
 // refused before anything is made, by CheckRebuild as by a create.
 func TestCreate_Refusals(t *testing.T) {
 	for name, change := range map[string]func(*provider.Request){
-		"no auth key":         func(r *provider.Request) { r.TailscaleAuthKey = provider.Secret{} },
-		"a bad package":       func(r *provider.Request) { r.ExtraPackages = []string{"$(id)"} },
+		"no auth key":         func(r *provider.Request) { r.Create.AuthKey = provider.Secret{} },
+		"a bad package":       func(r *provider.Request) { r.Create.Packages = []string{"$(id)"} },
 		"another's settings":  func(r *provider.Request) { r.Config = struct{}{} },
 		"a box of the name's": func(*provider.Request) {},
 	} {
@@ -740,7 +759,7 @@ func TestNew(t *testing.T) {
 	p := New(slog.New(slog.DiscardHandler))
 
 	pp, ok := p.(*podmanProvider)
-	if !ok || p.Name() != "podman" || !pp.ProvisionsBoxes() || pp.getenv == nil || pp.lookPath == nil {
+	if !ok || p.Name() != "podman" || pp.getenv == nil || pp.lookPath == nil {
 		t.Fatalf("New = %T named %q", p, p.Name())
 	}
 

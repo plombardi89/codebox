@@ -14,6 +14,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // Config holds the parameters for generating cloud-init user-data.
@@ -26,10 +27,25 @@ type Config struct {
 	// its web console, through the QEMU guest agent, which is installed
 	// and enabled: Hetzner's.
 	GuestAgent bool
+}
 
-	// Unsent is set when the document goes to no cloud's API, whose limit
-	// on its size, MaxUserDataBytes, then does not apply.
-	Unsent bool
+// ForVM renders a cloud provider's creation inputs during both rebuild
+// preflight and creation. The document contains the key, so keep it secret
+// until the provider sends it to the cloud.
+func ForVM(req provider.Request, guestAgent bool) (provider.Secret, error) {
+	if req.Create == nil {
+		return provider.Secret{}, provider.ErrNeedsCreate
+	}
+
+	data, err := Generate(Config{
+		BoxName: req.Box.Name, TailScaleAuth: req.Create.AuthKey.Reveal(),
+		ExtraPackages: req.Create.Packages, GuestAgent: guestAgent,
+	})
+	if err != nil {
+		return provider.Secret{}, fmt.Errorf("generating cloud-init: %w", err)
+	}
+
+	return provider.NewSecret(data), nil
 }
 
 // authKeyPath is where the Tailscale auth key is written for 'tailscale up'.
@@ -281,7 +297,7 @@ func Generate(cfg Config) (string, error) {
 	// cloud API, and on Azure that happens only after the resource group,
 	// network, NIC and public IP have already been created and billed. Fail
 	// here instead, before anything exists.
-	if len(out) > MaxUserDataBytes && !cfg.Unsent {
+	if len(out) > MaxUserDataBytes {
 		return "", fmt.Errorf(
 			"cloud-init user-data is %d bytes, which exceeds the %d byte provider limit; "+
 				"reduce the number of packages in the box profile",

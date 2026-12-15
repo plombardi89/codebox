@@ -1,8 +1,8 @@
 package azure
 
 import (
+	"encoding/base64"
 	"errors"
-	"log/slog"
 	"strings"
 	"testing"
 
@@ -118,7 +118,15 @@ func TestParseConfig_RecordsAnExplicitImage(t *testing.T) {
 func TestNoGuestAgent(t *testing.T) {
 	t.Parallel()
 
-	if p, ok := New(slog.New(slog.DiscardHandler)).(provider.GuestAgent); ok && p.UsesGuestAgent() {
+	p, f := newTestProvider(t)
+	rg, name := where(upBox(t, p).Box)
+
+	data, err := base64.StdEncoding.DecodeString(deref(f.model(t, rg, name).Properties.OSProfile.CustomData))
+	if err != nil || !strings.HasPrefix(string(data), "#cloud-config\n") {
+		t.Fatalf("expected a cloud-init document in custom data: %v", err)
+	}
+
+	if strings.Contains(string(data), "qemu-guest-agent") {
 		t.Error("the provider's VMs are given the QEMU guest agent")
 	}
 }

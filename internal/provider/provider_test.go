@@ -48,7 +48,8 @@ func TestSecret_NeverRendersItsValue(t *testing.T) {
 	const material = "SUPERSECRETKEYMATERIAL"
 
 	s := provider.NewSecret(material)
-	req := provider.Request{UserData: s}
+	req := provider.Request{RejoinKey: s}
+	create := provider.CreateInputs{AuthKey: s}
 
 	var logged bytes.Buffer
 
@@ -70,6 +71,7 @@ func TestSecret_NeverRendersItsValue(t *testing.T) {
 		"%x":         fmt.Sprintf("%x", s),
 		"struct %+v": fmt.Sprintf("%+v", req),
 		"struct %#v": fmt.Sprintf("%#v", req),
+		"creation":   fmt.Sprintf("%#v", create),
 		"slog":       logged.String(),
 	}
 
