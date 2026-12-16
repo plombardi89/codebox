@@ -106,12 +106,14 @@ func runAuthGitHub(
 
 	withToken := boolFlag(cmd, "with-token")
 
+	sshPath, err := findSSH()
+	if err != nil {
+		return err
+	}
+
 	// The token is read and checked before the box is reached, so that a
 	// wrong one fails at once rather than after a wait for SSH.
-	var (
-		token string
-		err   error
-	)
+	var token string
 
 	if withToken {
 		if token, err = readGitHubToken(cmd); err != nil {
@@ -129,11 +131,6 @@ func runAuthGitHub(
 	target, err := prepareSSHTarget(cmd, dataDir, name, false, log)
 	if err != nil {
 		return err
-	}
-
-	sshPath, err := exec.LookPath("ssh")
-	if err != nil {
-		return fmt.Errorf("finding ssh binary: %w", err)
 	}
 
 	// -T: gh runs without a terminal, so that it asks nothing and prints

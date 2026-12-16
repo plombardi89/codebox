@@ -134,16 +134,30 @@ func TestHostKeyAlgorithms(t *testing.T) {
 }
 
 func TestUp_WaitFailureExplainsWhatToDo(t *testing.T) {
-	fastPolling(t)
-	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
-
 	env := newTestEnv(t)
 	env.provider.addBox("mybox", provider.StatusDown)
 	env.tailnet.fail(tailnet.ErrNotRunning)
 
 	err := env.run("up", "mybox", "--wait", "50ms")
-	if err == nil || !strings.Contains(err.Error(), "connect it to the tailnet") {
-		t.Errorf("error = %v, want it to say to connect this machine to the tailnet", err)
+	if !errors.Is(err, tailnet.ErrNotRunning) || !strings.Contains(err.Error(), "connect it to the tailnet") ||
+		!strings.Contains(err.Error(), "--wait 0") {
+		t.Errorf("error = %v, want instructions to connect this machine or skip waiting", err)
+	}
+
+	if len(env.provider.upRequests) != 0 {
+		t.Error("the box was started before checking the local Tailscale client")
+	}
+}
+
+func TestSSH_WaitRequiresLocalTailscale(t *testing.T) {
+	for _, cause := range []error{tailnet.ErrCLINotFound, tailnet.ErrNotRunning} {
+		env := newTestEnv(t)
+		env.tailnet.fail(cause)
+
+		err := env.run("ssh", "mybox", "--manual", "--wait", "1m", "--timeout", "1s")
+		if !errors.Is(err, cause) || env.tailnet.reads != 1 {
+			t.Errorf("got %v after %d reads, want %v without retrying", err, env.tailnet.reads, cause)
+		}
 	}
 }
 

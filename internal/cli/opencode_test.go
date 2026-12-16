@@ -14,6 +14,15 @@ import (
 	"github.com/plombardi89/codebox/internal/sshconfig"
 )
 
+// Tunnel tests need a local client on PATH but never reach the attach step.
+func fakeOpenCode(t *testing.T, bin string) {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestTunnelArgs_FailOnABusyPort guards against attaching to the wrong
 // server: if ssh only warned that the local port was taken, the health check
 // would succeed against whatever held it -- another box's tunnel or a local
@@ -58,6 +67,8 @@ func TestOpenCode_TunnelUsesCodeboxsOwnConfig(t *testing.T) {
 			env.onTailnet()
 
 			bin := t.TempDir()
+			fakeOpenCode(t, bin)
+
 			argsFile := filepath.Join(bin, "args")
 			fakeSSH := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexit 255\n"
 
@@ -118,6 +129,8 @@ func TestOpenCode_RefusesAPortInUse(t *testing.T) {
 	t.Cleanup(func() { _ = ln.Close() })
 
 	bin := t.TempDir()
+	fakeOpenCode(t, bin)
+
 	started := filepath.Join(bin, "started")
 	fakeSSH := "#!/bin/sh\n: > '" + started + "'\necho 'ssh failed' >&2\nexit 255\n"
 
@@ -169,6 +182,8 @@ func TestOpenCode_ReportsWhyTheTunnelFailed(t *testing.T) {
 	env.onTailnet()
 
 	bin := t.TempDir()
+	fakeOpenCode(t, bin)
+
 	fakeSSH := "#!/bin/sh\necho 'bind [127.0.0.1]:4096: Address already in use' >&2\nexit 255\n"
 
 	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o700); err != nil {

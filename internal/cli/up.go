@@ -23,9 +23,9 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 		Use:   "up <name>",
 		Short: "Create or start a codebox",
 		Long: "Create a codebox, or start an existing one.\n\n" +
-			"Starting an existing box needs nothing but the provider's credentials: its\n" +
-			"profile and settings are recorded on its resources. --profile applies only\n" +
-			"when a box is created; use --recreate to change it.\n\n" +
+			"Starting an existing box reuses its profile and settings. Connect to\n" +
+			"Tailscale to wait for it, or use --wait 0 to skip the wait. --profile\n" +
+			"applies only when a box is created; use --recreate to change it.\n\n" +
 			"A box is created with --provider, once every provider configured here has\n" +
 			"said it has no box of the name, and the tailnet that no machine has the box's\n" +
 			"hostname: that would be a box of an account this machine has no credentials\n" +
@@ -93,6 +93,14 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
+	// A wait records the machine in the local SSH config. Check its path
+	// before spending time or money on a VM, or destroying one to rebuild it.
+	if wait > 0 {
+		if err := checkSSHDir(dataDir); err != nil {
+			return err
+		}
+	}
+
 	// Serialize codebox commands on this box on this machine: without it,
 	// two 'up' runs could each find no box, and each create one.
 	release, err := lockBox(name, log)
@@ -118,7 +126,7 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	case found.box.Status == provider.StatusIncomplete:
 		err = u.finishCreate()
 	default:
-		err = u.resume()
+		err = u.resume(wait > 0)
 	}
 
 	// The user declined, and confirm said so.
@@ -142,6 +150,10 @@ func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
 	p, err := reg.Get(stringFlag(u.cmd, "provider"))
 	if err != nil {
 		return err
+	}
+
+	if found.unconfigured != nil {
+		return fmt.Errorf("cannot create box %q with %s: %w", u.name, p.Name(), found.unconfigured)
 	}
 
 	// A provider that could not be asked may have the box: creating it
@@ -236,10 +248,19 @@ func (u *upRun) recreate() error {
 // resume starts the box, which has a VM. It needs no auth key, profile or
 // cloud-init: those apply only to creating a VM, and a provider that finds
 // the VM gone asks for them with ErrNeedsCreate.
-func (u *upRun) resume() error {
+func (u *upRun) resume(wait bool) error {
 	if u.cmd.Flags().Changed("profile") && stringFlag(u.cmd, "profile") != u.box.Profile {
 		return fmt.Errorf("--profile applies only when a box is created, and %q already exists with a different setting; "+
 			"add --recreate to the command to rebuild it with the new one", u.name)
+	}
+
+	// Creates already check the local client when looking for namesakes.
+	// A stopped VM need not be online yet; only our own client must be.
+	if wait {
+		if _, err := readTailnet(u.cmd.Context()); err != nil {
+			return fmt.Errorf("cannot wait for box %q: %w; use --wait 0 to start it without waiting",
+				u.name, explainUnreachable(u.name, err))
+		}
 	}
 
 	req := provider.Request{Box: u.box, Config: u.cfg}

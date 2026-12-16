@@ -126,6 +126,21 @@ func mutagenDir(env *testEnv) string {
 	return mutagen.Dir(env.dataDir)
 }
 
+// saveSession leaves a session on disk, as Mutagen does even when its daemon
+// is stopped. Only Mutagen needs to understand the file's contents.
+func saveSession(t *testing.T, env *testEnv) {
+	t.Helper()
+
+	dir := filepath.Join(mutagenDir(env), "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "sync_test"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestFileSync_SessionsAreTheBoxsOwn covers two data directories, each with
 // a box called mybox: each one's commands go to its own mutagen daemon,
 // which has only its own boxes' sessions, so 'stop' in one does not end the
@@ -254,6 +269,10 @@ func TestFileSync_EveryMutagenCommandGoesToTheDataDirectorysDaemon(t *testing.T)
 		{"down", "mybox"},
 		{"rm", "mybox", "--yes"},
 	} {
+		if args[0] != "filesync" {
+			saveSession(t, env)
+		}
+
 		before := len(calls())
 
 		if err := env.run(args...); err != nil {
@@ -301,6 +320,49 @@ func TestDownAndRm_RunMutagenOnlyOnceFileSyncWasUsed(t *testing.T) {
 				t.Errorf("%v created %s (stat error %v)", args, mutagenDir(env), err)
 			}
 		})
+	}
+}
+
+// TestDownAndRm_AfterFileSync checks implicit cleanup after the last session
+// was stopped and when the session store cannot be inspected.
+func TestDownAndRm_AfterFileSync(t *testing.T) {
+	for _, args := range [][]string{{"down", "mybox"}, {"rm", "mybox", "--yes"}} {
+		for _, state := range []string{"empty", "unreadable"} {
+			t.Run(args[0]+"/"+state, func(t *testing.T) {
+				env := newTestEnv(t)
+				env.provider.addBox("mybox", provider.StatusUp)
+
+				calls := fakeMutagen(t)
+
+				if err := env.run("filesync", "stop", "mybox"); err != nil {
+					t.Fatal(err)
+				}
+
+				dir := filepath.Join(mutagenDir(env), "sessions")
+				if state == "empty" {
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.WriteFile(dir, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				before := len(calls())
+
+				if err := env.run(args...); err != nil {
+					t.Fatal(err)
+				}
+
+				got := calls()[before:]
+				if state == "empty" && len(got) != 0 {
+					t.Errorf("started Mutagen after the last session stopped: %+v", got)
+				}
+
+				if state == "unreadable" && (len(got) == 0 || got[0].args != "sync terminate --label-selector codebox-box=mybox") {
+					t.Errorf("expected best-effort cleanup, got %+v", got)
+				}
+			})
+		}
 	}
 }
 
@@ -352,10 +414,7 @@ func TestFileSync_StopsTheDaemonAfterTheLastSession(t *testing.T) {
 					t.Setenv("FAKE_MUTAGEN_SESSIONS", "1")
 				}
 
-				// File sync has been used here.
-				if err := env.run("filesync", "ls"); err != nil {
-					t.Fatalf("filesync ls: %v", err)
-				}
+				saveSession(t, env)
 
 				before := len(calls())
 
@@ -402,6 +461,7 @@ func TestCommands_LeaveTheUsersSSHConfigAlone(t *testing.T) {
 				// The mutagen's PATH has an ssh for 'codebox ssh' to find.
 				stubExecSSH(t, func([]string) {})
 				fakeMutagen(t)
+				fakeOpenCode(t, os.Getenv("PATH"))
 
 				sshDir := filepath.Join(env.home, ".ssh")
 

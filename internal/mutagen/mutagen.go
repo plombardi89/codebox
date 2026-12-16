@@ -92,12 +92,17 @@ func (d *Daemon) dir() string {
 	return Dir(d.dataDir)
 }
 
-// Used reports whether codebox has run mutagen for the data directory. Until
-// it has, there is no daemon, and no session to act on.
-func (d *Daemon) Used() bool {
-	_, err := os.Stat(d.dir())
+// MayHaveSessions lets down and rm avoid starting a daemon just to stop it.
+// Mutagen keeps sessions across daemon restarts, one file per session. Its
+// wrappers and other data remain even after the last session is gone. If we
+// can't tell, let Mutagen handle cleanup as usual.
+func (d *Daemon) MayHaveSessions() bool {
+	entries, err := os.ReadDir(filepath.Join(d.dir(), "sessions"))
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
 
-	return err == nil
+	return len(entries) != 0
 }
 
 // Prepare readies the daemon's directory for the daemon to start in: the

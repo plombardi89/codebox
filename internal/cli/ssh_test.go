@@ -241,6 +241,7 @@ func TestSSH_RefusesADataDirectorySSHWouldMisread(t *testing.T) {
 			ran := false
 
 			stubExecSSH(t, func([]string) { ran = true })
+			fakeOpenCode(t, os.Getenv("PATH"))
 
 			start := time.Now()
 
@@ -254,6 +255,35 @@ func TestSSH_RefusesADataDirectorySSHWouldMisread(t *testing.T) {
 
 			if ran || env.out.Len() != 0 {
 				t.Errorf("ran ssh = %v, printed %q; want neither", ran, env.out)
+			}
+		})
+	}
+}
+
+func TestMissingLocalToolsFailBeforeWaiting(t *testing.T) {
+	for _, tt := range []struct {
+		command []string
+		missing string
+	}{
+		{[]string{"ssh", "mybox"}, "ssh"},
+		{[]string{"auth", "github", "mybox", "--with-token"}, "ssh"},
+		{[]string{"opencode", "mybox"}, "ssh"},
+		{[]string{"opencode", "mybox"}, "opencode"},
+	} {
+		t.Run(tt.command[0]+"/"+tt.missing, func(t *testing.T) {
+			env := newTestEnv(t)
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+
+			if tt.missing == "opencode" {
+				fakeSSHTools(t, bin)
+			} else {
+				fakeOpenCode(t, bin)
+			}
+
+			err := env.run(append(tt.command, "--wait", "1m", "--timeout", "1s")...)
+			if err == nil || !strings.Contains(err.Error(), "cannot find "+tt.missing) || env.tailnet.reads != 0 {
+				t.Errorf("got %v after %d tailnet reads, want missing %s before connecting", err, env.tailnet.reads, tt.missing)
 			}
 		})
 	}

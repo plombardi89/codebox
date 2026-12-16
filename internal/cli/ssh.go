@@ -55,6 +55,16 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 
 func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
+	manual := boolFlag(cmd, "manual")
+
+	var sshPath string
+
+	if !manual {
+		var err error
+		if sshPath, err = findSSH(); err != nil {
+			return err
+		}
+	}
 
 	target, err := prepareSSHTarget(cmd, dataDir, name, boolFlag(cmd, "user-ssh-config"), log)
 	if err != nil {
@@ -65,15 +75,10 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
-	if boolFlag(cmd, "manual") {
+	if manual {
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), shellJoin(sshArgs))
 
 		return err
-	}
-
-	sshPath, err := exec.LookPath("ssh")
-	if err != nil {
-		return fmt.Errorf("finding ssh binary: %w", err)
 	}
 
 	// G204: sshPath comes from exec.LookPath and sshArgs are built from a
@@ -83,6 +88,33 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 
 // execSSH replaces this process with ssh. A variable for tests.
 var execSSH = syscall.Exec
+
+func findSSH() (string, error) {
+	path, err := exec.LookPath("ssh")
+	if err != nil {
+		return "", fmt.Errorf("cannot find ssh: %w; install OpenSSH 8.5 or later and put ssh on PATH", err)
+	}
+
+	return path, nil
+}
+
+func checkSSHDir(dataDir string) error {
+	if _, err := sshconfig.QuotePath(sshconfig.ConfigPath(dataDir)); err != nil {
+		return err
+	}
+
+	info, err := os.Stat(dataDir)
+	switch {
+	case os.IsNotExist(err): // Writing the config creates the directory.
+		return nil
+	case err != nil:
+		return fmt.Errorf("checking data directory: %w", err)
+	case !info.IsDir():
+		return fmt.Errorf("%s is not a directory; choose another with --data-dir", dataDir)
+	}
+
+	return nil
+}
 
 // prepareSSHTarget validates the SSH config path before waiting for the box,
 // then pins the command to the machine connectBox found and recorded.
@@ -97,7 +129,7 @@ func prepareSSHTarget(cmd *cobra.Command, dataDir, name string, userConfig bool,
 		return sshTarget{}, err
 	}
 
-	if _, err := sshconfig.QuotePath(sshconfig.ConfigPath(dir)); err != nil {
+	if err := checkSSHDir(dir); err != nil {
 		return sshTarget{}, err
 	}
 

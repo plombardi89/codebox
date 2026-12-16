@@ -307,6 +307,7 @@ func TestMissingBoxErrorIsActionable(t *testing.T) {
 // it.
 func TestSSH_ABoxNotOnTheTailnetSaysWhatToDo(t *testing.T) {
 	env := newTestEnv(t)
+	stubExecSSH(t, func([]string) { t.Fatal("ssh ran for a stopped box") })
 	env.provider.addBox("stopped", provider.StatusDown)
 
 	err := env.run("ssh", "stopped")

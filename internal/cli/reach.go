@@ -161,7 +161,9 @@ func waitForSSH(
 	for attempt := 1; ; attempt++ {
 		peer, err := readyAttempt(ctx, attempt, attemptDeadline(time.Now(), deadline, timeout), log, find)
 
-		if errors.Is(err, errHostKeyNotListed) {
+		// Waiting can bring the box online, but cannot install or log in
+		// the local Tailscale client.
+		if errors.Is(err, errHostKeyNotListed) || errors.Is(err, tailnet.ErrCLINotFound) || errors.Is(err, tailnet.ErrNotRunning) {
 			return nil, err
 		}
 
