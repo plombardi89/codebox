@@ -185,11 +185,18 @@ func TestCreate_AContainerThatCannotJoinIsKept(t *testing.T) {
 	e.fail["exec"] = errFake
 	e.execOutput = "backend error: invalid key: unable to validate API key\n"
 
+	var step string
+
 	req := newRequest()
+	req.Progress = func(label string) { step = label }
 
 	err := p.Up(t.Context(), req)
 	if err == nil || !strings.Contains(err.Error(), "invalid key") || !strings.Contains(err.Error(), "codebox up mybox") {
 		t.Fatalf("Up = %v, want the join's failure, and how to try again", err)
+	}
+
+	if step != "Joining Tailscale" {
+		t.Errorf("failure reported at %q, want the Tailscale join", step)
 	}
 
 	id := req.Box.Resources[KeyContainerID]

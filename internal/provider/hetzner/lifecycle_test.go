@@ -362,8 +362,22 @@ func TestUp_RebuildKeepsTheServerTypeAndLocation(t *testing.T) {
 		}
 
 		req.Config = cfg
+
+		want := []provider.Detail{{Label: "Location", Value: wantLocation}, {Label: "Size", Value: wantType}}
+		if details := cfg.CreationDetails(req.Box); !slices.Equal(details, want) {
+			t.Errorf("rebuild description %v, want %v", details, want)
+		}
+
+		var steps []string
+
+		req.Progress = func(label string) { steps = append(steps, label) }
+
 		if err := p.Up(context.Background(), req); err != nil {
 			t.Fatalf("Up: %v", err)
+		}
+
+		if !slices.Equal(steps, []string{"Creating virtual machine"}) {
+			t.Errorf("rebuild steps %q should skip the existing SSH key and firewall", steps)
 		}
 
 		id, _ := capturedID(req.Box, KeyServerID)

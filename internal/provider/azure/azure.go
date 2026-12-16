@@ -247,7 +247,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 			return err
 		}
 
-		err := a.resumeVM(ctx, c, box, res.vm)
+		err := a.resumeVM(ctx, c, req, res.vm)
 		if !errors.Is(err, errVMNotFound) {
 			return err
 		}
@@ -280,12 +280,14 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 	labels := boxLabels(box, vmSize)
 	rg := box.Resources[KeyResourceGroup]
 
-	a.log.Info("creating the box's VM", "name", box.Name, "vm_size", vmSize, "location", location,
+	a.log.Debug("creating the box's VM", "name", box.Name, "vm_size", vmSize, "location", location,
 		"image", plan.image, "settings_from", settingsSource(cfg, box))
 
 	// What survives of the box says what it is created with, from the
 	// start.
 	if res.group == nil {
+		req.Step("Creating resource group")
+
 		if rg, err = a.createGroup(ctx, c, box.Name, location, labels); err != nil {
 			return err
 		}
@@ -301,6 +303,12 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 	// The box's network resources are created or updated: an update
 	// replaces a resource's tags, and keeps those someone else gave it only
 	// if it is sent them.
+	if plan.vnet == nil {
+		req.Step("Creating network")
+	} else {
+		req.Step("Updating network")
+	}
+
 	subnetID, err := a.createVNet(ctx, c, rg, location, keepOthers(labels, plan.vnet))
 	if err != nil {
 		return err
@@ -315,6 +323,8 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 	if err != nil {
 		return err
 	}
+
+	req.Step("Creating virtual machine")
 
 	if err := a.createVM(ctx, c, box, rg, nicID, plan, labels); err != nil {
 		return err
@@ -656,14 +666,15 @@ func imageOf(vm *armcompute.VirtualMachine) string {
 
 // resumeVM brings vm, the box's VM, to a running state. It returns
 // errVMNotFound if the VM is gone by the time it is started.
-func (a *azureProvider) resumeVM(ctx context.Context, c *clients, box *provider.Box, vm *armcompute.VirtualMachine) error {
+func (a *azureProvider) resumeVM(ctx context.Context, c *clients, req provider.Request, vm *armcompute.VirtualMachine) error {
+	box := req.Box
 	rg, vmName := box.Resources[KeyResourceGroup], box.Resources[KeyVMName]
 
 	box.VMID = vmIDOf(vm)
 
 	a.log.Debug("resuming the box's VM", "resource_group", rg, "vm_name", vmName)
 
-	powerState, err := a.waitForStablePowerState(ctx, c, rg, vmName)
+	powerState, err := a.waitForStablePowerState(ctx, c, req)
 	if err != nil {
 		return err
 	}
@@ -688,7 +699,8 @@ func (a *azureProvider) resumeVM(ctx context.Context, c *clients, box *provider.
 	// 'poweroff' or 'az vm stop' leaves behind, and the VM is still
 	// allocated and billed. Either way, the VM is started.
 	if powerState != "running" {
-		a.log.Info("starting VM", "name", box.Name, "power_state", powerState)
+		req.Step("Starting virtual machine")
+		a.log.Debug("starting VM", "name", box.Name, "power_state", powerState)
 
 		poller, err := c.vms.BeginStart(ctx, rg, vmName, nil)
 		if _, err := await(ctx, a, "starting VM", poller, err); err != nil {
@@ -783,9 +795,8 @@ func provisioningFailure(vmName string, statuses []*armcompute.InstanceViewStatu
 // Transient states settle on their own, so an 'up' issued shortly after a
 // 'down' waits rather than fails. "unknown" is what a VM still being
 // provisioned reports -- the case after an interrupted create.
-func (a *azureProvider) waitForStablePowerState(
-	ctx context.Context, c *clients, rg, vmName string,
-) (string, error) {
+func (a *azureProvider) waitForStablePowerState(ctx context.Context, c *clients, req provider.Request) (string, error) {
+	rg, vmName := req.Box.Resources[KeyResourceGroup], req.Box.Resources[KeyVMName]
 	pollInterval := orDefault(a.timing.powerPoll, 5*time.Second)
 	maxWait := orDefault(a.timing.powerDeadline, 5*time.Minute)
 
@@ -814,8 +825,12 @@ func (a *azureProvider) waitForStablePowerState(
 			return powerState, nil
 		}
 
+		if waitingOn == "" {
+			req.Step("Waiting for virtual machine")
+		}
+
 		if powerState != waitingOn {
-			a.log.Info("waiting for VM to settle", "vm_name", vmName, "power_state", powerState)
+			a.log.Debug("waiting for VM to settle", "vm_name", vmName, "power_state", powerState)
 			waitingOn = powerState
 		}
 
@@ -866,7 +881,7 @@ func (a *azureProvider) createGroup(
 			return "", fmt.Errorf("looking up resource group %s: %w", rg, err)
 		}
 
-		a.log.Info("creating resource group", "name", rg, "location", location)
+		a.log.Debug("creating resource group", "name", rg, "location", location)
 
 		_, err = c.groups.CreateOrUpdate(ctx, rg, armresources.ResourceGroup{
 			Location: to.Ptr(location),
@@ -898,7 +913,7 @@ func (a *azureProvider) retag(
 	}
 
 	rg := deref(group.Name)
-	a.log.Info("tagging resource group", "name", rg)
+	a.log.Debug("tagging resource group", "name", rg)
 
 	resp, err := c.groups.Update(ctx, rg, armresources.ResourceGroupPatchable{Tags: azureTags(want)}, nil)
 	if err != nil {
@@ -914,7 +929,7 @@ func (a *azureProvider) retag(
 func (a *azureProvider) createVNet(
 	ctx context.Context, c *clients, rgName, location string, tags map[string]string,
 ) (string, error) {
-	a.log.Info("creating VNet", "name", resourceName, "resource_group", rgName)
+	a.log.Debug("creating VNet", "name", resourceName, "resource_group", rgName)
 
 	vnetPoller, err := c.vnets.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.VirtualNetwork{
 		Location: to.Ptr(location),
@@ -954,7 +969,7 @@ func (a *azureProvider) createVNet(
 func (a *azureProvider) createPublicIP(
 	ctx context.Context, c *clients, rgName, location string, tags map[string]string,
 ) (string, error) {
-	a.log.Info("creating public IP", "name", resourceName, "resource_group", rgName)
+	a.log.Debug("creating public IP", "name", resourceName, "resource_group", rgName)
 
 	pipPoller, err := c.pips.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.PublicIPAddress{
 		Location: to.Ptr(location),
@@ -980,7 +995,7 @@ func (a *azureProvider) createPublicIP(
 func (a *azureProvider) createNIC(
 	ctx context.Context, c *clients, rgName, location, subnetID, pipID string, accelNet bool, tags map[string]string,
 ) (string, error) {
-	a.log.Info("creating NIC", "name", resourceName, "resource_group", rgName, "accelerated_networking", accelNet)
+	a.log.Debug("creating NIC", "name", resourceName, "resource_group", rgName, "accelerated_networking", accelNet)
 
 	nicPoller, err := c.nics.BeginCreateOrUpdate(ctx, rgName, resourceName, armnetwork.Interface{
 		Location: to.Ptr(location),
@@ -1038,7 +1053,7 @@ func (a *azureProvider) createVM(
 		return err
 	}
 
-	a.log.Info("creating VM", "name", vmName, "resource_group", rg, "vm_size", plan.vmSize, "image", plan.image,
+	a.log.Debug("creating VM", "name", vmName, "resource_group", rg, "vm_size", plan.vmSize, "image", plan.image,
 		"disk_controller", plan.diskController)
 
 	storage := &armcompute.StorageProfile{
@@ -1134,7 +1149,7 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 	}
 
 	if res.vm == nil {
-		a.log.Info("the box has no VM, so there is nothing to stop", "name", box.Name)
+		a.log.Debug("the box has no VM, so there is nothing to stop", "name", box.Name)
 
 		box.VMID, box.Status = "", provider.StatusIncomplete
 
@@ -1149,16 +1164,17 @@ func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 	// from inside the guest leaves it, is still allocated and billed, and is
 	// deallocated.
 	if powerStateOf(res.vm) == "deallocated" {
-		a.log.Info("VM is already deallocated", "name", box.Name)
+		a.log.Debug("VM is already deallocated", "name", box.Name)
 	} else {
-		a.log.Info("deallocating VM", "resource_group", rg, "vm_name", vmName)
+		req.Step("Deallocating virtual machine")
+		a.log.Debug("deallocating VM", "resource_group", rg, "vm_name", vmName)
 
 		poller, err := c.vms.BeginDeallocate(ctx, rg, vmName, nil)
 		_, err = await(ctx, a, "deallocating VM", poller, err)
 
 		switch {
 		case isNotFound(err):
-			a.log.Info("VM disappeared before it was deallocated", "resource_group", rg, "vm_name", vmName)
+			a.log.Debug("VM disappeared before it was deallocated", "resource_group", rg, "vm_name", vmName)
 
 			box.VMID, box.Status = "", provider.StatusIncomplete
 
@@ -1207,10 +1223,12 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 		}
 	}
 
-	if res.vm == nil {
-		a.log.Info("the box has no VM to delete", "name", box.Name)
-	} else if err := a.deleteVM(ctx, c, box.Resources[KeyResourceGroup], res.vm); err != nil {
-		return err
+	if res.vm != nil {
+		req.Step("Deleting virtual machine and disk")
+
+		if err := a.deleteVM(ctx, c, box.Resources[KeyResourceGroup], res.vm); err != nil {
+			return err
+		}
 	}
 
 	delete(box.Resources, KeyVMName)
@@ -1225,11 +1243,11 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 func (a *azureProvider) deleteVM(ctx context.Context, c *clients, rg string, vm *armcompute.VirtualMachine) error {
 	vmName := deref(vm.Name)
 
-	a.log.Info("deleting VM", "resource_group", rg, "vm_name", vmName)
+	a.log.Debug("deleting VM", "resource_group", rg, "vm_name", vmName)
 
 	vmPoller, err := c.vms.BeginDelete(ctx, rg, vmName, nil)
 	if isNotFound(err) {
-		a.log.Info("VM disappeared before deletion", "resource_group", rg, "vm_name", vmName)
+		a.log.Debug("VM disappeared before deletion", "resource_group", rg, "vm_name", vmName)
 
 		return nil
 	}
@@ -1238,7 +1256,7 @@ func (a *azureProvider) deleteVM(ctx context.Context, c *clients, rg string, vm 
 		return err
 	}
 
-	a.log.Info("VM deleted", "resource_group", rg, "vm_name", vmName)
+	a.log.Debug("VM deleted", "resource_group", rg, "vm_name", vmName)
 
 	return nil
 }
@@ -1254,18 +1272,18 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 		return err
 	}
 
-	if res.group == nil {
-		a.log.Info("the box has no resource group to delete", "name", box.Name)
-	} else {
+	if res.group != nil {
+		req.Step("Deleting resource group")
+
 		rg := box.Resources[KeyResourceGroup]
-		a.log.Info("deleting resource group", "name", rg)
+		a.log.Debug("deleting resource group", "name", rg)
 
 		poller, err := c.groups.BeginDelete(ctx, rg, nil)
 		if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil && !isNotFound(err) {
 			return err
 		}
 
-		a.log.Info("resource group deleted", "name", rg)
+		a.log.Debug("resource group deleted", "name", rg)
 	}
 
 	clear(box.Resources)

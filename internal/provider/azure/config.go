@@ -42,6 +42,19 @@ type Config struct {
 	ImageSet bool
 }
 
+func (cfg *Config) CreationDetails(box *provider.Box) []provider.Detail {
+	size, region, err := settingsFor(cfg, box)
+	if err != nil {
+		return nil // The provider reports the conflict during its checks.
+	}
+
+	return []provider.Detail{
+		{Label: "Region", Value: region},
+		{Label: "Size", Value: size},
+		{Label: "Disk", Value: fmt.Sprintf("%d GiB", osDiskSizeGB)},
+	}
+}
+
 // Name implements provider.Provider.
 func (a *azureProvider) Name() string { return Name }
 

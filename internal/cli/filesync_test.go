@@ -357,6 +357,11 @@ func TestDownAndRm_AfterFileSync(t *testing.T) {
 					t.Fatal(err)
 				}
 
+				reported := strings.Contains(env.errOut.String(), "Stopping file sync")
+				if strings.Contains(env.out.String(), "mutagen") || reported != (state == "unreadable") {
+					t.Errorf("unexpected sync output: stdout %q, stderr %q", env.out, env.errOut)
+				}
+
 				got := calls()[before:]
 				if state == "empty" && len(got) != 0 {
 					t.Errorf("started Mutagen after the last session stopped: %+v", got)

@@ -295,18 +295,24 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 
 	switch {
 	case c.paused():
-		p.log.Info("unpausing the box's container", "name", box.Name)
+		req.Step("Unpausing container")
+		p.log.Debug("unpausing the box's container", "name", box.Name)
 
 		if err := p.engine.unpause(ctx, c.id); err != nil {
 			return fmt.Errorf("unpausing container %s: %w", c.name, err)
 		}
 
 	case !c.running():
-		p.log.Info("starting the box's container", "name", box.Name, "status", c.status)
+		req.Step("Starting container")
+		p.log.Debug("starting the box's container", "name", box.Name, "status", c.status)
 
 		if err := p.engine.start(ctx, c.id); err != nil {
 			return fmt.Errorf("starting container %s: %w", c.name, err)
 		}
+	}
+
+	if req.RejoinKey.IsZero() {
+		req.Step("Checking Tailscale connection")
 	}
 
 	login, err := p.engine.loginState(ctx, c.id)
@@ -327,6 +333,8 @@ func (p *podmanProvider) resume(ctx context.Context, req provider.Request, res *
 			return fmt.Errorf("box %q is not on the tailnet (Tailscale on it reports %s): its create stopped "+
 				"before it joined, or Tailscale removed its machine: %w", box.Name, login, provider.ErrNeedsJoin)
 		}
+
+		req.Step("Joining Tailscale")
 
 		if err := p.join(ctx, box, c.id, boxname.Hostname(box.Name), key); err != nil {
 			return err
@@ -627,9 +635,15 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	n := resourceNames(box.Name)
 	labels := provider.Labels(box.Name, box.Profile, nil)
 
+	if res.network == nil {
+		req.Step("Creating network")
+	}
+
 	if err := p.ensureNetwork(ctx, box, res.network, labels); err != nil {
 		return err
 	}
+
+	req.Step("Building container image")
 
 	imageID, err := p.buildImage(ctx, box, labels, file)
 	if err != nil {
@@ -640,6 +654,8 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	box.Resources[KeyImages] = strings.Join(append(kept, imageID), " ")
 	box.Resources[KeyImage], box.Resources[KeyImageID] = n.tag(imageID), imageID
 	box.Image = n.tag(imageID)
+
+	req.Step("Preparing volumes")
 
 	if err := p.freshTailscaleVolume(ctx, box, res); err != nil {
 		return err
@@ -658,7 +674,8 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		box.Resources[v.key] = v.name
 	}
 
-	p.log.Info("creating the box's container", "name", box.Name, "container", n.container)
+	req.Step("Creating container")
+	p.log.Debug("creating the box's container", "name", box.Name, "container", n.container)
 
 	home, tailscale := boxMounts(box.Name)
 
@@ -682,9 +699,13 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 		return err
 	}
 
+	req.Step("Starting container")
+
 	if err := p.engine.start(ctx, id); err != nil {
 		return fmt.Errorf("starting container %s: %w", n.container, err)
 	}
+
+	req.Step("Joining Tailscale")
 
 	if err := p.join(ctx, box, id, n.hostname, req.Create.AuthKey); err != nil {
 		return err
@@ -709,7 +730,7 @@ func (p *podmanProvider) freshTailscaleVolume(ctx context.Context, box *provider
 		return nil
 	}
 
-	p.log.Info("removing the box's Tailscale volume, which an earlier container left, so that the new one joins "+
+	p.log.Debug("removing the box's Tailscale volume, which an earlier container left, so that the new one joins "+
 		"the tailnet as a new machine", "name", box.Name, "volume", v.name)
 
 	if err := p.engine.removeVolume(ctx, v.name); err != nil {
@@ -733,7 +754,7 @@ func (p *podmanProvider) freshTailscaleVolume(ctx context.Context, box *provider
 func (p *podmanProvider) buildImage(
 	ctx context.Context, box *provider.Box, labels map[string]string, file string,
 ) (string, error) {
-	p.log.Info("building the box's image; the first build on this machine takes some minutes", "name", box.Name)
+	p.log.Debug("building the box's image; the first build on this machine takes some minutes", "name", box.Name)
 
 	id, err := p.engine.build(ctx, withKind(labels, kindImage), file)
 	if err != nil {
@@ -873,7 +894,7 @@ exit "$status"
 // authKey. A container that cannot join is kept, with whatever is on it: the
 // next 'up' finds it not on the tailnet, and joins it again.
 func (p *podmanProvider) join(ctx context.Context, box *provider.Box, id, hostname string, authKey provider.Secret) error {
-	p.log.Info("joining the box to the tailnet", "name", box.Name, "hostname", hostname)
+	p.log.Debug("joining the box to the tailnet", "name", box.Name, "hostname", hostname)
 
 	joinCtx, cancel := context.WithTimeout(ctx, joinTimeout)
 	defer cancel()
@@ -921,16 +942,18 @@ func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 
 	switch {
 	case c == nil:
-		p.log.Info("the box has no container, so there is nothing to stop", "name", box.Name)
+		p.log.Debug("the box has no container, so there is nothing to stop", "name", box.Name)
 
 		box.VMID, box.Status = "", provider.StatusIncomplete
 
 		return nil
 
 	case c.stopped():
-		p.log.Info("the box's container is already stopped", "name", box.Name)
+		p.log.Debug("the box's container is already stopped", "name", box.Name)
 
 	default:
+		req.Step("Stopping container")
+
 		// podman stops no paused container.
 		if c.paused() {
 			if err := p.engine.unpause(ctx, c.id); err != nil {
@@ -938,7 +961,7 @@ func (p *podmanProvider) Down(ctx context.Context, req provider.Request) error {
 			}
 		}
 
-		p.log.Info("stopping the box's container", "name", box.Name)
+		p.log.Debug("stopping the box's container", "name", box.Name)
 
 		if err := p.engine.stop(ctx, c.id); err != nil {
 			return fmt.Errorf("stopping container %s: %w", c.name, err)
@@ -963,7 +986,7 @@ func (p *podmanProvider) DestroyVM(ctx context.Context, req provider.Request) er
 		return err
 	}
 
-	return p.destroyContainer(ctx, box, res)
+	return p.destroyContainer(ctx, req, res)
 }
 
 // logout takes the box's running container, c, off the tailnet -- if the
@@ -992,17 +1015,20 @@ func (p *podmanProvider) logout(ctx context.Context, box *provider.Box, c *conta
 // and clears their records. A running box leaves the tailnet first (see
 // logout), so that its name there is free for the container that replaces
 // it.
-func (p *podmanProvider) destroyContainer(ctx context.Context, box *provider.Box, res *boxResources) error {
+func (p *podmanProvider) destroyContainer(ctx context.Context, req provider.Request, res *boxResources) error {
+	box := req.Box
 	if err := p.checkVolumesFree(ctx, box, res); err != nil {
 		return err
 	}
 
 	if c := res.container; c != nil {
+		req.Step("Deleting container")
+
 		if c.running() {
 			p.logout(ctx, box, c, res)
 		}
 
-		p.log.Info("removing the box's container", "name", box.Name)
+		p.log.Debug("removing the box's container", "name", box.Name)
 
 		if err := p.engine.removeContainer(ctx, c.id); err != nil {
 			return fmt.Errorf("removing container %s: %w", c.name, err)
@@ -1011,6 +1037,10 @@ func (p *podmanProvider) destroyContainer(ctx context.Context, box *provider.Box
 
 	delete(box.Resources, KeyContainerID)
 	box.VMID, box.Status = "", provider.StatusIncomplete
+
+	if res.homeVolume != nil || res.tailscaleVolume != nil {
+		req.Step("Deleting volumes")
+	}
 
 	for _, v := range []struct {
 		key string
@@ -1037,8 +1067,12 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 		return err
 	}
 
-	if err := p.destroyContainer(ctx, box, res); err != nil {
+	if err := p.destroyContainer(ctx, req, res); err != nil {
 		return err
+	}
+
+	if len(res.builds) > 0 {
+		req.Step("Cleaning up container images")
 	}
 
 	for _, img := range res.builds {
@@ -1057,6 +1091,8 @@ func (p *podmanProvider) Delete(ctx context.Context, req provider.Request) error
 	box.Image = ""
 
 	if res.network != nil {
+		req.Step("Deleting network")
+
 		if err := p.engine.removeNetwork(ctx, res.network.name); err != nil {
 			return fmt.Errorf("removing network %s: %w", res.network.name, err)
 		}
