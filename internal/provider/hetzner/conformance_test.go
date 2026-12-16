@@ -13,30 +13,14 @@ import (
 func TestConformance(t *testing.T) {
 	t.Parallel()
 
-	providertest.Run(t, harness{})
+	providertest.Run(t, func(t *testing.T) (provider.Provider, providertest.Cloud) {
+		return newTestProvider(t)
+	})
 }
 
-// harness runs the conformance suite against the fake Hetzner API.
-type harness struct{}
+func (f *fakeAPI) Config() provider.Config { return defaultConfig() }
 
-func (harness) New(t *testing.T) (provider.Provider, providertest.Cloud) {
-	t.Helper()
-
-	p, api := newTestProvider(t)
-
-	return p, &cloud{api: api}
-}
-
-// cloud is the fake Hetzner API, as the conformance suite sees it.
-type cloud struct {
-	api *fakeAPI
-}
-
-func (c *cloud) Config() provider.Config {
-	return &Config{ServerType: DefaultServerType, Location: DefaultLocation, Image: DefaultImage}
-}
-
-func (c *cloud) InvalidRebuilds() map[string]provider.Config {
+func (f *fakeAPI) InvalidRebuilds() map[string]provider.Config {
 	explicit := func(serverType, location, image string) *Config {
 		return &Config{
 			ServerType: serverType, ServerTypeSet: true,
@@ -58,151 +42,96 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 	}
 }
 
-func (c *cloud) Writes() int { return c.api.writeCount() }
+func (f *fakeAPI) Writes() int { return f.writeCount() }
 
-// relabelLocked calls fn with the labels of every resource labeled as the
-// box name's, and replaces them with what it returns. c.api.mu must be held.
-func (c *cloud) relabelLocked(name string, fn func(map[string]string) map[string]string) {
-	ours := func(labels map[string]string) bool {
-		return labels[provider.LabelManaged] == "true" && labels[provider.LabelBox] == name
+func (f *fakeAPI) VisitLabels(visit func(map[string]string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	for _, s := range f.servers {
+		visit(s.Labels)
 	}
 
-	for _, s := range c.api.servers {
-		if ours(s.Labels) {
-			s.Labels = fn(s.Labels)
-		}
+	for _, k := range f.sshKeys {
+		visit(k.Labels)
 	}
 
-	for _, k := range c.api.sshKeys {
-		if ours(k.Labels) {
-			k.Labels = fn(k.Labels)
-		}
-	}
-
-	for _, fw := range c.api.firewalls {
-		if ours(fw.Labels) {
-			fw.Labels = fn(fw.Labels)
-		}
+	for _, fw := range f.firewalls {
+		visit(fw.Labels)
 	}
 }
 
-// boxServerLocked returns the server labeled as the box name's, failing the test
-// if there is none. c.api.mu must be held.
-func (c *cloud) boxServerLocked(t *testing.T, name string) *schema.Server {
-	t.Helper()
-
-	for _, s := range c.api.servers {
+func (f *fakeAPI) boxServerLocked(name string) *schema.Server {
+	for _, s := range f.servers {
 		if provider.OwnedBy(s.Labels, name) {
 			return s
 		}
 	}
 
-	t.Fatalf("box %s has no server", name)
-
 	return nil
 }
 
-func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
-	t.Helper()
+func (f *fakeAPI) VM(name string) providertest.VMState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
-
-	for _, s := range c.api.servers {
-		if !provider.OwnedBy(s.Labels, name) {
-			continue
-		}
-
-		if s.Status == "off" {
-			return providertest.VMStopped
-		}
-
+	switch s := f.boxServerLocked(name); {
+	case s == nil:
+		return providertest.VMAbsent
+	case s.Status == "off":
+		return providertest.VMStopped
+	default:
 		return providertest.VMRunning
 	}
-
-	return providertest.VMAbsent
 }
 
-func (c *cloud) HasResources(t *testing.T, name string) bool {
+func (f *fakeAPI) mustServerLocked(t *testing.T, name string) *schema.Server {
 	t.Helper()
 
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
-
-	found := false
-
-	c.relabelLocked(name, func(labels map[string]string) map[string]string {
-		found = true
-
-		return labels
-	})
-
-	return found
-}
-
-func (c *cloud) StopVM(t *testing.T, name string) {
-	t.Helper()
-
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
-
-	c.boxServerLocked(t, name).Status = "off"
-}
-
-func (c *cloud) DeleteVM(t *testing.T, name string) {
-	t.Helper()
-
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
-
-	id := c.boxServerLocked(t, name).ID
-
-	for _, fw := range c.api.firewalls {
-		c.api.detachLocked(fw, id)
+	s := f.boxServerLocked(name)
+	if s == nil {
+		t.Fatalf("box %s has no server", name)
 	}
 
-	delete(c.api.servers, id)
+	return s
 }
 
-func (c *cloud) GiveAway(t *testing.T, name string) {
+func (f *fakeAPI) StopVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.relabelLocked(name, func(labels map[string]string) map[string]string {
-		out := maps.Clone(labels)
-		out[provider.LabelBox] = "someone-else"
-
-		return out
-	})
+	f.mustServerLocked(t, name).Status = "off"
 }
 
-func (c *cloud) MakeLegacy(t *testing.T, name string) {
+func (f *fakeAPI) DeleteVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.relabelLocked(name, func(map[string]string) map[string]string {
-		return map[string]string{provider.LabelManaged: "true", provider.LabelBox: name, "codebox-key": "0123456789abcdef"}
-	})
+	id := f.mustServerLocked(t, name).ID
+
+	for _, fw := range f.firewalls {
+		f.detachLocked(fw, id)
+	}
+
+	delete(f.servers, id)
 }
 
-func (c *cloud) Duplicate(t *testing.T, name string) {
+func (f *fakeAPI) Duplicate(t *testing.T, name string) {
 	t.Helper()
 
-	c.api.mu.Lock()
-	defer c.api.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	labels := c.boxServerLocked(t, name).Labels
-	c.api.addServerLocked(name+"-copy", "running", maps.Clone(labels))
+	labels := f.mustServerLocked(t, name).Labels
+	f.addServerLocked(name+"-copy", "running", maps.Clone(labels))
 }
 
-func (c *cloud) Occupy(t *testing.T, name string) bool {
-	t.Helper()
-
-	c.api.addServer(name, "running", map[string]string{"owner": "someone"})
+func (f *fakeAPI) Occupy(name string) bool {
+	f.addServer(name, "running", map[string]string{"owner": "someone"})
 
 	return true
 }

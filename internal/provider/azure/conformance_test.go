@@ -11,30 +11,21 @@ import (
 func TestConformance(t *testing.T) {
 	t.Parallel()
 
-	providertest.Run(t, harness{})
+	providertest.Run(t, func(t *testing.T) (provider.Provider, providertest.Cloud) {
+		return newTestProvider(t)
+	})
 }
 
-// harness runs the conformance suite against the fake Azure.
-type harness struct{}
+func (f *fakeAzure) Config() provider.Config { return defaultConfig() }
 
-func (harness) New(t *testing.T) (provider.Provider, providertest.Cloud) {
-	t.Helper()
+func (f *fakeAzure) InvalidRebuilds() map[string]provider.Config {
+	size := func(name string) *Config {
+		cfg := defaultConfig()
+		cfg.VMSize, cfg.VMSizeSet = name, true
 
-	p, f := newTestProvider(t)
+		return cfg
+	}
 
-	return p, &cloud{f: f}
-}
-
-// cloud is the fake Azure, as the conformance suite sees it.
-type cloud struct {
-	f *fakeAzure
-}
-
-func (c *cloud) Config() provider.Config {
-	return &Config{VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription}
-}
-
-func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 	return map[string]provider.Config{
 		"another region": &Config{
 			VMSize: DefaultVMSize, Location: "eastus", LocationSet: true, SubscriptionID: testSubscription,
@@ -42,78 +33,63 @@ func (c *cloud) InvalidRebuilds() map[string]provider.Config {
 		"another subscription": &Config{
 			VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: "00000000-0000-0000-0000-0000000000ff",
 		},
-		"no VM size": &Config{
-			VMSize: "", VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
-		},
-		"a VM size Azure does not have": &Config{
-			VMSize: "standard_d2ads_v9", VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
-		},
-		"a VM size not offered in the box's region": &Config{
-			VMSize: eastOnlyVMSize, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
-		},
-		"a VM size the subscription cannot use in the box's region": &Config{
-			VMSize: restrictedVMSize, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
-		},
-		"a SKU that is not a VM size": &Config{
-			VMSize: diskSKU, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
-		},
+		"no VM size":                                                size(""),
+		"a VM size Azure does not have":                             size("standard_d2ads_v9"),
+		"a VM size not offered in the box's region":                 size(eastOnlyVMSize),
+		"a VM size the subscription cannot use in the box's region": size(restrictedVMSize),
+		"a SKU that is not a VM size":                               size(diskSKU),
 		"an image the gallery does not have": &Config{
 			VMSize: DefaultVMSize, Location: DefaultLocation, SubscriptionID: testSubscription,
 			Image: "Fedora-Cloud-99-x64", ImageSet: true,
 		},
-		"a VM size that cannot boot the image": &Config{
-			VMSize: armVMSize, VMSizeSet: true, Location: DefaultLocation, SubscriptionID: testSubscription,
-		},
-		"another provider's configuration": struct{}{},
+		"a VM size that cannot boot the image": size(armVMSize),
+		"another provider's configuration":     struct{}{},
 	}
 }
 
-func (c *cloud) Writes() int { return c.f.writeCount() }
+func (f *fakeAzure) Writes() int { return f.writeCount() }
 
-// labeledAs reports whether tags mark a resource as the box name's, by this
-// codebox or an earlier one.
-func labeledAs(tags map[string]*string, name string) bool {
-	box, ok := provider.BoxOf(tagsOf(tags))
+func (f *fakeAzure) VisitLabels(visit func(map[string]string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	return ok && box == name
-}
+	update := func(tags *map[string]*string) {
+		before := tagsOf(*tags)
+		labels := maps.Clone(before)
+		visit(labels)
 
-// relabelLocked replaces the tags of every resource labeled as the box
-// name's with what fn returns for them. c.f.mu must be held.
-func (c *cloud) relabelLocked(name string, fn func(map[string]string) map[string]string) {
-	relabel := func(tags *map[string]*string) {
-		if labeledAs(*tags, name) {
-			*tags = ptrTags(fn(tagsOf(*tags)))
+		if !maps.Equal(labels, before) {
+			*tags = ptrTags(labels)
 		}
 	}
 
-	for _, rg := range c.f.rgs {
-		relabel(&rg.Tags)
+	for _, rg := range f.rgs {
+		update(&rg.Tags)
 	}
 
-	for _, v := range c.f.vms {
-		relabel(&v.vm.Tags)
+	for _, v := range f.vms {
+		update(&v.vm.Tags)
 	}
 
-	for _, vnet := range c.f.vnets {
-		relabel(&vnet.Tags)
+	for _, vnet := range f.vnets {
+		update(&vnet.Tags)
 	}
 
-	for _, pip := range c.f.pips {
-		relabel(&pip.Tags)
+	for _, pip := range f.pips {
+		update(&pip.Tags)
 	}
 
-	for _, nic := range c.f.nics {
-		relabel(&nic.Tags)
+	for _, nic := range f.nics {
+		update(&nic.Tags)
 	}
 }
 
 // boxVMLocked returns the key of the VM labeled as the box name's, failing
-// the test if there is none. c.f.mu must be held.
-func (c *cloud) boxVMLocked(t *testing.T, name string) string {
+// the test if there is none. f.mu must be held.
+func (f *fakeAzure) boxVMLocked(t *testing.T, name string) string {
 	t.Helper()
 
-	for k, v := range c.f.vms {
+	for k, v := range f.vms {
 		if provider.OwnedBy(tagsOf(v.vm.Tags), name) {
 			return k
 		}
@@ -124,13 +100,11 @@ func (c *cloud) boxVMLocked(t *testing.T, name string) string {
 	return ""
 }
 
-func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
-	t.Helper()
+func (f *fakeAzure) VM(name string) providertest.VMState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
-
-	for _, v := range c.f.vms {
+	for _, v := range f.vms {
 		if !provider.OwnedBy(tagsOf(v.vm.Tags), name) {
 			continue
 		}
@@ -145,88 +119,40 @@ func (c *cloud) VM(t *testing.T, name string) providertest.VMState {
 	return providertest.VMAbsent
 }
 
-func (c *cloud) HasResources(t *testing.T, name string) bool {
-	t.Helper()
-
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
-
-	found := false
-
-	c.relabelLocked(name, func(tags map[string]string) map[string]string {
-		found = true
-
-		return tags
-	})
-
-	return found
-}
-
 // StopVM stops the box's VM as a shutdown from inside the guest does, which
 // leaves it allocated.
-func (c *cloud) StopVM(t *testing.T, name string) {
+func (f *fakeAzure) StopVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	c.f.vms[c.boxVMLocked(t, name)].powerState = "stopped"
+	f.vms[f.boxVMLocked(t, name)].powerState = "stopped"
 }
 
-func (c *cloud) DeleteVM(t *testing.T, name string) {
+func (f *fakeAzure) DeleteVM(t *testing.T, name string) {
 	t.Helper()
 
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	k := c.boxVMLocked(t, name)
-
-	delete(c.f.vms, k)
-	delete(c.f.disks, k+"_osdisk_1")
-}
-
-func (c *cloud) GiveAway(t *testing.T, name string) {
-	t.Helper()
-
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
-
-	c.relabelLocked(name, func(tags map[string]string) map[string]string {
-		out := maps.Clone(tags)
-		out[provider.LabelBox] = "someone-else"
-
-		return out
-	})
-}
-
-func (c *cloud) MakeLegacy(t *testing.T, name string) {
-	t.Helper()
-
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
-
-	c.relabelLocked(name, func(map[string]string) map[string]string {
-		return map[string]string{provider.LabelManaged: "true", provider.LabelBox: name, "codebox-key": "0123456789abcdef"}
-	})
+	k := f.boxVMLocked(t, name)
+	delete(f.vms, k)
+	delete(f.disks, k+"_osdisk_1")
 }
 
 // Duplicate makes a second VM tagged as the box's in its resource group, as
 // a rebuild of the box on two machines at once could.
-func (c *cloud) Duplicate(t *testing.T, name string) {
+func (f *fakeAzure) Duplicate(t *testing.T, name string) {
 	t.Helper()
 
-	c.f.mu.Lock()
-	defer c.f.mu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-	v := c.f.vms[c.boxVMLocked(t, name)]
-
-	c.f.addVMLocked(resourceGroupOf(*v.vm.ID), "codebox-copy", "running", tagsOf(v.vm.Tags))
+	v := f.vms[f.boxVMLocked(t, name)]
+	f.addVMLocked(resourceGroupOf(*v.vm.ID), "codebox-copy", "running", tagsOf(v.vm.Tags))
 }
 
 // Occupy reports that a box's create needs no name another resource could
 // have: its resource group and VM are given fresh ones.
-func (c *cloud) Occupy(t *testing.T, _ string) bool {
-	t.Helper()
-
-	return false
-}
+func (f *fakeAzure) Occupy(string) bool { return false }

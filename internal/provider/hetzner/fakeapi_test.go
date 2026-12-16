@@ -27,8 +27,7 @@ import (
 // format.
 //
 // It deliberately mirrors API behavior that matters to codebox, such as
-// name uniqueness, rejecting a firewall that is still applied to a server,
-// and rejecting a null rule list.
+// name uniqueness and refusing to delete a firewall still applied to a server.
 type fakeAPI struct {
 	t   *testing.T
 	srv *httptest.Server
@@ -41,27 +40,12 @@ type fakeAPI struct {
 	firewalls map[int64]*schema.Firewall
 	requests  []fakeRequest
 
-	// writes counts the requests received that change something, and
-	// onWrite, if set, is called as each arrives.
-	writes  int
-	onWrite func()
+	// writes counts the requests received that change something.
+	writes int
 
 	// hooks intercept requests by mux pattern, e.g. "POST /servers". A hook
 	// returns true when it has written a response itself.
 	hooks map[string]func(w http.ResponseWriter, r *http.Request) bool
-
-	// nextActionStatus is the status given to the next_actions of a server
-	// create. Empty means success.
-	nextActionStatus string
-
-	// pendingActions makes new successful actions start out running, so
-	// clients poll GET /actions for them. The fake does not answer those
-	// polls: a test using this hooks that route.
-	pendingActions bool
-
-	// createActionStatus, when set, gives firewall creates an action with
-	// this status, as the API does when it applies the rules at once.
-	createActionStatus string
 
 	// lingerAfterDelete is how many GETs a deleted server keeps answering
 	// before it disappears, mimicking asynchronous deletion.
@@ -78,10 +62,9 @@ type fakeAPI struct {
 	shutdownPolls int
 	shuttingDown  map[int64]int
 
-	// actions are the actions created, by ID, as GET /actions reports
-	// them. stuckCommands names commands whose actions never finish.
+	// A stalled shutdown action keeps the client polling GET /actions.
 	actions       map[int64]schema.Action
-	stuckCommands map[string]bool
+	stallShutdown bool
 
 	// pageSize is the most a list returns on a page, whatever the client
 	// asks for: small, so that every list is read across pages.
@@ -133,7 +116,7 @@ func newTestProvider(t *testing.T) (*hetznerProvider, *fakeAPI) {
 			statusDeadline:   time.Second,
 			gonePoll:         time.Millisecond,
 			goneDeadline:     time.Second,
-			shutdownDeadline: time.Second,
+			shutdownDeadline: 500 * time.Millisecond,
 		},
 	}
 
@@ -219,19 +202,12 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.requests = append(f.requests, fakeRequest{Pattern: pattern, Path: r.URL.Path, Body: body})
 
-	var onWrite func()
-
 	if r.Method != http.MethodGet {
 		f.writes++
-		onWrite = f.onWrite
 	}
 
 	hook := f.hooks[pattern]
 	f.mu.Unlock()
-
-	if onWrite != nil {
-		onWrite()
-	}
 
 	if hook != nil && hook(w, r) {
 		return
@@ -254,8 +230,8 @@ func (f *fakeAPI) routes() {
 	f.mux.HandleFunc("GET /firewalls/{id}", f.getFirewall)
 	f.mux.HandleFunc("PUT /firewalls/{id}", f.updateFirewall)
 	f.mux.HandleFunc("DELETE /firewalls/{id}", f.deleteFirewall)
-	f.mux.HandleFunc("POST /firewalls/{id}/actions/set_rules", f.setFirewallRules)
-	f.mux.HandleFunc("POST /firewalls/{id}/actions/apply_to_resources", f.applyFirewall)
+	// Record unexpected rule changes so the rebuild test can report them.
+	f.mux.HandleFunc("POST /firewalls/{id}/actions/set_rules", http.NotFound)
 	f.mux.HandleFunc("POST /firewalls/{id}/actions/remove_from_resources", f.removeFirewall)
 
 	f.mux.HandleFunc("GET /server_types", f.listServerTypes)
@@ -265,7 +241,6 @@ func (f *fakeAPI) routes() {
 	f.mux.HandleFunc("GET /servers", f.listServers)
 	f.mux.HandleFunc("POST /servers", f.createServer)
 	f.mux.HandleFunc("GET /servers/{id}", f.getServer)
-	f.mux.HandleFunc("PUT /servers/{id}", f.updateServer)
 	f.mux.HandleFunc("DELETE /servers/{id}", f.deleteServer)
 	f.mux.HandleFunc("POST /servers/{id}/actions/{action}", f.serverAction)
 }
@@ -284,31 +259,15 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 // selects reports whether labels match selector, as the API's label
-// selectors do: "k=v", "k==v", "k!=v", "k" and "!k", joined by commas, all
-// of which must match.
+// selectors do for the comma-separated key=value terms codebox sends.
 func selects(selector string, labels map[string]string) bool {
 	if selector == "" {
 		return true
 	}
 
-	for _, term := range strings.Split(selector, ",") {
-		var ok bool
-
-		switch k, v, found := strings.Cut(term, "!="); {
-		case found:
-			ok = labels[k] != v
-		case strings.Contains(term, "="):
-			k, v, _ := strings.Cut(strings.Replace(term, "==", "=", 1), "=")
-			got, has := labels[k]
-			ok = has && got == v
-		case strings.HasPrefix(term, "!"):
-			_, has := labels[term[1:]]
-			ok = !has
-		default:
-			_, ok = labels[term]
-		}
-
-		if !ok {
+	for term := range strings.SplitSeq(selector, ",") {
+		key, want, ok := strings.Cut(term, "=")
+		if got, present := labels[key]; !ok || !present || got != want {
 			return false
 		}
 	}
@@ -379,27 +338,19 @@ func (f *fakeAPI) newIDLocked() int64 {
 	return f.nextID
 }
 
-// newActionLocked returns a completed action. f.mu must be held.
-func (f *fakeAPI) newActionLocked(command, status string) schema.Action {
-	if status == "" {
-		status = "success"
-	}
-
+// Actions complete immediately unless the test stalls one. f.mu must be held.
+func (f *fakeAPI) newActionLocked(command string) schema.Action {
 	now := time.Now()
 	a := schema.Action{
 		ID:       f.newIDLocked(),
-		Status:   status,
+		Status:   "success",
 		Command:  command,
 		Progress: 100,
 		Started:  now,
 		Finished: &now,
 	}
 
-	if status == "error" {
-		a.Error = &schema.ActionError{Code: "action_failed", Message: "injected action failure"}
-	}
-
-	if (f.pendingActions || f.stuckCommands[command]) && status == "success" {
+	if command == "shutdown" && f.stallShutdown {
 		a.Status = "running"
 		a.Progress = 0
 		a.Finished = nil
@@ -688,16 +639,8 @@ func (f *fakeAPI) createFirewall(w http.ResponseWriter, r *http.Request) {
 
 	id := f.addFirewall(req.Name, labels, rulesFromRequest(req.Rules))
 
-	f.mu.Lock()
-	fw := *f.firewalls[id]
-
-	actions := []schema.Action{}
-	if f.createActionStatus != "" {
-		actions = append(actions, f.newActionLocked("set_firewall_rules", f.createActionStatus))
-	}
-	f.mu.Unlock()
-
-	writeJSON(w, http.StatusCreated, schema.FirewallCreateResponse{Firewall: fw, Actions: actions})
+	fw, _ := f.firewall(id)
+	writeJSON(w, http.StatusCreated, schema.FirewallCreateResponse{Firewall: fw})
 }
 
 func (f *fakeAPI) getFirewall(w http.ResponseWriter, r *http.Request) {
@@ -733,75 +676,6 @@ func (f *fakeAPI) deleteFirewall(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (f *fakeAPI) setFirewallRules(w http.ResponseWriter, r *http.Request) {
-	id := pathID(r)
-
-	// The real API rejects a null rule list; an empty list is how all rules
-	// are removed. Check the raw body, since a decoded nil slice and an empty
-	// one are indistinguishable.
-	var raw map[string]json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
-		return
-	}
-
-	rulesJSON, ok := raw["rules"]
-	if !ok || string(rulesJSON) == "null" {
-		writeError(w, http.StatusBadRequest, "invalid_input", "invalid input in field 'rules'")
-		return
-	}
-
-	var rules []schema.FirewallRuleRequest
-	if err := json.Unmarshal(rulesJSON, &rules); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
-		return
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	fw, ok := f.firewalls[id]
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "firewall not found")
-		return
-	}
-
-	fw.Rules = rulesFromRequest(rules)
-
-	writeJSON(w, http.StatusCreated, schema.FirewallActionSetRulesResponse{
-		Actions: []schema.Action{f.newActionLocked("set_firewall_rules", "")},
-	})
-}
-
-func (f *fakeAPI) applyFirewall(w http.ResponseWriter, r *http.Request) {
-	id := pathID(r)
-
-	var req schema.FirewallActionApplyToResourcesRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_input", err.Error())
-		return
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	fw, ok := f.firewalls[id]
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "firewall not found")
-		return
-	}
-
-	for _, res := range req.ApplyTo {
-		if res.Server != nil {
-			f.attachLocked(fw, res.Server.ID)
-		}
-	}
-
-	writeJSON(w, http.StatusCreated, schema.FirewallActionApplyToResourcesResponse{
-		Actions: []schema.Action{f.newActionLocked("apply_firewall", "")},
-	})
-}
-
 func (f *fakeAPI) removeFirewall(w http.ResponseWriter, r *http.Request) {
 	id := pathID(r)
 
@@ -827,7 +701,7 @@ func (f *fakeAPI) removeFirewall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, schema.FirewallActionRemoveFromResourcesResponse{
-		Actions: []schema.Action{f.newActionLocked("remove_firewall", "")},
+		Actions: []schema.Action{f.newActionLocked("remove_firewall")},
 	})
 }
 
@@ -1029,28 +903,6 @@ func (f *fakeAPI) serverViewLocked(s *schema.Server) schema.Server {
 	return out
 }
 
-func (f *fakeAPI) updateServer(w http.ResponseWriter, r *http.Request) {
-	labels, ok := labelsUpdate(w, r)
-	if !ok {
-		return
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	s, found := f.servers[pathID(r)]
-	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "server not found")
-		return
-	}
-
-	if labels != nil {
-		s.Labels = labels
-	}
-
-	writeJSON(w, http.StatusOK, schema.ServerUpdateResponse{Server: f.serverViewLocked(s)})
-}
-
 func (f *fakeAPI) createServer(w http.ResponseWriter, r *http.Request) {
 	var req schema.ServerCreateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1086,8 +938,8 @@ func (f *fakeAPI) createServer(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusCreated, schema.ServerCreateResponse{
 		Server:      f.serverViewLocked(f.servers[id]),
-		Action:      f.newActionLocked("create_server", ""),
-		NextActions: []schema.Action{f.newActionLocked("start_server", f.nextActionStatus)},
+		Action:      f.newActionLocked("create_server"),
+		NextActions: []schema.Action{f.newActionLocked("start_server")},
 	})
 }
 
@@ -1152,7 +1004,7 @@ func (f *fakeAPI) deleteServer(w http.ResponseWriter, r *http.Request) {
 		delete(f.servers, id)
 	}
 
-	writeJSON(w, http.StatusOK, schema.ServerDeleteResponse{Action: f.newActionLocked("delete_server", "")})
+	writeJSON(w, http.StatusOK, schema.ServerDeleteResponse{Action: f.newActionLocked("delete_server")})
 }
 
 func (f *fakeAPI) serverAction(w http.ResponseWriter, r *http.Request) {
@@ -1188,7 +1040,7 @@ func (f *fakeAPI) serverAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, schema.ServerActionPoweronResponse{
-		Action: f.newActionLocked(r.PathValue("action"), ""),
+		Action: f.newActionLocked(r.PathValue("action")),
 	})
 }
 

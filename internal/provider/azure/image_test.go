@@ -182,7 +182,8 @@ func TestUp_FitsTheVMToItsSizeAndImage(t *testing.T) {
 			size: DefaultVMSize, image: strings.ToLower(DefaultImage), imageSet: true,
 			wantController: armcompute.DiskControllerTypesNVMe, wantAccelNet: true,
 		},
-		"a size with SCSI alone": {size: scsiVMSize, wantAccelNet: true},
+		"a size with SCSI alone":                {size: scsiVMSize, wantAccelNet: true},
+		"a size without accelerated networking": {size: gen1VMSize, image: bareImage, imageSet: true},
 		"an Arm64 size and image": {
 			size: armVMSize, image: armImage, imageSet: true,
 			wantController: armcompute.DiskControllerTypesNVMe, wantAccelNet: true,
@@ -241,7 +242,14 @@ func TestUp_FitsTheVMToItsSizeAndImage(t *testing.T) {
 			}
 
 			rg, vmName := where(req.Box)
-			storage := f.model(t, rg, vmName).Properties.StorageProfile
+			vm := f.model(t, rg, vmName)
+			storage := vm.Properties.StorageProfile
+
+			wantNIC := armID(rg, "Microsoft.Network/networkInterfaces", resourceName)
+			if net := vm.Properties.NetworkProfile; net == nil || len(net.NetworkInterfaces) != 1 ||
+				net.NetworkInterfaces[0] == nil || deref(net.NetworkInterfaces[0].ID) != wantNIC {
+				t.Errorf("VM should attach the NIC created for this box: %s", wantNIC)
+			}
 
 			var controller armcompute.DiskControllerTypes
 			if storage.DiskControllerType != nil {
