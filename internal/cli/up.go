@@ -69,9 +69,8 @@ var errNamesake = errors.New("a machine on the tailnet has the box's hostname")
 
 // upRun is one 'codebox up'.
 type upRun struct {
-	cmd     *cobra.Command
+	lifecycle
 	dataDir string
-	log     *slog.Logger
 	name    string
 
 	// p is the box's provider, cfg its configuration, and box the box.
@@ -117,7 +116,10 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	u := &upRun{cmd: cmd, dataDir: dataDir, log: log, name: name, p: found.p, cfg: found.cfg, box: found.box}
+	u := &upRun{
+		lifecycle: lifecycle{cmd: cmd, log: log}, dataDir: dataDir, name: name,
+		p: found.p, cfg: found.cfg, box: found.box,
+	}
 
 	switch {
 	case found.box == nil:
@@ -129,6 +131,8 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	default:
 		err = u.resume(wait > 0)
 	}
+
+	u.end(err)
 
 	// The user declined, and confirm said so.
 	if errors.Is(err, errAborted) {
@@ -183,7 +187,12 @@ func (u *upRun) finishCreate() error {
 	fresh := u.box == nil
 	if fresh {
 		u.box = &provider.Box{Name: u.name, Provider: u.p.Name()}
+		u.heading("Creating", u.box, u.cfg)
+	} else {
+		u.heading("Finishing setup for", u.box, u.cfg)
 	}
+
+	u.step("Checking prerequisites")
 
 	req, err := u.createRequest()
 	if err != nil {
@@ -192,12 +201,6 @@ func (u *upRun) finishCreate() error {
 
 	if u.exclude, err = namesakes(u.cmd.Context(), u.name, fresh && !boolFlag(u.cmd, "new")); err != nil {
 		return err
-	}
-
-	if fresh {
-		u.log.Info("Creating "+u.name+" on "+u.p.Name(), "name", u.name, "provider", u.p.Name())
-	} else {
-		u.log.Info("Finishing setup for "+u.name, "name", u.name, "profile", u.box.Profile)
 	}
 
 	return u.up(req)
@@ -210,6 +213,9 @@ func (u *upRun) finishCreate() error {
 // A typo in --profile or a missing TAILSCALE_AUTHKEY thus fails before
 // anything on the disk is lost.
 func (u *upRun) recreate() error {
+	u.heading("Recreating", u.box, u.cfg)
+	u.step("Checking prerequisites")
+
 	req, err := u.createRequest()
 	if err != nil {
 		return fmt.Errorf("recreate: %w; nothing was destroyed", err)
@@ -225,9 +231,11 @@ func (u *upRun) recreate() error {
 		return fmt.Errorf("recreate: %w; nothing was destroyed", err)
 	}
 
+	u.end(nil)
+
 	ok, err := confirm(u.cmd, fmt.Sprintf(
-		"Recreate codebox %q? Its VM and boot disk will be destroyed, with anything on them "+
-			"that is not saved elsewhere.", u.name))
+		"Recreate box %q? This deletes the current virtual machine or container and all data on its disk or volumes. "+
+			"This cannot be undone.", u.name))
 	if err != nil {
 		return err
 	}
@@ -236,11 +244,13 @@ func (u *upRun) recreate() error {
 		return errAborted
 	}
 
-	u.log.Info("Rebuilding "+u.name, "name", u.name)
+	u.step("Checking existing resources")
 
 	if err := u.p.DestroyVM(u.cmd.Context(), req); err != nil {
-		return fmt.Errorf("recreate: deleting VM: %w", explainRefusal(u.name, err))
+		return fmt.Errorf("recreate: removing the existing machine: %w", explainRefusal(u.name, err))
 	}
+
+	u.step("Preparing replacement")
 
 	return u.up(req)
 }
@@ -249,6 +259,14 @@ func (u *upRun) recreate() error {
 // cloud-init: those apply only to creating a VM, and a provider that finds
 // the VM gone asks for them with ErrNeedsCreate.
 func (u *upRun) resume(wait bool) error {
+	action := "Starting"
+	if u.box.Status == provider.StatusUp {
+		action = "Checking"
+	}
+
+	u.heading(action, u.box, nil)
+	u.step("Checking prerequisites")
+
 	if u.cmd.Flags().Changed("profile") && stringFlag(u.cmd, "profile") != u.box.Profile {
 		return fmt.Errorf("--profile applies only when a box is created, and %q already exists with a different setting; "+
 			"add --recreate to the command to rebuild it with the new one", u.name)
@@ -263,7 +281,7 @@ func (u *upRun) resume(wait bool) error {
 		}
 	}
 
-	req := provider.Request{Box: u.box, Config: u.cfg}
+	req := provider.Request{Box: u.box, Config: u.cfg, Progress: u.step}
 
 	u.log.Debug("calling provider.Up", "provider", u.p.Name(), "name", u.name)
 
@@ -281,7 +299,8 @@ func (u *upRun) resume(wait bool) error {
 	}
 
 	if errors.Is(err, provider.ErrNeedsCreate) {
-		u.log.Warn("the box's VM is gone; creating a new one", "name", u.name)
+		u.end(nil)
+		u.log.Warn("the box is missing resources; creating them again", "name", u.name)
 
 		return u.finishCreate()
 	}
@@ -342,6 +361,21 @@ func (u *upRun) finish(timeout time.Duration) error {
 
 	if status == provider.StatusUp && setupErr == nil {
 		status = out.Success(status)
+	}
+
+	if out.Interactive() {
+		detail := out.Dim("Readiness not checked")
+		if host != "" {
+			detail = fromBox([]byte(host))
+		}
+
+		if setupErr != nil {
+			detail += "  " + out.Failure("Setup failed")
+		}
+
+		_, err := fmt.Fprintf(out, "%s is %s.  %s\n", out.Bold(u.name), status, detail)
+
+		return errors.Join(err, setupErr)
 	}
 
 	_, err := fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\n",
@@ -426,5 +460,5 @@ func (u *upRun) createRequest() (provider.Request, error) {
 		u.log.Debug("using box profile", "profile", u.box.Profile, "packages", in.Packages)
 	}
 
-	return provider.Request{Box: u.box, Config: u.cfg, Create: in}, nil
+	return provider.Request{Box: u.box, Config: u.cfg, Create: in, Progress: u.step}, nil
 }

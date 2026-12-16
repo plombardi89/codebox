@@ -107,7 +107,8 @@ func (h *hetznerProvider) resumeServer(
 		hcloud.ServerStatusRebuilding:
 		// Transient states settle on their own. Waiting is far friendlier
 		// than failing a command the user will simply retry.
-		h.log.Info("waiting for server to settle", "name", box.Name, "status", server.Status)
+		req.Step("Waiting for virtual machine")
+		h.log.Debug("waiting for server to settle", "name", box.Name, "status", server.Status)
 
 		var err error
 
@@ -135,6 +136,8 @@ func (h *hetznerProvider) resumeServer(
 	case hcloud.ServerStatusOff:
 		// Also reached when a server that was stopping settles: an 'up'
 		// issued right after a 'down' must still start it.
+		req.Step("Starting virtual machine")
+
 		if err := h.powerOn(ctx, client, box, server); err != nil {
 			return err
 		}
@@ -150,7 +153,7 @@ func (h *hetznerProvider) resumeServer(
 
 // powerOn starts a stopped server.
 func (h *hetznerProvider) powerOn(ctx context.Context, client *hcloud.Client, box *provider.Box, server *hcloud.Server) error {
-	h.log.Info("powering on server", "name", box.Name)
+	h.log.Debug("powering on server", "name", box.Name)
 
 	action, _, err := client.Server.Poweron(ctx, server)
 	if err != nil {
@@ -271,13 +274,17 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 	serverType, location, image := settings.serverType.Name, settings.location.Name, settings.image.Name
 	labels := boxLabels(box, serverType, location)
 
-	h.log.Info("creating the box's server", "name", box.Name, "type", serverType, "location", location,
+	h.log.Debug("creating the box's server", "name", box.Name, "type", serverType, "location", location,
 		"image", image, "settings_from", settingsSource(req))
 
 	// What survives of the box says what it is created with, from the
 	// start.
 	if err := relabel(ctx, client, res, labels); err != nil {
 		return err
+	}
+
+	if res.sshKey == nil {
+		req.Step("Creating SSH key")
 	}
 
 	sshKey, err := h.ensureSSHKey(ctx, client, box, res.sshKey, labels)
@@ -287,10 +294,16 @@ func (h *hetznerProvider) create(ctx context.Context, client *hcloud.Client, req
 
 	// Create the firewall before the server and attach it at creation time,
 	// so there is no window in which the box is reachable without one.
+	if res.firewall == nil {
+		req.Step("Creating firewall")
+	}
+
 	fw, err := h.ensureFirewall(ctx, client, box, res.firewall, labels)
 	if err != nil {
 		return err
 	}
+
+	req.Step("Creating virtual machine")
 
 	result, _, err := client.Server.Create(ctx, hcloud.ServerCreateOpts{
 		Name:       box.Name,
@@ -450,7 +463,7 @@ func (h *hetznerProvider) ensureSSHKey(
 	}
 
 	name := boxname.HostPrefix + box.Name
-	h.log.Info("creating SSH key", "name", name)
+	h.log.Debug("creating SSH key", "name", name)
 
 	key, _, err = client.SSHKey.Create(ctx, hcloud.SSHKeyCreateOpts{Name: name, PublicKey: pub, Labels: labels})
 	if err != nil {
@@ -472,7 +485,7 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 
 	server := res.server
 	if server == nil {
-		h.log.Info("the box has no server, so there is nothing to stop", "name", box.Name)
+		h.log.Debug("the box has no server, so there is nothing to stop", "name", box.Name)
 
 		box.VMID, box.Status = "", provider.StatusIncomplete
 
@@ -482,9 +495,13 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 	// 'codebox down' is safe to repeat, so a server that is already off is
 	// only reported as such.
 	if server.Status == hcloud.ServerStatusOff {
-		h.log.Info("server is already off", "name", box.Name)
-	} else if err := h.shutDown(ctx, client, box, server); err != nil {
-		return err
+		h.log.Debug("server is already off", "name", box.Name)
+	} else {
+		req.Step("Stopping virtual machine")
+
+		if err := h.shutDown(ctx, client, box, server); err != nil {
+			return err
+		}
 	}
 
 	box.Status = provider.StatusDown
@@ -507,7 +524,7 @@ func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error 
 // guest may have stopped just then. The caller's own cancellation is not the
 // time running out, and stops 'down' without cutting the power.
 func (h *hetznerProvider) shutDown(ctx context.Context, client *hcloud.Client, box *provider.Box, server *hcloud.Server) error {
-	h.log.Info("shutting down server", "name", box.Name)
+	h.log.Debug("shutting down server", "name", box.Name)
 
 	grace, cancel := context.WithTimeout(ctx, h.timing.shutdownDeadline)
 	defer cancel()
@@ -605,6 +622,10 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 		return err
 	}
 
+	if res.server != nil {
+		req.Step("Deleting virtual machine and disk")
+	}
+
 	if err := h.deleteServer(ctx, client, box, res.server); err != nil {
 		return err
 	}
@@ -623,7 +644,10 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	}
 
 	var serverID int64
+
 	if res.server != nil {
+		req.Step("Deleting virtual machine")
+
 		serverID = res.server.ID
 	}
 
@@ -634,6 +658,10 @@ func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) erro
 	// The SSH key and firewall outlive the server. A failure to remove
 	// either is returned rather than logged, so the user knows the box is
 	// not gone, and 'rm' again finishes it.
+	if res.sshKey != nil || res.firewall != nil {
+		req.Step("Cleaning up remaining resources")
+	}
+
 	var errs []error
 
 	if err := h.deleteSSHKey(ctx, client, box, res.sshKey); err != nil {
@@ -657,9 +685,9 @@ func (h *hetznerProvider) deleteServer(
 	ctx context.Context, client *hcloud.Client, box *provider.Box, server *hcloud.Server,
 ) error {
 	if server == nil {
-		h.log.Info("no server to delete", "name", box.Name)
+		h.log.Debug("no server to delete", "name", box.Name)
 	} else {
-		h.log.Info("deleting server", "name", box.Name)
+		h.log.Debug("deleting server", "name", box.Name)
 
 		result, _, err := client.Server.DeleteWithResult(ctx, server)
 		if err != nil {
@@ -702,7 +730,7 @@ func (h *hetznerProvider) deleteSSHKey(
 			return fmt.Errorf("SSH key %s of box %q is no longer labeled as the box's: %w; not deleting it",
 				sshKey.Name, box.Name, provider.ErrNotOwned)
 		default:
-			h.log.Info("deleting SSH key", "ssh_key_id", sshKey.ID)
+			h.log.Debug("deleting SSH key", "ssh_key_id", sshKey.ID)
 
 			if _, err := client.SSHKey.Delete(ctx, current); err != nil {
 				return fmt.Errorf("deleting SSH key %d: %w", sshKey.ID, err)

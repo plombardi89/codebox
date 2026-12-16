@@ -51,20 +51,16 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	// The provider is asked even for a box that is stopped: a status of
 	// "stopped" does not say whether the VM is still billed, as an Azure VM
 	// stopped from inside the guest stays allocated. Down is idempotent.
-	log.Debug("stopping box", "name", name)
-
-	stopSyncSessions(cmd, dataDir, name, log)
-
-	if _, err := fmt.Fprintf(cmd.ErrOrStderr(),
-		"Stopping %s; this can take a minute...\n", name); err != nil {
-		return err
-	}
-
-	if err := found.p.Down(cmd.Context(), provider.Request{Box: found.box, Config: found.cfg}); err != nil {
+	l := lifecycle{cmd: cmd, log: log}
+	if err := l.shutdown("Stopping", dataDir, found, found.p.Down); err != nil {
 		return fmt.Errorf("stopping box: %w", explainRefusal(name, err))
 	}
 
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "codebox %s stopped\n", name)
+	if found.box.Status == provider.StatusIncomplete {
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s is incomplete. Nothing to stop.\n", name)
 
-	return err
+		return err
+	}
+
+	return lifecycleResult(cmd, name, "stopped")
 }

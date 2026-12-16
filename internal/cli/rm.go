@@ -65,7 +65,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	prompt := fmt.Sprintf("Delete codebox %q, a %s box (%s), and all of its resources?", name, found.p.Name(),
+	prompt := fmt.Sprintf("Delete box %q on %s (%s) and all of its resources?", name, providerName(found.p.Name()),
 		describeResources(found.box))
 
 	if w, ok := found.p.(provider.DeleteWarner); ok {
@@ -80,18 +80,8 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	// Terminate file sync sessions first: left running they retry against a
-	// host that is about to disappear.
-	stopSyncSessions(cmd, dataDir, name, log)
-
-	log.Debug("deleting box", "name", name)
-
-	if _, err := fmt.Fprintf(cmd.ErrOrStderr(),
-		"Deleting %s; this can take several minutes...\n", name); err != nil {
-		return err
-	}
-
-	if err := found.p.Delete(cmd.Context(), provider.Request{Box: found.box, Config: found.cfg}); err != nil {
+	l := lifecycle{cmd: cmd, log: log}
+	if err := l.shutdown("Deleting", dataDir, found, found.p.Delete); err != nil {
 		return fmt.Errorf("deleting box: %w; running the command again deletes what is left of box %q",
 			explainRefusal(name, err), name)
 	}
@@ -100,7 +90,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		log.Warn("could not remove the box's SSH config entry", "error", err)
 	}
 
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Deleted codebox %s.\n", name); err != nil {
+	if err := lifecycleResult(cmd, name, "deleted"); err != nil {
 		return err
 	}
 
@@ -155,10 +145,10 @@ func reportMachineLeft(cmd *cobra.Command, name string, log *slog.Logger) error 
 		return nil
 	}
 
-	_, err = fmt.Fprintf(cmd.ErrOrStderr(), "The tailnet still lists machines with the box's hostname and tag "+
-		"(%s), most likely the box's own: remove them in the Tailscale admin console, %s, unless one is another "+
-		"account's box of the same name. Until they are gone, 'codebox up %s' creates a box of that name only "+
-		"with --new.\n", strings.Join(left, ", "), adminConsole, name)
+	_, err = fmt.Fprintf(cmd.ErrOrStderr(), "Tailscale still lists machines matching this box: %s.\n"+
+		"Remove only this box's machines in the Tailscale admin console: %s\n"+
+		"To reuse the name while a matching machine is listed, run 'codebox up %s --new'.\n",
+		strings.Join(left, ", "), adminConsole, name)
 
 	return err
 }

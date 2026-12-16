@@ -229,7 +229,7 @@ func (p *podmanProvider) createNetwork(ctx context.Context, name string, labels 
 			return err
 		}
 
-		p.log.Info("creating the box's podman network", "network", name, "subnet", subnet)
+		p.log.Debug("creating the box's podman network", "network", name, "subnet", subnet)
 
 		if lastErr = p.engine.createNetwork(ctx, boxNetwork(name, subnet, labels)); lastErr == nil {
 			return nil

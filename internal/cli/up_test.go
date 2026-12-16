@@ -456,6 +456,39 @@ func TestUp_NewBox(t *testing.T) {
 	}
 }
 
+func TestUp_RedirectedProgress(t *testing.T) {
+	t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+	for _, verbose := range []bool{false, true} {
+		env := newTestEnv(t)
+		env.provider.onCreate = func(req provider.Request) error {
+			req.Step("Creating network")
+
+			return nil
+		}
+
+		args := []string{"up", "mybox", "--wait", "0"}
+		if verbose {
+			args = append(args, "--verbose")
+		}
+
+		if err := env.run(args...); err != nil {
+			t.Fatal(err)
+		}
+
+		if out := env.out.String(); out != "Name:     mybox\nProvider: hetzner\nStatus:   up\nHost:     -\n" {
+			t.Errorf("unexpected redirected result %q", out)
+		}
+
+		steps := env.errOut.String()
+		if strings.ContainsAny(steps, "\r\x1b") || strings.Contains(steps, testAuthKey) ||
+			!strings.Contains(steps, "Creating network") || strings.Contains(steps, "Waiting for SSH") ||
+			strings.Contains(steps, "calling provider.Up") != verbose || strings.Contains(steps, "Creating mybox") == verbose {
+			t.Error("unexpected redirected progress or diagnostics", args)
+		}
+	}
+}
+
 // TestUp_PassesTheAuthKeyThrough: codebox treats the key as opaque and hands
 // it to the box.
 func TestUp_PassesTheAuthKeyThrough(t *testing.T) {

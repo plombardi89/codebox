@@ -6,7 +6,7 @@ Every command has `--help`, which lists all of its flags. This page covers what 
 
 Codebox writes results to standard output and progress, warnings and errors to standard error. `codebox ls --json` and `codebox ssh mybox --manual` produce plain output even in a terminal.
 
-SSH and OpenCode waits show an elapsed timer on terminals with enough space. Redirected streams, CI and `TERM=dumb` get plain lines. Set `NO_COLOR=1` to turn off color, or use `--verbose` for timestamped diagnostics instead of animation.
+`up`, `down` and `rm` show the steps your provider runs. On terminals with enough space, each step shows elapsed time and ends with `done`, `failed` or `canceled`. SSH and OpenCode waits use the same display. Redirected streams, CI and `TERM=dumb` get plain lines. Set `NO_COLOR=1` to turn off color, or use `--verbose` for timestamped diagnostics instead of animation.
 
 ## Creating and starting boxes
 
