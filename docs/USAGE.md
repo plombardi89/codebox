@@ -21,7 +21,9 @@ codebox up mybox --wait 0                 # don't wait for the box to be ready
 
 A box's profile and settings, such as its size, apply only when the box is created. To change them, rebuild it with `--recreate`, with a fresh auth key. An Azure box's region can't change: create a new box instead.
 
-An interrupted or failed `up` can leave cloud resources behind, and billing: check `codebox ls`. An `incomplete` box has resources but no VM: run `codebox up` again to finish it, or `codebox rm` to delete it.
+An interrupted or failed `up` can leave billable resources behind. Check `codebox ls`. If the box is `incomplete`, run `codebox up mybox` again to finish setup or `codebox rm mybox` to delete it.
+
+On Azure, `down` deallocates the virtual machine and `rm` deletes the entire resource group. Both can take several minutes. If you interrupt `rm`, Azure may continue deleting resources. Check `codebox ls` before retrying.
 
 If a provider can't be reached, for example because its credentials expired, `up`, `down` and `rm` refuse to act in case that provider has a box with the same name. Pass `--provider` to choose the provider explicitly.
 

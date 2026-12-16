@@ -237,6 +237,16 @@ func TestFileSyncStart_MultipleSessions(t *testing.T) {
 	env.onTailnet()
 	fakeMutagen(t)
 
+	// Mutagen redraws startup on stderr, and session progress on stdout,
+	// even if both are pipes. A warning after startup must still be shown.
+	script := `#!/bin/sh
+printf '\rAttempting to start Mutagen daemon...    \r    \r\rStarted Mutagen daemon in background (terminate with "mutagen daemon stop")    \nWarning: slow connection\n' >&2
+printf '\rCreating session...\rmutagen %s\n' "$*"
+`
+	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "mutagen"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, verbose := range []bool{false, true} {
 		args := []string{"filesync", "start", "mybox", "one two:/home/dev/a", "three:/home/dev/b"}
 		if verbose {
@@ -252,6 +262,11 @@ func TestFileSyncStart_MultipleSessions(t *testing.T) {
 		}
 
 		progress := env.errOut.String()
+		if strings.Contains(progress, "Started Mutagen daemon") != verbose || strings.Contains(progress, "Attempting to start") != verbose ||
+			!strings.Contains(progress, "Warning: slow connection") {
+			t.Errorf("unexpected daemon diagnostics: %q", progress)
+		}
+
 		if strings.Contains(progress, "mutagen sync create") != verbose || !strings.Contains(progress, "Starting sync 2 of 2") ||
 			!strings.Contains(progress, "one two") || strings.ContainsAny(progress, "\r\x1b") {
 			t.Errorf("unexpected progress: %q", progress)

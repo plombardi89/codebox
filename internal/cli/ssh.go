@@ -56,6 +56,7 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
 	name := args[0]
 	manual := boolFlag(cmd, "manual")
+	userConfig := boolFlag(cmd, "user-ssh-config")
 
 	var sshPath string
 
@@ -68,12 +69,20 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		announceSession(cmd, log, "Connecting to", name)
 	}
 
-	target, err := prepareSSHTarget(cmd, dataDir, name, boolFlag(cmd, "user-ssh-config"), log)
+	target, err := prepareSSHTarget(cmd, dataDir, name, userConfig, log)
 	if err != nil {
 		return err
 	}
 
-	sshArgs := append([]string{"ssh"}, target.args()...)
+	// A script on stdin needs no terminal. Otherwise OpenSSH warns before
+	// declining to allocate one. Leave RequestTTY to the user's config and
+	// let a printed command decide when it is actually run.
+	sshArgs := []string{"ssh"}
+	if !manual && !userConfig && !isTerminal(cmd.InOrStdin()) {
+		sshArgs = append(sshArgs, "-T")
+	}
+
+	sshArgs = append(sshArgs, target.args()...)
 
 	log.Debug("SSH arguments", "args", strings.Join(sshArgs, " "))
 
