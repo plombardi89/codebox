@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/plombardi89/codebox/internal/boxsetup"
+	"github.com/plombardi89/codebox/internal/logging"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/tailnet"
@@ -109,7 +110,9 @@ func (e *testEnv) execute(args []string) error {
 	e.out.Reset()
 	e.errOut.Reset()
 
-	root := NewRootCommand(e.reg, discardLog(), new(slog.LevelVar))
+	var level slog.LevelVar
+
+	root := NewRootCommand(e.reg, logging.New(e.errOut, &level), &level)
 	root.SetIn(e.in)
 	root.SetOut(e.out)
 	root.SetErr(e.errOut)

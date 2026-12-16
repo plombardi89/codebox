@@ -9,9 +9,14 @@
 package logging
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
+
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // Placeholder replaces the value of any attribute considered sensitive.
@@ -62,20 +67,100 @@ func IsSensitiveKey(key string) bool {
 
 // redactAttr is the slog.HandlerOptions.ReplaceAttr hook that performs the
 // redaction described in the package comment.
-func redactAttr(_ []string, a slog.Attr) slog.Attr {
-	if IsSensitiveKey(a.Key) {
+func redactAttr(groups []string, a slog.Attr) slog.Attr {
+	if IsSensitiveKey(a.Key) || slices.ContainsFunc(groups, IsSensitiveKey) {
 		return slog.String(a.Key, Placeholder)
 	}
 
 	return a
 }
 
-// New returns a logger that writes to w at whatever level levelVar
-// currently holds. The caller retains the LevelVar so the level can be
-// changed after flag parsing (e.g. --verbose).
+// New writes concise messages by default. Enabling debug with --verbose
+// switches all records to timestamped diagnostics, including their fields.
 func New(w io.Writer, levelVar *slog.LevelVar) *slog.Logger {
-	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
+	out := terminal.New(w)
+	diagnostics := slog.NewTextHandler(out, &slog.HandlerOptions{
 		Level:       levelVar,
 		ReplaceAttr: redactAttr,
-	}))
+	})
+
+	return slog.New(handler{Handler: diagnostics, out: out})
+}
+
+type handler struct {
+	slog.Handler
+	out            *terminal.Output
+	subject, cause string
+	grouped        bool
+}
+
+func (h handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	for _, a := range attrs {
+		h.detail(a)
+	}
+
+	h.Handler = h.Handler.WithAttrs(attrs)
+
+	return h
+}
+
+// Keep the subject and cause of a warning. Resource IDs, diagnostic fields
+// and groups belong to the verbose log. Only inspect explicitly named fields.
+func (h *handler) detail(a slog.Attr) bool {
+	if h.grouped {
+		return false
+	}
+
+	switch a.Key {
+	case "name", "box", "service":
+		if v := a.Value.Resolve(); v.Kind() == slog.KindString {
+			h.subject = v.String()
+		}
+	case "error", "problem":
+		if v := a.Value.Resolve(); v.Kind() != slog.KindGroup {
+			h.cause = v.String()
+		}
+	}
+
+	return true
+}
+
+func (h handler) WithGroup(name string) slog.Handler {
+	h.Handler = h.Handler.WithGroup(name)
+	h.grouped = h.grouped || name != ""
+
+	return h
+}
+
+func (h handler) Handle(ctx context.Context, r slog.Record) error {
+	if h.Enabled(ctx, slog.LevelDebug) {
+		return h.Handler.Handle(ctx, r)
+	}
+
+	msg := r.Message
+	if msg != "" && msg[0] >= 'a' && msg[0] <= 'z' {
+		msg = strings.ToUpper(msg[:1]) + msg[1:]
+	}
+
+	prefix := "  "
+	if r.Level >= slog.LevelWarn {
+		prefix = h.out.Warning("Warning:") + " "
+		if r.Level >= slog.LevelError {
+			prefix = h.out.Failure("Error:") + " "
+		}
+
+		r.Attrs(h.detail)
+
+		if h.subject != "" {
+			msg = h.subject + ": " + msg
+		}
+
+		if h.cause != "" {
+			msg += ": " + h.cause
+		}
+	}
+
+	_, err := fmt.Fprintf(h.out, "%s%s\n", prefix, terminal.SafeText([]byte(msg)))
+
+	return err
 }

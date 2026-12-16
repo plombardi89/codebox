@@ -84,7 +84,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// host that is about to disappear.
 	stopSyncSessions(cmd, dataDir, name, log)
 
-	log.Info("deleting box", "name", name)
+	log.Debug("deleting box", "name", name)
 
 	if _, err := fmt.Fprintf(cmd.ErrOrStderr(),
 		"Deleting %s; this can take several minutes...\n", name); err != nil {

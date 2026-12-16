@@ -187,11 +187,14 @@ func TestAuthGitHub_LogsInInTheBrowser(t *testing.T) {
 		"✓ Logged in as octocat\n",
 		"In your browser, go to " + githubDeviceURL + " (codebox has tried to open it), " +
 			"enter the code WDJB-MJHT (copied to your clipboard), and approve.\n",
-		"mybox is logged in to GitHub",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
+	}
+
+	if !strings.HasPrefix(env.out.String(), "mybox is logged in to GitHub") || strings.Contains(out, "mybox is logged in to GitHub") {
+		t.Error("expected the login confirmation only on stdout")
 	}
 }
 
@@ -382,7 +385,7 @@ func TestAuthGitHub_ExplainsAFailedLogin(t *testing.T) {
 				}
 			}
 
-			if strings.Contains(env.errOut.String(), "is logged in to GitHub") {
+			if strings.Contains(env.errOut.String()+env.out.String(), "is logged in to GitHub") {
 				t.Errorf("a failed login was reported as done:\n%s", env.errOut)
 			}
 		})

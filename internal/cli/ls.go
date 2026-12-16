@@ -73,16 +73,13 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		return err
 	}
 
-	errOut := cmd.ErrOrStderr()
-
 	for _, err := range failed {
-		writeProgress(errOut, "warning: could not list boxes: %v\n", err)
+		log.Warn("could not list boxes", "error", err)
 	}
 
 	st, err := readTailnet(cmd.Context())
 	if err != nil {
-		log.Debug("could not read the tailnet", "error", err)
-		writeProgress(errOut, "warning: could not read the tailnet, so no box's host is shown: %v\n", err)
+		log.Warn("could not read the tailnet; hosts are unavailable", "error", err)
 
 		st = &tailnet.Status{}
 	}
@@ -90,8 +87,7 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 	listed := joinTailnet(boxes, st, len(failed) == 0)
 
 	for _, dir := range legacyBoxDirs(dataDir) {
-		writeProgress(errOut, "warning: %s was left by an earlier codebox; delete its box with that release, "+
-			"then remove the directory\n", dir)
+		log.Warn("an earlier version of codebox left " + dir + "; delete its box with that release, then remove the directory")
 	}
 
 	if boolFlag(cmd, "json") {
@@ -100,7 +96,7 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 
 	if len(listed) == 0 {
 		// Guidance goes to stderr so it never contaminates piped output.
-		_, err := fmt.Fprintln(errOut, "No codeboxes found. Create one with 'codebox up <name>'.")
+		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found. Create one with 'codebox up <name>'.")
 
 		return err
 	}

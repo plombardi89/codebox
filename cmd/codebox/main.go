@@ -20,6 +20,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/provider/podman"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 func main() {
@@ -31,7 +32,8 @@ func run() int {
 
 	levelVar.Set(slog.LevelInfo)
 
-	log := logging.New(os.Stderr, &levelVar)
+	stderr := terminal.New(os.Stderr)
+	log := logging.New(stderr, &levelVar)
 
 	// A signal cancels this context, so in-flight work can unwind, and say
 	// what it left done.
@@ -57,10 +59,11 @@ func run() int {
 	reg.MustRegister(hetzner.New(log))
 	reg.MustRegister(podman.New(log))
 
-	err := cli.Execute(ctx, reg, log, &levelVar)
+	err := cli.Execute(ctx, reg, log, &levelVar, stderr)
 
 	if interrupt.ShouldReport(ctx, err) {
-		fmt.Fprintln(os.Stderr, "Error:", err)
+		// There is nowhere else to report a failure writing the final error.
+		_, _ = fmt.Fprintf(stderr, "%s %s\n", stderr.Failure("Error:"), terminal.SafeText([]byte(err.Error()))) //nolint:errcheck
 	}
 
 	return interrupt.ExitCode(ctx, err)

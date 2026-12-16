@@ -60,6 +60,32 @@ func TestLs_EmptyListingAndJSON(t *testing.T) {
 	}
 }
 
+func TestLs_JSONKeepsDiagnosticsOnStderr(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.findErr = errFakeProvider
+
+	for _, verbose := range []bool{false, true} {
+		args := []string{"ls", "--json"}
+		if verbose {
+			args = append(args, "--verbose")
+		}
+
+		if err := env.run(args...); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := env.out.String(); got != "[]\n" {
+			t.Errorf("%v: stdout = %q, want just JSON", args, got)
+		}
+
+		warning := env.errOut.String()
+		if !strings.Contains(warning, errFakeProvider.Error()) || strings.ContainsAny(warning, "\r\x1b") ||
+			strings.Contains(warning, "level=WARN") != verbose || strings.HasPrefix(warning, "Warning:") == verbose {
+			t.Errorf("%v: unexpected diagnostic %q", args, warning)
+		}
+	}
+}
+
 func TestLs_RendersTable(t *testing.T) {
 	env := newTestEnv(t)
 

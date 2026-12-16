@@ -20,6 +20,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 func newAuthCmd(dataDir *string, log *slog.Logger) *cobra.Command {
@@ -180,7 +182,7 @@ func runAuthGitHub(
 		return ghLoginError(ctx, name, err)
 	}
 
-	_, err = fmt.Fprintf(errOut, "%s is logged in to GitHub; git on the box pushes over HTTPS with this login.\n", name)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s is logged in to GitHub; git on the box pushes over HTTPS with this login.\n", name)
 
 	return err
 }
@@ -305,7 +307,7 @@ func (p *plainText) Write(b []byte) (int, error) {
 		}
 	}
 
-	if _, err := p.w.Write(neutralize(data)); err != nil {
+	if _, err := p.w.Write(terminal.SafeText(data)); err != nil {
 		return 0, err
 	}
 
@@ -318,37 +320,10 @@ func (p *plainText) Flush() error {
 		return nil
 	}
 
-	_, err := p.w.Write(neutralize(p.pending))
+	_, err := p.w.Write(terminal.SafeText(p.pending))
 	p.pending = nil
 
 	return err
-}
-
-// neutralize renders the C0 and C1 control characters in text, and bytes that
-// are not UTF-8, which a terminal could take for C1 controls, as escapes.
-func neutralize(text []byte) []byte {
-	out := make([]byte, 0, len(text))
-
-	for len(text) > 0 {
-		r, size := utf8.DecodeRune(text)
-
-		switch {
-		case r == utf8.RuneError && size == 1:
-			out = fmt.Appendf(out, `\x%02x`, text[0])
-		case r == '\n' || r == '\t':
-			out = append(out, text[:size]...)
-		case r < 0x20 || r == 0x7f:
-			out = fmt.Appendf(out, `\x%02x`, r)
-		case r >= 0x80 && r < 0xa0:
-			out = fmt.Appendf(out, `\u%04x`, r)
-		default:
-			out = append(out, text[:size]...)
-		}
-
-		text = text[size:]
-	}
-
-	return out
 }
 
 // openBrowser opens url in the browser on this machine. A variable for tests.
@@ -606,8 +581,8 @@ func reportGitHubToken(out io.Writer, info githubToken, now time.Time) {
 			info.login, info.expires.Local().Format("2006-01-02 15:04"), daysLeft(left))
 
 		if left < tokenExpiryWarning {
-			writeProgress(out, "Warning: the token expires in %s. Make a new one, and run this again with it.\n",
-				daysLeft(left))
+			writeProgress(out, "%s the token expires in %s. Make a new one, and run this again with it.\n",
+				terminal.New(out).Warning("Warning:"), daysLeft(left))
 		}
 	}
 }

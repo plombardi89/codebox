@@ -209,6 +209,10 @@ func TestFileSyncStart_ConnectsThroughTheMachinesAlias(t *testing.T) {
 		t.Fatalf("filesync start: %v", err)
 	}
 
+	if strings.Contains(env.out.String(), "Starting sync:") || !strings.Contains(env.errOut.String(), "Starting sync:") {
+		t.Error("expected file sync progress only on stderr")
+	}
+
 	for _, want := range []string{"--label codebox-box=mybox", testAlias + ":/home/dev/project"} {
 		if !strings.Contains(env.out.String(), want) {
 			t.Errorf("output = %q, want %q", env.out, want)
