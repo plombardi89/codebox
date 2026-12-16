@@ -113,6 +113,8 @@ func runAuthGitHub(
 		return err
 	}
 
+	announceSession(cmd, log, "Signing in to GitHub on", name)
+
 	// The token is read and checked before the box is reached, so that a
 	// wrong one fails at once rather than after a wait for SSH.
 	var token string
@@ -153,8 +155,6 @@ func runAuthGitHub(
 	// validated box name and constants; the token goes on standard input.
 	login := exec.CommandContext(ctx, sshPath, sshArgs...) //nolint:gosec // See note above.
 
-	writeProgress(errOut, "Logging %s in to GitHub...\n", name)
-
 	// The box's output is shown as plain text: a box that has been taken
 	// over must not be able to drive this terminal, to rewrite what codebox
 	// says or to set the clipboard. One writer takes both streams, so exec
@@ -182,7 +182,9 @@ func runAuthGitHub(
 		return ghLoginError(ctx, name, err)
 	}
 
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s is logged in to GitHub; git on the box pushes over HTTPS with this login.\n", name)
+	out := terminal.New(cmd.OutOrStdout())
+	_, err = fmt.Fprintf(out, "%s is %s to GitHub. Git will use this login for HTTPS pushes.\n",
+		out.Bold(name), out.Success("logged in"))
 
 	return err
 }
@@ -273,7 +275,7 @@ func (w *deviceCodeWatcher) Write(p []byte) (int, error) {
 func announceDeviceCode(ctx context.Context, out io.Writer, code string) {
 	tried := ""
 	if err := openBrowser(ctx, githubDeviceURL); err == nil {
-		tried = " (codebox has tried to open it)"
+		tried = " (check your browser)"
 	}
 
 	copied := ""
@@ -281,8 +283,9 @@ func announceDeviceCode(ctx context.Context, out io.Writer, code string) {
 		copied = " (copied to your clipboard)"
 	}
 
-	writeProgress(out, "In your browser, go to %s%s, enter the code %s%s, and approve.\n",
-		githubDeviceURL, tried, code, copied)
+	t := terminal.New(out)
+	writeProgress(t, "\n  GitHub  %s%s\n  Code    %s%s\n\nOpen the link, enter the code and approve the login.\n",
+		githubDeviceURL, t.Dim(tried), t.Bold(code), t.Dim(copied))
 }
 
 // plainText passes text on to w with its terminal control characters shown
@@ -569,20 +572,26 @@ func checkGitHubToken(ctx context.Context, token string) (githubToken, error) {
 // reportGitHubToken says whose token info describes and when it expires,
 // with a warning when that is soon.
 func reportGitHubToken(out io.Writer, info githubToken, now time.Time) {
+	t := terminal.New(out)
+	writeProgress(t, "  Account  %s\n", t.Bold(terminal.Line(info.login)))
+
 	switch {
 	case info.expiry == "":
-		writeProgress(out, "The token is %s's; GitHub gives no expiry date for it.\n", info.login)
+		writeProgress(t, "  Expires  %s\n", t.Dim("Not reported by GitHub"))
 	case info.expires.IsZero():
-		writeProgress(out, "The token is %s's, and expires %s.\n", info.login, info.expiry)
+		writeProgress(t, "  Expires  %s\n", terminal.Line(info.expiry))
 	default:
 		left := info.expires.Sub(now)
+		date := info.expires.Local().Format("2006-01-02 15:04 MST")
 
-		writeProgress(out, "The token is %s's, and expires on %s, in %s.\n",
-			info.login, info.expires.Local().Format("2006-01-02 15:04"), daysLeft(left))
-
-		if left < tokenExpiryWarning {
-			writeProgress(out, "%s the token expires in %s. Make a new one, and run this again with it.\n",
-				terminal.New(out).Warning("Warning:"), daysLeft(left))
+		switch {
+		case left <= 0:
+			writeProgress(t, "  Expired  %s\n%s Run this command again with a new token.\n", date, t.Warning("Warning:"))
+		case left < tokenExpiryWarning:
+			writeProgress(t, "  Expires  %s\n%s This token expires in %s. Run this command again with a new token.\n",
+				date, t.Warning("Warning:"), daysLeft(left))
+		default:
+			writeProgress(t, "  Expires  %s %s\n", date, t.Dim("(in "+daysLeft(left)+")"))
 		}
 	}
 }
@@ -592,6 +601,8 @@ func daysLeft(d time.Duration) string {
 	hours := max(int(d.Hours()), 0)
 
 	switch {
+	case hours == 0:
+		return "less than an hour"
 	case hours == 1:
 		return "1 hour"
 	case hours < 24:

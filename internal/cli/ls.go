@@ -10,14 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
-	"text/tabwriter"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/tailnet"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // The statuses ls gives a box the tailnet has that no provider here does:
@@ -96,7 +98,8 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 
 	if len(listed) == 0 {
 		// Guidance goes to stderr so it never contaminates piped output.
-		_, err := fmt.Fprintln(cmd.ErrOrStderr(), "No codeboxes found. Create one with 'codebox up <name>'.")
+		out := terminal.New(cmd.ErrOrStderr())
+		_, err := fmt.Fprintf(out, "No boxes found. Create one with '%s'.\n", out.Bold("codebox up <name>"))
 
 		return err
 	}
@@ -261,23 +264,67 @@ func writeBoxJSON(out io.Writer, boxes []listedBox) error {
 	return enc.Encode(boxes)
 }
 
-// writeBoxTable renders boxes as an aligned table.
-func writeBoxTable(out io.Writer, boxes []listedBox) error {
-	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+// Measure the plain cells before styling: tabwriter counts ANSI escapes as
+// visible characters, shifting columns whenever a status changes color.
+func writeBoxTable(w io.Writer, boxes []listedBox) error {
+	type row [6]string
 
-	if _, err := fmt.Fprintln(w, "NAME\tSTATUS\tPROVIDER\tPROFILE\tTAILNET\tHOST"); err != nil {
-		return fmt.Errorf("writing header: %w", err)
+	rows := []row{{"NAME", "STATUS", "PROVIDER", "PROFILE", "TAILSCALE", "HOST"}}
+	for _, b := range boxes {
+		rows = append(rows, row{b.Name, b.Status, b.Provider, b.Profile, b.Tailnet, b.Host})
 	}
 
-	for _, b := range boxes {
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			dash(b.Name), dash(b.Status), dash(b.Provider), dash(b.Profile), dash(b.Tailnet), dash(b.Host),
-		); err != nil {
-			return fmt.Errorf("writing row: %w", err)
+	var widths [6]int
+
+	for i, cells := range rows {
+		for j, value := range cells {
+			cell := terminal.Line(dash(value))
+			rows[i][j] = cell
+			widths[j] = max(widths[j], utf8.RuneCountInString(cell))
 		}
 	}
 
-	return w.Flush()
+	out := terminal.New(w)
+
+	for i, cells := range rows {
+		var line strings.Builder
+
+		for j, cell := range cells {
+			switch {
+			case i == 0 || j == 0:
+				line.WriteString(out.Bold(cell))
+			case cell == "-":
+				line.WriteString(out.Dim(cell))
+			case j == 1 || j == 4:
+				line.WriteString(boxStatus(out, cell))
+			default:
+				line.WriteString(cell)
+			}
+
+			if j < len(cells)-1 {
+				line.WriteString(strings.Repeat(" ", widths[j]-utf8.RuneCountInString(cell)+2))
+			}
+		}
+
+		if _, err := fmt.Fprintln(out, line.String()); err != nil {
+			return fmt.Errorf("writing box table: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func boxStatus(out *terminal.Output, status string) string {
+	switch status {
+	case provider.StatusUp, "online":
+		return out.Success(status)
+	case provider.StatusDown, "offline", statusElsewhere:
+		return out.Dim(status)
+	case provider.StatusConflict, "failed":
+		return out.Failure(status)
+	default:
+		return out.Warning(status)
+	}
 }
 
 // dash renders an empty field as "-" so columns stay unambiguous.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -73,6 +74,14 @@ func (o *Output) Dim(text string) string     { return o.style("2", text) }
 func (o *Output) Success(text string) string { return o.style("32", text) }
 func (o *Output) Warning(text string) string { return o.style("33", text) }
 func (o *Output) Failure(text string) string { return o.style("31", text) }
+
+// Line keeps untrusted values in one table cell or progress line, preserving
+// spaces in paths and showing tabs and line breaks as escapes.
+func Line(value string) string {
+	safe := string(SafeText([]byte(value)))
+
+	return strings.ReplaceAll(strings.ReplaceAll(safe, "\t", `\t`), "\n", `\n`)
+}
 
 // SafeText escapes terminal controls and invalid UTF-8 in external text,
 // preserving line breaks and tabs. Apply styles only after this conversion.

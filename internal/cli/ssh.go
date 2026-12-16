@@ -64,6 +64,8 @@ func runSSH(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger)
 		if sshPath, err = findSSH(); err != nil {
 			return err
 		}
+
+		announceSession(cmd, log, "Connecting to", name)
 	}
 
 	target, err := prepareSSHTarget(cmd, dataDir, name, boolFlag(cmd, "user-ssh-config"), log)

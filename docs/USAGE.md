@@ -27,7 +27,7 @@ If a provider can't be reached, for example because its credentials expired, `up
 
 ## Listing boxes
 
-`codebox ls` asks every configured provider, and your tailnet, so it's always current. `--json` gives machine-readable output.
+`codebox ls` asks every configured provider and your tailnet. `STATUS` shows the provider's view of the box. `TAILSCALE` shows whether its machine is online. For scripts, use `--json`; the corresponding fields are `status` and `tailnet`.
 
 | Status | Meaning |
 |---|---|
@@ -87,7 +87,7 @@ Remote paths must be absolute. Sync is two-way by default; `--mode` chooses anot
 
 `codebox down` and `rm` end the box's sessions: after `up`, start them again. After a box is rebuilt, its sessions reach nothing: stop them and start them again. After a reboot of your machine, run any `codebox filesync` command to resume syncing.
 
-codebox runs its own mutagen daemon, separate from yours, so its sessions don't show up in `mutagen sync list`.
+Codebox runs its own Mutagen daemon, so its sessions don't show up in `mutagen sync list`. Use `codebox filesync ls` to see Mutagen's session details. Add `--verbose` to a file sync command to see Mutagen's progress and diagnostics.
 
 ## Herdr and Paseo
 
