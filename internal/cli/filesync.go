@@ -148,9 +148,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 			SyncMode:   mode,
 		}
 
-		if _, err := fmt.Fprintf(out, "Starting sync: %s -> %s\n", pair.local, pair.remote); err != nil {
-			return err
-		}
+		writeProgress(cmd.ErrOrStderr(), "Starting sync: %s -> %s\n", pair.local, pair.remote)
 
 		if err := d.CreateSession(cmd.Context(), opts); err != nil {
 			// Report what is already running so the user knows the state

@@ -16,6 +16,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/tailnet"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.Command {
@@ -194,10 +195,9 @@ func (u *upRun) finishCreate() error {
 	}
 
 	if fresh {
-		u.log.Info("creating new box", "name", u.name, "provider", u.p.Name())
+		u.log.Info("Creating "+u.name+" on "+u.p.Name(), "name", u.name, "provider", u.p.Name())
 	} else {
-		u.log.Warn("the box has no VM; creating it, with what the box was created with but for what the flags "+
-			"choose", "name", u.name, "profile", u.box.Profile)
+		u.log.Info("Finishing setup for "+u.name, "name", u.name, "profile", u.box.Profile)
 	}
 
 	return u.up(req)
@@ -236,7 +236,7 @@ func (u *upRun) recreate() error {
 		return errAborted
 	}
 
-	u.log.Info("recreate: deleting VM", "name", u.name)
+	u.log.Info("Rebuilding "+u.name, "name", u.name)
 
 	if err := u.p.DestroyVM(u.cmd.Context(), req); err != nil {
 		return fmt.Errorf("recreate: deleting VM: %w", explainRefusal(u.name, err))
@@ -265,7 +265,7 @@ func (u *upRun) resume(wait bool) error {
 
 	req := provider.Request{Box: u.box, Config: u.cfg}
 
-	u.log.Info("calling provider.Up", "provider", u.p.Name(), "name", u.name)
+	u.log.Debug("calling provider.Up", "provider", u.p.Name(), "name", u.name)
 
 	err := u.p.Up(u.cmd.Context(), req)
 
@@ -295,7 +295,7 @@ func (u *upRun) resume(wait bool) error {
 
 // up asks the provider to create the box's VM, as req says.
 func (u *upRun) up(req provider.Request) error {
-	u.log.Info("calling provider.Up", "provider", u.p.Name(), "name", u.name)
+	u.log.Debug("calling provider.Up", "provider", u.p.Name(), "name", u.name)
 
 	if err := u.p.Up(u.cmd.Context(), req); err != nil {
 		return fmt.Errorf("bringing up box: %w", explainRefusal(u.name, err))
@@ -337,8 +337,15 @@ func (u *upRun) finish(timeout time.Duration) error {
 		host = peer.Address()
 	}
 
-	_, err := fmt.Fprintf(u.cmd.OutOrStdout(), "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\n",
-		u.name, u.p.Name(), u.box.Status, dash(host))
+	out := terminal.New(u.cmd.OutOrStdout())
+	status := u.box.Status
+
+	if status == provider.StatusUp && setupErr == nil {
+		status = out.Success(status)
+	}
+
+	_, err := fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\n",
+		out.Bold(u.name), u.p.Name(), status, dash(host))
 
 	return errors.Join(err, setupErr)
 }
@@ -416,7 +423,7 @@ func (u *upRun) createRequest() (provider.Request, error) {
 		}
 
 		in.Packages = prof.Packages
-		u.log.Info("using box profile", "profile", u.box.Profile, "packages", in.Packages)
+		u.log.Debug("using box profile", "profile", u.box.Profile, "packages", in.Packages)
 	}
 
 	return provider.Request{Box: u.box, Config: u.cfg, Create: in}, nil

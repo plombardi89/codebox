@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // mustFlag returns a flag's value from one of pflag's typed getters, which
@@ -87,10 +90,20 @@ func cmdStreams(cmd *cobra.Command) mutagen.Streams {
 	return mutagen.Streams{Out: cmd.OutOrStdout(), ErrOut: cmd.ErrOrStderr()}
 }
 
-// writeProgress emits interstitial progress output such as the dots printed
-// while polling for readiness.
+// startStep keeps animation out of verbose diagnostics even on a terminal.
+func startStep(ctx context.Context, w io.Writer, log *slog.Logger, label string) func(error) {
+	if log.Enabled(ctx, slog.LevelDebug) {
+		log.DebugContext(ctx, label)
+
+		return func(error) {}
+	}
+
+	return terminal.New(w).Start(label)
+}
+
+// writeProgress emits interstitial progress output.
 //
-// Write errors are deliberately discarded: failing to print a progress dot
+// Write errors are deliberately discarded: failing to print progress
 // must not fail the operation being reported on, and the caller has no useful
 // recovery. Result-carrying output uses cmd.OutOrStdout directly and does
 // check its error.

@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -75,7 +76,7 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 	rootCmd.SetVersionTemplate("{{.Version}}")
 
 	rootCmd.PersistentFlags().StringVar(&dataDir, "data-dir", defaultDataDir, "path to codebox data directory")
-	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
+	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "show timestamped diagnostics instead of interactive progress")
 	rootCmd.PersistentFlags().DurationVar(&timeout, "timeout", 0,
 		"abort if the command runs longer than this duration (0 means no limit)")
 
@@ -117,8 +118,11 @@ func defaultDataDirectory() (string, error) {
 // Execute builds the command tree with the given registry and logger and runs
 // it, returning any error rather than exiting, so the caller controls the
 // process exit code.
-func Execute(ctx context.Context, reg *provider.Registry, log *slog.Logger, levelVar *slog.LevelVar) error {
+func Execute(ctx context.Context, reg *provider.Registry, log *slog.Logger, levelVar *slog.LevelVar, stderr io.Writer) error {
 	// contextcheck: the context is threaded through cobra via ExecuteContext
 	// and reaches every RunE as cmd.Context(); it is not dropped.
-	return NewRootCommand(reg, log, levelVar).ExecuteContext(ctx) //nolint:contextcheck // See note above.
+	root := NewRootCommand(reg, log, levelVar) //nolint:contextcheck // See note above.
+	root.SetErr(stderr)
+
+	return root.ExecuteContext(ctx)
 }

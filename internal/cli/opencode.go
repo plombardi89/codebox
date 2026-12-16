@@ -260,15 +260,15 @@ func (b *tailBuffer) String() string {
 func waitForHealth(
 	ctx context.Context, progress io.Writer, url string, timeout time.Duration,
 	tunnelDone <-chan struct{}, log *slog.Logger,
-) error {
+) (result error) {
 	const pollInterval = 2 * time.Second
 
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 3 * time.Second}
 	tunnelExited := errors.New("SSH tunnel exited before OpenCode server became ready")
 
-	writeProgress(progress, "Waiting for OpenCode server...")
-	defer writeProgress(progress, "\n")
+	finish := startStep(ctx, progress, log, "Waiting for OpenCode")
+	defer func() { finish(result) }()
 
 	for {
 		if time.Now().After(deadline) {
@@ -284,11 +284,8 @@ func waitForHealth(
 		log.Debug("polling OpenCode health", "url", url)
 
 		if healthOK(ctx, client, url, log) {
-			writeProgress(progress, " ready")
 			return nil
 		}
-
-		writeProgress(progress, ".")
 
 		select {
 		case <-ctx.Done():

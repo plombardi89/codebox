@@ -24,6 +24,7 @@ import (
 	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/tailnet"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // readTailnet reads this machine's view of the tailnet. It is a variable so
@@ -147,7 +148,7 @@ var sshPollInterval = 5 * time.Second
 func waitForSSH(
 	ctx context.Context, progress io.Writer, timeout time.Duration, log *slog.Logger,
 	find func(context.Context) (*tailnet.Peer, error),
-) (*tailnet.Peer, error) {
+) (_ *tailnet.Peer, result error) {
 	deadline := time.Now().Add(timeout)
 
 	// A key exchange that stalled, or a login the box refused, is reported
@@ -155,8 +156,8 @@ func waitForSSH(
 	// a refused or timed out connection does not.
 	var stalled, refused error
 
-	writeProgress(progress, "Waiting for SSH to become ready...")
-	defer writeProgress(progress, "\n")
+	finish := startStep(ctx, progress, log, "Waiting for SSH and box setup")
+	defer func() { finish(result) }()
 
 	for attempt := 1; ; attempt++ {
 		peer, err := readyAttempt(ctx, attempt, attemptDeadline(time.Now(), deadline, timeout), log, find)
@@ -173,15 +174,7 @@ func waitForSSH(
 			return nil, ctx.Err()
 		}
 
-		if err == nil {
-			writeProgress(progress, " ready")
-
-			return peer, nil
-		}
-
-		if errors.Is(err, errSetupFailed) {
-			writeProgress(progress, " up, but its setup failed")
-
+		if err == nil || errors.Is(err, errSetupFailed) {
 			return peer, err
 		}
 
@@ -202,8 +195,6 @@ func waitForSSH(
 
 			return nil, fmt.Errorf("SSH not ready after %s: %w", timeout, err)
 		}
-
-		writeProgress(progress, ".")
 
 		select {
 		case <-ctx.Done():
@@ -454,7 +445,7 @@ func fromBox(text []byte) string {
 		text = append(bytes.Clone(text[:fromBoxLimit]), "..."...)
 	}
 
-	return strings.Join(strings.Fields(string(neutralize(text))), " ")
+	return strings.Join(strings.Fields(string(terminal.SafeText(text))), " ")
 }
 
 // outputLimit is how much of a command's output on a box codebox keeps.
