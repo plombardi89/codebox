@@ -24,6 +24,20 @@ The code is laid out as:
 - `internal/`: everything else. `internal/cli` has the commands, and `internal/provider/{hetzner,azure,podman}` the providers.
 - `hack/`: development tools and scratch space.
 
+## Testing a real provider
+
+Run one provider at a time with its usual credentials, [Tailscale setup](README.md#tailscale-setup), OpenSSH and Mutagen. Use a short-lived, reusable `TAILSCALE_AUTHKEY` for this test: the box joins once on creation and again on rebuild. Cloud runs create billable resources.
+
+```sh
+make integration PROVIDER=podman
+make integration PROVIDER=azure
+make integration PROVIDER=hetzner
+```
+
+The suite builds `bin/codebox` and uses a random `it-` name and a temporary codebox data directory. It interrupts creation, retries `up`, checks both `ls` formats, connects over SSH, checks OpenCode and Paseo, and syncs a file in both directions. It checks that the SSH identity and a file survive `down` and `up` without a key. Then it rebuilds with a profile that installs `tree` and checks for a new identity and a clean home directory.
+
+The test attempts `rm` even on failure, then checks the provider for leftovers. If cleanup fails, use the box name in the test output to finish it. Remove the test machines from [Tailscale](https://login.tailscale.com/admin/machines), including any expired Podman entries, and revoke the test key when finished. `make test` and `make check` skip live runs.
+
 ## Releasing
 
 Push a version tag:

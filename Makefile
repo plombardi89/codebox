@@ -36,7 +36,7 @@ LDFLAGS=-ldflags "-s -w \
 	-X $(VERSIONPKG).commit=$(COMMIT) \
 	-X $(VERSIONPKG).date=$(DATE)"
 
-.PHONY: lint-version default all codebox fmt fmt-check lint spelling test cover cover-html check tidy clean \
+.PHONY: lint-version default all codebox fmt fmt-check lint spelling test integration cover cover-html check tidy clean \
 	release-check snapshot
 
 default: fmt lint codebox
@@ -80,6 +80,11 @@ spelling:
 
 test:
 	$(GOTEST) ./...
+
+# Only an explicit choice of provider may start a live test.
+integration: codebox
+	@case "$$PROVIDER" in azure|hetzner|podman) ;; *) echo 'Usage: make integration PROVIDER=azure|hetzner|podman' >&2; exit 2;; esac
+	$(GOTEST) -v -count=1 -timeout=90m ./hack/integration -args -provider="$$PROVIDER"
 
 cover:
 	@mkdir -p tmp
