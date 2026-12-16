@@ -169,6 +169,15 @@ func (s Secret) LogValue() slog.Value {
 // knowing anything about its settings.
 type Config any
 
+// CreationDetails is implemented by configurations that can describe the
+// planned machine without contacting the provider. Only displayable settings
+// belong here, never credentials or account identifiers.
+type CreationDetails interface {
+	CreationDetails(*Box) []Detail
+}
+
+type Detail struct{ Label, Value string }
+
 // Request carries everything a provider needs to act on a box.
 type Request struct {
 	// Box is the box being operated on: as Find found it, or, for a box
@@ -187,6 +196,17 @@ type Request struct {
 
 	// RejoinKey is set only when retrying a resume after ErrNeedsJoin.
 	RejoinKey Secret
+
+	// Progress, when set, receives successive steps synchronously.
+	Progress func(string)
+}
+
+// Step starts a new operation after the preceding one succeeded. The caller
+// ends the last step with the provider method's result.
+func (r Request) Step(label string) {
+	if r.Progress != nil {
+		r.Progress(label)
+	}
 }
 
 // CreateInputs are what the provider needs to set up a new VM or container.

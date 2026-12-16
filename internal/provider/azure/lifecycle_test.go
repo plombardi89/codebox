@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -87,8 +88,16 @@ func TestUp_CreatesBox(t *testing.T) {
 	req := createRequest("devbox")
 	req.Box.Profile = "python"
 
+	var steps []string
+
+	req.Progress = func(label string) { steps = append(steps, label) }
+
 	if err := p.Up(context.Background(), req); err != nil {
 		t.Fatalf("Up: %v", err)
+	}
+
+	if !slices.Equal(steps, []string{"Creating resource group", "Creating network", "Creating virtual machine"}) {
+		t.Errorf("unexpected creation steps: %q", steps)
 	}
 
 	box := req.Box
@@ -762,6 +771,16 @@ func TestUp_RebuildKeepsRecordedSettings(t *testing.T) {
 		f.deleteVM(where(req.Box))
 
 		req = found(t, p, rebuild.cfg, true)
+		want := []provider.Detail{
+			{Label: "Region", Value: "westus2"},
+			{Label: "Size", Value: rebuild.wantSize},
+			{Label: "Disk", Value: "64 GiB"},
+		}
+
+		if details := rebuild.cfg.CreationDetails(req.Box); !slices.Equal(details, want) {
+			t.Errorf("rebuild description %v, want %v", details, want)
+		}
+
 		if err := p.Up(context.Background(), req); err != nil {
 			t.Fatalf("rebuilding Up: %v", err)
 		}
@@ -1135,6 +1154,7 @@ func TestDown_LeavesADeallocatedVMAlone(t *testing.T) {
 
 	req := found(t, p, defaultConfig(), false)
 	writes := f.writeCount()
+	req.Progress = func(step string) { t.Errorf("unexpected step on an already deallocated VM: %s", step) }
 
 	if err := p.Down(context.Background(), req); err != nil {
 		t.Fatalf("Down: %v", err)

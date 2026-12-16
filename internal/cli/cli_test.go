@@ -363,6 +363,10 @@ func TestDown(t *testing.T) {
 			if got := env.provider.box("mybox").Status; got != provider.StatusDown {
 				t.Errorf("status = %q, want %q", got, provider.StatusDown)
 			}
+
+			if env.out.String() != "mybox stopped.\n" || !strings.HasPrefix(env.errOut.String(), "Stopping mybox") {
+				t.Errorf("unexpected stop output: stdout %q, stderr %q", env.out, env.errOut)
+			}
 		})
 	}
 }
@@ -404,6 +408,10 @@ func TestRm_RefusesWithoutConfirmation(t *testing.T) {
 
 	if env.provider.box("mybox") == nil || len(env.provider.deleteRequests) != 0 {
 		t.Error("rm deleted the box despite refusing to confirm")
+	}
+
+	if strings.Contains(env.errOut.String(), "Deleting") || env.out.Len() != 0 {
+		t.Error("rm reported deletion before confirmation")
 	}
 }
 
@@ -496,6 +504,10 @@ func TestRm_DeletesTheBox(t *testing.T) {
 		t.Errorf("provider.Delete called %d times, want once, deleting the box", len(env.provider.deleteRequests))
 	}
 
+	if env.out.String() != "mybox deleted.\n" || !strings.HasPrefix(env.errOut.String(), "Deleting mybox") {
+		t.Errorf("unexpected deletion output: stdout %q, stderr %q", env.out, env.errOut)
+	}
+
 	for _, path := range []string{sshconfig.ConfigPath(env.dataDir), sshconfig.KnownHostsPath(env.dataDir)} {
 		content, err := os.ReadFile(path)
 		if err != nil || strings.Contains(string(content), "codebox-mybox") || !strings.Contains(string(content), "codebox-other") {
@@ -537,7 +549,7 @@ func TestRm_ReportsAFailedDelete(t *testing.T) {
 		t.Errorf("rm = %v, want the failure, and to run the command again", err)
 	}
 
-	if strings.Contains(env.out.String(), "Deleted") {
+	if env.out.Len() != 0 {
 		t.Errorf("stdout = %q, claims the box was deleted", env.out)
 	}
 }

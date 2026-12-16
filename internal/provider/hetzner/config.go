@@ -40,6 +40,15 @@ type Config struct {
 	ImageSet      bool
 }
 
+func (cfg *Config) CreationDetails(box *provider.Box) []provider.Detail {
+	size, location, _ := settingsFor(cfg, box)
+
+	return []provider.Detail{
+		{Label: "Location", Value: location},
+		{Label: "Size", Value: size},
+	}
+}
+
 // Name implements provider.Provider.
 func (h *hetznerProvider) Name() string { return Name }
 

@@ -31,7 +31,7 @@ func (h *hetznerProvider) ensureFirewall(
 	}
 
 	name := boxname.HostPrefix + box.Name
-	h.log.Info("creating firewall", "name", name)
+	h.log.Debug("creating firewall", "name", name)
 
 	result, _, err := client.Firewall.Create(ctx, hcloud.FirewallCreateOpts{Name: name, Labels: labels})
 	if err != nil {
@@ -167,7 +167,7 @@ func (h *hetznerProvider) deleteFirewall(
 		}
 	}
 
-	h.log.Info("deleting firewall", "name", fw.Name)
+	h.log.Debug("deleting firewall", "name", fw.Name)
 
 	if _, err := client.Firewall.Delete(ctx, fw); err != nil {
 		return fmt.Errorf("deleting firewall %s: %w", fw.Name, err)

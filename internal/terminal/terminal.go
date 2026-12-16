@@ -47,6 +47,10 @@ func New(w io.Writer) *Output {
 	return out
 }
 
+// Interactive reports whether this stream supports terminal layout, even
+// when NO_COLOR disables styling.
+func (o *Output) Interactive() bool { return o.width > 0 }
+
 func (o *Output) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
