@@ -63,6 +63,17 @@ func runOpenCode(
 		return err
 	}
 
+	// Both tools are local prerequisites, even when the box needs a long wait.
+	opencodePath, err := exec.LookPath("opencode")
+	if err != nil {
+		return fmt.Errorf("cannot find opencode: %w; install OpenCode locally and put opencode on PATH", err)
+	}
+
+	sshPath, err := findSSH()
+	if err != nil {
+		return err
+	}
+
 	target, err := prepareSSHTarget(cmd, dataDir, name, false, log)
 	if err != nil {
 		return err
@@ -71,11 +82,6 @@ func runOpenCode(
 	sshArgs := tunnelArgs(target, localPort)
 
 	log.Debug("SSH tunnel arguments", "args", strings.Join(append([]string{"ssh"}, sshArgs...), " "))
-
-	sshPath, err := exec.LookPath("ssh")
-	if err != nil {
-		return fmt.Errorf("finding ssh binary: %w", err)
-	}
 
 	// G204: sshPath comes from exec.LookPath and sshArgs are constructed
 	// from a validated box name and typed flags, never a shell string.
@@ -123,12 +129,6 @@ func runOpenCode(
 		}
 
 		return err
-	}
-
-	// Find the local opencode binary.
-	opencodePath, err := exec.LookPath("opencode")
-	if err != nil {
-		return fmt.Errorf("finding opencode binary: %w (is opencode installed locally?)", err)
 	}
 
 	attachURL := fmt.Sprintf("http://127.0.0.1:%d", localPort)

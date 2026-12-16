@@ -363,16 +363,16 @@ func TestPrepare_WritesTheWrappers(t *testing.T) {
 	dataDir := filepath.Join(shortTempDir(t), "it's my data")
 	d := newDaemon(t, dataDir)
 
-	if d.Used() {
-		t.Error("Used before anything was run")
+	if d.MayHaveSessions() {
+		t.Error("a new daemon has no sessions")
 	}
 
 	if err := d.Prepare(); err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
 
-	if !d.Used() {
-		t.Error("not Used once prepared")
+	if d.MayHaveSessions() {
+		t.Error("preparing wrappers should not count as a saved session")
 	}
 
 	bin := filepath.Join(mutagen.Dir(dataDir), "bin")

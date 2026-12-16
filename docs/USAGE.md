@@ -11,7 +11,7 @@ codebox up mybox --recreate               # rebuild it from scratch, erasing its
 codebox up mybox --wait 0                 # don't wait for the box to be ready
 ```
 
-`up` waits up to 10 minutes for a new box to finish setting up. A cloud box takes a few minutes.
+`up` waits up to 10 minutes for a new box to finish setting up. A cloud box takes a few minutes. To start a stopped box while this machine is disconnected from Tailscale, use `--wait 0`. Creating or rebuilding a box still requires Tailscale so codebox can tell the new machine from others with the same name.
 
 A box's profile and settings, such as its size, apply only when the box is created. To change them, rebuild it with `--recreate`, with a fresh auth key. An Azure box's region can't change: create a new box instead.
 

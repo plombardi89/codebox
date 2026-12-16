@@ -34,6 +34,10 @@ type lookup struct {
 	// why each that could not be was not.
 	searched []string
 	failed   []error
+
+	// Report the selected provider's missing configuration only if we
+	// actually need it to create the box. Another provider may have it.
+	unconfigured error
 }
 
 // notFound returns the error for a box that no provider has: one that says
@@ -89,6 +93,10 @@ func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.
 
 		switch {
 		case errors.Is(r.err, provider.ErrNotConfigured):
+			if r.p.Name() == requested {
+				l.unconfigured = r.err
+			}
+
 			log.Debug("provider not configured; not searched", "provider", r.p.Name(), "error", r.err)
 
 		case errors.Is(r.err, provider.ErrLegacy):

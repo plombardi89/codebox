@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -58,6 +59,7 @@ func hugeProfile(t *testing.T, env *testEnv) {
 func TestUp_Resume(t *testing.T) {
 	env := newTestEnv(t)
 	t.Setenv("TAILSCALE_AUTHKEY", "")
+	env.tailnet.fail(tailnet.ErrNotRunning)
 
 	found := env.provider.addBox("mybox", provider.StatusDown)
 
@@ -72,6 +74,58 @@ func TestUp_Resume(t *testing.T) {
 
 	if got := env.provider.box("mybox"); got.Status != provider.StatusUp || got.VMID != found.VMID {
 		t.Errorf("box = %+v, want its VM up", got)
+	}
+
+	if env.tailnet.reads != 0 {
+		t.Error("resuming with --wait 0 should not need the local tailnet")
+	}
+}
+
+func TestUp_ChecksTheSSHDirectoryOnlyWhenRecordingTheMachine(t *testing.T) {
+	for _, args := range [][]string{{"up", "mybox"}, {"up", "mybox", "--recreate", "--yes"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			env := newTestEnv(t)
+			env.dataDir = filepath.Join(env.dataDir, "pct%d")
+
+			t.Setenv("TAILSCALE_AUTHKEY", testAuthKey)
+
+			if slices.Contains(args, "--recreate") {
+				env.provider.addBox("mybox", provider.StatusUp)
+			}
+
+			if err := env.run(append(args, "--wait", "50ms")...); err == nil || !strings.Contains(err.Error(), "--data-dir") {
+				t.Errorf("got %v, want the invalid SSH path reported", err)
+			}
+
+			if len(env.provider.upRequests)+len(env.provider.destroyRequests) != 0 {
+				t.Fatal("the invalid path was discovered only after changing the box")
+			}
+
+			if err := env.run(append(args, "--wait", "0")...); err != nil {
+				t.Fatalf("up --wait 0: %v", err)
+			}
+		})
+	}
+}
+
+func TestUp_MissingConfigurationMattersOnlyForTheSelectedProvider(t *testing.T) {
+	defaultCloud, other := newFakeProvider("hetzner"), newFakeProvider("podman")
+	defaultCloud.notConfigured = true
+	env := newTestEnvWith(t, defaultCloud, other)
+	t.Setenv("TAILSCALE_AUTHKEY", "")
+
+	if err := env.run("up", "mybox", "--wait", "0"); !errors.Is(err, provider.ErrNotConfigured) || !strings.Contains(err.Error(), "hetzner") {
+		t.Fatalf("got %v, want the missing provider configuration before asking for a join key", err)
+	}
+
+	if len(defaultCloud.upRequests) != 0 || env.tailnet.reads != 0 {
+		t.Fatal("attempted creation with an unconfigured provider")
+	}
+
+	other.addBox("mybox", provider.StatusDown)
+
+	if err := env.run("up", "mybox", "--wait", "0"); err != nil || len(other.upRequests) != 1 {
+		t.Errorf("up = %v, want to resume the existing box on the other provider", err)
 	}
 }
 

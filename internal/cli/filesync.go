@@ -57,10 +57,6 @@ func syncDaemon(cmd *cobra.Command, dataDir string, log *slog.Logger) (*mutagen.
 // stopSyncSessions terminates a box's file sync sessions, best effort: left
 // running, they retry against a host that is stopped or gone.
 func stopSyncSessions(cmd *cobra.Command, dataDir, name string, log *slog.Logger) {
-	if mutagen.EnsureInstalled() != nil {
-		return
-	}
-
 	d, err := syncDaemon(cmd, dataDir, log)
 	if err != nil {
 		log.Warn("could not find the file sync sessions; they may keep retrying", "error", err)
@@ -68,9 +64,7 @@ func stopSyncSessions(cmd *cobra.Command, dataDir, name string, log *slog.Logger
 		return
 	}
 
-	// Without file sync ever having been used here, there is no session,
-	// and no daemon to start for nothing.
-	if !d.Used() {
+	if !d.MayHaveSessions() || mutagen.EnsureInstalled() != nil {
 		return
 	}
 
