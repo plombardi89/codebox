@@ -74,6 +74,8 @@ func runOpenCode(
 		return err
 	}
 
+	announceSession(cmd, log, "Opening OpenCode on", name)
+
 	target, err := prepareSSHTarget(cmd, dataDir, name, false, log)
 	if err != nil {
 		return err

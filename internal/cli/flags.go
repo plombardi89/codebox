@@ -10,7 +10,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/terminal"
 )
@@ -83,11 +82,16 @@ func registerProviderFlags(cmd *cobra.Command, reg *provider.Registry) {
 	}
 }
 
-// cmdStreams routes a child process's output through the command's writers,
-// so it can be captured in tests and ordered predictably against codebox's own
-// output.
-func cmdStreams(cmd *cobra.Command) mutagen.Streams {
-	return mutagen.Streams{Out: cmd.OutOrStdout(), ErrOut: cmd.ErrOrStderr()}
+// Announce an interactive handoff before the child takes over the terminal.
+func announceSession(cmd *cobra.Command, log *slog.Logger, action, name string) {
+	if log.Enabled(cmd.Context(), slog.LevelDebug) {
+		log.Debug(action, "box", name)
+
+		return
+	}
+
+	out := terminal.New(cmd.ErrOrStderr())
+	writeProgress(out, "%s %s\n", action, out.Bold(name))
 }
 
 // startStep keeps animation out of verbose diagnostics even on a terminal.

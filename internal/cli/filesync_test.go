@@ -81,9 +81,9 @@ func fakeSSHTools(t *testing.T, bin string) {
 // what it did on a line of its own.
 func TestFileSync_ConfirmationsEndInANewline(t *testing.T) {
 	for sub, want := range map[string]string{
-		"stop":   "Stopped sync sessions for mybox\n",
-		"pause":  "Paused sync sessions for mybox\n",
-		"resume": "Resumed sync sessions for mybox\n",
+		"stop":   "Stopped sync sessions for mybox.\n",
+		"pause":  "Paused sync sessions for mybox.\n",
+		"resume": "Resumed sync sessions for mybox.\n",
 	} {
 		t.Run(sub, func(t *testing.T) {
 			env := newTestEnv(t)
@@ -94,8 +94,8 @@ func TestFileSync_ConfirmationsEndInANewline(t *testing.T) {
 				t.Fatalf("filesync %s: %v", sub, err)
 			}
 
-			if got := env.out.String(); !strings.HasSuffix(got, want) {
-				t.Errorf("output = %q, want it to end with %q", got, want)
+			if got := env.out.String(); got != want {
+				t.Errorf("output = %q, want only %q", got, want)
 			}
 		})
 	}
@@ -201,21 +201,22 @@ func TestFileSyncLs_WithoutANameListsThisDataDirectorysBoxes(t *testing.T) {
 func TestFileSyncStart_ConnectsThroughTheMachinesAlias(t *testing.T) {
 	env := newTestEnv(t)
 	env.onTailnet()
-	fakeMutagen(t)
 
+	calls := fakeMutagen(t)
 	local := t.TempDir()
 
 	if err := env.run("filesync", "start", "mybox", local+":/home/dev/project"); err != nil {
 		t.Fatalf("filesync start: %v", err)
 	}
 
-	if strings.Contains(env.out.String(), "Starting sync:") || !strings.Contains(env.errOut.String(), "Starting sync:") {
-		t.Error("expected file sync progress only on stderr")
+	if env.out.String() != "Started 1 sync session for mybox.\n" || !strings.Contains(env.errOut.String(), local+" -> /home/dev/project") {
+		t.Errorf("unexpected sync result %q or progress %q", env.out, env.errOut)
 	}
 
+	got := calls()
 	for _, want := range []string{"--label codebox-box=mybox", testAlias + ":/home/dev/project"} {
-		if !strings.Contains(env.out.String(), want) {
-			t.Errorf("output = %q, want %q", env.out, want)
+		if len(got) != 1 || !strings.Contains(got[0].args, want) {
+			t.Errorf("mutagen calls = %v, want %q", got, want)
 		}
 	}
 
@@ -231,12 +232,60 @@ func TestFileSyncStart_ConnectsThroughTheMachinesAlias(t *testing.T) {
 	}
 }
 
+func TestFileSyncStart_MultipleSessions(t *testing.T) {
+	env := newTestEnv(t)
+	env.onTailnet()
+	fakeMutagen(t)
+
+	for _, verbose := range []bool{false, true} {
+		args := []string{"filesync", "start", "mybox", "one two:/home/dev/a", "three:/home/dev/b"}
+		if verbose {
+			args = append(args, "--verbose")
+		}
+
+		if err := env.run(args...); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := env.out.String(); got != "Started 2 sync sessions for mybox.\n" {
+			t.Errorf("unexpected result %q", got)
+		}
+
+		progress := env.errOut.String()
+		if strings.Contains(progress, "mutagen sync create") != verbose || !strings.Contains(progress, "Starting sync 2 of 2") ||
+			!strings.Contains(progress, "one two") || strings.ContainsAny(progress, "\r\x1b") {
+			t.Errorf("unexpected progress: %q", progress)
+		}
+	}
+}
+
+func TestFileSyncStart_PartialFailure(t *testing.T) {
+	env := newTestEnv(t)
+	env.onTailnet()
+	fakeMutagen(t)
+
+	// The first session starts, and Mutagen rejects the second path.
+	script := "#!/bin/sh\necho progress\ncase \"$*\" in *:/bad) echo 'invalid path' >&2; exit 1;; esac\n"
+	if err := os.WriteFile(filepath.Join(os.Getenv("PATH"), "mutagen"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	err := env.run("filesync", "start", "mybox", "first:/good", "second:/bad")
+	if err == nil || !strings.Contains(err.Error(), "second:/bad") || env.out.Len() != 0 {
+		t.Fatalf("unexpected error %v or result %q", err, env.out)
+	}
+
+	if got := env.errOut.String(); !strings.Contains(got, "invalid path") || !strings.Contains(got, "codebox filesync stop mybox") {
+		t.Errorf("missing diagnostic or recovery command: %q", got)
+	}
+}
+
 // TestFileSyncStart_RefusesABoxNotOnTheTailnet: a session is created only
 // for a box whose machine is on the tailnet now; none is, and nothing is
 // written, for one that is not.
 func TestFileSyncStart_RefusesABoxNotOnTheTailnet(t *testing.T) {
 	env := newTestEnv(t)
-	fakeMutagen(t)
+	calls := fakeMutagen(t)
 
 	err := env.run("filesync", "start", "mybox", t.TempDir()+":/home/dev/project")
 	if !errors.Is(err, tailnet.ErrPeerNotOnline) {
@@ -247,7 +296,7 @@ func TestFileSyncStart_RefusesABoxNotOnTheTailnet(t *testing.T) {
 		t.Errorf("ssh_config was written (stat error %v)", err)
 	}
 
-	if strings.Contains(env.out.String(), "mutagen sync create") {
+	if env.out.Len() != 0 || len(calls()) != 0 {
 		t.Errorf("output = %q, want no session created", env.out)
 	}
 }

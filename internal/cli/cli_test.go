@@ -31,7 +31,7 @@ func TestLs_EmptyListingAndJSON(t *testing.T) {
 		t.Fatalf("ls: %v", err)
 	}
 
-	if !strings.Contains(env.errOut.String(), "No codeboxes found") || env.out.Len() != 0 {
+	if !strings.Contains(env.errOut.String(), "No boxes found") || env.out.Len() != 0 {
 		t.Errorf("stdout = %q, stderr = %q; want guidance about creating a box on stderr only", env.out, env.errOut)
 	}
 
@@ -107,6 +107,19 @@ func TestLs_RendersTable(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("table output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestLs_EscapesControlsInTableCells(t *testing.T) {
+	var out strings.Builder
+
+	boxes := []listedBox{{Name: "mybox", Profile: "two words\t\n\r\x1b[2J", Host: "example"}}
+	if err := writeBoxTable(&out, boxes); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := out.String(); strings.Count(got, "\n") != 2 || !strings.Contains(got, `two words\t\n\x0d\x1b[2J`) {
+		t.Errorf("unexpected table: %q", got)
 	}
 }
 

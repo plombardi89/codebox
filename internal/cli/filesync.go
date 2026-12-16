@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // sessionAction acts on every mutagen sync session of a box.
@@ -27,12 +29,12 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	)
 
 	for _, c := range []struct {
-		use, short, verb string
-		act              sessionAction
+		use, short, step, verb string
+		act                    sessionAction
 	}{
-		{"stop", "Stop all file sync sessions for a codebox", "Stopped", (*mutagen.Daemon).StopSessions},
-		{"pause", "Pause all file sync sessions for a codebox", "Paused", (*mutagen.Daemon).PauseSessions},
-		{"resume", "Resume all file sync sessions for a codebox", "Resumed", (*mutagen.Daemon).ResumeSessions},
+		{"stop", "Stop all file sync sessions for a box", "Stopping", "Stopped", (*mutagen.Daemon).StopSessions},
+		{"pause", "Pause all file sync sessions for a box", "Pausing", "Paused", (*mutagen.Daemon).PauseSessions},
+		{"resume", "Resume all file sync sessions for a box", "Resuming", "Resumed", (*mutagen.Daemon).ResumeSessions},
 	} {
 		cmd.AddCommand(&cobra.Command{
 			Use:               c.use + " <name>",
@@ -40,7 +42,7 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 			Args:              withBoxName(cobra.ExactArgs(1)),
 			ValidArgsFunction: completeBoxNames(log),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return runFileSyncAction(cmd, args[0], *dataDir, c.verb, c.act, log)
+				return runFileSyncAction(cmd, args[0], *dataDir, c.step, c.verb, c.act, log)
 			},
 		})
 	}
@@ -48,10 +50,15 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return cmd
 }
 
-// syncDaemon returns the data directory's own mutagen daemon, which every
-// file sync command talks to, with its output going to the command's.
+// Mutagen reports its own progress on stdout. Only the list command needs
+// that stream as its result; other commands print their own confirmation.
 func syncDaemon(cmd *cobra.Command, dataDir string, log *slog.Logger) (*mutagen.Daemon, error) {
-	return mutagen.NewDaemon(dataDir, cmdStreams(cmd), log)
+	streams := mutagen.Streams{Out: io.Discard, ErrOut: cmd.ErrOrStderr()}
+	if log.Enabled(cmd.Context(), slog.LevelDebug) {
+		streams.Out = streams.ErrOut
+	}
+
+	return mutagen.NewDaemon(dataDir, streams, log)
 }
 
 // stopSyncSessions terminates a box's file sync sessions, best effort: left
@@ -137,7 +144,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 		}
 	}()
 
-	out := cmd.OutOrStdout()
+	progress := terminal.New(cmd.ErrOrStderr())
 
 	for i, pair := range pairs {
 		opts := mutagen.CreateOpts{
@@ -148,13 +155,20 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 			SyncMode:   mode,
 		}
 
-		writeProgress(cmd.ErrOrStderr(), "Starting sync: %s -> %s\n", pair.local, pair.remote)
+		if !log.Enabled(cmd.Context(), slog.LevelDebug) {
+			writeProgress(progress, "  %s -> %s\n", terminal.Line(pair.local), terminal.Line(pair.remote))
+		}
 
-		if err := d.CreateSession(cmd.Context(), opts); err != nil {
+		label := fmt.Sprintf("Starting sync %d of %d", i+1, len(pairs))
+		finish := startStep(cmd.Context(), progress, log, label)
+		err = d.CreateSession(cmd.Context(), opts)
+		finish(err)
+
+		if err != nil {
 			// Report what is already running so the user knows the state
 			// they have been left in.
 			if i > 0 {
-				log.Warn("some sync sessions were already created; stop them with 'codebox filesync stop'",
+				log.Warn("earlier sync sessions are running. Stop them with 'codebox filesync stop "+name+"'",
 					"box", name, "created", i)
 			}
 
@@ -162,9 +176,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 		}
 	}
 
-	_, err = fmt.Fprintf(out, "Started %d sync session(s) for %s\n", len(pairs), name)
-
-	return err
+	return syncResult(cmd, "Started", name, len(pairs))
 }
 
 // prepareSyncHost finds the box's machine on the tailnet, records it in
@@ -217,7 +229,7 @@ func parsePathPairs(args []string) ([]pathPair, error) {
 // runFileSyncAction applies act to every sync session of a box and reports
 // it with verb.
 func runFileSyncAction(
-	cmd *cobra.Command, name, dataDir, verb string, act sessionAction, log *slog.Logger,
+	cmd *cobra.Command, name, dataDir, step, verb string, act sessionAction, log *slog.Logger,
 ) error {
 	if err := mutagen.EnsureInstalled(); err != nil {
 		return err
@@ -230,11 +242,27 @@ func runFileSyncAction(
 		return err
 	}
 
-	if err := act(d, cmd.Context(), name); err != nil {
+	finish := startStep(cmd.Context(), cmd.ErrOrStderr(), log, step+" file sync")
+	err = act(d, cmd.Context(), name)
+	finish(err)
+
+	if err != nil {
 		return err
 	}
 
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s sync sessions for %s\n", verb, name)
+	return syncResult(cmd, verb, name, 0)
+}
+
+func syncResult(cmd *cobra.Command, verb, name string, count int) error {
+	sessions := "sync sessions"
+	if count == 1 {
+		sessions = "1 sync session"
+	} else if count > 1 {
+		sessions = fmt.Sprintf("%d sync sessions", count)
+	}
+
+	out := terminal.New(cmd.OutOrStdout())
+	_, err := fmt.Fprintf(out, "%s %s for %s.\n", out.Success(verb), sessions, out.Bold(name))
 
 	return err
 }
@@ -264,7 +292,9 @@ func runFileSyncLs(cmd *cobra.Command, args []string, dataDir string, log *slog.
 		box = args[0]
 	}
 
-	d, err := syncDaemon(cmd, dataDir, log)
+	streams := mutagen.Streams{Out: cmd.OutOrStdout(), ErrOut: cmd.ErrOrStderr()}
+
+	d, err := mutagen.NewDaemon(dataDir, streams, log)
 	if err != nil {
 		return err
 	}

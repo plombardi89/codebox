@@ -82,6 +82,10 @@ func TestOpenCode_TunnelUsesCodeboxsOwnConfig(t *testing.T) {
 				t.Fatal("opencode succeeded although the tunnel failed")
 			}
 
+			if env.out.Len() != 0 || !strings.HasPrefix(env.errOut.String(), "Opening OpenCode on mybox\n") {
+				t.Errorf("unexpected tunnel output: stdout %q, stderr %q", env.out, env.errOut)
+			}
+
 			recorded, err := os.ReadFile(argsFile)
 			if err != nil {
 				t.Fatalf("ssh was not run: %v", err)

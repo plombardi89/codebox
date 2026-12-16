@@ -92,7 +92,7 @@ func connectBox(
 		peer, err = waitForSSH(cmd.Context(), cmd.ErrOrStderr(), wait, log, find)
 
 		if errors.Is(err, errSetupFailed) {
-			log.Warn("connecting all the same", "name", name, "error", err)
+			log.Warn("connecting despite a setup failure", "name", name, "error", err)
 
 			err = nil
 		}
@@ -308,7 +308,7 @@ func awaitServices(ctx context.Context, client *ssh.Client, log *slog.Logger) {
 
 	for i, svc := range services {
 		if !answered[i] {
-			log.Warn("a service on the box is not answering yet; it may still be starting",
+			log.Warn("service is not answering yet; it may still be starting",
 				"service", svc.Unit, "health", svc.Health)
 		}
 	}
@@ -333,8 +333,7 @@ func awaitBoot(ctx context.Context, client *ssh.Client, log *slog.Logger) error 
 		return nil
 
 	case system == "degraded":
-		log.Warn("the box has booted, but some of its services failed to start; " +
-			"'systemctl --failed' on the box lists them")
+		log.Warn("some services failed to start. Run 'systemctl --failed' on the box to list them")
 
 		return nil
 

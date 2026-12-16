@@ -185,8 +185,9 @@ func TestAuthGitHub_LogsInInTheBrowser(t *testing.T) {
 	for _, want := range []string{
 		"! First copy your one-time code: WDJB-MJHT\n",
 		"✓ Logged in as octocat\n",
-		"In your browser, go to " + githubDeviceURL + " (codebox has tried to open it), " +
-			"enter the code WDJB-MJHT (copied to your clipboard), and approve.\n",
+		"GitHub  " + githubDeviceURL + " (check your browser)",
+		"Code    WDJB-MJHT (copied to your clipboard)",
+		"Open the link, enter the code and approve the login.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
@@ -209,7 +210,7 @@ func TestAuthGitHub_SaysWhatToDoWithoutABrowserOrClipboard(t *testing.T) {
 		t.Fatalf("auth github: %v", err)
 	}
 
-	want := "In your browser, go to " + githubDeviceURL + ", enter the code WDJB-MJHT, and approve.\n"
+	want := "GitHub  " + githubDeviceURL + "\n  Code    WDJB-MJHT\n\nOpen the link, enter the code and approve the login.\n"
 	if !strings.Contains(env.errOut.String(), want) {
 		t.Errorf("output lacks %q:\n%s", want, env.errOut)
 	}
@@ -250,7 +251,7 @@ func TestAuthGitHub_WithToken(t *testing.T) {
 	}
 
 	out := env.errOut.String()
-	if !strings.Contains(out, "The token is octocat's, and expires on ") || !strings.Contains(out, "in 90 days") {
+	if !strings.Contains(out, "Account  octocat\n  Expires  ") || !strings.Contains(out, "in 90 days") {
 		t.Errorf("output does not report the token's owner and expiry:\n%s", out)
 	}
 
@@ -759,33 +760,42 @@ func TestReportGitHubToken(t *testing.T) {
 	}{
 		"no expiry": {
 			info: githubToken{login: "octocat"},
-			want: "The token is octocat's; GitHub gives no expiry date for it.",
+			want: "Expires  Not reported by GitHub",
 		},
 		"an expiry that cannot be read": {
 			info: githubToken{login: "octocat", expiry: "someday"},
-			want: "The token is octocat's, and expires someday.",
+			want: "Expires  someday",
 		},
 		"90 days": {
 			info: githubToken{login: "octocat", expiry: "x", expires: now.Add(90 * 24 * time.Hour)},
-			want: "in 90 days.",
+			want: "(in 90 days)",
 		},
 		"3 days": {
 			info:    githubToken{login: "octocat", expiry: "x", expires: now.Add(3 * 24 * time.Hour)},
 			want:    "in 3 days.",
-			warning: "Warning: the token expires in 3 days.",
+			warning: "Warning: This token expires in 3 days.",
 		},
 		"a day and a half": {
 			info:    githubToken{login: "octocat", expiry: "x", expires: now.Add(36 * time.Hour)},
 			want:    "in 1 day.",
-			warning: "Warning: the token expires in 1 day.",
+			warning: "Warning: This token expires in 1 day.",
 		},
 		"5 hours": {
 			info:    githubToken{login: "octocat", expiry: "x", expires: now.Add(5 * time.Hour)},
-			warning: "Warning: the token expires in 5 hours.",
+			warning: "Warning: This token expires in 5 hours.",
 		},
 		"1 hour": {
 			info:    githubToken{login: "octocat", expiry: "x", expires: now.Add(time.Hour + time.Minute)},
-			warning: "Warning: the token expires in 1 hour.",
+			warning: "Warning: This token expires in 1 hour.",
+		},
+		"under an hour": {
+			info:    githubToken{login: "octocat", expiry: "x", expires: now.Add(time.Minute)},
+			warning: "Warning: This token expires in less than an hour.",
+		},
+		"just expired": {
+			info:    githubToken{login: "octocat", expiry: "x", expires: now},
+			want:    "Expired  ",
+			warning: "Warning: Run this command again with a new token.",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -793,7 +803,7 @@ func TestReportGitHubToken(t *testing.T) {
 
 			reportGitHubToken(&out, tt.info, now)
 
-			if !strings.Contains(out.String(), tt.want) {
+			if !strings.Contains(out.String(), "Account  octocat") || !strings.Contains(out.String(), tt.want) {
 				t.Errorf("report %q lacks %q", out.String(), tt.want)
 			}
 

@@ -50,6 +50,10 @@ func TestSSH_RunsSSHWithCodeboxsOwnConfig(t *testing.T) {
 
 			want := slices.Concat([]string{"ssh"}, boxSSHOptions(env, tt.wantHost), []string{testAlias})
 
+			if announced := strings.Contains(env.errOut.String(), "Connecting to mybox"); announced == slices.Contains(tt.args, "--manual") {
+				t.Errorf("unexpected SSH progress: %q", env.errOut)
+			}
+
 			if slices.Contains(tt.args, "--manual") {
 				if got := env.out.String(); got != shellJoin(want)+"\n" || ran != nil {
 					t.Errorf("printed %q and ran %q, want only %q printed", got, ran, shellJoin(want))
