@@ -84,7 +84,7 @@ test:
 # Only an explicit choice of provider may start a live test.
 integration: codebox
 	@case "$$PROVIDER" in azure|hetzner|podman) ;; *) echo 'Usage: make integration PROVIDER=azure|hetzner|podman' >&2; exit 2;; esac
-	$(GOTEST) -v -count=1 -timeout=90m ./hack/integration -args -provider="$$PROVIDER"
+	$(GOTEST) -v -count=1 -timeout=2h ./hack/integration -args -provider="$$PROVIDER"
 
 cover:
 	@mkdir -p tmp

@@ -123,7 +123,9 @@ func TestLifecycle(t *testing.T) {
 
 	// A failed or interrupted test must still remove its partial box.
 	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
+		// Azure can spend more than 15 minutes deleting a resource group
+		// even after the virtual machine and disk are gone.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Minute)
 		defer cancel()
 
 		if t.Failed() {
@@ -139,7 +141,11 @@ func TestLifecycle(t *testing.T) {
 			t.Errorf("rm failed: %v", err)
 		}
 
-		if b, err := p.Find(cleanup, nil, name); err != nil || b != nil {
+		// Even if rm used its entire deadline, check what actually remains.
+		verify, stopVerify := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer stopVerify()
+
+		if b, err := p.Find(verify, nil, name); err != nil || b != nil {
 			t.Errorf("cleanup unconfirmed (%v); check bin/codebox rm %s --provider %s", err, name, p.Name())
 		}
 	})

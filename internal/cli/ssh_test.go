@@ -26,7 +26,8 @@ import (
 // machine, and which host keys it may present: the box's entry is pointed at
 // the machine first, and nothing is written in ~/.ssh. None of the entry's
 // other options is repeated on the command line: the entry is the one place
-// they are set. --manual prints the same command.
+// they are set. Piped input disables terminal allocation; --manual leaves
+// that decision to the shell running the printed command.
 func TestSSH_RunsSSHWithCodeboxsOwnConfig(t *testing.T) {
 	for name, tt := range map[string]struct {
 		args      []string
@@ -48,7 +49,12 @@ func TestSSH_RunsSSHWithCodeboxsOwnConfig(t *testing.T) {
 				t.Fatalf("%v: %v", tt.args, err)
 			}
 
-			want := slices.Concat([]string{"ssh"}, boxSSHOptions(env, tt.wantHost), []string{testAlias})
+			want := []string{"ssh"}
+			if !slices.Contains(tt.args, "--manual") {
+				want = append(want, "-T")
+			}
+
+			want = slices.Concat(want, boxSSHOptions(env, tt.wantHost), []string{testAlias})
 
 			if announced := strings.Contains(env.errOut.String(), "Connecting to mybox"); announced == slices.Contains(tt.args, "--manual") {
 				t.Errorf("unexpected SSH progress: %q", env.errOut)

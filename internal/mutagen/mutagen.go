@@ -23,6 +23,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/lock"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // Streams are the destinations for a mutagen child process's output.
@@ -316,9 +317,29 @@ func (d *Daemon) run(ctx context.Context, streams Streams, args ...string) error
 
 	cmd.Env = append(os.Environ(), "MUTAGEN_DATA_DIRECTORY="+d.dir(), "MUTAGEN_SSH_PATH="+d.binDir())
 	cmd.Stdout = streams.Out
-	cmd.Stderr = streams.ErrOut
 
-	if err := cmd.Run(); err != nil {
+	// Mutagen redraws daemon startup messages on stderr even when piped.
+	// Keep those in verbose diagnostics without swallowing warnings or errors
+	// that arrive in the same write.
+	var diagnostics strings.Builder
+
+	cmd.Stderr = &diagnostics
+	err := cmd.Run()
+
+	for line := range strings.Lines(strings.ReplaceAll(diagnostics.String(), "\r", "\n")) {
+		message := strings.TrimSpace(line)
+		switch {
+		case message == "":
+		case message == "Attempting to start Mutagen daemon...", strings.HasPrefix(message, "Started Mutagen daemon in background"):
+			d.log.Debug(message)
+		case streams.ErrOut != nil:
+			if _, writeErr := fmt.Fprintln(streams.ErrOut, terminal.Line(message)); writeErr != nil {
+				err = errors.Join(err, writeErr)
+			}
+		}
+	}
+
+	if err != nil {
 		return fmt.Errorf("mutagen %s: %w", strings.Join(args[:2], " "), err)
 	}
 
