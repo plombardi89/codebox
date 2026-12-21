@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plombardi89/codebox/internal/boxsetup"
 	"github.com/plombardi89/codebox/internal/mutagen"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/provider/azure"
@@ -215,7 +216,9 @@ func TestLifecycle(t *testing.T) {
 		}
 	}
 
+	// Check the installed toolchain, not one downloaded by Go on demand.
 	health := `test "$(id -un)" = dev
+test "$(GOTOOLCHAIN=local /usr/local/go/bin/go env GOVERSION)" = go` + boxsetup.GoVersion + `
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:4096/global/health
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:6767/api/health`
 
