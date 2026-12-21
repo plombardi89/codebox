@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -286,5 +287,123 @@ func TestNamedProvidersAuthoritative(t *testing.T) {
 
 	if err := env.run("ls", "--json"); err != nil || env.out.String() != "[]\n" {
 		t.Fatalf("empty map: %v %s", err, env.out)
+	}
+}
+
+func TestActiveSubscription(t *testing.T) {
+	env, dev, test := twoSubscriptions(t)
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	t.Setenv("PATH", bin)
+	t.Setenv("AZ_CALLS", calls)
+	t.Setenv("AZ_CURRENT", strings.ToUpper(devID))
+
+	const script = `#!/bin/sh
+echo "$*" >> "$AZ_CALLS"
+test "$*" = 'account show --query id --output tsv --only-show-errors' || exit 1
+echo "$AZ_CURRENT"
+`
+	if err := os.WriteFile(filepath.Join(bin, "az"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"config", "provider", "add", "work", "--type", "azure", "--azure-subscription-id", "active"},
+		{"config", "provider", "add", "second", "--type", "azure", "--azure-subscription-id", "active"},
+		{"config", "set", "default-provider", "work"},
+		{"config", "validate"},
+		{"config", "list"},
+	} {
+		if err := env.run(args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := os.Stat(calls); !os.IsNotExist(err) || !strings.Contains(env.out.String(), "active (az)") {
+		t.Fatal("local config commands should show active without calling az")
+	}
+
+	if err := env.run("up", "one", "--wait", "0", "--azure-subscription-id", "active"); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(dev.findCalls) != 1 || len(test.findCalls) != 1 || len(dev.upRequests) != 1 || !dev.upRequests[0].Config.(*azure.Config).UseCLI {
+		t.Fatal("expected one search per subscription and creation on the CLI account")
+	}
+
+	if data, err := os.ReadFile(calls); err != nil || strings.Count(string(data), "\n") != 1 {
+		t.Fatal("expected a single az lookup for both aliases and the flag")
+	}
+
+	t.Setenv("AZ_CURRENT", testID)
+
+	if err := env.run("up", "two", "--wait", "0"); err != nil || len(test.upRequests) != 1 {
+		t.Fatalf("did not follow the new active subscription: %v", err)
+	}
+
+	if err := env.run("rm", "one", "--provider", "work", "--yes"); err == nil {
+		t.Fatal("the old resource label redirected a deletion to the new account")
+	}
+
+	if err := env.run("down", "one"); err != nil || len(dev.downRequests) != 1 || dev.downRequests[0].Config.(*azure.Config).UseCLI {
+		t.Fatalf("old box should be found by its fixed provider: %v", err)
+	}
+
+	if err := env.run("config", "get", "providers.work.subscription-id"); err != nil || env.out.String() != "active\n" {
+		t.Fatal("active setting was replaced by a resolved subscription")
+	}
+}
+
+func TestActiveSubscriptionWithoutCLI(t *testing.T) {
+	env, dev, test := twoSubscriptions(t) // PATH is empty, AZURE_SUBSCRIPTION_ID points at test.
+	dev.addBox("one", provider.StatusUp)
+
+	if err := env.run("config", "set", "providers.test.subscription-id", "active"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.run("ls", "--json"); err != nil || !strings.Contains(env.out.String(), `"provider": "dev"`) ||
+		!strings.Contains(env.errOut.String(), "test: could not find Azure CLI (az)") {
+		t.Fatalf("expected a partial listing and an actionable warning: %v, %s", err, env.errOut)
+	}
+
+	if err := env.run("up", "new", "--provider", "test", "--wait", "0"); err == nil || !strings.Contains(err.Error(), "Install Azure CLI") {
+		t.Fatalf("unavailable selected provider: %v", err)
+	}
+
+	if err := env.run("down", "one"); !errors.Is(err, errNotSearched) || len(dev.downRequests) != 0 {
+		t.Fatalf("failed to protect incomplete lookup: %v", err)
+	}
+
+	if err := env.run("down", "one", "--provider", "dev"); err != nil || len(dev.downRequests) != 1 {
+		t.Fatalf("explicit fixed provider unavailable: %v", err)
+	}
+
+	if len(test.findCalls) != 0 || len(test.upRequests) != 0 {
+		t.Fatal("active subscription fell back to AZURE_SUBSCRIPTION_ID")
+	}
+}
+
+func TestActiveSubscriptionWithoutConfig(t *testing.T) {
+	dev := newFakeProvider("azure")
+	env := newTestEnvWith(t, accountsProvider{azure.New(discardLog()), func(raw provider.Config) *fakeProvider {
+		cfg := raw.(*azure.Config)
+		if !cfg.UseCLI || cfg.SubscriptionID != devID {
+			t.Error("expected the explicit CLI account, not the environment")
+		}
+
+		return dev
+	}})
+	t.Setenv("AZURE_SUBSCRIPTION_ID", testID)
+	t.Setenv("PATH", env.home)
+
+	if err := os.WriteFile(filepath.Join(env.home, "az"), []byte("#!/bin/sh\necho "+devID+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	dev.addBox("one", provider.StatusUp)
+
+	if err := env.run("down", "one", "--azure-subscription-id", "active"); err != nil || len(dev.downRequests) != 1 {
+		t.Fatalf("one-off active subscription: %v", err)
 	}
 }

@@ -144,7 +144,11 @@ func randomSuffix() (string, error) {
 
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
-	return &azureProvider{log: log, newCredential: func() (azcore.TokenCredential, error) {
+	return &azureProvider{log: log, newCredential: func(cfg *Config) (azcore.TokenCredential, error) {
+		if cfg.UseCLI {
+			return azidentity.NewAzureCLICredential(&azidentity.AzureCLICredentialOptions{Subscription: cfg.SubscriptionID})
+		}
+
 		return azidentity.NewDefaultAzureCredential(nil)
 	}}
 }
@@ -154,8 +158,8 @@ type azureProvider struct {
 	log *slog.Logger
 
 	// newCredential builds the credential used for every API call: the
-	// default Azure chain, or a fake in tests.
-	newCredential func() (azcore.TokenCredential, error)
+	// default Azure chain, a pinned CLI subscription, or a fake in tests.
+	newCredential func(*Config) (azcore.TokenCredential, error)
 
 	// clientOptions are passed to every SDK client. Tests set them to route
 	// requests to in-memory fakes; production leaves them nil, which

@@ -314,7 +314,7 @@ func newTestProvider(t *testing.T) (*azureProvider, *fakeAzure) {
 
 	p := &azureProvider{
 		log: slog.New(slog.DiscardHandler),
-		newCredential: func() (azcore.TokenCredential, error) {
+		newCredential: func(*Config) (azcore.TokenCredential, error) {
 			return fakeCredential{}, nil
 		},
 		clientOptions: &arm.ClientOptions{ClientOptions: policy.ClientOptions{

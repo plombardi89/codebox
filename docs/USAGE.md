@@ -37,7 +37,9 @@ codebox down lab                      # find lab by name
 
 For a new box, `--provider` overrides the default. A single provider is automatically the default. Keep box names unique across accounts. Changing the default never moves an existing box.
 
-Azure uses the saved subscription before `AZURE_SUBSCRIPTION_ID`. Hetzner reads the token from the named environment variable (default `HCLOUD_TOKEN`). Keep tokens and auth keys out of the file.
+To follow the Azure CLI's current subscription, use `codebox config provider add work --type azure --azure-subscription-id active`. Codebox uses `az` for authentication and checks the active subscription once per command. After `az account set`, keep a fixed provider for the previous subscription if you still want its boxes listed.
+
+Azure uses `AZURE_SUBSCRIPTION_ID` only when no subscription is specified. Hetzner reads the token from the named environment variable (default `HCLOUD_TOKEN`). Keep tokens and auth keys out of the file.
 
 ```sh
 codebox config set providers.azure-dev.vm-size standard_d4ads_v6

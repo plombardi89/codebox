@@ -13,6 +13,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/config"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
@@ -103,11 +104,21 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 		}
 	}
 
+	// All active aliases and an explicit subscription constraint share the
+	// same snapshot, even if the CLI's default changes during discovery.
+	active := sync.OnceValues(func() (string, error) { return azure.CurrentSubscription(cmd.Context()) })
+
 	var subscription string
 	if d.named && cmd.Flags().Changed("azure-subscription-id") {
 		subscription = stringFlag(cmd, "azure-subscription-id")
-		if subscription == "" {
+		switch subscription {
+		case "":
 			return nil, errors.New("--azure-subscription-id must not be empty")
+		case azure.ActiveSubscription:
+			subscription, err = active()
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -132,12 +143,25 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 			return nil, fmt.Errorf("provider %q: %w", name, err)
 		}
 
+		// Resolve before grouping so active and fixed aliases of one
+		// subscription are queried once. A failure affects only active aliases.
+		var accountErr error
+
+		if az, ok := cfg.(*azure.Config); ok && az.UseCLI {
+			id, err := active()
+			if err != nil {
+				accountErr = err
+			} else {
+				az.SubscriptionID = id
+			}
+		}
+
 		instance := provider.Instance{Name: name, Backend: backend, Config: cfg}
 		key := instance.AccountKey()
 
 		a := byAccount[key]
 		if a == nil {
-			a = &account{}
+			a = &account{err: accountErr}
 			byAccount[key] = a
 			d.accounts = append(d.accounts, a)
 		}
@@ -146,7 +170,7 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 	}
 
 	if subscription != "" {
-		match := byAccount[provider.AccountKey{Kind: "azure", ID: strings.ToLower(subscription)}]
+		match := byAccount[provider.AccountKey{Kind: azure.Name, ID: strings.ToLower(subscription)}]
 		if match == nil {
 			return nil, errors.New("--azure-subscription-id does not match a configured Azure provider")
 		}
@@ -166,11 +190,22 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 // An empty box name means listing. A missing credential is only silently
 // skipped for implicit providers when no configuration file exists.
 func (d *discovery) search(cmd *cobra.Command, name string) {
+	// An explicit choice may select the credentials for a shared account.
+	// The creation default must not affect which credentials discovery uses.
+	var explicit string
+	if cmd.Flags().Changed("provider") {
+		explicit = d.selected
+	}
+
 	var wg sync.WaitGroup
 
 	for _, a := range d.accounts {
+		if a.err != nil {
+			continue
+		}
+
 		wg.Go(func() {
-			i := a.instances[0]
+			i := a.resolve(explicit)
 			if name == "" {
 				a.boxes, a.err = i.Backend.List(cmd.Context(), i.Config)
 			} else {

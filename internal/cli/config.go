@@ -13,6 +13,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/config"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/provider/azure"
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/terminal"
 )
@@ -23,7 +24,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 		Long: "Manage local provider instances and defaults. When config.yaml exists,\n" +
 			"codebox searches only the providers in that file. Use environment variable\n" +
 			"names for credentials. Configuration commands never contact providers.",
-		Example: "  codebox config provider add work --type azure --azure-subscription-id <id>\n" +
+		Example: "  codebox config provider add work --type azure --azure-subscription-id active\n" +
 			"  codebox config set default-provider work\n" +
 			"  codebox config set providers.work.location canadacentral\n" +
 			"  codebox config get providers.work.location",
@@ -202,7 +203,7 @@ func runConfig(cmd *cobra.Command, args []string, dir string, reg *provider.Regi
 
 func printConfig(out io.Writer, f *config.File, reg *provider.Registry) error {
 	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintf(w, "Default provider\t%s\nTailscale tag\t%s\n\nPROVIDER\tTYPE\tLOCATION\tSIZE\tIMAGE\tTOKEN ENV\n",
+	if _, err := fmt.Fprintf(w, "Default provider\t%s\nTailscale tag\t%s\n\nPROVIDER\tTYPE\tLOCATION\tSIZE\tIMAGE\tACCOUNT\n",
 		dash(f.DefaultName()), terminal.Line(configuredTag(f.Tailscale.Tag))); err != nil {
 		return err
 	}
@@ -227,13 +228,24 @@ func printConfig(out io.Writer, f *config.File, reg *provider.Registry) error {
 			return "-"
 		}
 
-		size, tokenEnv := get("vm-size"), "-"
-		if kind == "hetzner" {
+		size, source := get("vm-size"), "-"
+
+		switch kind {
+		case azure.Name:
+			switch p["subscription-id"] {
+			case azure.ActiveSubscription:
+				source = "active (az)"
+			case "":
+				source = "AZURE_SUBSCRIPTION_ID"
+			default:
+				source = "fixed"
+			}
+		case hetzner.Name:
 			size = get("server-type")
-			tokenEnv = cmp.Or(p["token-env"], hetzner.DefaultTokenEnv)
+			source = cmp.Or(p["token-env"], hetzner.DefaultTokenEnv)
 		}
 
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, kind, get("location"), size, get("image"), tokenEnv); err != nil {
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, kind, get("location"), size, get("image"), source); err != nil {
 			return err
 		}
 	}

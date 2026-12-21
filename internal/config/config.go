@@ -20,6 +20,7 @@ import (
 	"github.com/plombardi89/codebox/internal/atomicfile"
 	"github.com/plombardi89/codebox/internal/lock"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/provider/azure"
 )
 
 type File struct {
@@ -163,7 +164,6 @@ func checkStrings(n *yaml.Node) error {
 var (
 	tagPattern     = regexp.MustCompile(`^tag:[a-zA-Z][a-zA-Z0-9-]*$`)
 	envPattern     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-	subPattern     = regexp.MustCompile(`(?i)^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 	settingPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
 
@@ -200,8 +200,8 @@ func validateProvider(p provider.Settings) error {
 		switch {
 		case key == "type":
 		case kind == "azure" && key == "subscription-id":
-			if !subPattern.MatchString(value) {
-				return errors.New("subscription-id must be an Azure subscription UUID")
+			if value != azure.ActiveSubscription && !azure.ValidSubscriptionID(value) {
+				return errors.New("subscription-id must be an Azure subscription UUID or 'active'")
 			}
 		case kind == "hetzner" && key == "token-env":
 			if !envPattern.MatchString(value) {
