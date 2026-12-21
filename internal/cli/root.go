@@ -36,9 +36,8 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		Long: "codebox manages development boxes: Fedora VMs on Hetzner Cloud or Azure, or\n" +
 			"podman containers on this machine.\n\n" +
 			"Each box joins your tailnet, and is reached there alone, with Tailscale SSH.\n" +
-			"codebox keeps no record of a box: its provider's labels on its resources, and\n" +
-			"the tailnet, say what it is, so every machine with the same credentials sees\n" +
-			"the same boxes.",
+			"Use 'codebox config' to save provider instances and defaults. Codebox finds\n" +
+			"boxes by their resource labels in the configured accounts.",
 		Version: version.Get().String(),
 		// Runtime failures are reported by the caller. Without these, cobra
 		// prints the error itself and then dumps the full usage block, which
@@ -81,6 +80,7 @@ func NewRootCommand(reg *provider.Registry, log *slog.Logger, levelVar *slog.Lev
 		"abort if the command runs longer than this duration (0 means no limit)")
 
 	rootCmd.AddCommand(
+		newConfigCmd(reg, &dataDir),
 		newUpCmd(reg, &dataDir, log),
 		newDownCmd(reg, &dataDir, log),
 		newRmCmd(reg, &dataDir, log),
