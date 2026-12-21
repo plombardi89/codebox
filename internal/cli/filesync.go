@@ -55,7 +55,7 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 func syncDaemon(cmd *cobra.Command, dataDir string, log *slog.Logger) (*mutagen.Daemon, error) {
 	streams := mutagen.Streams{Out: io.Discard, ErrOut: cmd.ErrOrStderr()}
 	if log.Enabled(cmd.Context(), slog.LevelDebug) {
-		streams.Out = streams.ErrOut
+		streams.Out = slog.NewLogLogger(log.Handler(), slog.LevelDebug).Writer()
 	}
 
 	return mutagen.NewDaemon(dataDir, streams, log)
@@ -64,13 +64,7 @@ func syncDaemon(cmd *cobra.Command, dataDir string, log *slog.Logger) (*mutagen.
 // stopSyncSessions terminates a box's file sync sessions, best effort: left
 // running, they retry against a host that is stopped or gone.
 func stopSyncSessions(cmd *cobra.Command, dataDir, name string, log *slog.Logger) {
-	// Mutagen's own progress is diagnostic output during implicit cleanup.
-	streams := mutagen.Streams{Out: io.Discard, ErrOut: cmd.ErrOrStderr()}
-	if log.Enabled(cmd.Context(), slog.LevelDebug) {
-		streams.Out = streams.ErrOut
-	}
-
-	d, err := mutagen.NewDaemon(dataDir, streams, log)
+	d, err := syncDaemon(cmd, dataDir, log)
 	if err != nil {
 		log.Warn("could not find the file sync sessions; they may keep retrying", "error", err)
 

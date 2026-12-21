@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -36,6 +37,24 @@ func terminalResult(t *testing.T, env *testEnv, args ...string) string {
 	}
 
 	return strings.ReplaceAll(string(data), "\r\n", "\n")
+}
+
+func TestSSH_InteractiveInputKeepsTerminal(t *testing.T) {
+	env := newTestEnv(t)
+	env.onTailnet()
+	_, env.in = openPTY(t)
+
+	var ran []string
+
+	stubExecSSH(t, func(args []string) { ran = args })
+
+	if err := env.run("ssh", "mybox"); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(ran) == 0 || slices.Contains(ran, "-T") {
+		t.Errorf("expected interactive SSH, got %q", ran)
+	}
 }
 
 func TestTerminalListingAndMachineOutput(t *testing.T) {
