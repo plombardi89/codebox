@@ -82,6 +82,12 @@ func TestLifecycle(t *testing.T) {
 	// Resume must work without a key. Only the create commands get it.
 	t.Setenv("TAILSCALE_AUTHKEY", "")
 
+	// Only the test process needs the management credential, never a box,
+	// the CLI or any of its child processes.
+	apiKey := os.Getenv("TAILSCALE_API_KEY")
+
+	t.Setenv("TAILSCALE_API_KEY", "")
+
 	for _, tool := range []string{"tailscale", "ssh", "scp", "mutagen"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatal(err)
@@ -108,6 +114,13 @@ func TestLifecycle(t *testing.T) {
 		t.Fatalf("cannot confirm %s is unused on %s: %v", name, p.Name(), err)
 	}
 
+	api := tailscaleAPI{base: "https://api.tailscale.com/api/v2", key: apiKey}
+	if apiKey != "" {
+		if err := api.checkUnused(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	data := t.TempDir()
 	t.Setenv("CODEBOX_DATA_DIR", data)
 
@@ -121,24 +134,26 @@ func TestLifecycle(t *testing.T) {
 
 	local := t.TempDir()
 
+	var first string
+
 	// A failed or interrupted test must still remove its partial box.
 	t.Cleanup(func() {
+		// rm clears the current pin. Recreating the box already replaced the
+		// first one, so retain both aliases as evidence of which nodes joined.
+		last, pinErr := readPin(data)
+
 		// Azure can spend more than 15 minutes deleting a resource group
 		// even after the virtual machine and disk are gone.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Minute)
 		defer cancel()
 
-		if t.Failed() {
-			// Creation may have failed before making any resources.
-			if b, err := p.Find(cleanup, nil, name); err == nil && b == nil {
-				return
+		// A failed create may have left no resources to delete.
+		if !t.Failed() || !boxGone(cleanup, p, name) {
+			t.Logf("Deleting %s", name)
+
+			if err := codebox(cleanup, "rm", name, "--provider", p.Name(), "--yes").Run(); err != nil {
+				t.Errorf("rm failed: %v", err)
 			}
-		}
-
-		t.Logf("Deleting %s", name)
-
-		if err := codebox(cleanup, "rm", name, "--provider", p.Name(), "--yes").Run(); err != nil {
-			t.Errorf("rm failed: %v", err)
 		}
 
 		// Even if rm used its entire deadline, check what actually remains.
@@ -147,6 +162,27 @@ func TestLifecycle(t *testing.T) {
 
 		if b, err := p.Find(verify, nil, name); err != nil || b != nil {
 			t.Errorf("cleanup unconfirmed (%v); check bin/codebox rm %s --provider %s", err, name, p.Name())
+
+			return
+		}
+
+		if apiKey == "" {
+			t.Logf("Check Tailscale for %s and remove its test machines manually", name)
+
+			return
+		}
+
+		if pinErr != nil && !errors.Is(pinErr, os.ErrNotExist) {
+			t.Errorf("reading final SSH pin: %v", pinErr)
+		}
+
+		devices, stopDevices := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer stopDevices()
+
+		if err := api.cleanup(devices, name, first, last); err != nil {
+			t.Errorf("Tailscale cleanup: %v; check %s in the admin console", err, name)
+		} else {
+			t.Logf("Verified Tailscale cleanup for %s", name)
 		}
 	})
 
@@ -161,6 +197,7 @@ func TestLifecycle(t *testing.T) {
 	// depending on log messages or how long a particular cloud takes.
 	interruptCreate(t, ctx, p, name, up())
 	run(t, up())
+	first = pinnedNode(t, data)
 	checkListing(t, ctx, name, "up", "")
 
 	if table := run(t, codebox(ctx, "ls")); !strings.Contains(table, name) {
@@ -183,7 +220,6 @@ curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:4096/global/health
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:6767/api/health`
 	ssh(health + "\ntouch ~/.integration-marker")
 
-	first := pinnedNode(t, data)
 	checkSync(t, ctx, name, data, local, ssh)
 	run(t, codebox(ctx, "down", name, "--provider", p.Name()))
 	checkListing(t, ctx, name, "down", "")
@@ -203,13 +239,32 @@ curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:6767/api/health`
 	}
 }
 
-// The test has its own data directory, so all pins must refer to one node.
+func boxGone(ctx context.Context, p provider.Provider, name string) bool {
+	b, err := p.Find(ctx, nil, name)
+
+	return err == nil && b == nil
+}
+
 func pinnedNode(t *testing.T, data string) string {
 	t.Helper()
 
+	node, err := readPin(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return node
+}
+
+// The test has its own data directory, so all pins must refer to one node.
+func readPin(data string) (string, error) {
 	hosts, err := os.ReadFile(sshconfig.KnownHostsPath(data))
-	if err != nil || len(hosts) == 0 {
-		t.Fatalf("missing SSH host keys: %v", err)
+	if err != nil {
+		return "", err
+	}
+
+	if len(hosts) == 0 {
+		return "", errors.New("missing SSH host keys")
 	}
 
 	var node string
@@ -217,13 +272,13 @@ func pinnedNode(t *testing.T, data string) string {
 	for line := range strings.Lines(string(hosts)) {
 		fields := strings.Fields(line)
 		if len(fields) < 3 || (node != "" && node != fields[0]) {
-			t.Fatal("expected host keys for exactly one node")
+			return "", errors.New("expected host keys for exactly one node")
 		}
 
 		node = fields[0]
 	}
 
-	return node
+	return node, nil
 }
 
 func checkSync(t *testing.T, ctx context.Context, name, data, local string, ssh func(string)) {

@@ -28,6 +28,8 @@ The code is laid out as:
 
 Run one provider at a time with its usual credentials, [Tailscale setup](README.md#tailscale-setup), OpenSSH and Mutagen. Use a short-lived, reusable `TAILSCALE_AUTHKEY` for this test: the box joins once on creation and again on rebuild. Cloud runs create billable resources.
 
+Optionally set `TAILSCALE_API_KEY` to an API access token that can list and delete devices on the same tailnet. The suite checks access before creating resources. Once it confirms the provider has removed the box, it deletes and verifies only machines matching the run's hostname, box tag and recorded SSH identities, including expired Podman machines. The token stays in the test process.
+
 ```sh
 make integration PROVIDER=podman
 make integration PROVIDER=azure
@@ -38,7 +40,7 @@ The suite builds `bin/codebox` and uses a random `it-` name and a temporary code
 
 The test attempts `rm` even on failure. Cleanup has 30 minutes, followed by a separate two-minute check for leftovers. Azure can still be deleting network resources after the virtual machine is gone. If cleanup is unconfirmed, check the box name in the test output and retry `rm` if needed.
 
-Remove the test machines from [Tailscale](https://login.tailscale.com/admin/machines), including any expired Podman entries, and revoke the test key when finished. `make test` and `make check` skip live runs.
+Without an API token, or if setup failed before SSH recorded an identity, remove any leftover test machines from [Tailscale](https://login.tailscale.com/admin/machines) manually. Revoke the test keys when finished. `make test` and `make check` skip live runs.
 
 ## Releasing
 
