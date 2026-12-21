@@ -13,7 +13,7 @@ import (
 const authKey = "tskey-auth-example"
 
 // The VM joins the tailnet before the slow installs. OpenCode must be ready
-// for Herdr and Paseo before profile packages and the deferred upgrade.
+// for Herdr and Paseo before profile packages and update scheduling.
 func TestGenerate_Order(t *testing.T) {
 	out := runScript(t, fullConfig())
 
@@ -38,7 +38,8 @@ func TestGenerate_Order(t *testing.T) {
 		"test -x ~/.local/bin/paseo",
 		"paseo-unit",
 		"dnf install -y --skip-unavailable",
-		"systemd-run --unit=codebox-upgrade",
+		"dnf install -y dnf5-plugin-automatic",
+		"systemctl enable --now dnf5-automatic.timer",
 		"codebox setup failed",
 	)
 
@@ -52,6 +53,37 @@ func TestGenerate_Order(t *testing.T) {
 		"dnf install -y '",
 		"usermod -s /usr/bin/zsh dev",
 	)
+}
+
+// A newly created or resumed VM should not start an RPM transaction just
+// because it booted after the distribution's scheduled update time.
+func TestGenerate_SecurityUpdates(t *testing.T) {
+	doc := documentFor(t, fullConfig())
+	files := make(map[string]string)
+
+	for _, file := range doc.WriteFiles {
+		files[file.Path] = file.Content
+	}
+
+	policy := files["/etc/dnf/automatic.conf"]
+	for _, setting := range []string{"upgrade_type = security", "apply_updates = yes", "reboot = never"} {
+		assertOrder(t, policy, "[commands]", setting)
+	}
+
+	timer := files["/etc/systemd/system/dnf5-automatic.timer.d/codebox.conf"]
+	// Reset the vendor's calendar before installing the relative schedule.
+	// Resetting it afterward would erase the new triggers as well.
+	assertOrder(t, timer, "[Timer]", "OnCalendar=\n", "OnActiveSec=30min", "OnUnitActiveSec=1d")
+
+	if strings.Contains(timer, "OnBootSec=") || !strings.Contains(timer, "Persistent=false") {
+		t.Errorf("timer could trigger immediately after boot: %s", timer)
+	}
+
+	for _, cmd := range doc.RunCmd {
+		if strings.Contains(cmd, "dnf -y upgrade") || strings.Contains(cmd, "systemctl start dnf5-automatic.service") {
+			t.Errorf("unexpected immediate upgrade: %s", cmd)
+		}
+	}
 }
 
 // TestGenerate_GuestAgent: a VM whose cloud resets its root password
@@ -346,7 +378,7 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 		"opencode.ai/install",
 		"herdr.dev/install.sh",
 		"@getpaseo/cli",
-		"codebox-upgrade",
+		"dnf5-plugin-automatic",
 	} {
 		assertOrder(t, out, "tailscale up", slow)
 	}

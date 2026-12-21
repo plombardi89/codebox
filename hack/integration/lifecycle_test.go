@@ -215,9 +215,20 @@ func TestLifecycle(t *testing.T) {
 		}
 	}
 
-	const health = `test "$(id -un)" = dev
+	health := `test "$(id -un)" = dev
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:4096/global/health
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:6767/api/health`
+
+	// The timer should survive a restart without immediately running an RPM
+	// transaction. On Azure, even a new VM can report hours of uptime.
+	if p.Name() != podman.Name {
+		health += `
+systemctl is-enabled --quiet dnf5-automatic.timer
+systemctl is-active --quiet dnf5-automatic.timer
+test "$(systemctl show dnf5-automatic.service -p LoadState --value)" = loaded
+test -z "$(systemctl show dnf5-automatic.timer -p LastTriggerUSec --value)"`
+	}
+
 	ssh(health + "\ntouch ~/.integration-marker")
 
 	checkSync(t, ctx, name, data, local, ssh)

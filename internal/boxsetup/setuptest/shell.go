@@ -40,7 +40,7 @@ func New(t *testing.T) *Shell {
 
 	for _, name := range []string{
 		"curl", "dnf", "loginctl", "rm", "sh", "sleep", "ssh-keygen", "su",
-		"systemctl", "systemd-run", "tailscale", "tar", "usermod",
+		"systemctl", "tailscale", "tar", "usermod",
 	} {
 		s.Stub(t, name, "")
 	}

@@ -15,7 +15,7 @@ import (
 // without -e, so a failed step neither stops it nor, unless it is the last,
 // decides its exit status: each required step has to record its own failure
 // for the last one to report. Whatever fails, the guest agent -- the way in
-// when the tailnet join fails -- and the upgrade still run.
+// when the tailnet join fails -- and update scheduling are still attempted.
 func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 	cfg := fullConfig()
 	cfg.GuestAgent = true
@@ -143,6 +143,18 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 			fail:  []string{"dnf install -y --skip-unavailable *"},
 			joins: 1,
 		},
+		{
+			name:   "the update plugin cannot be installed",
+			fail:   []string{"dnf install -y dnf5-plugin-automatic"},
+			failed: "security-updates",
+			joins:  1,
+		},
+		{
+			name:   "the update timer cannot be enabled",
+			fail:   []string{"systemctl enable --now dnf5-automatic.timer"},
+			failed: "security-updates",
+			joins:  1,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			script := full
@@ -167,7 +179,7 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 
 			calls := []string{
 				"systemctl mask sshd.service sshd.socket",
-				"systemd-run --unit=codebox-upgrade --description=codebox deferred package upgrade dnf -y upgrade",
+				"dnf install -y dnf5-plugin-automatic",
 				// Go for the box's own architecture.
 				"curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +
 					"https://go.dev/dl/go" + boxsetup.GoVersion + ".linux-amd64.tar.gz",
@@ -175,6 +187,10 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 
 			if !tt.minimal {
 				calls = append(calls, "systemctl enable --now qemu-guest-agent")
+			}
+
+			if !slices.Contains(tt.fail, "dnf install -y dnf5-plugin-automatic") {
+				calls = append(calls, "systemctl enable --now dnf5-automatic.timer")
 			}
 
 			for _, call := range calls {

@@ -107,9 +107,11 @@ const guestAgentPackage = "qemu-guest-agent"
 //     non-zero, which 'cloud-init status' reports as an error. A step
 //     boxsetup does not mark required -- Go, the zsh setup, profile packages
 //     -- is best-effort and is not tracked.
-//   - A full upgrade starts last, before the failures are reported, detached
-//     with systemd-run so that it outlives cloud-init: it takes minutes, and
-//     the box is usable without it.
+//   - RPM transactions can block shutdown. Schedule security updates away
+//     from boot, including after a restart. Count from timer activation:
+//     on Azure even a new guest can report hours of uptime. Clear Fedora's
+//     calendar schedule and catch-up behavior so a missed run cannot fire
+//     immediately.
 const cloudInitTemplate = `#cloud-config
 disable_root: true
 ssh_pwauth: false
@@ -125,6 +127,21 @@ write_files:
   - path: ` + authKeyPath + `
     permissions: "0600"
     content: {{yamlString .TailScaleAuth}}
+  - path: /etc/dnf/automatic.conf
+    content: |
+      [commands]
+      upgrade_type = security
+      download_updates = yes
+      apply_updates = yes
+      reboot = never
+  - path: /etc/systemd/system/dnf5-automatic.timer.d/codebox.conf
+    content: |
+      [Timer]
+      OnCalendar=
+      OnActiveSec=30min
+      OnUnitActiveSec=1d
+      RandomizedDelaySec=0
+      Persistent=false
 
 runcmd:
   - codebox_failed=""
@@ -149,7 +166,7 @@ runcmd:
   - {{yamlString .}}
 {{- end}}
   - systemctl reset-failed
-  - systemd-run --unit=codebox-upgrade --description="codebox deferred package upgrade" dnf -y upgrade
+  - dnf install -y dnf5-plugin-automatic && systemctl enable --now dnf5-automatic.timer || codebox_failed="$codebox_failed security-updates"
   - |
     if [ -n "$codebox_failed" ]; then
       echo "codebox setup failed:$codebox_failed; see /var/log/cloud-init-output.log" >&2
