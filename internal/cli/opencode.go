@@ -66,7 +66,7 @@ func runOpenCode(
 	// Both tools are local prerequisites, even when the box needs a long wait.
 	opencodePath, err := exec.LookPath("opencode")
 	if err != nil {
-		return fmt.Errorf("cannot find opencode: %w; install OpenCode locally and put opencode on PATH", err)
+		return explain(err, "Cannot find opencode on this machine.", "Install OpenCode locally and add opencode to PATH.")
 	}
 
 	sshPath, err := findSSH()
@@ -220,8 +220,8 @@ func checkLocalPortFree(ctx context.Context, port int) error {
 
 	ln, err := lc.Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
-		return fmt.Errorf("local port %d is in use or unavailable (%w); choose another with --port, "+
-			"or leave --port out to use a free one", port, err)
+		return explain(err, fmt.Sprintf("Local port %d is in use or unavailable.", port),
+			"Choose another port with --port or omit it to use a free port.")
 	}
 
 	return ln.Close()

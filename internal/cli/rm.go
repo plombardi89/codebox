@@ -90,8 +90,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	l.end(err)
 
 	if err != nil {
-		return fmt.Errorf("deleting box: %w; running the command again deletes what is left of box %q",
-			explainRefusal(name, err), name)
+		return operationError("delete", name, err)
 	}
 
 	if err := sshconfig.RemoveBox(dataDir, name); err != nil {

@@ -366,9 +366,9 @@ func TestAuthGitHub_AsksForTheTokenOnATerminal(t *testing.T) {
 // gh missing on the box, ssh failing, or gh failing.
 func TestAuthGitHub_ExplainsAFailedLogin(t *testing.T) {
 	for status, want := range map[int][]string{
-		127: {"gh, is not installed on mybox", "cloud-init status --wait", "sudo dnf install -y gh"},
-		255: {"ssh could not run the login on mybox"},
-		1:   {"logging mybox in to GitHub failed: gh exited with status 1"},
+		127: {"GitHub CLI (gh) is not installed on mybox", "cloud-init status --wait", "sudo dnf install -y gh"},
+		255: {"SSH could not start GitHub login on mybox"},
+		1:   {"GitHub login failed on mybox", "gh exited with status 1"},
 	} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			env := newAuthEnv(t)

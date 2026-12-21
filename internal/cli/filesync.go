@@ -50,6 +50,15 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	return cmd
 }
 
+func requireMutagen() error {
+	if err := mutagen.EnsureInstalled(); err != nil {
+		return explain(err, "Cannot find mutagen on this machine.",
+			"Install Mutagen and add mutagen to PATH: https://mutagen.io")
+	}
+
+	return nil
+}
+
 // Mutagen reports its own progress on stdout. Only the list command needs
 // that stream as its result; other commands print their own confirmation.
 func syncDaemon(cmd *cobra.Command, dataDir string, log *slog.Logger) (*mutagen.Daemon, error) {
@@ -105,7 +114,7 @@ func runFileSyncStart(cmd *cobra.Command, args []string, dataDir string, log *sl
 	name := args[0]
 	pathArgs := args[1:]
 
-	if err := mutagen.EnsureInstalled(); err != nil {
+	if err := requireMutagen(); err != nil {
 		return err
 	}
 
@@ -221,7 +230,8 @@ func parsePathPairs(args []string) ([]pathPair, error) {
 		// A relative remote path silently resolves against the remote $HOME,
 		// which is rarely what the user means.
 		if !strings.HasPrefix(remote, "/") {
-			return nil, fmt.Errorf("remote path %q in %q must be absolute", remote, arg)
+			return nil, explain(nil, fmt.Sprintf("Remote path %q must be absolute.", remote),
+				"Use a path starting with '/', for example ./src:/home/dev/src.")
 		}
 
 		pairs = append(pairs, pathPair{local: local, remote: remote})
@@ -235,7 +245,7 @@ func parsePathPairs(args []string) ([]pathPair, error) {
 func runFileSyncAction(
 	cmd *cobra.Command, name, dataDir, step, verb string, act sessionAction, log *slog.Logger,
 ) error {
-	if err := mutagen.EnsureInstalled(); err != nil {
+	if err := requireMutagen(); err != nil {
 		return err
 	}
 
@@ -287,7 +297,7 @@ func newFileSyncLsCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 // runFileSyncLs lists the sessions of the box named, or with no name, of
 // every box: the data directory's daemon has no others.
 func runFileSyncLs(cmd *cobra.Command, args []string, dataDir string, log *slog.Logger) error {
-	if err := mutagen.EnsureInstalled(); err != nil {
+	if err := requireMutagen(); err != nil {
 		return err
 	}
 

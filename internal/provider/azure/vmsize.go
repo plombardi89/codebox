@@ -8,6 +8,8 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // vmSKUType is the resource type of the SKUs that are VM sizes.
@@ -126,7 +128,7 @@ func checkVMSize(ctx context.Context, c *clients, vmSize, region string) (*sizeS
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("listing the VM sizes Azure offers subscription %s in %s: %w", c.subID, region, err)
+			return nil, fmt.Errorf("listing Azure VM sizes in %s: %w", region, err)
 		}
 
 		for _, sku := range page.Value {
@@ -154,17 +156,21 @@ func checkVMSize(ctx context.Context, c *clients, vmSize, region string) (*sizeS
 		return usable, nil
 
 	case len(restricted) > 0:
-		return nil, fmt.Errorf("VM size %q is not available to subscription %s in %s (%s); choose another with "+
-			"--azure-vm-size, or ask Azure support to enable it", vmSize, c.subID, region,
-			strings.Join(slices.Compact(slices.Sorted(slices.Values(restricted))), ", "))
+		return nil, &provider.SizeUnavailableError{
+			Size: vmSize, Region: region,
+			Reason: fmt.Sprintf("VM size %q is not available to this subscription in %s (%s)", vmSize, region,
+				strings.Join(slices.Compact(slices.Sorted(slices.Values(restricted))), ", ")),
+			Hint: "Choose another size with --azure-vm-size or ask Azure support to enable it for this subscription.",
+		}
 
 	case !offersVMs:
-		return nil, fmt.Errorf("subscription %s is offered no VM sizes in %q; is --azure-location an Azure region?",
-			c.subID, region)
+		return nil, fmt.Errorf("no VM sizes are available in %q for this subscription. Check --azure-location", region)
 
 	default:
-		return nil, fmt.Errorf("VM size %q is not offered in %s (--azure-vm-size); 'az vm list-skus --location %s "+
-			"--resource-type %s --output table' lists the sizes there", vmSize, region, region, vmSKUType)
+		return nil, &provider.SizeUnavailableError{
+			Size: vmSize, Region: region, Reason: fmt.Sprintf("VM size %q is not offered in %s", vmSize, region),
+			Hint: fmt.Sprintf("Choose another size with --azure-vm-size.\nList sizes: az vm list-skus --location %s --resource-type %s --output table", region, vmSKUType),
+		}
 	}
 }
 

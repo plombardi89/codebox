@@ -103,7 +103,7 @@ var execSSH = syscall.Exec
 func findSSH() (string, error) {
 	path, err := exec.LookPath("ssh")
 	if err != nil {
-		return "", fmt.Errorf("cannot find ssh: %w; install OpenSSH 8.5 or later and put ssh on PATH", err)
+		return "", explain(err, "Cannot find ssh on this machine.", "Install OpenSSH 8.5 or later and add ssh to PATH.")
 	}
 
 	return path, nil

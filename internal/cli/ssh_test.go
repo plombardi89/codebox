@@ -292,7 +292,7 @@ func TestMissingLocalToolsFailBeforeWaiting(t *testing.T) {
 			}
 
 			err := env.run(append(tt.command, "--wait", "1m", "--timeout", "1s")...)
-			if err == nil || !strings.Contains(err.Error(), "cannot find "+tt.missing) || env.tailnet.reads != 0 {
+			if !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "Cannot find "+tt.missing) || env.tailnet.reads != 0 {
 				t.Errorf("got %v after %d tailnet reads, want missing %s before connecting", err, env.tailnet.reads, tt.missing)
 			}
 		})

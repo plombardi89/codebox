@@ -203,13 +203,13 @@ func ghLoginError(ctx context.Context, name string, err error) error {
 
 	switch code := exitErr.ExitCode(); code {
 	case 127:
-		return fmt.Errorf("the GitHub CLI, gh, is not installed on %s. If the box was created moments ago, its "+
-			"setup may still be running: 'cloud-init status --wait' on the box waits for it. A box created "+
-			"before gh was added needs 'sudo dnf install -y gh'", name)
+		return explain(err, fmt.Sprintf("GitHub CLI (gh) is not installed on %s.", name),
+			"On a new VM, wait for setup with 'cloud-init status --wait'.\nOtherwise, run 'sudo dnf install -y gh' on the box.")
 	case 255:
-		return fmt.Errorf("ssh could not run the login on %s; see ssh's message above", name)
+		return explain(err, fmt.Sprintf("SSH could not start GitHub login on %s.", name), "Check the SSH message above.")
 	default:
-		return fmt.Errorf("logging %s in to GitHub failed: gh exited with status %d; see its message above", name, code)
+		return explain(err, fmt.Sprintf("GitHub login failed on %s.", name),
+			fmt.Sprintf("gh exited with status %d. Check its message above.", code))
 	}
 }
 
@@ -542,8 +542,8 @@ func checkGitHubToken(ctx context.Context, token string) (githubToken, error) {
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
-		return githubToken{}, errors.New("GitHub refused the token: it is not a valid token, or it has expired " +
-			"or been revoked. Nothing was sent to the box")
+		return githubToken{}, explain(nil, "GitHub refused the token. Nothing was sent to the box.",
+			"The token may be invalid, expired or revoked. Retry with a valid token.")
 	default:
 		return githubToken{}, fmt.Errorf("checking the token with GitHub: %s. Nothing was sent to the box", resp.Status)
 	}

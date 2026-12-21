@@ -103,7 +103,10 @@ func resolveSettings(ctx context.Context, client *hcloud.Client, req provider.Re
 	if s.serverType, _, err = client.ServerType.GetByName(ctx, serverType); err != nil {
 		return s, fmt.Errorf("looking up server type %q: %w", serverType, err)
 	} else if s.serverType == nil {
-		return s, fmt.Errorf("server type %q does not exist at Hetzner (--hetzner-server-type)", serverType)
+		return s, &provider.SizeUnavailableError{
+			Size: serverType, Region: location, Reason: fmt.Sprintf("server type %q does not exist at Hetzner", serverType),
+			Hint: "Choose another server type with --hetzner-server-type.",
+		}
 	}
 
 	if s.location, _, err = client.Location.GetByName(ctx, location); err != nil {
@@ -117,8 +120,10 @@ func resolveSettings(ctx context.Context, client *hcloud.Client, req provider.Re
 	if l := s.serverType.Locations; len(l) > 0 && !slices.ContainsFunc(l, func(l hcloud.ServerTypeLocation) bool {
 		return l.Location != nil && l.Location.Name == location
 	}) {
-		return s, fmt.Errorf("server type %q is not available in %s; choose another with --hetzner-server-type "+
-			"or --hetzner-location", serverType, location)
+		return s, &provider.SizeUnavailableError{
+			Size: serverType, Region: location, Reason: fmt.Sprintf("server type %q is not available in %s", serverType, location),
+			Hint: "Choose another server type with --hetzner-server-type or another location with --hetzner-location.",
+		}
 	}
 
 	arch := s.serverType.Architecture

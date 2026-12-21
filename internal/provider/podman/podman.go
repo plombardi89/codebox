@@ -117,7 +117,7 @@ type podmanProvider struct {
 }
 
 // errEngine reports a podman that does not run containers as a box needs.
-var errEngine = errors.New("podman does not run containers as a box needs")
+var errEngine = errors.New("codebox requires local, rootless Podman")
 
 // remoteSelectors are the environment variables that point podman at a
 // podman service elsewhere.
@@ -150,24 +150,20 @@ func (p *podmanProvider) ready(ctx context.Context) error {
 func (p *podmanProvider) checkEngine(ctx context.Context) error {
 	for _, name := range remoteSelectors {
 		if p.getenv(name) != "" {
-			return fmt.Errorf("%s points podman at a podman service, which may be on another machine: %w; "+
-				"unset it, so that a box runs on this machine's podman", name, errEngine)
+			return fmt.Errorf("%w. Unset %s to use the local engine", errEngine, name)
 		}
 	}
 
 	info, err := p.engine.info(ctx)
 	if err != nil {
-		return fmt.Errorf("asking podman how it runs containers: %w", err)
+		return fmt.Errorf("checking Podman configuration: %w", err)
 	}
 
 	switch {
 	case !info.rootless:
-		return fmt.Errorf("podman runs containers as root here: %w; codebox runs a box only with rootless "+
-			"podman, run as yourself rather than with sudo", errEngine)
+		return fmt.Errorf("%w. Run as your own user without sudo", errEngine)
 	case info.remote && !p.machineVM:
-		return fmt.Errorf("podman runs containers through a podman service, which may be on another machine: "+
-			"%w; make a local connection the default ('podman system connection'), so that a box runs on "+
-			"this machine", errEngine)
+		return fmt.Errorf("%w. Select a local connection with 'podman system connection default'", errEngine)
 	case info.remote:
 		return p.checkMachine(ctx)
 	}
@@ -192,13 +188,11 @@ func (p *podmanProvider) checkMachine(ctx context.Context) error {
 			return nil
 		}
 
-		return fmt.Errorf("podman's default connection, %s, is not a podman machine's, and may be to another "+
-			"machine: %w; make a podman machine's connection the default ('podman system connection default')",
-			c.name, errEngine)
+		return fmt.Errorf("%w. Connection %q is not a Podman machine. Select one with 'podman system connection default'",
+			errEngine, c.name)
 	}
 
-	return fmt.Errorf("podman has no default connection, to a podman machine: %w; start one with "+
-		"'podman machine init' and 'podman machine start'", errEngine)
+	return fmt.Errorf("%w. Create a Podman machine with 'podman machine init' and run 'podman machine start'", errEngine)
 }
 
 func (p *podmanProvider) Name() string { return Name }

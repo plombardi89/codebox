@@ -56,7 +56,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	l.end(err)
 
 	if err != nil {
-		return fmt.Errorf("stopping box: %w", explainRefusal(name, err))
+		return operationError("stop", name, err)
 	}
 
 	if found.box.Status == provider.StatusIncomplete {

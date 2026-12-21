@@ -433,7 +433,8 @@ func TestSSH_ReachesTheBoxsMachine(t *testing.T) {
 func TestExplainUnreachable_SaysWhyTheBoxIsNotOnTheTailnet(t *testing.T) {
 	err := explainUnreachable("mybox", tailnet.ErrPeerNotOnline)
 
-	if !strings.Contains(err.Error(), "not on the tailnet") || !strings.Contains(err.Error(), "codebox up mybox") {
+	if !errors.Is(err, tailnet.ErrPeerNotOnline) || !strings.Contains(err.Error(), "offline or has not joined Tailscale") ||
+		!strings.Contains(err.Error(), "codebox up mybox") {
 		t.Errorf("error = %q, want the hint about the tailnet, and how to start the box", err)
 	}
 

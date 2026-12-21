@@ -142,8 +142,7 @@ func resolveSubscriptionID(cfg *Config, box *provider.Box) (string, error) {
 		return id, nil
 	}
 
-	return "", fmt.Errorf("no Azure subscription: use --azure-subscription-id or set AZURE_SUBSCRIPTION_ID: %w",
-		provider.ErrNotConfigured)
+	return "", fmt.Errorf("%s is %w.\n\n  Set AZURE_SUBSCRIPTION_ID or pass --azure-subscription-id", Name, provider.ErrNotConfigured)
 }
 
 // clients holds the ARM clients for the subscription and credential a

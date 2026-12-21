@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 
 	"github.com/spf13/pflag"
 )
@@ -16,6 +17,15 @@ import (
 // way to look for boxes with the provider: no credentials, or no engine.
 // Such a provider is not searched, which is not a failed search.
 var ErrNotConfigured = errors.New("not configured on this machine")
+
+// SizeUnavailableError describes an unsupported VM selection. The provider
+// supplies the flags to change and the original diagnostic for verbose mode.
+type SizeUnavailableError struct {
+	Size, Region, Hint string
+	Reason             string
+}
+
+func (e *SizeUnavailableError) Error() string { return e.Reason + ". " + e.Hint }
 
 // ErrLegacy is returned by Find for a box whose resources an earlier codebox
 // created, which kept a record of them on the machine that created them.
@@ -330,7 +340,7 @@ func (r *Registry) MustRegister(p Provider) {
 func (r *Registry) Get(name string) (Provider, error) {
 	p, ok := r.providers[name]
 	if !ok {
-		return nil, fmt.Errorf("unknown provider %q: valid providers are %v", name, r.Names())
+		return nil, fmt.Errorf("unknown provider %q. Choose one of: %s", name, strings.Join(r.Names(), ", "))
 	}
 
 	return p, nil

@@ -91,7 +91,7 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 func clientFromEnv() (*hcloud.Client, error) {
 	token := os.Getenv("HCLOUD_TOKEN")
 	if token == "" {
-		return nil, fmt.Errorf("HCLOUD_TOKEN is not set: %w", provider.ErrNotConfigured)
+		return nil, fmt.Errorf("%s is %w.\n\n  Set HCLOUD_TOKEN to your Hetzner Cloud API token", Name, provider.ErrNotConfigured)
 	}
 
 	return hcloud.NewClient(
