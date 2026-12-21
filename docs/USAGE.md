@@ -25,9 +25,15 @@ An interrupted or failed `up` can leave billable resources behind. Check `codebo
 
 If a provider can't be reached, for example because its credentials expired, `up`, `down` and `rm` refuse to act in case that provider has a box with the same name. Pass `--provider` to choose the provider explicitly.
 
+## Security updates
+
+Codebox installs available security updates when creating or recreating a box. Azure and Hetzner boxes also receive daily automatic security updates. Podman boxes receive updates when rebuilt.
+
+Codebox does not automatically reboot boxes.
+
 ## Stopping and deleting boxes
 
-On Azure, `down` waits for the virtual machine to be deallocated. Stopping a new box can take longer while Fedora installs updates in the background. `rm` deletes the entire resource group, including anything added outside codebox. It returns when Azure accepts the request. Resources can still incur charges until deletion finishes.
+On Azure, `down` waits for the virtual machine to be deallocated. Stopping a box can take longer during an RPM transaction. `rm` deletes the entire resource group, including anything added outside codebox. It returns when Azure accepts the request. Resources can still incur charges until deletion finishes.
 
 ```sh
 codebox rm mybox                         # request deletion

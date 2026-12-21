@@ -215,10 +215,24 @@ func TestLifecycle(t *testing.T) {
 		}
 	}
 
-	const health = `test "$(id -un)" = dev
+	health := `test "$(id -un)" = dev
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:4096/global/health
 curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:6767/api/health`
-	ssh(health + "\ntouch ~/.integration-marker")
+
+	// Fedora's calendar timer catches up on missed runs after a restart.
+	if p.Name() != podman.Name {
+		health += `
+systemctl is-enabled --quiet dnf5-automatic.timer
+systemctl is-active --quiet dnf5-automatic.timer
+test "$(systemctl show dnf5-automatic.service -p LoadState --value)" = loaded
+test "$(systemctl show dnf5-automatic.timer -p Persistent --value)" = yes
+test -n "$(systemctl show dnf5-automatic.timer -p TimersCalendar --value)"`
+	}
+
+	// check-upgrade exits 100 if an advisory still applies to the new box.
+	const patched = `sudo -n dnf -q --setopt=updates.skip_if_unavailable=False check-upgrade --security`
+
+	ssh(health + "\n" + patched + "\ntouch ~/.integration-marker")
 
 	checkSync(t, ctx, name, data, local, ssh)
 	run(t, codebox(ctx, "down", name, "--provider", p.Name()))
@@ -232,7 +246,7 @@ curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:6767/api/health`
 
 	run(t, up("--recreate", "--yes", "--profile", "tools"))
 	checkListing(t, ctx, name, "up", "tools")
-	ssh(health + "\ntest ! -e ~/.integration-marker\nrpm -q tree")
+	ssh(health + "\n" + patched + "\ntest ! -e ~/.integration-marker\nrpm -q tree")
 
 	if pinnedNode(t, data) == first {
 		t.Fatal("the rebuilt box still uses the old SSH identity")

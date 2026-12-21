@@ -23,7 +23,7 @@ func instructions(t *testing.T, cfg boxsetup.Config) []string {
 
 	for _, line := range lines {
 		keyword, _, _ := strings.Cut(line, " ")
-		if !slices.Contains([]string{"FROM", "RUN", "STOPSIGNAL", "CMD"}, keyword) || strings.HasSuffix(line, `\`) {
+		if !slices.Contains([]string{"FROM", "RUN", "ARG", "STOPSIGNAL", "CMD"}, keyword) || strings.HasSuffix(line, `\`) {
 			t.Errorf("line %q is not an instruction of its own", line)
 		}
 	}
@@ -53,7 +53,8 @@ func TestContainerfile_BuildsEveryBoxSetupStep(t *testing.T) {
 		tail = append(tail, "RUN "+step.Script)
 	}
 
-	tail = append(tail, "STOPSIGNAL SIGRTMIN+3", `CMD ["/sbin/init"]`)
+	tail = append(tail, "ARG CODEBOX_SECURITY_CHECK", "RUN "+boxsetup.SecurityUpgrade+" && dnf clean all",
+		"STOPSIGNAL SIGRTMIN+3", `CMD ["/sbin/init"]`)
 
 	if len(lines) < len(tail) || !slices.Equal(lines[len(lines)-len(tail):], tail) {
 		t.Errorf("Containerfile ends\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(tail, "\n"))
@@ -67,7 +68,10 @@ func TestContainerfile_BoxesShareEverythingButTheirOwnSteps(t *testing.T) {
 	plain := instructions(t, boxsetup.Config{})
 	named := instructions(t, boxsetup.Config{BoxName: "mybox", ExtraPackages: []string{"python3"}})
 
-	shared := len(plain) - 2 // all but STOPSIGNAL and CMD
+	shared := slices.Index(plain, "ARG CODEBOX_SECURITY_CHECK")
+	if shared < 1 {
+		t.Fatal("missing the uncached security update step")
+	}
 
 	if !slices.Equal(plain[:shared], named[:shared]) {
 		t.Errorf("the boxes' images differ before their own steps:\n%s\n\n%s",
@@ -124,10 +128,8 @@ func TestContainerfile_RefusesABadProfilePackage(t *testing.T) {
 func TestContainerfile_MarksTheImage(t *testing.T) {
 	lines := instructions(t, boxsetup.Config{})
 
-	// All but STOPSIGNAL and CMD, which every box shares (see
-	// TestContainerfile_BoxesShareEverythingButTheirOwnSteps).
-	shared := lines[:len(lines)-2]
-	if !slices.ContainsFunc(shared, func(line string) bool {
+	shared := slices.Index(lines, "ARG CODEBOX_SECURITY_CHECK")
+	if shared < 1 || !slices.ContainsFunc(lines[:shared], func(line string) bool {
 		return strings.HasPrefix(line, "RUN ") && strings.Contains(line, "mkdir -p /etc/codebox && touch /etc/codebox/podman")
 	}) {
 		t.Errorf("no step of every box's makes %s:\n%s", boxsetup.PodmanMarker, strings.Join(lines, "\n"))

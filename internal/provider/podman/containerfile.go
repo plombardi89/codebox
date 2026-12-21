@@ -45,7 +45,7 @@ const tailscaleMTU = "1200"
 // describes.
 //
 // Everything every box has is built first, in steps the same for every box,
-// which podman builds once and reuses; the box's own steps come last. Each
+// which podman builds once and reuses; the box's own steps follow. Each
 // step is a RUN of its own, so that a step that fails fails the build, and
 // no layer of a failed step is kept, to be reused.
 //
@@ -86,6 +86,11 @@ func containerfile(cfg boxsetup.Config) (string, error) {
 	for _, step := range slices.Concat(boxsetup.Steps(), boxSteps) {
 		run(step.Script)
 	}
+
+	// This build argument changes on each invocation. Declare it here so only
+	// the security check and subsequent metadata miss the layer cache.
+	b.WriteString("ARG CODEBOX_SECURITY_CHECK\n")
+	run(boxsetup.SecurityUpgrade + " && dnf clean all")
 
 	b.WriteString("STOPSIGNAL SIGRTMIN+3\n")
 	b.WriteString(`CMD ["/sbin/init"]` + "\n")

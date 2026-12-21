@@ -13,7 +13,7 @@ import (
 const authKey = "tskey-auth-example"
 
 // The VM joins the tailnet before the slow installs. OpenCode must be ready
-// for Herdr and Paseo before profile packages and the deferred upgrade.
+// for Herdr and Paseo before profile packages and update scheduling.
 func TestGenerate_Order(t *testing.T) {
 	out := runScript(t, fullConfig())
 
@@ -38,7 +38,9 @@ func TestGenerate_Order(t *testing.T) {
 		"test -x ~/.local/bin/paseo",
 		"paseo-unit",
 		"dnf install -y --skip-unavailable",
-		"systemd-run --unit=codebox-upgrade",
+		"upgrade --security",
+		"dnf install -y dnf5-plugin-automatic",
+		"systemctl enable --now dnf5-automatic.timer",
 		"codebox setup failed",
 	)
 
@@ -52,6 +54,33 @@ func TestGenerate_Order(t *testing.T) {
 		"dnf install -y '",
 		"usermod -s /usr/bin/zsh dev",
 	)
+}
+
+// Provisioning patches the VM before it is ready. Subsequent security
+// transactions follow Fedora's schedule, including missed runs.
+func TestGenerate_SecurityUpdates(t *testing.T) {
+	doc := documentFor(t, fullConfig())
+	files := make(map[string]string)
+
+	for _, file := range doc.WriteFiles {
+		files[file.Path] = file.Content
+	}
+
+	policy := files["/etc/dnf/automatic.conf"]
+	for _, setting := range []string{"upgrade_type = security", "apply_updates = yes", "reboot = never"} {
+		assertOrder(t, policy, "[commands]", setting)
+	}
+
+	for path := range files {
+		if strings.Contains(path, "dnf5-automatic.timer") {
+			t.Errorf("unexpected override of Fedora's timer: %s", path)
+		}
+	}
+
+	upgrade := findLine(t, strings.Join(doc.RunCmd, "\n"), "upgrade --security")
+	if !strings.Contains(upgrade, "--refresh") || strings.Contains(upgrade, "systemd-run") || strings.Contains(upgrade, " &") {
+		t.Errorf("expected a synchronous upgrade with current metadata: %s", upgrade)
+	}
 }
 
 // TestGenerate_GuestAgent: a VM whose cloud resets its root password
@@ -346,7 +375,7 @@ func TestGenerate_TailscaleRunsBeforeSlowSetup(t *testing.T) {
 		"opencode.ai/install",
 		"herdr.dev/install.sh",
 		"@getpaseo/cli",
-		"codebox-upgrade",
+		"dnf5-plugin-automatic",
 	} {
 		assertOrder(t, out, "tailscale up", slow)
 	}
