@@ -57,6 +57,9 @@ type fakeAzure struct {
 	// writes counts the requests received that change something.
 	writes int
 
+	// Keep the group visible until the test simulates Azure finishing.
+	deferGroupDelete bool
+
 	// pageSize is the most a list of resource groups or VMs returns on a
 	// page: small, so that every list is read across pages.
 	pageSize int
@@ -769,7 +772,14 @@ func (f *fakeAzure) rgServer() resourcesfake.ResourceGroupsServer {
 				return resp, errResp
 			}
 
-			f.deleteResourceGroupLocked(name)
+			if f.deferGroupDelete {
+				f.rgs[key(name)].Properties = &armresources.ResourceGroupProperties{ProvisioningState: to.Ptr("Deleting")}
+
+				resp.AddNonTerminalResponse(http.StatusAccepted, nil)
+			} else {
+				f.deleteResourceGroupLocked(name)
+			}
+
 			resp.SetTerminalResponse(http.StatusOK, armresources.ResourceGroupsClientDeleteResponse{}, nil)
 
 			return resp, errResp

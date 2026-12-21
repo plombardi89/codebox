@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -70,15 +69,12 @@ func (l *lifecycle) heading(action string, box *provider.Box, create provider.Co
 }
 
 // Stop file sync before stopping or deleting the host it would retry against.
-func (l *lifecycle) shutdown(action, dataDir string, found *lookup, run func(context.Context, provider.Request) error) error {
+func (l *lifecycle) prepareShutdown(action, dataDir string, found *lookup) provider.Request {
 	l.heading(action, found.box, nil)
 	stopSyncSessions(l.cmd, dataDir, found.box.Name, l.log)
 	l.step("Checking resources")
 
-	err := run(l.cmd.Context(), provider.Request{Box: found.box, Config: found.cfg, Progress: l.step})
-	l.end(err)
-
-	return err
+	return provider.Request{Box: found.box, Config: found.cfg, Progress: l.step}
 }
 
 func lifecycleResult(cmd *cobra.Command, name, status string) error {

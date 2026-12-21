@@ -63,6 +63,7 @@ type fakeProvider struct {
 
 	// deleteWarning is what DeleteWarning reports, after the box's group.
 	deleteWarning string
+	asyncDelete   bool
 }
 
 // newFakeProvider returns a fake provider called name, with no boxes.
@@ -296,7 +297,15 @@ func (f *fakeProvider) Delete(_ context.Context, req provider.Request) error {
 		return err
 	}
 
+	if f.asyncDelete && req.BackgroundDelete {
+		req.Box.Status = provider.StatusDeleting
+		f.boxes[req.Box.Name].Status = provider.StatusDeleting
+
+		return nil
+	}
+
 	delete(f.boxes, req.Box.Name)
+	req.Box.Status = ""
 
 	return nil
 }

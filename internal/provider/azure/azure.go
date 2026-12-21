@@ -211,6 +211,24 @@ func orDefault(d, def time.Duration) time.Duration {
 	return def
 }
 
+// Recheck after discovery and any confirmation prompt. A group being
+// deleted must not be mistaken for an interrupted create with no VM.
+func (a *azureProvider) openActive(ctx context.Context, req provider.Request) (*Config, *clients, *boxResources, error) {
+	cfg, c, res, err := a.open(ctx, req)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	switch groupStatus(res.group) {
+	case provider.StatusDeleting:
+		return nil, nil, nil, fmt.Errorf("box %q is being deleted; wait for deletion to finish", req.Box.Name)
+	case provider.StatusFailed:
+		return nil, nil, nil, fmt.Errorf("resource group operation failed for box %q; check the Azure activity log", req.Box.Name)
+	}
+
+	return cfg, c, res, nil
+}
+
 // open resolves req's configuration, the subscription of its box, and the
 // clients for it, and fetches the box's resources, as captured does.
 func (a *azureProvider) open(ctx context.Context, req provider.Request) (*Config, *clients, *boxResources, error) {
@@ -237,7 +255,7 @@ func (a *azureProvider) Up(ctx context.Context, req provider.Request) error {
 	box := req.Box
 	box.EnsureResources()
 
-	cfg, c, res, err := a.open(ctx, req)
+	cfg, c, res, err := a.openActive(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -439,7 +457,7 @@ func settingsSource(cfg *Config, box *provider.Box) string {
 // since -- reading what it needs from Azure, and changing nothing there or
 // in req.Box.
 func (a *azureProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
-	cfg, c, res, err := a.open(ctx, req)
+	cfg, c, res, err := a.openActive(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -1143,7 +1161,7 @@ func (a *azureProvider) createVM(
 func (a *azureProvider) Down(ctx context.Context, req provider.Request) error {
 	box := req.Box
 
-	_, c, res, err := a.open(ctx, req)
+	_, c, res, err := a.openActive(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -1202,7 +1220,7 @@ func (a *azureProvider) DestroyVM(ctx context.Context, req provider.Request) err
 	box := req.Box
 	box.EnsureResources()
 
-	cfg, c, res, err := a.open(ctx, req)
+	cfg, c, res, err := a.openActive(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -1272,13 +1290,39 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 		return err
 	}
 
-	if res.group != nil {
-		req.Step("Deleting resource group")
+	rg := box.Resources[KeyResourceGroup]
 
-		rg := box.Resources[KeyResourceGroup]
+	switch {
+	case res.group == nil:
+	case groupStatus(res.group) == provider.StatusDeleting:
+		if req.BackgroundDelete {
+			box.Status = provider.StatusDeleting
+
+			return nil
+		}
+
+		req.Step("Waiting for resource group deletion")
+
+		if err := a.waitForDeletion(ctx, c, box); err != nil {
+			return err
+		}
+	case box.Status == provider.StatusDeleting:
+		return fmt.Errorf("resource group %s is no longer being deleted; check the Azure activity log before retrying", rg)
+	default:
+		req.Step("Requesting resource group deletion")
 		a.log.Debug("deleting resource group", "name", rg)
 
 		poller, err := c.groups.BeginDelete(ctx, rg, nil)
+		if err == nil && !poller.Done() {
+			if req.BackgroundDelete {
+				box.Status = provider.StatusDeleting
+
+				return nil
+			}
+
+			req.Step("Waiting for resource group deletion")
+		}
+
 		if _, err := await(ctx, a, "deleting resource group", poller, err); err != nil && !isNotFound(err) {
 			return err
 		}
@@ -1287,9 +1331,34 @@ func (a *azureProvider) Delete(ctx context.Context, req provider.Request) error 
 	}
 
 	clear(box.Resources)
-	box.VMID = ""
+	box.VMID, box.Status = "", ""
 
 	return nil
+}
+
+// A later rm --wait has no SDK poller. Observe the original group without
+// issuing another DELETE, until Azure confirms it is gone.
+func (a *azureProvider) waitForDeletion(ctx context.Context, c *clients, box *provider.Box) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(orDefault(a.timing.lroPoll, 10*time.Second)):
+		}
+
+		res, err := captured(ctx, c, box)
+		if err != nil {
+			return err
+		}
+
+		if res.group == nil {
+			return nil
+		}
+
+		if groupStatus(res.group) != provider.StatusDeleting {
+			return fmt.Errorf("resource group %s still exists; check the Azure activity log before retrying", box.Resources[KeyResourceGroup])
+		}
+	}
 }
 
 var _ provider.DeleteWarner = (*azureProvider)(nil)

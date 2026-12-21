@@ -707,6 +707,144 @@ func TestDelete_WarnsOfWhatElseItDeletes(t *testing.T) {
 	}
 }
 
+func TestBackgroundDelete(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg, vm := where(req.Box)
+	f.deferGroupDelete = true
+	req.BackgroundDelete = true
+
+	if err := p.Delete(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	if req.Box.Status != provider.StatusDeleting || req.Box.Resources[KeyResourceGroup] != rg || !f.hasResourceGroup(rg) {
+		t.Fatal("reported completion before Azure finished deleting the group")
+	}
+
+	writes := f.writeCount()
+
+	// A second machine can observe the operation at either stage: before or
+	// after Azure has removed the VM, but while the network still exists.
+	for range 2 {
+		boxes, err := p.List(t.Context(), defaultConfig())
+		if err != nil || len(boxes) != 1 || boxes[0].Status != provider.StatusDeleting {
+			t.Fatalf("listing a deleting box: %v, %v", boxes, err)
+		}
+
+		f.deleteVM(rg, vm)
+	}
+
+	retry := found(t, p, defaultConfig(), false)
+	if retry.Box.Status != provider.StatusDeleting {
+		t.Fatalf("Find returned %q", retry.Box.Status)
+	}
+
+	retry.BackgroundDelete = true
+	if err := p.Delete(t.Context(), retry); err != nil {
+		t.Fatal(err)
+	}
+
+	// The request was prepared before deletion. Every operation must still
+	// check the group rather than creating or starting a VM in it.
+	for _, op := range []func(context.Context, provider.Request) error{p.Up, p.CheckRebuild, p.DestroyVM, p.Down} {
+		if err := op(t.Context(), req); err == nil || !strings.Contains(err.Error(), "being deleted") {
+			t.Errorf("expected deletion refusal, got %v", err)
+		}
+	}
+
+	retry.BackgroundDelete = false
+	retry.Progress = func(string) { f.deleteResourceGroup(rg) }
+
+	if err := p.Delete(t.Context(), retry); err != nil || len(retry.Box.Resources) != 0 || retry.Box.Status == provider.StatusDeleting {
+		t.Fatalf("waiting for existing deletion: %v, status %q", err, retry.Box.Status)
+	}
+
+	if f.writeCount() != writes {
+		t.Fatal("changed resources or submitted another deletion while the group was being deleted")
+	}
+}
+
+func TestBackgroundDelete_Refused(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	req.BackgroundDelete = true
+
+	f.failOn("ResourceGroupsClient.BeginDelete", http.StatusForbidden)
+
+	if err := p.Delete(t.Context(), req); err == nil || req.Box.Status == provider.StatusDeleting || len(req.Box.Resources) == 0 {
+		t.Errorf("rejected request reported as accepted: %v, status %q", err, req.Box.Status)
+	}
+}
+
+func TestBackgroundDelete_FailedWaitAndRetry(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	rg, _ := where(req.Box)
+	f.deferGroupDelete = true
+	req.BackgroundDelete = true
+
+	if err := p.Delete(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	req.BackgroundDelete = false
+	req.Progress = func(string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		*f.rgs[key(rg)].Properties.ProvisioningState = "Failed"
+	}
+
+	if err := p.Delete(t.Context(), req); err == nil || !strings.Contains(err.Error(), "activity log") {
+		t.Fatalf("expected failure and recovery guidance, got %v", err)
+	}
+
+	boxes, err := p.List(t.Context(), defaultConfig())
+	if err != nil || len(boxes) != 1 || boxes[0].Status != provider.StatusFailed {
+		t.Fatalf("failed group was not reported: %v, %v", boxes, err)
+	}
+
+	// Start a new command with the same resources but a fresh SDK transport:
+	// the fake caches the first command's unpolled DELETE response by URL.
+	f.deferGroupDelete = false
+	p.clientOptions.Transport = f.transport()
+	retry := found(t, p, defaultConfig(), false)
+
+	if err := p.Delete(t.Context(), retry); err != nil || f.hasResourceGroup(rg) {
+		t.Fatalf("retrying failed deletion: %v", err)
+	}
+}
+
+func TestBackgroundDelete_CanceledWait(t *testing.T) {
+	t.Parallel()
+
+	p, f := newTestProvider(t)
+	req := upBox(t, p)
+	f.deferGroupDelete = true
+	req.BackgroundDelete = true
+
+	if err := p.Delete(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	req.BackgroundDelete = false
+	req.Progress = func(string) { cancel() }
+
+	if err := p.Delete(ctx, req); !errors.Is(err, context.Canceled) || len(req.Box.Resources) == 0 {
+		t.Errorf("interrupted deletion wait: %v", err)
+	}
+}
+
 func TestDelete_NothingRecordedAndNothingThere(t *testing.T) {
 	t.Parallel()
 
