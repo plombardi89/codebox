@@ -1,29 +1,34 @@
 # Using codebox
 
-Every command has `--help`, which lists all of its flags. This page covers what the help doesn't.
-
-## Terminal output
-
-Codebox writes results to standard output and progress, warnings and errors to standard error. `codebox ls --json` and `codebox ssh mybox --manual` produce plain output even in a terminal.
-
-`up`, `down` and `rm` show the steps your provider runs. On terminals with enough space, each step shows elapsed time and ends with `done`, `failed` or `canceled`. SSH and OpenCode waits use the same display. Redirected streams, CI and `TERM=dumb` get plain lines. Set `NO_COLOR=1` to turn off color, or use `--verbose` for timestamped diagnostics instead of animation.
+See the [quick start](../README.md#quick-start) for setup. Use `codebox <command> --help` for all flags.
 
 ## Creating and starting boxes
 
+`codebox up mybox` creates or starts `mybox`. Names can contain up to 55 lowercase letters, digits and hyphens. Start and end with a letter or digit. `profiles`, `mutagen` and `ssh` are reserved.
+
+`up` waits up to 10 minutes for SSH and setup. Use `--wait 0` to skip this check, including when starting a stopped VM while disconnected from Tailscale. Creating or rebuilding a box requires a connection and a fresh [auth key](TAILSCALE.md#auth-keys).
+
+### Provider settings
+
 ```sh
-codebox up mybox                          # create the box, or start it if it exists
-codebox up mybox --profile python         # create it with a profile
-codebox up mybox --recreate               # rebuild it from scratch, erasing its disk
-codebox up mybox --wait 0                 # don't wait for the box to be ready
+codebox up work --provider azure --azure-vm-size standard_d4ads_v6
+codebox up lab --provider hetzner --hetzner-server-type cx43 --hetzner-location fsn1
 ```
 
-`up` waits up to 10 minutes for a new box to finish setting up. A cloud box takes a few minutes. To start a stopped box while this machine is disconnected from Tailscale, use `--wait 0`. Creating or rebuilding a box still requires Tailscale so codebox can tell the new machine from others with the same name.
+Use `--azure-image` to select an image from [Fedora's Azure gallery](https://docs.fedoraproject.org/en-US/cloud/azure/). The image must match the VM architecture. To change Azure regions, create a new box.
 
-A box's profile and settings, such as its size, apply only when the box is created. To change them, rebuild it with `--recreate`, with a fresh auth key. An Azure box's region can't change: create a new box instead.
+### Profiles
 
-An interrupted or failed `up` can leave billable resources behind. Check `codebox ls`. If the box is `incomplete`, run `codebox up mybox` again to finish setup or `codebox rm mybox` to delete it.
+Save extra packages in `~/.codebox/profiles/python.yaml`, then run `codebox up mybox --profile python` to create a box with them. Unavailable packages are skipped.
 
-If a provider can't be reached, for example because its credentials expired, `up`, `down` and `rm` refuse to act in case that provider has a box with the same name. Pass `--provider` to choose the provider explicitly.
+```yaml
+packages:
+  - python3
+  - python3-pip
+  - "@development-tools"
+```
+
+Starting a box keeps its settings. To change its size or profile, use `codebox up mybox --recreate` with the new settings. **This erases the box's data.** Back up your work first.
 
 ## Security updates
 
@@ -33,30 +38,30 @@ Codebox does not automatically reboot boxes.
 
 ## Stopping and deleting boxes
 
-On Azure, `down` waits for the virtual machine to be deallocated. Stopping a box can take longer during an RPM transaction. `rm` deletes the entire resource group, including anything added outside codebox. It returns when Azure accepts the request. Resources can still incur charges until deletion finishes.
+`codebox down mybox` stops the box and keeps its data. `codebox rm mybox` permanently deletes it. In scripts, `codebox rm mybox --yes --wait` skips confirmation and waits for deletion.
 
-```sh
-codebox rm mybox                         # request deletion
-codebox rm mybox --wait                  # wait for deletion, including one already in progress
-codebox rm mybox --yes --wait            # wait for completion in a script
-```
+**Azure:** `down` deallocates the VM. Shutting it down from inside the box leaves it allocated and billed. `rm` deletes the entire resource group and returns when Azure accepts the request. Charges can continue until deletion finishes. Use `rm --wait` to follow a pending deletion. Interrupting the wait doesn't cancel deletion.
 
-`codebox ls` shows `deleting` until the group disappears. Wait before reusing the name. If you interrupt `--wait`, Azure continues the operation. Check the Azure activity log if deletion fails, then retry `rm --wait`. Hetzner and Podman always wait for deletion.
+**Hetzner and Podman:** `rm` always waits for deletion. Hetzner bills stopped boxes until you delete them.
+
+Before reusing a cloud box's name, wait for deletion to finish and [remove the old Tailscale machine](TAILSCALE.md#how-codebox-finds-a-box).
 
 ## Listing boxes
 
-`codebox ls` asks every configured provider and your tailnet. `STATUS` shows the provider's view of the box. `TAILSCALE` shows whether its machine is online. For scripts, use `--json`; the corresponding fields are `status` and `tailnet`.
+`codebox ls` shows the provider's view in `STATUS` and connectivity in `TAILSCALE`. In `codebox ls --json`, these fields are `status` and `tailnet`.
 
 | Status | Meaning |
 |---|---|
 | `up`, `down` | Running or stopped |
-| `deleting` | Azure is deleting the resource group. Check again before reusing the name. |
-| `failed` | An Azure resource group operation failed. Check the Azure activity log. |
-| `incomplete` | Creating or rebuilding the box was interrupted: run `up` to finish it, or `rm` |
-| `conflict` | Two resources claim the box: delete the wrong one in the provider's console |
-| `legacy` | Created by an older codebox: delete it in the provider's console |
-| `elsewhere` | On your tailnet, but none of your providers has it: see [TAILSCALE.md](TAILSCALE.md#how-codebox-finds-a-box) |
-| `on the tailnet` | On your tailnet, and a provider that couldn't be searched may have it: see the warnings `ls` prints |
+| `deleting` | Azure is deleting the resource group. |
+| `failed` | Check the Azure activity log for the failed operation. |
+| `incomplete` | Run `up` to finish creation or `rm` to delete the remaining resources. |
+| `conflict` | Multiple resources claim the box. Resolve the conflict in the provider console. |
+| `legacy` | Manage the box with the version that created it or the provider console. |
+| `elsewhere` | Tailscale lists the machine, but no configured provider found the box. |
+| `on the tailnet` | A provider lookup failed. Check the warnings before acting. |
+
+If a provider is unreachable, `up`, `down` and `rm` may refuse to act. Restore access or use `--provider` to select a provider that responded.
 
 ## Connecting
 
@@ -66,34 +71,30 @@ codebox ssh mybox --manual                # print the ssh command instead
 codebox ssh mybox --user-ssh-config       # also make plain `ssh codebox-mybox` work
 ```
 
-`--user-ssh-config` adds an `Include` of codebox's SSH settings to the top of `~/.ssh/config`, backing it up first. After that, `ssh codebox-mybox` and other SSH-based tools work with the box. Your own SSH settings then apply to boxes too: don't forward your SSH agent to them.
-
-If a box is rebuilt, including from another machine, run any codebox command that connects to it before using plain `ssh` again.
+`--user-ssh-config` backs up `~/.ssh/config` before adding codebox's settings. Your SSH settings then apply to boxes too. Don't forward your SSH agent. After a rebuild, run `codebox ssh mybox` before using plain `ssh` again.
 
 ## OpenCode
 
-Every box runs an OpenCode server that keeps running when you disconnect. `codebox opencode` attaches your local OpenCode to it through an SSH tunnel:
+The OpenCode server keeps running when you disconnect. Attach your local client with:
 
 ```sh
 codebox opencode mybox
 codebox opencode mybox --dir /home/dev/project      # start in a directory
-codebox opencode mybox -s <session-id>              # continue a session
+codebox opencode mybox -s "$SESSION_ID"             # continue a session
 ```
 
 ## GitHub
 
 ```sh
-codebox auth github mybox                           # log in in your browser
+codebox auth github mybox                           # sign in through your browser
 codebox auth github mybox --with-token < token.txt  # or with a token of your own
 ```
 
-The browser login gives the box a GitHub token with the GitHub CLI's usual scopes, which can reach every repository you can. A [fine-grained token](https://github.com/settings/personal-access-tokens) can be limited to the repositories the box needs, and set to expire.
-
-Anything running on the box as `dev`, agents included, can use the login. It survives `down` and `up`, but not `--recreate`. To log the box out, run `gh auth logout` on it.
+Agents and other processes running as `dev` can use this login. Browser login can grant broad repository access. Use a [fine-grained token](https://github.com/settings/personal-access-tokens) to limit access and set an expiry. The login survives `down` and `up`, but not `--recreate`. Run `gh auth logout` on the box to sign out.
 
 ## File sync
 
-`codebox filesync` syncs local directories with a box, using [mutagen](https://mutagen.io):
+Install [Mutagen](https://mutagen.io) locally. Use an absolute remote path. Sync is two-way by default; use `--mode` to change it.
 
 ```sh
 codebox filesync start mybox ./src:/home/dev/project/src
@@ -103,58 +104,32 @@ codebox filesync resume mybox
 codebox filesync stop mybox
 ```
 
-Remote paths must be absolute. Sync is two-way by default; `--mode` chooses another mutagen mode.
-
-`codebox down` and `rm` end the box's sessions: after `up`, start them again. After a box is rebuilt, its sessions reach nothing: stop them and start them again. After a reboot of your machine, run any `codebox filesync` command to resume syncing.
-
-Codebox runs its own Mutagen daemon, so its sessions don't show up in `mutagen sync list`. Use `codebox filesync ls` to see Mutagen's session details. Add `--verbose` to a file sync command to see Mutagen's progress and diagnostics.
+`down` and `rm` end local sessions. Start them again after `up`. After a rebuild, stop any old sessions before starting new ones. After restarting your local machine, run `codebox filesync ls` to resume syncing.
 
 ## Herdr and Paseo
 
-Both connect over SSH, so first make `ssh codebox-mybox` work:
-
-```sh
-codebox ssh mybox --user-ssh-config
-```
-
-**[Herdr](https://herdr.dev)** runs several agents in one terminal. Add the box as a machine:
+First [enable plain SSH](#connecting) with `--user-ssh-config`. Then add the box to [Herdr](https://herdr.dev) or connect with [Paseo](https://paseo.sh):
 
 ```sh
 herdr machine add codebox-mybox
-```
-
-**[Paseo](https://paseo.sh)** drives agents on the box from its desktop, web, mobile and command-line apps. In the desktop app, use **Settings → Add host → Remote SSH**. From the command line:
-
-```sh
 paseo --host ssh://dev@codebox-mybox:22 ls
 ```
 
-To use the mobile app, run `paseo daemon pair` on the box.
+In Paseo's desktop app, choose **Settings > Add host > Remote SSH**. For mobile, run `paseo daemon pair` on the box.
 
-## Shell completion
+## Local settings and scripts
 
-Box names complete from your tailnet.
+Profiles and SSH settings live in `~/.codebox`. Use `--data-dir` or `CODEBOX_DATA_DIR` to change the directory.
+
+Results go to stdout. Progress, prompts, warnings and errors go to stderr. Redirected output is plain text. Set `NO_COLOR=1` to disable color or pass `--verbose` for timestamped diagnostics.
+
+For shell completion in the current session, run the line for your shell:
 
 ```sh
-codebox completion zsh > "${fpath[1]}/_codebox"
-codebox completion bash > /etc/bash_completion.d/codebox
+source <(codebox completion bash)    # Bash
+source <(codebox completion zsh)     # Zsh with completion enabled
 ```
 
 ## When setup fails
 
-On a cloud box, `up` reports which required setup steps failed. Go, the shell setup and profile packages are best effort. To look into it on the box:
-
-```sh
-sudo cloud-init status --long
-sudo grep 'codebox setup failed' /var/log/cloud-init-output.log
-```
-
-An Azure box that never joins your tailnet can't be reached to look. Its serial console log shows how its setup went:
-
-```sh
-rg=$(az group list --tag codebox-box=mybox --query '[0].name' -o tsv)
-vm=$(az vm list --resource-group "$rg" --query '[0].name' -o tsv)
-curl -fsS "$(az vm boot-diagnostics get-boot-log-uris --resource-group "$rg" --name "$vm" --query serialConsoleLogBlobUri -o tsv)"
-```
-
-Then rebuild the box with `codebox up mybox --recreate`, with a fresh auth key.
+A failed or interrupted `up` can leave billable resources. Run `codebox ls` and check the [box status](#listing-boxes). If the box is running but unreachable, see [Tailscale troubleshooting](TAILSCALE.md#troubleshooting).

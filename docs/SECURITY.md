@@ -2,16 +2,15 @@
 
 ## What codebox protects
 
-- **Nothing reaches a box from the internet.** Cloud boxes are set up to accept no inbound traffic, and their SSH server is turned off. On Hetzner, `up` warns if the box's firewalls have been changed since: undo the change in the Hetzner console. Podman boxes have no public address, and can't reach your local network or other boxes.
-- **Boxes are reached only over your tailnet**, with Tailscale SSH. codebox sends a box none of your SSH keys.
-- **Host keys come from your tailnet.** Every connection checks that the box presents a host key Tailscale lists for its machine. There's no "trust on first use".
+- **Network access.** Cloud boxes block inbound internet traffic and disable the system SSH server. If `up` warns about a changed Hetzner firewall, restore it in the Hetzner console. Podman boxes have no public address and are isolated from your local network and other boxes.
+- **SSH access.** Codebox connects through Tailscale SSH without copying your SSH keys to the box. It verifies the host key against the keys Tailscale lists for that machine, including on the first connection.
 
 ## What you need to get right
 
-**Your tailnet policy decides who controls your boxes.** Anyone your `ssh` rule lets in as `dev` has root on the box. See [TAILSCALE.md](TAILSCALE.md#policy).
+**Limit SSH access.** Anyone who can log in as `dev` has passwordless sudo. Review your [tailnet policy](TAILSCALE.md#policy).
 
-**Anyone who can tag a machine can impersonate a box.** codebox identifies a box by its hostname and the box tag alone. A machine that joins as `codebox-<name>` with the tag while the real box is offline, or doesn't exist, receives whatever you send the box: your keystrokes, a GitHub login, synced files. Keep `tagOwners` to people you trust with every box, and give the tag to nothing else.
+**Restrict tag ownership.** Codebox identifies a machine by its hostname and box tag. Someone who can assign that tag could impersonate an offline box and receive your keystrokes, credentials or synced files. Limit `tagOwners` to people you trust with every box. Reserve the tag for codebox.
 
-**Use single-use auth keys.** A cloud box's auth key stays readable on the box: on Hetzner, any process on it can read the key from the metadata service. A single-use key is spent once the box has joined, so it can't add more machines to your tailnet.
+**Use single-use auth keys.** The key can remain readable on a cloud box. On Hetzner, any process on the box can read it from the metadata service. A spent key cannot register another machine.
 
-**Agents on a box can use its credentials.** Anything running as `dev`, which has passwordless sudo, can use the box's GitHub login. Prefer a [fine-grained token](USAGE.md#github), limited to the repositories the box works on. Don't grant boxes access to anything else on your tailnet, and don't forward your SSH agent to them.
+**Limit agent credentials.** Agents running as `dev` can use the box's GitHub login. Prefer a [fine-grained token](USAGE.md#github) limited to the repositories you need. Don't forward your SSH agent or give boxes access to other machines on your tailnet.

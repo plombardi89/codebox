@@ -26,7 +26,7 @@ The code is laid out as:
 
 ## Testing a real provider
 
-Run one provider at a time with its usual credentials, [Tailscale setup](README.md#tailscale-setup), OpenSSH and Mutagen. Use a short-lived, reusable `TAILSCALE_AUTHKEY` for this test: the box joins once on creation and again on rebuild. Cloud runs create billable resources.
+Run one provider at a time with its usual credentials, [Tailscale setup](docs/TAILSCALE.md), OpenSSH and Mutagen. Use a short-lived, reusable `TAILSCALE_AUTHKEY` for this test: the box joins once on creation and again on rebuild. Cloud runs create billable resources.
 
 Optionally set `TAILSCALE_API_KEY` to an API access token that can list and delete devices on the same tailnet. The suite checks access before creating resources. Once it confirms the provider has removed the box, it deletes and verifies only machines matching the run's hostname, box tag and recorded SSH identities, including expired Podman machines. The token stays in the test process.
 
