@@ -79,9 +79,9 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		log.Warn("could not list boxes", "error", err)
 	}
 
-	st, err := readTailnet(cmd.Context())
-	if err != nil {
-		log.Warn("could not read the tailnet; hosts are unavailable", "error", err)
+	st, tailnetErr := readTailnet(cmd.Context())
+	if tailnetErr != nil {
+		log.Warn("could not read the tailnet; hosts are unavailable", "error", tailnetErr)
 
 		st = &tailnet.Status{}
 	}
@@ -97,6 +97,11 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 	}
 
 	if len(listed) == 0 {
+		// An incomplete search cannot establish that a name is free.
+		if len(failed) != 0 || tailnetErr != nil {
+			return nil
+		}
+
 		// Guidance goes to stderr so it never contaminates piped output.
 		out := terminal.New(cmd.ErrOrStderr())
 		_, err := fmt.Fprintf(out, "No boxes found. Create one with '%s'.\n", out.Bold("codebox up <name>"))
@@ -142,7 +147,7 @@ func listProviders(cmd *cobra.Command, reg *provider.Registry) ([]*provider.Box,
 		switch {
 		case errors.Is(r.err, provider.ErrNotConfigured):
 		case r.err != nil:
-			failed = append(failed, fmt.Errorf("%s: %w", all[i].Name(), r.err))
+			failed = append(failed, fmt.Errorf("%s: %w", providerName(all[i].Name()), r.err))
 		default:
 			boxes = append(boxes, r.boxes...)
 		}

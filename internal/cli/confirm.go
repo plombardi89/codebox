@@ -27,9 +27,8 @@ func confirm(cmd *cobra.Command, prompt string) (bool, error) {
 	in := cmd.InOrStdin()
 
 	if !isTerminal(in) {
-		return false, fmt.Errorf(
-			"%s\n\nThis is a destructive action and stdin is not a terminal; pass --yes to confirm", prompt,
-		)
+		return false, explain(nil, "Cannot ask for confirmation without a terminal.", prompt,
+			"Run the command in a terminal or pass --yes to confirm.")
 	}
 
 	ok, err := askYesNo(cmd.Context(), in, cmd.ErrOrStderr(), prompt)

@@ -43,12 +43,9 @@ func waitTimeout(cmd *cobra.Command) (time.Duration, error) {
 	}
 
 	d, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("invalid --wait value %q: expected a duration such as 30s, 5m or 0 to disable: %w", raw, err)
-	}
-
-	if d < 0 {
-		return 0, fmt.Errorf("invalid --wait value %q: duration must not be negative", raw)
+	if err != nil || d < 0 {
+		return 0, explain(err, fmt.Sprintf("Invalid --wait value %q.", raw),
+			"Use a positive duration such as 30s or 5m, or 0 to skip the wait.")
 	}
 
 	return d, nil

@@ -43,15 +43,15 @@ var (
 
 	// ErrPeerNotOnline means no online machine with the box tag reports the
 	// box's hostname.
-	ErrPeerNotOnline = errors.New("no online machine on the tailnet is the box's")
+	ErrPeerNotOnline = errors.New("the box is offline or has not joined Tailscale")
 
 	// ErrAmbiguousPeer means several online machines with the box tag
 	// report the box's hostname.
-	ErrAmbiguousPeer = errors.New("more than one online machine on the tailnet claims to be the box")
+	ErrAmbiguousPeer = errors.New("multiple online machines share this hostname")
 
 	// ErrUntagged means a machine reports the box's hostname, but does not
 	// carry the box tag, and is not taken for the box.
-	ErrUntagged = errors.New("a machine on the tailnet has the box's hostname, but not the box tag")
+	ErrUntagged = errors.New("missing box tag")
 
 	// ErrNoHostKeys means the box's machine advertises no SSH host key that
 	// can be checked, so it is not connected to.
@@ -309,15 +309,14 @@ func (s *Status) Box(name, tag string, exclude []string) (*Peer, error) {
 		if len(untagged) > 0 {
 			p := untagged[0]
 
-			return nil, fmt.Errorf("%w: %s has hostname %s and tags %v, not %s; codebox does not take it for "+
-				"box %q", ErrUntagged, p.Name(), hostname, p.Tags, tag, name)
+			return nil, fmt.Errorf("%w %s: %s has tags %v", ErrUntagged, tag, p.Name(), p.Tags)
 		}
 
 		if len(offline) > 0 {
-			return nil, fmt.Errorf("%w: %s (%d offline machine(s) have it)", ErrPeerNotOnline, hostname, len(offline))
+			return nil, fmt.Errorf("%w: %s (offline: %d)", ErrPeerNotOnline, hostname, len(offline))
 		}
 
-		return nil, fmt.Errorf("%w: %s", ErrPeerNotOnline, hostname)
+		return nil, ErrPeerNotOnline
 
 	default:
 		names := make([]string, 0, len(online))

@@ -219,8 +219,7 @@ func newPodmanCLI() *podmanCLI {
 
 // errNoPodman reports that podman is not installed: no box of the
 // provider's is looked for, which is not a failed search.
-var errNoPodman = fmt.Errorf("podman is not installed (to run codeboxes on this machine, install it: see "+
-	"https://podman.io/docs/installation): %w", provider.ErrNotConfigured)
+var errNoPodman = fmt.Errorf("podman is not installed or %w.\n\n  Install rootless Podman: https://podman.io/docs/installation", provider.ErrNotConfigured)
 
 // runPodman runs the podman command.
 func runPodman(ctx context.Context, stdin io.Reader, args ...string) ([]byte, error) {

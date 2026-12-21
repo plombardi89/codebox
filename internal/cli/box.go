@@ -11,6 +11,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/lock"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // errNoSuchBox reports a box that no provider configured here has.
@@ -43,18 +44,32 @@ type lookup struct {
 // notFound returns the error for a box that no provider has: one that says
 // where it was looked for, and where it could not be.
 func (l *lookup) notFound() error {
-	where := "no provider is configured on this machine"
-	if len(l.searched) > 0 {
-		where = "searched " + strings.Join(l.searched, ", ")
-	}
+	var where string
 
-	err := fmt.Errorf("%w %q (%s; 'codebox ls' lists the boxes there are)", errNoSuchBox, l.name, where)
+	if len(l.searched) > 0 {
+		names := make([]string, len(l.searched))
+		for i, name := range l.searched {
+			names[i] = providerName(name)
+		}
+
+		where = "Searched: " + strings.Join(names, ", ")
+	}
 
 	if len(l.failed) > 0 {
-		err = fmt.Errorf("%w; and %w: %w", err, errNotSearched, errors.Join(l.failed...))
+		failures := errors.Join(l.failed...)
+
+		return explain(errors.Join(errNoSuchBox, errNotSearched, failures),
+			fmt.Sprintf("Could not complete the search for box %q.", l.name), where,
+			failures.Error(), "Restore access to the unavailable providers and retry.")
 	}
 
-	return err
+	if where == "" {
+		return explain(errNoSuchBox, "No providers are configured.",
+			"Configure Azure or Hetzner, or install rootless Podman. Then run 'codebox ls'.")
+	}
+
+	return explain(errNoSuchBox, fmt.Sprintf("Box %q not found.", l.name), where,
+		"Run 'codebox ls' to list available boxes.")
 }
 
 // searchResult is what one provider answered.
@@ -100,14 +115,14 @@ func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.
 			log.Debug("provider not configured; not searched", "provider", r.p.Name(), "error", r.err)
 
 		case errors.Is(r.err, provider.ErrLegacy):
-			return nil, fmt.Errorf("%s: %w; this codebox does not act on it: delete it with the earlier "+
-				"release ('codebox rm %s'), or in the %s console", r.p.Name(), r.err, name, r.p.Name())
+			return nil, explain(r.err, fmt.Sprintf("Box %q was created by an older version of codebox.", name),
+				fmt.Sprintf("Use that version to run 'codebox rm %s', or delete the box in the %s console.", name, providerName(r.p.Name())))
 
 		case errors.Is(r.err, provider.ErrConflict):
-			return nil, fmt.Errorf("%s: %w", r.p.Name(), r.err)
+			return nil, operationError("find", name, fmt.Errorf("%s: %w", providerName(r.p.Name()), r.err))
 
 		case r.err != nil:
-			l.failed = append(l.failed, fmt.Errorf("%s: %w", r.p.Name(), r.err))
+			l.failed = append(l.failed, fmt.Errorf("%s: %w", providerName(r.p.Name()), r.err))
 
 		default:
 			l.searched = append(l.searched, r.p.Name())
@@ -133,20 +148,24 @@ func findBox(cmd *cobra.Command, reg *provider.Registry, name string, log *slog.
 	default:
 		names := make([]string, 0, len(found))
 		for _, r := range found {
-			names = append(names, r.p.Name())
+			names = append(names, providerName(r.p.Name()))
 		}
 
-		return nil, fmt.Errorf("%s each have a box called %q; codebox does not guess which is meant: delete "+
-			"the one that is not in its provider's console", strings.Join(names, " and "), name)
+		return nil, explain(nil, fmt.Sprintf("More than one provider has a box named %q.", name),
+			"Found on: "+strings.Join(names, ", "), "Resolve the duplicate name in the provider consoles before retrying.")
 	}
 
 	switch has := l.p.Name(); {
 	case chosen != "" && chosen != has:
-		return nil, fmt.Errorf("box %q is a %s box, not %s", name, has, chosen)
+		return nil, explain(nil, fmt.Sprintf("Box %q is on %s, not %s.", name, providerName(has), providerName(chosen)),
+			"Retry with '--provider "+has+"'.")
 
 	case chosen == "" && len(l.failed) > 0:
-		return nil, fmt.Errorf("box %q is a %s box, but %w, and may have a box of that name too: %w; pass "+
-			"--provider %s to act on %s's", name, has, errNotSearched, errors.Join(l.failed...), has, has)
+		failures := errors.Join(l.failed...)
+
+		return nil, explain(errors.Join(errNotSearched, failures),
+			fmt.Sprintf("Found box %q on %s, but could not check every provider.", name, providerName(has)),
+			failures.Error(), "Restore access or retry with '--provider "+has+"' to select this box.")
 	}
 
 	return l, nil
@@ -194,6 +213,10 @@ func (l *lookup) requireBox() error {
 // early, and again by a deferred call.
 func lockBox(name string, log *slog.Logger) (release func(), err error) {
 	unlock, err := lock.Box(name)
+	if errors.Is(err, lock.ErrLocked) {
+		return nil, explain(err, fmt.Sprintf("Another command is using box %q.", name), "Wait for it to finish, then retry.")
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -205,21 +228,31 @@ func lockBox(name string, log *slog.Logger) (release func(), err error) {
 	}), nil
 }
 
-// explainRefusal adds to a provider's refusal to act on a box's resources
-// why it refused and what the user can do about it. Every command that acts
-// on a box's resources reports one this way.
-func explainRefusal(name string, err error) error {
-	switch {
-	case errors.Is(err, provider.ErrNotOwned):
-		return fmt.Errorf("%w; it was relabeled, or deleted and its name taken, since the box was looked up: "+
-			"codebox has left it alone. Run 'codebox ls', and the command again", err)
-
-	case errors.Is(err, provider.ErrForeign):
-		return fmt.Errorf("%w; choose another name for the box", err)
-
-	case errors.Is(err, provider.ErrConflict):
-		return fmt.Errorf("%w; 'codebox ls' shows box %s as it is now", err, name)
+// operationError gives the same recovery guidance for a provider refusal
+// across commands. In particular, never suggest retrying a destructive
+// command while ownership is in doubt.
+func operationError(action, name string, err error) error {
+	if size, ok := errors.AsType[*provider.SizeUnavailableError](err); ok {
+		return explain(err, "VM size unavailable.",
+			fmt.Sprintf("Size    %s\nRegion  %s", terminal.Line(size.Size), terminal.Line(size.Region)), size.Hint)
 	}
 
-	return err
+	switch {
+	case errors.Is(err, provider.ErrNotOwned):
+		return explain(err, fmt.Sprintf("Cannot verify resource ownership for box %q.", name), err.Error(),
+			"Run 'codebox ls' and check the resource labels before retrying.")
+
+	case errors.Is(err, provider.ErrForeign):
+		return explain(err, fmt.Sprintf("A resource needed for box %q already exists.", name), err.Error(),
+			"Choose another box name.")
+
+	case errors.Is(err, provider.ErrConflict):
+		return explain(err, fmt.Sprintf("Conflicting resources for box %q.", name), err.Error(),
+			"Run 'codebox ls' and resolve the conflict before retrying.")
+	case action == "delete":
+		return explain(err, fmt.Sprintf("Could not confirm deletion of box %q.", name), err.Error(),
+			fmt.Sprintf("Check 'codebox ls'. If the provider still lists the box, retry 'codebox rm %s --wait'.", name))
+	}
+
+	return explain(err, fmt.Sprintf("Could not %s box %q.", action, name), err.Error())
 }

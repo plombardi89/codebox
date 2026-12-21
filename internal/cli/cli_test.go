@@ -64,6 +64,11 @@ func TestLs_JSONKeepsDiagnosticsOnStderr(t *testing.T) {
 	env := newTestEnv(t)
 	env.provider.findErr = errFakeProvider
 
+	if err := env.run("ls"); err != nil || strings.Contains(env.errOut.String(), "No boxes found") ||
+		!strings.Contains(env.errOut.String(), errFakeProvider.Error()) {
+		t.Errorf("incomplete search: %v, stderr %q", err, env.errOut)
+	}
+
 	for _, verbose := range []bool{false, true} {
 		args := []string{"ls", "--json"}
 		if verbose {
@@ -335,7 +340,7 @@ func TestMissingBoxErrorIsActionable(t *testing.T) {
 	for _, args := range [][]string{{"down", "mybx"}, {"rm", "mybx", "--yes"}} {
 		err := env.run(args...)
 		if !errors.Is(err, errNoSuchBox) || !strings.Contains(err.Error(), "codebox ls") ||
-			!strings.Contains(err.Error(), "hetzner") {
+			!strings.Contains(err.Error(), "Searched: Hetzner") {
 			t.Errorf("%v: error = %v, want errNoSuchBox, naming hetzner, and suggesting 'codebox ls'", args, err)
 		}
 	}
@@ -590,7 +595,7 @@ func TestRm_ReportsAFailedDelete(t *testing.T) {
 	env.provider.err = errFakeProvider
 
 	err := env.run("rm", "mybox", "--yes")
-	if !errors.Is(err, errFakeProvider) || !strings.Contains(err.Error(), "running the command again") {
+	if !errors.Is(err, errFakeProvider) || !strings.Contains(err.Error(), "retry 'codebox rm mybox --wait'") {
 		t.Errorf("rm = %v, want the failure, and to run the command again", err)
 	}
 
@@ -675,6 +680,10 @@ func TestCommands_ExplainARefusal(t *testing.T) {
 			if !errors.Is(err, provider.ErrNotOwned) || !strings.Contains(err.Error(), "codebox ls") {
 				t.Fatalf("%v: error = %v, want the provider's refusal, explained", args, err)
 			}
+
+			if strings.Contains(err.Error(), "retry 'codebox rm") {
+				t.Fatalf("%v: suggested deleting a resource of uncertain ownership", args)
+			}
 		})
 	}
 }
@@ -704,7 +713,7 @@ func TestFindBox(t *testing.T) {
 		}
 
 		if err := env.run("down", "mybox", "--provider", "hetzner"); err == nil ||
-			!strings.Contains(err.Error(), "podman box, not hetzner") {
+			!strings.Contains(err.Error(), "on Podman, not Hetzner") || !strings.Contains(err.Error(), "--provider podman") {
 			t.Errorf("down --provider hetzner = %v, want the box's provider named", err)
 		}
 	})
@@ -714,7 +723,7 @@ func TestFindBox(t *testing.T) {
 		hetzner.addBox("mybox", provider.StatusUp)
 		podman.addBox("mybox", provider.StatusUp)
 
-		if err := env.run("down", "mybox"); err == nil || !strings.Contains(err.Error(), "hetzner and podman") {
+		if err := env.run("down", "mybox"); err == nil || !strings.Contains(err.Error(), "Found on: Hetzner, Podman") {
 			t.Errorf("down = %v, want both providers named", err)
 		}
 	})
@@ -739,7 +748,9 @@ func TestFindBox(t *testing.T) {
 		hetzner.findErr = errFakeProvider
 
 		err := env.run("down", "mybox")
-		if !errors.Is(err, errNoSuchBox) || !errors.Is(err, errNotSearched) || !strings.Contains(err.Error(), "podman") {
+		if !errors.Is(err, errNoSuchBox) || !errors.Is(err, errNotSearched) || !errors.Is(err, errFakeProvider) ||
+			!strings.Contains(err.Error(), "Searched: Podman") || !strings.Contains(err.Error(), "Hetzner: "+errFakeProvider.Error()) ||
+			strings.Contains(err.Error(), "not found") {
 			t.Errorf("down = %v, want no box, naming podman searched, and hetzner not", err)
 		}
 	})

@@ -120,7 +120,7 @@ func listGroups(ctx context.Context, c *clients, filter string) (map[string][]*a
 	for pager.More() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("listing the resource groups of subscription %s: %w", c.subID, err)
+			return nil, fmt.Errorf("listing Azure resource groups: %w", err)
 		}
 
 		for _, g := range page.Value {

@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -62,8 +61,7 @@ func run() int {
 	err := cli.Execute(ctx, reg, log, &levelVar, stderr)
 
 	if interrupt.ShouldReport(ctx, err) {
-		// There is nowhere else to report a failure writing the final error.
-		_, _ = fmt.Fprintf(stderr, "%s %s\n", stderr.Failure("Error:"), terminal.SafeText([]byte(err.Error()))) //nolint:errcheck
+		cli.ReportError(stderr, log, err)
 	}
 
 	return interrupt.ExitCode(ctx, err)

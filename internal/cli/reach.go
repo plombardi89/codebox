@@ -50,27 +50,32 @@ func findMachine(ctx context.Context, name string, exclude []string) (*tailnet.P
 // explainUnreachable adds what to do next to an error about reaching the box
 // name.
 func explainUnreachable(name string, err error) error {
-	var hint string
-
 	switch {
-	case errors.Is(err, tailnet.ErrCLINotFound), errors.Is(err, tailnet.ErrNotRunning):
-		hint = "a box is reached over the tailnet alone: install Tailscale on this machine, and connect it to " +
-			"the tailnet the box joins"
+	case errors.Is(err, tailnet.ErrCLINotFound):
+		return explain(err, "Cannot find the Tailscale CLI.",
+			"Install Tailscale on this machine and connect it to the tailnet your box uses.")
+	case errors.Is(err, tailnet.ErrNotRunning):
+		return explain(err, "Cannot reach Tailscale on this machine.",
+			"Start Tailscale and connect it to the tailnet your box uses. Check with 'tailscale status'.")
+	case errors.Is(err, errHostKeyNotListed), errors.Is(err, tailnet.ErrNoHostKeys):
+		return explain(err, fmt.Sprintf("Cannot verify the SSH host key for %s.", name), err.Error(),
+			"Check the machine's identity in Tailscale before reconnecting.")
+	case errors.Is(err, errLoginRefused), errors.Is(err, errKeyExchangeStalled):
+		// A previous attempt can explain a later timeout. Keep the SSH banner
+		// and any earlier failures instead of diagnosing an offline box.
+		return explain(err, fmt.Sprintf("Cannot connect to %s over SSH.", name), err.Error())
 	case errors.Is(err, tailnet.ErrPeerNotOnline):
-		hint = fmt.Sprintf("the box is not on the tailnet: it may be stopped ('codebox up %s' starts it), "+
-			"still booting, or its Tailscale auth key may have been invalid, expired or awaiting approval in "+
-			"the admin console", name)
+		return explain(err, fmt.Sprintf("Cannot connect to %s.", name), sentence(err)+".",
+			fmt.Sprintf("If the box is stopped, run 'codebox up %s'.\nIf it is running, check the Tailscale auth key and machine approval.", name))
 	case errors.Is(err, tailnet.ErrAmbiguousPeer):
-		hint = "remove the stale machine in the Tailscale admin console"
+		return explain(err, fmt.Sprintf("Cannot identify box %q on Tailscale.", name), sentence(err),
+			"Verify which machine belongs to this box and remove only stale entries:\n"+adminConsole)
 	case errors.Is(err, tailnet.ErrUntagged):
-		hint = fmt.Sprintf("if your boxes' auth key gives them another tag, set %s to it", tailnet.TagEnv)
+		return explain(err, fmt.Sprintf("The Tailscale tag for %s does not match.", name), sentence(err),
+			"If you use a custom box tag, set "+tailnet.TagEnv+" to that tag.")
 	}
 
-	if hint == "" {
-		return err
-	}
-
-	return fmt.Errorf("%w; %s", err, hint)
+	return err
 }
 
 // connectBox finds the box name's machine on the tailnet, for ssh to connect
@@ -119,7 +124,7 @@ func connectBox(
 func recordMachine(dataDir, name string, peer *tailnet.Peer) error {
 	keys, err := peer.PublicKeys()
 	if err != nil {
-		return err
+		return explainUnreachable(name, err)
 	}
 
 	if err := sshconfig.WriteBox(dataDir, name, peer.Address(), peer.ID, keys); err != nil {
@@ -499,7 +504,7 @@ func sshClientConfig(peer *tailnet.Peer, keys []ssh.PublicKey) *ssh.ClientConfig
 				}
 			}
 
-			return fmt.Errorf("%s (%s) presented %s: %w; it is not connected to", peer.Name(), peer.ID,
+			return fmt.Errorf("%s (%s) presented %s: %w", peer.Name(), peer.ID,
 				ssh.FingerprintSHA256(key), errHostKeyNotListed)
 		},
 		HostKeyAlgorithms: hostKeyAlgorithms(keys),
@@ -543,16 +548,13 @@ func ignoreErr(error) {}
 // errLoginRefused reports a box whose Tailscale SSH refused to log this
 // machine in: its tailnet policy decides who may, and as whom.
 // Tailscale says why in an auth banner, and then closes the connection.
-var errLoginRefused = errors.New("the box's Tailscale SSH refused to log this machine in: the tailnet " +
-	"policy's ssh rules must let it in as " + sshconfig.User)
+var errLoginRefused = errors.New("access denied by Tailscale SSH. Check that the SSH policy allows this machine to connect as " + sshconfig.User)
 
 // errKeyExchangeStalled reports a box that answered an SSH connection, but
 // whose key exchange then stalled. The key exchange sends the connection's
 // first large packets, and a link on the way that carries only smaller ones
 // loses them, so this is almost always an MTU problem.
-var errKeyExchangeStalled = errors.New("the box answered, but the SSH key exchange stalled; this is " +
-	"usually an MTU problem: a link between here and the box carries smaller packets than are sent " +
-	"over it, and the larger ones are lost")
+var errKeyExchangeStalled = errors.New("the SSH key exchange stalled. Check the network path for an MTU mismatch")
 
 // heardConn is a connection that records whether anything has been read from
 // it.

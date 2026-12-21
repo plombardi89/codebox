@@ -27,7 +27,14 @@ func withBoxName(next cobra.PositionalArgs) cobra.PositionalArgs {
 	return func(cmd *cobra.Command, args []string) error {
 		if next != nil {
 			if err := next(cmd, args); err != nil {
-				return err
+				summary := "Unexpected arguments."
+				if len(args) == 0 {
+					summary = "A box name is required."
+				} else if len(args) == 1 {
+					summary = "Missing a required argument after the box name."
+				}
+
+				return explain(err, summary, "Usage: "+cmd.UseLine())
 			}
 		}
 
