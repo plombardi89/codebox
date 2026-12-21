@@ -1,48 +1,52 @@
 # Tailscale
 
-codebox reaches boxes only over your tailnet. This page explains the setup from the [README](../README.md#tailscale-setup) and what to do when a box can't be reached.
+Connect your machine to [Tailscale](https://tailscale.com/download) and make sure the `tailscale` command is available. Codebox uses Tailscale SSH to connect as `dev`.
 
 ## Policy
 
+Merge these rules into your [tailnet policy](https://login.tailscale.com/admin/acls). Replace `you@example.com` with your Tailscale login and keep any existing rules you need.
+
 ```json
-"tagOwners": { "tag:codebox": ["autogroup:admin"] },
-"grants": [{ "src": ["you@example.com"], "dst": ["tag:codebox"], "ip": ["tcp:22"] }],
-"ssh": [{ "action": "accept", "src": ["you@example.com"], "dst": ["tag:codebox"], "users": ["dev"] }]
+{
+  "tagOwners": { "tag:codebox": ["autogroup:admin"] },
+  "grants": [{ "src": ["you@example.com"], "dst": ["tag:codebox"], "ip": ["tcp:22"] }],
+  "ssh": [{ "action": "accept", "src": ["you@example.com"], "dst": ["tag:codebox"], "users": ["dev"] }]
+}
 ```
 
-- **`tagOwners`** decides who can give a machine the box tag. codebox treats any machine with the tag and a box's hostname as that box, so keep this to people you trust with every box.
-- **`ssh`** decides who can log in to a box. `dev` has passwordless sudo, so this rule gives root on the box. Name yourself or a group you trust, rather than `autogroup:member`.
-- **`grants`** allows port 22 only. Rules add up, so check that nothing else in your policy allows more to boxes: on a podman box, it would expose OpenCode and Paseo to the tailnet. Don't grant boxes access to anything else on your tailnet either: they run code that agents write.
+- **`tagOwners`** controls who can assign the box tag. Limit it to people you trust with every box.
+- **`ssh`** lets you sign in as `dev`, which has passwordless sudo. Avoid granting this to all members.
+- **`grants`** allows TCP port 22. Rules add up: check that existing rules don't expose other ports or give boxes access to other machines on your tailnet.
 
-To use a tag other than `tag:codebox`, set `CODEBOX_TAILSCALE_TAG` to it.
+For a custom tag, use it in the policy and auth key, and set `CODEBOX_TAILSCALE_TAG` on each machine running codebox.
 
 ## Auth keys
 
-`TAILSCALE_AUTHKEY` is used when a box is created or rebuilt, and when a podman box joins the tailnet again. Use a fresh key each time. The key must be:
+[Generate an auth key](https://login.tailscale.com/admin/settings/keys) and export it as `TAILSCALE_AUTHKEY`. Use these settings:
 
-- **Tagged** with the box tag, so codebox recognizes the box, and the box's key never expires.
-- **Pre-approved**, so a new box doesn't wait for approval.
-- **Not ephemeral.** Tailscale removes an ephemeral machine soon after it goes offline, so a stopped box would come back off the tailnet.
-- **Single-use.** A cloud box can read the key it was created with, so a reusable key would let anything on the box add machines to your tailnet.
+- **Tags:** `tag:codebox` or your custom tag.
+- **Pre-approved:** on, so the box can join without waiting for approval.
+- **Ephemeral:** off, so the machine stays registered while stopped.
+- **Reusable:** off. A [single-use key](SECURITY.md#what-you-need-to-get-right) cannot register another machine once spent.
 
-OAuth client secrets (`tskey-client-...`) don't work.
+Use a fresh key to create or rebuild a box, or to rejoin a disconnected Podman box. Starting a box that is still registered needs no key. An OAuth client secret is not an auth key.
 
 ## How codebox finds a box
 
-A box joins your tailnet as `codebox-<name>`. codebox connects to the one online machine with that hostname and the box tag. If the name is still taken by an old machine, a new box may join as `codebox-<name>-1`; codebox finds it either way.
+A box requests the hostname `codebox-<name>`. Codebox connects to the one online machine with that hostname and the box tag, even if Tailscale adds a suffix to its DNS name.
 
-`codebox ls` shows each box's tailnet status, and also lists tagged `codebox-*` machines that none of your providers has, as `elsewhere`. That's usually a deleted box whose machine is still on the tailnet, or a box created with other credentials.
+After a cloud box is deleted or rebuilt, its old machine stays registered. Check [the box status](USAGE.md#listing-boxes) and remove only the old machine in the [admin console](https://login.tailscale.com/admin/machines). An `elsewhere` entry may belong to another account.
 
-When codebox deletes or rebuilds a cloud box, it leaves the old machine on your tailnet, offline: if the delete failed, a VM still running would otherwise be out of sight. Remove the old machine in the [admin console](https://login.tailscale.com/admin/machines). Until you do, `codebox up` won't create a box with that name unless you pass `--new`.
+If you intentionally want a new box while a matching machine is still registered, use `codebox up mybox --new`. This cannot bypass a pending Azure deletion.
 
 ## Troubleshooting
 
-**`up` times out waiting for the box.** The box most likely couldn't join the tailnet: check that the key is valid, tagged and pre-approved, and that the box appears in the [admin console](https://login.tailscale.com/admin/machines).
+**`up` times out.** Check that your machine is connected to the right tailnet, the key was valid and unused, and the box appears in the admin console with the expected tag and approval.
 
-**Two machines claim the box.** codebox won't guess between them. Remove the stale one in the admin console.
+**Two machines claim the box.** Codebox won't guess between them. Verify their identities before removing a stale entry.
 
-**A box isn't on the tailnet.** There's no SSH from the internet, so use the provider to get in:
+**A box never joined the tailnet.** Recovery depends on the provider:
 
-- **Hetzner:** reset the root password with `hcloud server reset-password <name>` or in the Hetzner console, and log in on the server's web console. Setup output is in `/var/log/cloud-init-output.log`. Lock the password again afterward with `passwd -l root`.
-- **Azure:** rebuild the box with `codebox up <name> --recreate`, with a fresh auth key. This erases its disk.
-- **podman:** `podman exec -it codebox-<name> su - dev`. Running `codebox up <name>` with `TAILSCALE_AUTHKEY` set joins it to the tailnet again, keeping everything on it.
+- **Hetzner:** use the Hetzner web console for recovery. If you reset the root password, lock it again afterward with `passwd -l root`.
+- **Azure:** if you can discard the disk, use a fresh key and run `codebox up mybox --recreate`. **This erases all data on the box.**
+- **Podman:** set a fresh `TAILSCALE_AUTHKEY` and run `codebox up mybox` to rejoin without losing data.
