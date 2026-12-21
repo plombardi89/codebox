@@ -40,8 +40,11 @@ const (
 	// loopback interface.
 	PaseoPort = 6767
 
-	// GoVersion is the Go toolchain every box has.
-	GoVersion = "1.24.4"
+	// GoVersion and the Linux archive checksums from https://go.dev/dl/.
+	// Update all three together when changing the guest toolchain.
+	GoVersion     = "1.27.5"
+	goAMD64SHA256 = "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+	goARM64SHA256 = "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
 
 	// SecurityUpgrade checks the installed RPMs after profile packages are
 	// in place. Unavailable Fedora updates must fail setup, not look like
@@ -161,6 +164,7 @@ var (
 //     on a box, ready to be logged in to GitHub, as soon as the box answers.
 //   - Go is downloaded for the box's own architecture, which only the box
 //     knows: a VM's user-data is rendered on the machine that creates it.
+//     A subshell keeps the download's cleanup trap local to this step.
 //   - The OpenCode, Herdr and Paseo installs check for the binary they put
 //     in place: piping curl to a shell exits 0 when the download fails.
 //   - Herdr and Paseo come after OpenCode: Herdr's OpenCode integration
@@ -175,11 +179,15 @@ func Steps() []Step {
 		{Name: "local-bin-path", Script: writeFile("/etc/profile.d/local-bin.sh", localBinProfile)},
 		{
 			Name: "go",
-			Script: `case "$(uname -m)" in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; *) goarch= ;; esac` +
-				` && test -n "$goarch"` +
-				` && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz` +
+			Script: `(case "$(uname -m)" in` +
+				` x86_64) goarch=amd64; checksum=` + goAMD64SHA256 + ` ;;` +
+				` aarch64) goarch=arm64; checksum=` + goARM64SHA256 + ` ;;` +
+				` *) exit 1 ;; esac` +
+				` && archive=$(mktemp) && trap 'rm -f "$archive"' EXIT` +
+				` && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$archive"` +
 				` "https://go.dev/dl/go` + GoVersion + `.linux-$goarch.tar.gz"` +
-				` && tar -C /usr/local -xzf /tmp/go.tar.gz && rm -f /tmp/go.tar.gz` +
+				` && printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -` +
+				` && tar -C /usr/local -xzf "$archive")` +
 				` && ` + writeFile("/etc/profile.d/golang.sh", `export PATH="/usr/local/go/bin:$PATH"`+"\n"),
 		},
 		{

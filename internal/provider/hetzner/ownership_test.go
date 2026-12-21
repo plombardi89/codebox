@@ -204,7 +204,7 @@ func TestDelete_DeletesAFirewallGivenRules(t *testing.T) {
 
 	api.mu.Lock()
 	api.firewalls[id].Rules = []schema.FirewallRule{{
-		Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("22"),
+		Direction: "in", Protocol: "tcp", Port: new("22"),
 		SourceIPs: []string{"0.0.0.0/0"},
 	}}
 	api.mu.Unlock()
@@ -474,7 +474,7 @@ func TestDestroyVM_RechecksWhatTheRebuildNeeds(t *testing.T) {
 			if change == "rules added" {
 				api.mu.Lock()
 				api.firewalls[fwID].Rules = []schema.FirewallRule{{
-					Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("22"), SourceIPs: []string{"0.0.0.0/0"},
+					Direction: "in", Protocol: "tcp", Port: new("22"), SourceIPs: []string{"0.0.0.0/0"},
 				}}
 				api.mu.Unlock()
 			} else {
@@ -678,7 +678,7 @@ func TestUp_WarnsOfFirewallsChangedAsTheServerIsCreated(t *testing.T) {
 				for _, fw := range api.firewalls {
 					if fw.Name == "codebox-mybox" {
 						fw.Rules = []schema.FirewallRule{{
-							Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("22"), SourceIPs: []string{"0.0.0.0/0"},
+							Direction: "in", Protocol: "tcp", Port: new("22"), SourceIPs: []string{"0.0.0.0/0"},
 						}}
 					}
 				}

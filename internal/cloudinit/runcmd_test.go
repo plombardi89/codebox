@@ -194,7 +194,7 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 				boxsetup.SecurityUpgrade,
 				"dnf install -y dnf5-plugin-automatic",
 				// Go for the box's own architecture.
-				"curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +
+				"curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o go-archive " +
 					"https://go.dev/dl/go" + boxsetup.GoVersion + ".linux-amd64.tar.gz",
 			}
 

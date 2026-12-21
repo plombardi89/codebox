@@ -180,7 +180,7 @@ func TestGoStep_InstallsForTheBoxsArchitecture(t *testing.T) {
 				t.Fatalf("Go setup for %s: %v: %s", machine, run.Err, run.Stderr)
 			}
 
-			download := "curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +
+			download := "curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o go-archive " +
 				"https://go.dev/dl/go" + boxsetup.GoVersion + ".linux-" + goarch + ".tar.gz"
 
 			if goarch == "" {
@@ -191,13 +191,34 @@ func TestGoStep_InstallsForTheBoxsArchitecture(t *testing.T) {
 				return
 			}
 
-			want := []string{"uname -m", download, "tar -C /usr/local -xzf /tmp/go.tar.gz", "rm -f /tmp/go.tar.gz"}
+			want := []string{"uname -m", "mktemp", download, "sha256sum -c -", "tar -C /usr/local -xzf go-archive", "rm -f go-archive"}
 			if got := run.Calls; !slices.Equal(got, want) {
 				t.Errorf("calls = %q, want %q", got, want)
 			}
 
 			if got := readFile(t, filepath.Join(s.Root, profile)); got != `export PATH="/usr/local/go/bin:$PATH"`+"\n" {
 				t.Errorf("%s = %q", profile, got)
+			}
+		})
+	}
+}
+
+func TestGoStep_RejectsUnverifiedDownloads(t *testing.T) {
+	for _, fail := range []string{"curl *", "sha256sum *"} {
+		t.Run(fail, func(t *testing.T) {
+			s := setuptest.New(t)
+			run := s.Run(t, step(t, fullBox, "go").Script, fail)
+
+			if run.Err == nil || slices.ContainsFunc(run.Calls, func(c string) bool { return strings.HasPrefix(c, "tar ") }) {
+				t.Fatalf("expected failure before extraction: %v, %q", run.Err, run.Calls)
+			}
+
+			if !slices.Contains(run.Calls, "rm -f go-archive") {
+				t.Errorf("archive not cleaned up: %q", run.Calls)
+			}
+
+			if _, err := os.Stat(filepath.Join(s.Root, "etc/profile.d/golang.sh")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("unexpected Go profile after failed download: %v", err)
 			}
 		})
 	}

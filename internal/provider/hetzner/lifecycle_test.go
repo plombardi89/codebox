@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 	"golang.org/x/crypto/ssh"
 
@@ -322,7 +321,7 @@ func TestUp_RefusesAFirewallWithRules(t *testing.T) {
 	t.Parallel()
 
 	p, api := newTestProvider(t)
-	rule := schema.FirewallRule{Direction: "in", Protocol: "tcp", Port: hcloud.Ptr("22"), SourceIPs: []string{"0.0.0.0/0"}}
+	rule := schema.FirewallRule{Direction: "in", Protocol: "tcp", Port: new("22"), SourceIPs: []string{"0.0.0.0/0"}}
 	api.addFirewall("codebox-mybox", ownLabels("mybox"), []schema.FirewallRule{rule})
 
 	if err := p.Up(context.Background(), found(t, p, defaultConfig(), true)); !errors.Is(err, errFirewallChanged) {

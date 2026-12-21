@@ -779,7 +779,7 @@ func (f *fakeAPI) listImages(w http.ResponseWriter, r *http.Request) {
 	out := []schema.Image{}
 
 	if slices.Contains(fakeImages[name], arch) {
-		out = append(out, schema.Image{ID: int64(len(name)), Name: hcloud.Ptr(name), Architecture: arch, Type: "system"})
+		out = append(out, schema.Image{ID: int64(len(name)), Name: new(name), Architecture: arch, Type: "system"})
 	}
 
 	writeJSON(w, http.StatusOK, schema.ImageListResponse{Images: out})

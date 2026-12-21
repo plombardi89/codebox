@@ -46,6 +46,8 @@ func New(t *testing.T) *Shell {
 	}
 
 	s.Stub(t, "uname", "echo x86_64")
+	s.Stub(t, "mktemp", "echo go-archive")
+	s.Stub(t, "sha256sum", `read -r digest file && test "${#digest}" -eq 64 && test "$file" = go-archive`)
 
 	return s
 }
@@ -56,7 +58,7 @@ func (s *Shell) Stub(t *testing.T, name, body string) {
 	t.Helper()
 
 	const record = `
-printf '%s\n' "${0##*/} $*" >> "$ROOT/calls"
+printf '%s\n' "${0##*/}${*:+ $*}" >> "$ROOT/calls"
 while IFS= read -r pattern; do
     case "${0##*/} $*" in
     $pattern) exit 1 ;;
