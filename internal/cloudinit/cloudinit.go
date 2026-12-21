@@ -94,7 +94,7 @@ const guestAgentPackage = "qemu-guest-agent"
 //     succeeds whether or not its daemon then comes up, so each is asked for
 //     its health until it answers, 30 times, 2 seconds apart, each asking
 //     for an answer within 5 seconds.
-//   - The box's own steps come last: profile packages, installed apart from
+//   - The box's own steps follow: profile packages, installed apart from
 //     the base set, skipping any that are unavailable. Installed together, a
 //     large profile held up everything else, and one unavailable name failed
 //     the whole transaction.
@@ -107,11 +107,9 @@ const guestAgentPackage = "qemu-guest-agent"
 //     non-zero, which 'cloud-init status' reports as an error. A step
 //     boxsetup does not mark required -- Go, the zsh setup, profile packages
 //     -- is best-effort and is not tracked.
-//   - RPM transactions can block shutdown. Schedule security updates away
-//     from boot, including after a restart. Count from timer activation:
-//     on Azure even a new guest can report hours of uptime. Clear Fedora's
-//     calendar schedule and catch-up behavior so a missed run cannot fire
-//     immediately.
+//   - Finish the initial security transaction before reporting readiness:
+//     RPM can block shutdown while it runs. Fedora's persistent timer then
+//     handles daily checks, including missed runs after a restart.
 const cloudInitTemplate = `#cloud-config
 disable_root: true
 ssh_pwauth: false
@@ -134,14 +132,6 @@ write_files:
       download_updates = yes
       apply_updates = yes
       reboot = never
-  - path: /etc/systemd/system/dnf5-automatic.timer.d/codebox.conf
-    content: |
-      [Timer]
-      OnCalendar=
-      OnActiveSec=30min
-      OnUnitActiveSec=1d
-      RandomizedDelaySec=0
-      Persistent=false
 
 runcmd:
   - codebox_failed=""
@@ -165,8 +155,9 @@ runcmd:
 {{- range .Setup}}
   - {{yamlString .}}
 {{- end}}
+  - ` + boxsetup.SecurityUpgrade + ` || codebox_failed="$codebox_failed security-updates"
+  - dnf install -y dnf5-plugin-automatic && systemctl enable --now dnf5-automatic.timer || codebox_failed="$codebox_failed automatic-updates"
   - systemctl reset-failed
-  - dnf install -y dnf5-plugin-automatic && systemctl enable --now dnf5-automatic.timer || codebox_failed="$codebox_failed security-updates"
   - |
     if [ -n "$codebox_failed" ]; then
       echo "codebox setup failed:$codebox_failed; see /var/log/cloud-init-output.log" >&2

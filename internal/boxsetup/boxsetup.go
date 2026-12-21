@@ -42,6 +42,11 @@ const (
 
 	// GoVersion is the Go toolchain every box has.
 	GoVersion = "1.24.4"
+
+	// SecurityUpgrade checks the installed RPMs after profile packages are
+	// in place. Unavailable Fedora updates must fail setup, not look like
+	// a successful check with nothing to install.
+	SecurityUpgrade = "dnf -y --refresh --setopt=updates.skip_if_unavailable=False upgrade --security"
 )
 
 // Packages are the Fedora packages every box has. Whatever sets a box up

@@ -27,9 +27,9 @@ If a provider can't be reached, for example because its credentials expired, `up
 
 ## Security updates
 
-New and recreated Azure and Hetzner boxes use Fedora's DNF5 Automatic to download and install RPM updates with security advisories. The first check runs about 30 minutes after setup or restart, then daily while the box is running. A failed check is retried at the next scheduled run. A box that is always stopped within 30 minutes of startup needs a manual check.
+When you create or recreate a box, setup refreshes Fedora's package metadata and installs available RPM security updates. This can add a few minutes. If the update fails, setup fails. On a cloud VM, `--wait 0` returns before setup finishes; it doesn't skip the updates.
 
-On the box, you can inspect the schedule, see the last result or run a check immediately:
+New and recreated Azure and Hetzner VMs also use Fedora's standard daily DNF5 Automatic timer. It downloads and installs security updates and catches up after a missed run when the VM starts again. On the VM, you can inspect the schedule, see the last result or run a check immediately:
 
 ```sh
 systemctl list-timers dnf5-automatic.timer
@@ -37,7 +37,9 @@ sudo journalctl -u dnf5-automatic.service -n 50
 sudo systemctl start dnf5-automatic.service
 ```
 
-Codebox never reboots a box to apply updates. Restart it yourself when needed, for example after a kernel update. Software installed outside DNF is managed separately. Existing VMs keep their previous configuration. Podman checks for a newer Fedora base image when building a box instead of running this timer in the container.
+Codebox never reboots a box to apply updates. Restart it yourself when needed, for example after a kernel update. Software installed outside DNF is managed separately. Existing VMs keep their previous configuration.
+
+Podman checks for a newer Fedora base image and runs the security update step on every image build, even when it reuses cached setup layers. Restarting a container reuses its image. No update timer runs inside the container.
 
 ## Stopping and deleting boxes
 

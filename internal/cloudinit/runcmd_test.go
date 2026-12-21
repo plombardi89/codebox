@@ -144,15 +144,27 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 			joins: 1,
 		},
 		{
+			name:   "initial security update fails",
+			fail:   []string{"dnf *upgrade --security"},
+			failed: "security-updates",
+			joins:  1,
+		},
+		{
 			name:   "the update plugin cannot be installed",
 			fail:   []string{"dnf install -y dnf5-plugin-automatic"},
-			failed: "security-updates",
+			failed: "automatic-updates",
 			joins:  1,
 		},
 		{
 			name:   "the update timer cannot be enabled",
 			fail:   []string{"systemctl enable --now dnf5-automatic.timer"},
-			failed: "security-updates",
+			failed: "automatic-updates",
+			joins:  1,
+		},
+		{
+			name:   "both initial and recurring updates fail",
+			fail:   []string{"dnf *upgrade --security", "dnf install -y dnf5-plugin-automatic"},
+			failed: "security-updates automatic-updates",
 			joins:  1,
 		},
 	} {
@@ -179,6 +191,7 @@ func TestGenerate_RuncmdReportsFailedSteps(t *testing.T) {
 
 			calls := []string{
 				"systemctl mask sshd.service sshd.socket",
+				boxsetup.SecurityUpgrade,
 				"dnf install -y dnf5-plugin-automatic",
 				// Go for the box's own architecture.
 				"curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/go.tar.gz " +

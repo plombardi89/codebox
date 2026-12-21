@@ -745,9 +745,8 @@ func (p *podmanProvider) freshTailscaleVolume(ctx context.Context, box *provider
 }
 
 // buildImage builds the box's image, labeled labels, from file, tags it as a
-// build of the box's (see isBuild), and returns its ID. What every box has
-// is built once, and reused; a build that changes nothing is the image built
-// before, which has its tag already.
+// build of the box's (see isBuild), and returns its ID. If podman returns
+// an image built before, it has its tag already.
 //
 // The tag is the build's own: another image that has it was given it by
 // hand, and is not taken from it (see nameTaken).

@@ -805,9 +805,9 @@ func labelArgs(labels map[string]string) []string {
 	return args
 }
 
-// build builds with --pull=newer: what podman built before is reused, as long
-// as the base image is the registry's latest, and built afresh, with newer
-// packages and tools, once Fedora publishes another.
+// build checks for a newer base image and reuses setup layers when possible.
+// The unique temporary directory name invalidates the final security check
+// even when the base image and profile are unchanged.
 //
 // podman writes the ID of the image it built to the file --iidfile names, in
 // a directory of codebox's own: what it prints is the build's progress.
@@ -824,7 +824,8 @@ func (p *podmanCLI) build(ctx context.Context, labels map[string]string, contain
 	}()
 
 	iidfile := filepath.Join(dir, "image-id")
-	args := append([]string{"build", "--pull=newer", "--iidfile", iidfile}, labelArgs(labels)...)
+	args := []string{"build", "--pull=newer", "--iidfile", iidfile, "--build-arg", "CODEBOX_SECURITY_CHECK=" + filepath.Base(dir)}
+	args = append(args, labelArgs(labels)...)
 
 	// "-" reads the Containerfile from standard input, with no context:
 	// nothing of the directory codebox runs in is sent to the build.

@@ -47,6 +47,10 @@ func scripted(answers map[string]func() ([]byte, error)) (*podmanCLI, *[]call) {
 
 		if i := slices.Index(args, "--iidfile"); i >= 0 && i+1 < len(args) {
 			iidfile, args[i+1] = args[i+1], "<iidfile>"
+
+			if j := slices.Index(args, "CODEBOX_SECURITY_CHECK="+filepath.Base(filepath.Dir(iidfile))); j >= 0 {
+				args[j] = "CODEBOX_SECURITY_CHECK=<build>"
+			}
 		}
 
 		c := call{args: strings.Join(args, " ")}
@@ -312,10 +316,13 @@ func TestPodmanCLI_LookupFailures(t *testing.T) {
 }
 
 func TestPodmanCLI_Changes(t *testing.T) {
-	const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const (
+		id    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		build = "build --pull=newer --iidfile <iidfile> --build-arg CODEBOX_SECURITY_CHECK=<build> --label a=1 --label b=2 -"
+	)
 
 	cli, calls := scripted(map[string]func() ([]byte, error){
-		"build --pull=newer --iidfile <iidfile> --label a=1 --label b=2 -": answer("sha256:" + id + "\n"),
+		build: answer("sha256:" + id + "\n"),
 		"create --pull=never --http-proxy=false --name codebox-x --hostname codebox-x --systemd always --network codebox-x " +
 			"--cap-drop NET_ADMIN --cap-drop NET_RAW --label a=1 --label b=2 " +
 			"--volume codebox-x-home:/home/dev --volume codebox-x-tailscale:/var/lib/tailscale " + id: answer(
@@ -379,7 +386,7 @@ func TestPodmanCLI_Changes(t *testing.T) {
 	}
 
 	want := []call{
-		{"build --pull=newer --iidfile <iidfile> --label a=1 --label b=2 -", "FROM scratch\n"},
+		{build, "FROM scratch\n"},
 		{"tag " + id + " localhost/codebox-x:0123456789ab", ""},
 		{"untag " + id + " localhost/codebox-x:0123456789ab", ""},
 		{"volume create --label a=1 --label b=2 codebox-x-home", ""},
@@ -409,7 +416,7 @@ func TestPodmanCLI_BuildFailures(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
 
-	const build = "build --pull=newer --iidfile <iidfile> -"
+	const build = "build --pull=newer --iidfile <iidfile> --build-arg CODEBOX_SECURITY_CHECK=<build> -"
 
 	for name, tt := range map[string]struct {
 		answer func() ([]byte, error)

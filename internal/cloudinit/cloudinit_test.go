@@ -38,6 +38,7 @@ func TestGenerate_Order(t *testing.T) {
 		"test -x ~/.local/bin/paseo",
 		"paseo-unit",
 		"dnf install -y --skip-unavailable",
+		"upgrade --security",
 		"dnf install -y dnf5-plugin-automatic",
 		"systemctl enable --now dnf5-automatic.timer",
 		"codebox setup failed",
@@ -55,8 +56,8 @@ func TestGenerate_Order(t *testing.T) {
 	)
 }
 
-// A newly created or resumed VM should not start an RPM transaction just
-// because it booted after the distribution's scheduled update time.
+// Provisioning patches the VM before it is ready. Subsequent security
+// transactions follow Fedora's schedule, including missed runs.
 func TestGenerate_SecurityUpdates(t *testing.T) {
 	doc := documentFor(t, fullConfig())
 	files := make(map[string]string)
@@ -70,19 +71,15 @@ func TestGenerate_SecurityUpdates(t *testing.T) {
 		assertOrder(t, policy, "[commands]", setting)
 	}
 
-	timer := files["/etc/systemd/system/dnf5-automatic.timer.d/codebox.conf"]
-	// Reset the vendor's calendar before installing the relative schedule.
-	// Resetting it afterward would erase the new triggers as well.
-	assertOrder(t, timer, "[Timer]", "OnCalendar=\n", "OnActiveSec=30min", "OnUnitActiveSec=1d")
-
-	if strings.Contains(timer, "OnBootSec=") || !strings.Contains(timer, "Persistent=false") {
-		t.Errorf("timer could trigger immediately after boot: %s", timer)
+	for path := range files {
+		if strings.Contains(path, "dnf5-automatic.timer") {
+			t.Errorf("unexpected override of Fedora's timer: %s", path)
+		}
 	}
 
-	for _, cmd := range doc.RunCmd {
-		if strings.Contains(cmd, "dnf -y upgrade") || strings.Contains(cmd, "systemctl start dnf5-automatic.service") {
-			t.Errorf("unexpected immediate upgrade: %s", cmd)
-		}
+	upgrade := findLine(t, strings.Join(doc.RunCmd, "\n"), "upgrade --security")
+	if !strings.Contains(upgrade, "--refresh") || strings.Contains(upgrade, "systemd-run") || strings.Contains(upgrade, " &") {
+		t.Errorf("expected a synchronous upgrade with current metadata: %s", upgrade)
 	}
 }
 
