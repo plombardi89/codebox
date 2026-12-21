@@ -17,6 +17,37 @@ codebox up lab --provider hetzner --hetzner-server-type cx43 --hetzner-location 
 
 Use `--azure-image` to select an image from [Fedora's Azure gallery](https://docs.fedoraproject.org/en-US/cloud/azure/). The image must match the VM architecture. To change Azure regions, create a new box.
 
+### Named providers
+
+Save the accounts you use in `~/.codebox/config.yaml`. **Once the file exists, codebox searches only the providers in it.** Add each subscription, project or local engine you want to use:
+
+```sh
+codebox config provider add azure-dev --type azure --azure-subscription-id "$DEV_SUBSCRIPTION_ID"
+codebox config provider add azure-test --type azure --azure-subscription-id "$TEST_SUBSCRIPTION_ID"
+codebox config provider add personal --type hetzner --token-env PERSONAL_HCLOUD_TOKEN
+codebox config provider add local --type podman
+codebox config set default-provider azure-dev
+codebox config list
+
+codebox up work                       # create on azure-dev
+codebox up lab --provider azure-test
+codebox ls                            # search all configured accounts
+codebox down lab                      # find lab by name
+```
+
+For a new box, `--provider` overrides the default. A single provider is automatically the default. Keep box names unique across accounts. Changing the default never moves an existing box.
+
+Azure uses the saved subscription before `AZURE_SUBSCRIPTION_ID`. Hetzner reads the token from the named environment variable (default `HCLOUD_TOKEN`). Keep tokens and auth keys out of the file.
+
+```sh
+codebox config set providers.azure-dev.vm-size standard_d4ads_v6
+codebox config get providers.azure-dev.vm-size
+codebox config unset providers.azure-dev.vm-size
+codebox config provider remove local  # forget the provider, keep its boxes
+```
+
+Use `codebox config path` to locate the file and `codebox config validate` to check it locally. Both clouds support `location` and `image`. Use `vm-size` for Azure and `server-type` for Hetzner. Explicit flags override saved defaults. Rebuilds keep the box's recorded size and location unless you override them.
+
 ### Profiles
 
 Save extra packages in `~/.codebox/profiles/python.yaml`, then run `codebox up mybox --profile python` to create a box with them. Unavailable packages are skipped.
@@ -48,7 +79,7 @@ Before reusing a cloud box's name, wait for deletion to finish and [remove the o
 
 ## Listing boxes
 
-`codebox ls` shows the provider's view in `STATUS` and connectivity in `TAILSCALE`. In `codebox ls --json`, these fields are `status` and `tailnet`.
+`codebox ls` shows the instance in `PROVIDER`, the backend in `TYPE`, the box's state in `STATUS` and connectivity in `TAILSCALE`. In `codebox ls --json`, these fields are `provider`, `type`, `status` and `tailnet`.
 
 | Status | Meaning |
 |---|---|
@@ -56,8 +87,7 @@ Before reusing a cloud box's name, wait for deletion to finish and [remove the o
 | `deleting` | Azure is deleting the resource group. |
 | `failed` | Check the Azure activity log for the failed operation. |
 | `incomplete` | Run `up` to finish creation or `rm` to delete the remaining resources. |
-| `conflict` | Multiple resources claim the box. Resolve the conflict in the provider console. |
-| `legacy` | Manage the box with the version that created it or the provider console. |
+| `conflict` | Resource labels are ambiguous or unrecognized. Codebox refuses to change the box. |
 | `elsewhere` | Tailscale lists the machine, but no configured provider found the box. |
 | `on the tailnet` | A provider lookup failed. Check the warnings before acting. |
 
@@ -119,7 +149,7 @@ In Paseo's desktop app, choose **Settings > Add host > Remote SSH**. For mobile,
 
 ## Local settings and scripts
 
-Profiles and SSH settings live in `~/.codebox`. Use `--data-dir` or `CODEBOX_DATA_DIR` to change the directory.
+Configuration, profiles and SSH settings live in `~/.codebox`. Use `--data-dir` or `CODEBOX_DATA_DIR` to change the directory.
 
 Results go to stdout. Progress, prompts, warnings and errors go to stderr. Redirected output is plain text. Set `NO_COLOR=1` to disable color or pass `--verbose` for timestamped diagnostics.
 

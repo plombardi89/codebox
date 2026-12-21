@@ -18,7 +18,7 @@ Merge these rules into your [tailnet policy](https://login.tailscale.com/admin/a
 - **`ssh`** lets you sign in as `dev`, which has passwordless sudo. Avoid granting this to all members.
 - **`grants`** allows TCP port 22. Rules add up: check that existing rules don't expose other ports or give boxes access to other machines on your tailnet.
 
-For a custom tag, use it in the policy and auth key, and set `CODEBOX_TAILSCALE_TAG` on each machine running codebox.
+For a custom tag, use it in the policy and auth key. With [named providers](USAGE.md#named-providers), set it once for all boxes with `codebox config set tailscale.tag tag:dev`. `CODEBOX_TAILSCALE_TAG` overrides this setting and also works without a configuration file.
 
 ## Auth keys
 
