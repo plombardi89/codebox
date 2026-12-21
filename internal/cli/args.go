@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/plombardi89/codebox/internal/boxname"
+	"github.com/plombardi89/codebox/internal/config"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/tailnet"
 )
@@ -67,7 +68,12 @@ func completeBoxNames(log *slog.Logger) func(*cobra.Command, []string, string) (
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 
-		boxes := st.Boxes(tailnet.Tag())
+		tag, err := connectionTag(cmd.Flag("data-dir").Value.String())
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+
+		boxes := st.Boxes(tag)
 
 		var names []string
 
@@ -94,14 +100,24 @@ func completeBoxNames(log *slog.Logger) func(*cobra.Command, []string, string) (
 // tailnet.
 const completionTimeout = 3 * time.Second
 
-// completeProviderNames suggests registered provider names for --provider.
+// completeProviderNames suggests local instances without resolving credentials.
 func completeProviderNames(reg *provider.Registry) func(
 	*cobra.Command, []string, string,
 ) ([]string, cobra.ShellCompDirective) {
-	return func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	return func(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		f, err := config.Load(cmd.Flag("data-dir").Value.String())
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+
+		names := reg.Names()
+		if f != nil {
+			names = f.Names()
+		}
+
 		var out []string
 
-		for _, name := range reg.Names() {
+		for _, name := range names {
 			if strings.HasPrefix(name, toComplete) {
 				out = append(out, name)
 			}

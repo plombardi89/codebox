@@ -19,6 +19,8 @@ import (
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
 	"github.com/hetznercloud/hcloud-go/v2/hcloud/schema"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/plombardi89/codebox/internal/provider"
 )
 
 // fakeAPI is an in-memory stand-in for the parts of the Hetzner Cloud API
@@ -110,7 +112,7 @@ func newTestProvider(t *testing.T) (*hetznerProvider, *fakeAPI) {
 
 	p := &hetznerProvider{
 		log:       slog.New(slog.DiscardHandler),
-		newClient: func() (*hcloud.Client, error) { return api.client(), nil },
+		newClient: func(provider.Config) (*hcloud.Client, error) { return api.client(), nil },
 		timing: timing{
 			statusPoll:       time.Millisecond,
 			statusDeadline:   time.Second,

@@ -1,9 +1,11 @@
 package hetzner
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/hetznercloud/hcloud-go/v2/hcloud"
@@ -14,6 +16,7 @@ import (
 
 // Defaults for the flags this provider registers.
 const (
+	DefaultTokenEnv   = "HCLOUD_TOKEN"
 	DefaultServerType = "cx33"
 	DefaultLocation   = "hel1"
 	DefaultImage      = "fedora-45"
@@ -27,6 +30,8 @@ const httpTimeout = 60 * time.Second
 
 // Config is the parsed Hetzner-specific configuration.
 type Config struct {
+	TokenEnv   string
+	Token      provider.Secret `json:"-" yaml:"-"`
 	ServerType string
 	Location   string
 	Image      string
@@ -38,6 +43,16 @@ type Config struct {
 	ServerTypeSet bool
 	LocationSet   bool
 	ImageSet      bool
+}
+
+func (cfg *Config) AccountKey() provider.AccountKey {
+	// Two environment variables can point at the same credential. If unset,
+	// report the missing variables separately so the user can fix both.
+	if cfg.Token.IsZero() {
+		return provider.AccountKey{Kind: Name, ID: cfg.TokenEnv}
+	}
+
+	return provider.AccountKey{Kind: Name, Token: cfg.Token}
 }
 
 func (cfg *Config) CreationDetails(box *provider.Box) []provider.Detail {
@@ -60,8 +75,9 @@ func (h *hetznerProvider) RegisterFlags(fs *pflag.FlagSet) {
 }
 
 // ParseConfig implements provider.Provider.
-func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
-	cfg := &Config{}
+func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings) (provider.Config, error) {
+	key := cmp.Or(defaults["token-env"], DefaultTokenEnv)
+	cfg := &Config{TokenEnv: key, Token: provider.NewSecret(os.Getenv(key))}
 
 	for _, f := range []struct {
 		name string
@@ -76,6 +92,10 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 			return nil, fmt.Errorf("reading --%s: %w", f.name, err)
 		}
 
+		if setting := defaults[strings.TrimPrefix(f.name, "hetzner-")]; setting != "" && !fs.Changed(f.name) {
+			v = setting
+		}
+
 		*f.dest = v
 	}
 
@@ -86,16 +106,24 @@ func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error
 	return cfg, nil
 }
 
-// clientFromEnv creates a new hcloud client from the HCLOUD_TOKEN environment
-// variable. It returns an error if the token is not set.
-func clientFromEnv() (*hcloud.Client, error) {
-	token := os.Getenv("HCLOUD_TOKEN")
-	if token == "" {
-		return nil, fmt.Errorf("%s is %w.\n\n  Set HCLOUD_TOKEN to your Hetzner Cloud API token", Name, provider.ErrNotConfigured)
+// Use the same credential for discovery and every subsequent operation.
+func clientFromEnv(raw provider.Config) (*hcloud.Client, error) {
+	cfg, ok := raw.(*Config)
+	if !ok && raw != nil {
+		return nil, fmt.Errorf("hetzner: unexpected config type %T", raw)
+	}
+
+	// Direct provider callers may pass nil or a config without ParseConfig.
+	if cfg == nil || cfg.TokenEnv == "" {
+		cfg = &Config{TokenEnv: DefaultTokenEnv, Token: provider.NewSecret(os.Getenv(DefaultTokenEnv))}
+	}
+
+	if cfg.Token.IsZero() {
+		return nil, fmt.Errorf("%s is %w.\n\n  Set %s to your Hetzner Cloud API token", Name, provider.ErrNotConfigured, cfg.TokenEnv)
 	}
 
 	return hcloud.NewClient(
-		hcloud.WithToken(token),
+		hcloud.WithToken(cfg.Token.Reveal()),
 		hcloud.WithHTTPClient(&http.Client{Timeout: httpTimeout}),
 	), nil
 }

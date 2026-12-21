@@ -199,7 +199,7 @@ func (p *podmanProvider) Name() string { return Name }
 
 func (p *podmanProvider) RegisterFlags(*pflag.FlagSet) {}
 
-func (p *podmanProvider) ParseConfig(*pflag.FlagSet) (provider.Config, error) {
+func (p *podmanProvider) ParseConfig(*pflag.FlagSet, provider.Settings) (provider.Config, error) {
 	return &Config{}, nil
 }
 
@@ -627,7 +627,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	}
 
 	n := resourceNames(box.Name)
-	labels := provider.Labels(box.Name, box.Profile, nil)
+	labels := provider.Labels(box.Name, box.Profile, box.InstanceName(), nil)
 
 	if res.network == nil {
 		req.Step("Creating network")

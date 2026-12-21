@@ -16,17 +16,17 @@ import (
 func TestLabels(t *testing.T) {
 	t.Parallel()
 
-	got := provider.Labels("mybox", "python", map[string]string{"codebox-size": "small", "codebox-region": ""})
+	got := provider.Labels("mybox", "python", "work", map[string]string{"codebox-size": "small", "codebox-region": ""})
 	want := map[string]string{
 		provider.LabelManaged: "true", provider.LabelBox: "mybox", provider.LabelSchema: provider.Schema,
-		provider.LabelProfile: "python", "codebox-size": "small",
+		provider.LabelProvider: "work", provider.LabelProfile: "python", "codebox-size": "small",
 	}
 
 	if !maps.Equal(got, want) {
 		t.Errorf("Labels = %v, want %v", got, want)
 	}
 
-	if labels := provider.Labels("mybox", "", nil); labels[provider.LabelProfile] != "" || len(labels) != 3 {
+	if labels := provider.Labels("mybox", "", "work", nil); labels[provider.LabelProfile] != "" || len(labels) != 4 {
 		t.Errorf("Labels with no profile = %v, want the marks alone", labels)
 	}
 }
@@ -34,10 +34,10 @@ func TestLabels(t *testing.T) {
 func TestOwnedBy(t *testing.T) {
 	t.Parallel()
 
-	labels := provider.Labels("mybox", "", nil)
+	labels := provider.Labels("mybox", "", "work", nil)
 
-	if !provider.OwnedBy(labels, "mybox") || provider.IsLegacy(labels, "mybox") {
-		t.Errorf("OwnedBy/IsLegacy(%v) = false/true for the labels Labels gives the box", labels)
+	if !provider.OwnedBy(labels, "mybox") || provider.Unrecognized(labels, "mybox") {
+		t.Errorf("OwnedBy/Unrecognized(%v) = false/true for the labels Labels gives the box", labels)
 	}
 
 	if provider.OwnedBy(labels, "other") {
@@ -45,7 +45,7 @@ func TestOwnedBy(t *testing.T) {
 	}
 
 	// Each mark must be there, and be the box's.
-	for _, key := range []string{provider.LabelManaged, provider.LabelBox, provider.LabelSchema} {
+	for _, key := range []string{provider.LabelManaged, provider.LabelBox, provider.LabelSchema, provider.LabelProvider} {
 		for _, value := range []string{"", "something else"} {
 			changed := maps.Clone(labels)
 			changed[key] = value
@@ -64,17 +64,17 @@ func TestIsLegacy(t *testing.T) {
 
 	legacy := map[string]string{provider.LabelManaged: "true", provider.LabelBox: "mybox", "codebox-key": "0123"}
 
-	if !provider.IsLegacy(legacy, "mybox") || provider.OwnedBy(legacy, "mybox") {
-		t.Errorf("IsLegacy/OwnedBy(%v) = false/true for an earlier codebox's resource", legacy)
+	if !provider.Unrecognized(legacy, "mybox") || provider.OwnedBy(legacy, "mybox") {
+		t.Errorf("Unrecognized/OwnedBy(%v) = false/true for an earlier codebox's resource", legacy)
 	}
 
 	for _, labels := range []map[string]string{
-		provider.Labels("mybox", "", nil),
+		provider.Labels("mybox", "", "work", nil),
 		{provider.LabelBox: "mybox"},
 		{provider.LabelManaged: "true", provider.LabelBox: "other"},
 	} {
-		if provider.IsLegacy(labels, "mybox") {
-			t.Errorf("IsLegacy(%v) = true", labels)
+		if provider.Unrecognized(labels, "mybox") {
+			t.Errorf("Unrecognized(%v) = true", labels)
 		}
 	}
 }
@@ -87,7 +87,7 @@ func TestBoxOf(t *testing.T) {
 		want   string
 		ok     bool
 	}{
-		{provider.Labels("mybox", "", nil), "mybox", true},
+		{provider.Labels("mybox", "", "work", nil), "mybox", true},
 		{map[string]string{provider.LabelManaged: "true", provider.LabelBox: "old"}, "old", true},
 		{map[string]string{provider.LabelBox: "mybox"}, "", false},
 		{map[string]string{provider.LabelManaged: "true", provider.LabelBox: "../x"}, "", false},

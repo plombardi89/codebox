@@ -51,7 +51,7 @@ func settingsFor(cfg *Config, box *provider.Box) (serverType, location, image st
 // boxLabels returns the labels each of the resources of box, whose server is
 // created with serverType in location, carries.
 func boxLabels(box *provider.Box, serverType, location string) map[string]string {
-	return provider.Labels(box.Name, box.Profile, map[string]string{
+	return provider.Labels(box.Name, box.Profile, box.InstanceName(), map[string]string{
 		settingLabels[KeyServerType]: serverType,
 		settingLabels[KeyLocation]:   location,
 	})
@@ -142,7 +142,7 @@ func resolveSettings(ctx context.Context, client *hcloud.Client, req provider.Re
 // name the box's need, a firewall that is not as codebox made it -- reading
 // what it needs from the API, and changing nothing there or in req.Box.
 func (h *hetznerProvider) CheckRebuild(ctx context.Context, req provider.Request) error {
-	client, err := h.newClient()
+	client, err := h.newClient(req.Config)
 	if err != nil {
 		return err
 	}

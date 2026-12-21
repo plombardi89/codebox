@@ -290,8 +290,8 @@ func TestList_PassesOverWhatIsNotABox(t *testing.T) {
 	}
 
 	if len(boxes) != 2 || boxes[0].Name != "mine" || boxes[0].Status != provider.StatusDown ||
-		boxes[1].Name != "old" || boxes[1].Status != provider.StatusLegacy {
-		t.Errorf("List = %v, want mine, down, and old, legacy", boxes)
+		boxes[1].Name != "old" || boxes[1].Status != provider.StatusConflict {
+		t.Errorf("List = %v, want mine, down, and old, conflict", boxes)
 	}
 }
 

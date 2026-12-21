@@ -127,7 +127,7 @@ func (f *fakeProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String(f.name+"-size", "small", "fake size")
 }
 
-func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
+func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings) (provider.Config, error) {
 	size, err := fs.GetString(f.name + "-size")
 	if err != nil {
 		// A command that does not register the provider's flags.
@@ -156,9 +156,7 @@ func (f *fakeProvider) Find(_ context.Context, _ provider.Config, name string) (
 	}
 
 	switch b.Status {
-	case provider.StatusLegacy:
-		return nil, fmt.Errorf("box %q: %w", name, provider.ErrLegacy)
-	case provider.StatusConflict:
+	case "legacy", provider.StatusConflict:
 		return nil, fmt.Errorf("box %q: %w", name, provider.ErrConflict)
 	}
 
@@ -247,7 +245,7 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 	}
 
 	if b == nil {
-		b = &provider.Box{Name: req.Box.Name, Provider: f.name, Resources: map[string]string{"group": req.Box.Name}}
+		b = &provider.Box{Name: req.Box.Name, Provider: f.name, Instance: req.Box.Instance, Resources: map[string]string{"group": req.Box.Name}}
 		f.boxes[b.Name] = b
 	}
 

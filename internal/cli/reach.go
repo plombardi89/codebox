@@ -38,13 +38,13 @@ var boxSSHPort = 22
 // findMachine returns the box name's machine on the tailnet as it is now:
 // the one online machine with the box's hostname and tag, but for those
 // exclude names (see tailnet.Status.Box).
-func findMachine(ctx context.Context, name string, exclude []string) (*tailnet.Peer, error) {
+func findMachine(ctx context.Context, name, tag string, exclude []string) (*tailnet.Peer, error) {
 	st, err := readTailnet(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return st.Box(name, tailnet.Tag(), exclude)
+	return st.Box(name, tag, exclude)
 }
 
 // explainUnreachable adds what to do next to an error about reaching the box
@@ -86,12 +86,14 @@ func explainUnreachable(name string, err error) error {
 func connectBox(
 	cmd *cobra.Command, dataDir, name string, wait time.Duration, log *slog.Logger,
 ) (*tailnet.Peer, error) {
-	find := func(ctx context.Context) (*tailnet.Peer, error) { return findMachine(ctx, name, nil) }
+	tag, err := connectionTag(dataDir)
+	if err != nil {
+		return nil, err
+	}
 
-	var (
-		peer *tailnet.Peer
-		err  error
-	)
+	find := func(ctx context.Context) (*tailnet.Peer, error) { return findMachine(ctx, name, tag, nil) }
+
+	var peer *tailnet.Peer
 
 	if wait > 0 {
 		peer, err = waitForSSH(cmd.Context(), cmd.ErrOrStderr(), wait, log, find)

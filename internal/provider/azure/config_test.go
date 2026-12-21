@@ -25,7 +25,7 @@ func TestResolveSubscriptionID(t *testing.T) {
 	}{
 		{name: "recorded beats environment", env: "from-env", box: found, want: "recorded"},
 		{name: "matching flag is accepted", flag: "RECORDED", box: found, want: "recorded"},
-		{name: "conflicting flag is refused", flag: "other", box: found, wantErr: "lives in subscription recorded"},
+		{name: "conflicting flag is refused", flag: "other", box: found, wantErr: "different subscription"},
 		{name: "flag applies to a new box", env: "from-env", flag: "from-flag", box: fresh, want: "from-flag"},
 		{name: "environment applies to a new box", env: "from-env", box: fresh, want: "from-env"},
 		{name: "no box (discovery) uses the flag", env: "from-env", flag: "from-flag", want: "from-flag"},
@@ -72,7 +72,7 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 		t.Fatalf("parsing flags: %v", err)
 	}
 
-	raw, err := p.ParseConfig(fs)
+	raw, err := p.ParseConfig(fs, nil)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestParseConfig_RecordsAnExplicitImage(t *testing.T) {
 		t.Fatalf("parsing flags: %v", err)
 	}
 
-	raw, err := p.ParseConfig(fs)
+	raw, err := p.ParseConfig(fs, nil)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}

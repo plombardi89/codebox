@@ -27,17 +27,9 @@ type SizeUnavailableError struct {
 
 func (e *SizeUnavailableError) Error() string { return e.Reason + ". " + e.Hint }
 
-// ErrLegacy is returned by Find for a box whose resources an earlier codebox
-// created, which kept a record of them on the machine that created them.
-// This codebox does not act on them: they are deleted with that release, or
-// in the cloud's console.
-var ErrLegacy = errors.New("the box was created by an earlier codebox")
-
-// ErrConflict is returned by Find for a box that more than one resource of a
-// kind claims -- two VMs, say -- whatever made them: two machines that
-// created the box at once, or a label copied by hand. Which is the box's is
-// not for codebox to guess.
-var ErrConflict = errors.New("more than one resource claims to be the box's")
+// ErrConflict covers duplicate or unrecognized resource labels. Neither
+// case gives codebox enough information to manage the box safely.
+var ErrConflict = errors.New("conflicting or unrecognized box resources")
 
 // ErrForeign is returned by a create that needs a name a resource codebox
 // did not create for the box already has: it is someone else's, and is not
@@ -84,22 +76,24 @@ const (
 	// Creating its VM finishes it.
 	StatusIncomplete = "incomplete"
 
-	// StatusLegacy and StatusConflict are what List reports for a box Find
-	// refuses with ErrLegacy and ErrConflict.
-	StatusLegacy   = "legacy"
+	// StatusConflict is what List reports for a box Find refuses with ErrConflict.
 	StatusConflict = "conflict"
 )
 
 // Box is a box as its provider found it, by its resources' labels: there is
 // no other record of it. It lives in memory, for one command.
 type Box struct {
-	Name     string
+	Name string
+
+	// Provider is the backend type. Instance identifies local creation
+	// defaults, never an account to redirect a request to.
 	Provider string
+	Instance string
 
 	// Status is the box's, as its VM's says: StatusUp, StatusDown,
 	// StatusIncomplete for a box without one, or the VM's own, while it is
 	// changing. A resource group's deletion or failure takes precedence.
-	// List also reports StatusLegacy and StatusConflict.
+	// List also reports StatusConflict.
 	Status string
 
 	// VMID identifies the box's VM, as its provider does: it is the same for
@@ -254,20 +248,18 @@ type Provider interface {
 	// that every provider's flags can coexist on one command.
 	RegisterFlags(fs *pflag.FlagSet)
 
-	// ParseConfig reads this provider's flags into a typed configuration.
-	// Flags of the provider's that fs does not have take their defaults.
-	ParseConfig(fs *pflag.FlagSet) (Config, error)
+	// ParseConfig combines instance defaults and explicit flags without
+	// modifying the flag set shared by all the instances.
+	ParseConfig(fs *pflag.FlagSet, defaults Settings) (Config, error)
 
 	// Find returns the box called name, in the account cfg names, as its
 	// resources there say, or nil if it has none there. It returns
-	// ErrNotConfigured if this machine cannot look, ErrLegacy for a box an
-	// earlier codebox created, and ErrConflict for one that more than one
-	// resource of a kind claims.
+	// ErrNotConfigured if this machine cannot look, or ErrConflict for
+	// duplicate or incompatible resources.
 	Find(ctx context.Context, cfg Config, name string) (*Box, error)
 
 	// List returns every box in the account cfg names, as Find would find
-	// it, with StatusLegacy for a box Find refuses with ErrLegacy, and
-	// StatusConflict for one it refuses with ErrConflict, sorted by name. It
+	// it, with StatusConflict for one it refuses with ErrConflict, sorted by name. It
 	// returns ErrNotConfigured if this machine cannot look.
 	List(ctx context.Context, cfg Config) ([]*Box, error)
 

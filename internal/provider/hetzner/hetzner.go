@@ -49,7 +49,7 @@ type hetznerProvider struct {
 
 	// newClient builds the API client. It is a field so tests can point the
 	// provider at a fake API.
-	newClient func() (*hcloud.Client, error)
+	newClient func(provider.Config) (*hcloud.Client, error)
 
 	// timing is a field so tests can poll without waiting.
 	timing timing
@@ -215,13 +215,13 @@ func (h *hetznerProvider) pollServer(
 
 // open creates a client and rechecks the resources Find recorded for box
 // before a lifecycle operation acts on them.
-func (h *hetznerProvider) open(ctx context.Context, box *provider.Box) (*hcloud.Client, *boxResources, error) {
-	client, err := h.newClient()
+func (h *hetznerProvider) open(ctx context.Context, req provider.Request) (*hcloud.Client, *boxResources, error) {
+	client, err := h.newClient(req.Config)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	res, err := captured(ctx, client, box)
+	res, err := captured(ctx, client, req.Box)
 
 	return client, res, err
 }
@@ -230,7 +230,7 @@ func (h *hetznerProvider) Up(ctx context.Context, req provider.Request) error {
 	box := req.Box
 	box.EnsureResources()
 
-	client, res, err := h.open(ctx, box)
+	client, res, err := h.open(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -478,7 +478,7 @@ func (h *hetznerProvider) ensureSSHKey(
 func (h *hetznerProvider) Down(ctx context.Context, req provider.Request) error {
 	box := req.Box
 
-	client, res, err := h.open(ctx, box)
+	client, res, err := h.open(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -608,7 +608,7 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 		return fmt.Errorf("hetzner: unexpected config type %T", req.Config)
 	}
 
-	client, res, err := h.open(ctx, box)
+	client, res, err := h.open(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -638,7 +638,7 @@ func (h *hetznerProvider) DestroyVM(ctx context.Context, req provider.Request) e
 func (h *hetznerProvider) Delete(ctx context.Context, req provider.Request) error {
 	box := req.Box
 
-	client, res, err := h.open(ctx, box)
+	client, res, err := h.open(ctx, req)
 	if err != nil {
 		return err
 	}

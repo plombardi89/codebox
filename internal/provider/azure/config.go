@@ -42,6 +42,10 @@ type Config struct {
 	ImageSet bool
 }
 
+func (cfg *Config) AccountKey() provider.AccountKey {
+	return provider.AccountKey{Kind: Name, ID: strings.ToLower(cfg.SubscriptionID)}
+}
+
 func (cfg *Config) CreationDetails(box *provider.Box) []provider.Detail {
 	size, region, err := settingsFor(cfg, box)
 	if err != nil {
@@ -67,7 +71,7 @@ func (a *azureProvider) RegisterFlags(fs *pflag.FlagSet) {
 }
 
 // ParseConfig implements provider.Provider.
-func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
+func (a *azureProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings) (provider.Config, error) {
 	cfg := &Config{}
 
 	for _, f := range []struct {
@@ -84,7 +88,21 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 			return nil, fmt.Errorf("reading --%s: %w", f.name, err)
 		}
 
+		if setting := defaults[strings.TrimPrefix(f.name, "azure-")]; setting != "" && !fs.Changed(f.name) {
+			v = setting
+		}
+
 		*f.dest = v
+	}
+
+	// A subscription is an account boundary, not a creation default. A
+	// selection flag must never redirect the other instances during discovery.
+	if defaults != nil {
+		cfg.SubscriptionID = defaults["subscription-id"]
+	}
+
+	if cfg.SubscriptionID == "" {
+		cfg.SubscriptionID = os.Getenv("AZURE_SUBSCRIPTION_ID")
 	}
 
 	cfg.VMSizeSet = fs.Changed("azure-vm-size")
@@ -125,9 +143,7 @@ func resolveSubscriptionID(cfg *Config, box *provider.Box) (string, error) {
 	if box != nil {
 		if found := box.Resources[KeySubscriptionID]; found != "" {
 			if flag != "" && !strings.EqualFold(flag, found) {
-				return "", fmt.Errorf(
-					"box %q lives in subscription %s, but --azure-subscription-id is %s; "+
-						"omit the flag to operate on this box", box.Name, found, flag)
+				return "", fmt.Errorf("box %q is in a different subscription; check the provider and --azure-subscription-id", box.Name)
 			}
 
 			return found, nil

@@ -7,16 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
-	"github.com/plombardi89/codebox/internal/boxname"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/tailnet"
 	"github.com/plombardi89/codebox/internal/terminal"
@@ -59,6 +55,7 @@ func newLsCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 type listedBox struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
+	Type     string `json:"type"`
 	Status   string `json:"status"`
 	Profile  string `json:"profile"`
 
@@ -70,13 +67,32 @@ type listedBox struct {
 }
 
 func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog.Logger) error {
-	boxes, failed, err := listProviders(cmd, reg)
+	d, err := resolveProviders(cmd, reg, dataDir)
 	if err != nil {
 		return err
 	}
 
-	for _, err := range failed {
-		log.Warn("could not list boxes", "error", err)
+	d.search(cmd, "")
+
+	var boxes []listedBox
+
+	complete := true
+
+	for _, a := range d.accounts {
+		switch {
+		case !d.named && errors.Is(a.err, provider.ErrNotConfigured):
+		case a.err != nil:
+			complete = false
+
+			log.Warn("could not list boxes", "error", fmt.Errorf("%s: %w", d.describe(a), a.err))
+		default:
+			for _, b := range a.boxes {
+				boxes = append(boxes, listedBox{
+					Name: b.Name, Provider: a.resolve(b.Instance).Name, Type: b.Provider,
+					Status: b.Status, Profile: b.Profile,
+				})
+			}
+		}
 	}
 
 	st, tailnetErr := readTailnet(cmd.Context())
@@ -86,11 +102,7 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		st = &tailnet.Status{}
 	}
 
-	listed := joinTailnet(boxes, st, len(failed) == 0)
-
-	for _, dir := range legacyBoxDirs(dataDir) {
-		log.Warn("an earlier version of codebox left " + dir + "; delete its box with that release, then remove the directory")
-	}
+	listed := joinTailnet(boxes, st, d.tag, complete)
 
 	if boolFlag(cmd, "json") {
 		return writeBoxJSON(cmd.OutOrStdout(), listed)
@@ -98,62 +110,29 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 
 	if len(listed) == 0 {
 		// An incomplete search cannot establish that a name is free.
-		if len(failed) != 0 || tailnetErr != nil {
+		if !complete || tailnetErr != nil {
 			return nil
 		}
 
 		// Guidance goes to stderr so it never contaminates piped output.
 		out := terminal.New(cmd.ErrOrStderr())
-		_, err := fmt.Fprintf(out, "No boxes found. Create one with '%s'.\n", out.Bold("codebox up <name>"))
+
+		create := "codebox up <name>"
+		if d.named && d.selected == "" {
+			create += " --provider <instance>"
+		}
+
+		if d.named && len(d.accounts) == 0 {
+			_, err := fmt.Fprintln(out, "No providers configured. Run 'codebox config provider add --help' to add one.")
+			return err
+		}
+
+		_, err := fmt.Fprintf(out, "No boxes found. Create one with '%s'.\n", out.Bold(create))
 
 		return err
 	}
 
 	return writeBoxTable(cmd.OutOrStdout(), listed)
-}
-
-// listProviders asks every provider, at once, for its boxes, and returns
-// them, and why each provider configured here that could not be asked was
-// not.
-func listProviders(cmd *cobra.Command, reg *provider.Registry) ([]*provider.Box, []error, error) {
-	all := reg.All()
-
-	type result struct {
-		boxes []*provider.Box
-		err   error
-	}
-
-	results := make([]result, len(all))
-
-	var wg sync.WaitGroup
-
-	for i, p := range all {
-		cfg, err := p.ParseConfig(cmd.Flags())
-		if err != nil {
-			return nil, nil, err
-		}
-
-		wg.Go(func() { results[i].boxes, results[i].err = p.List(cmd.Context(), cfg) })
-	}
-
-	wg.Wait()
-
-	var (
-		boxes  []*provider.Box
-		failed []error
-	)
-
-	for i, r := range results {
-		switch {
-		case errors.Is(r.err, provider.ErrNotConfigured):
-		case r.err != nil:
-			failed = append(failed, fmt.Errorf("%s: %w", providerName(all[i].Name()), r.err))
-		default:
-			boxes = append(boxes, r.boxes...)
-		}
-	}
-
-	return boxes, failed, nil
 }
 
 // joinTailnet returns boxes as ls lists them, with where each is on the
@@ -163,24 +142,21 @@ func listProviders(cmd *cobra.Command, reg *provider.Registry) ([]*provider.Box,
 //
 // The machines of a name two providers have each have are either's, as far
 // as the tailnet can tell: both are listed with them, and with no host.
-func joinTailnet(boxes []*provider.Box, st *tailnet.Status, everyProviderListed bool) []listedBox {
-	machines := st.Boxes(tailnet.Tag())
-	out := make([]listedBox, 0, len(boxes))
+func joinTailnet(boxes []listedBox, st *tailnet.Status, tag string, everyProviderListed bool) []listedBox {
+	machines := st.Boxes(tag)
 
 	providers := make(map[string]int)
 	for _, b := range boxes {
 		providers[b.Name]++
 	}
 
-	for _, b := range boxes {
-		lb := listedBox{Name: b.Name, Provider: b.Provider, Status: b.Status, Profile: b.Profile}
-		lb.Tailnet, lb.Host = onTailnet(machines[b.Name])
+	for i := range boxes {
+		b := &boxes[i]
+		b.Tailnet, b.Host = onTailnet(machines[b.Name])
 
 		if providers[b.Name] > 1 {
-			lb.Host = ""
+			b.Host = ""
 		}
-
-		out = append(out, lb)
 	}
 
 	for _, b := range boxes {
@@ -195,14 +171,14 @@ func joinTailnet(boxes []*provider.Box, st *tailnet.Status, everyProviderListed 
 	for name, peers := range machines {
 		lb := listedBox{Name: name, Status: elsewhere}
 		lb.Tailnet, lb.Host = onTailnet(peers)
-		out = append(out, lb)
+		boxes = append(boxes, lb)
 	}
 
-	slices.SortFunc(out, func(a, b listedBox) int {
+	slices.SortFunc(boxes, func(a, b listedBox) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Provider, b.Provider))
 	})
 
-	return out
+	return boxes
 }
 
 // onTailnet returns whether a box whose machines on the tailnet are peers is
@@ -229,31 +205,6 @@ func onTailnet(peers []*tailnet.Peer) (state, host string) {
 	}
 }
 
-// legacyBoxDirs returns the directories an earlier codebox kept a box's state
-// in, in dataDir: a directory with a box's name and a state.json.
-func legacyBoxDirs(dataDir string) []string {
-	entries, err := os.ReadDir(dataDir)
-	if err != nil {
-		return nil
-	}
-
-	var out []string
-
-	for _, e := range entries {
-		if !e.IsDir() || boxname.Validate(e.Name()) != nil {
-			continue
-		}
-
-		dir := filepath.Join(dataDir, e.Name())
-
-		if _, err := os.Stat(filepath.Join(dir, "state.json")); err == nil {
-			out = append(out, dir)
-		}
-	}
-
-	return out
-}
-
 // writeBoxJSON emits the listing as machine-readable JSON.
 //
 // An empty listing is rendered as [] rather than null so consumers can iterate
@@ -272,14 +223,14 @@ func writeBoxJSON(out io.Writer, boxes []listedBox) error {
 // Measure the plain cells before styling: tabwriter counts ANSI escapes as
 // visible characters, shifting columns whenever a status changes color.
 func writeBoxTable(w io.Writer, boxes []listedBox) error {
-	type row [6]string
+	type row [7]string
 
-	rows := []row{{"NAME", "STATUS", "PROVIDER", "PROFILE", "TAILSCALE", "HOST"}}
+	rows := []row{{"NAME", "STATUS", "PROVIDER", "TYPE", "PROFILE", "TAILSCALE", "HOST"}}
 	for _, b := range boxes {
-		rows = append(rows, row{b.Name, b.Status, b.Provider, b.Profile, b.Tailnet, b.Host})
+		rows = append(rows, row{b.Name, b.Status, b.Provider, b.Type, b.Profile, b.Tailnet, b.Host})
 	}
 
-	var widths [6]int
+	var widths [7]int
 
 	for i, cells := range rows {
 		for j, value := range cells {
@@ -300,7 +251,7 @@ func writeBoxTable(w io.Writer, boxes []listedBox) error {
 				line.WriteString(out.Bold(cell))
 			case cell == "-":
 				line.WriteString(out.Dim(cell))
-			case j == 1 || j == 4:
+			case j == 1 || j == 5:
 				line.WriteString(boxStatus(out, cell))
 			default:
 				line.WriteString(cell)

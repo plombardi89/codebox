@@ -23,7 +23,7 @@ const testAuthKey = "tskey-auth-test"
 // profile python, whose packages are python3.
 func newRequest() provider.Request {
 	return provider.Request{
-		Box:    &provider.Box{Name: "mybox", Provider: Name, Profile: "python"},
+		Box:    &provider.Box{Name: "mybox", Provider: Name, Instance: Name, Profile: "python"},
 		Config: &Config{},
 		Create: &provider.CreateInputs{AuthKey: provider.NewSecret(testAuthKey), Packages: []string{"python3"}},
 	}
@@ -73,7 +73,7 @@ func again(t *testing.T, p *podmanProvider, req provider.Request) provider.Reque
 // boxLabels returns the labels of a resource of kind of the box name's,
 // created with the profile python.
 func boxLabels(name, kind string) map[string]string {
-	return withKind(provider.Labels(name, "python", nil), kind)
+	return withKind(provider.Labels(name, "python", Name, nil), kind)
 }
 
 // TestCreate_BuildsJoinsAndRecords: a box's image is built with its prompt
@@ -547,7 +547,7 @@ func TestFind_Incomplete(t *testing.T) {
 }
 
 // TestFind_Legacy: a box with a resource of any kind an earlier codebox
-// labeled is refused, naming it, and listed as legacy.
+// labeled is refused, naming it, and listed as a conflict.
 func TestFind_Legacy(t *testing.T) {
 	for _, kind := range []string{kindContainer, kindVolume, kindNetwork, kindImage} {
 		t.Run(kind, func(t *testing.T) {
@@ -569,14 +569,14 @@ func TestFind_Legacy(t *testing.T) {
 				img.labels = legacyLabels(img.labels)
 			}
 
-			if b, err := p.Find(t.Context(), &Config{}, "mybox"); !errors.Is(err, provider.ErrLegacy) ||
+			if b, err := p.Find(t.Context(), &Config{}, "mybox"); !errors.Is(err, provider.ErrConflict) ||
 				!strings.Contains(err.Error(), kind) {
-				t.Errorf("Find = %+v, %v; want ErrLegacy, naming the %s", b, err, kind)
+				t.Errorf("Find = %+v, %v; want ErrConflict, naming the %s", b, err, kind)
 			}
 
 			boxes, err := p.List(t.Context(), &Config{})
-			if err != nil || len(boxes) != 1 || boxes[0].Status != provider.StatusLegacy {
-				t.Errorf("List = %v, %v; want mybox, legacy", boxes, err)
+			if err != nil || len(boxes) != 1 || boxes[0].Status != provider.StatusConflict {
+				t.Errorf("List = %v, %v; want mybox, conflict", boxes, err)
 			}
 		})
 	}
@@ -702,7 +702,7 @@ func TestDelete_UntagsABuildWithTagsOfItsOwn(t *testing.T) {
 
 // TestList: List reports every box on this machine's podman, sorted by
 // name, each as Find finds it -- up, down or incomplete -- and those Find
-// refuses as legacy or a conflict; it passes over what is no box's.
+// refuses as a conflict; it passes over what is no box's.
 func TestList(t *testing.T) {
 	p, e := newTestProvider()
 
@@ -739,7 +739,7 @@ func TestList(t *testing.T) {
 	}
 
 	want := map[string]string{
-		"down": provider.StatusDown, "incomplete": provider.StatusIncomplete, "old": provider.StatusLegacy,
+		"down": provider.StatusDown, "incomplete": provider.StatusIncomplete, "old": provider.StatusConflict,
 		"twin": provider.StatusConflict, "up": provider.StatusUp,
 	}
 
@@ -781,7 +781,7 @@ func TestNew(t *testing.T) {
 		t.Error("the podman provider has flags")
 	}
 
-	if cfg, err := p.ParseConfig(fs); err != nil || cfg == nil {
+	if cfg, err := p.ParseConfig(fs, nil); err != nil || cfg == nil {
 		t.Errorf("ParseConfig = %v, %v", cfg, err)
 	}
 }

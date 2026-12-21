@@ -34,7 +34,7 @@ func defaultConfig() *Config {
 // ownTags returns the tags of a resource of the box name's, created with no
 // profile and no settings.
 func ownTags(name string) map[string]string {
-	return provider.Labels(name, "", nil)
+	return provider.Labels(name, "", Name, nil)
 }
 
 // createRequest builds a request for creating a new box.
@@ -148,7 +148,7 @@ func TestUp_CreatesBox(t *testing.T) {
 	}
 
 	// Every resource says what the box is, and what it was created with.
-	want := provider.Labels("devbox", "python", map[string]string{tagVMSize: DefaultVMSize})
+	want := provider.Labels("devbox", "python", Name, map[string]string{tagVMSize: DefaultVMSize})
 
 	if tags := f.resourceGroupTags(rg); !maps.Equal(tags, want) {
 		t.Errorf("group tags = %v, want %v", tags, want)
@@ -518,7 +518,7 @@ func TestDestroyVM_RetagsTheGroup(t *testing.T) {
 		t.Fatalf("DestroyVM: %v", err)
 	}
 
-	want := provider.Labels("mybox", "go", map[string]string{tagVMSize: "Standard_D8ads_v6", "cost-center": "42"})
+	want := provider.Labels("mybox", "go", Name, map[string]string{tagVMSize: "Standard_D8ads_v6", "cost-center": "42"})
 	if got := f.resourceGroupTags(rg); !maps.Equal(got, want) || !f.called("ResourceGroupsClient.Update") {
 		t.Errorf("group tags = %v, want %v, by an update", got, want)
 	}
@@ -1029,7 +1029,7 @@ func TestCheckRebuild_RefusesWhatUpWould(t *testing.T) {
 		"a size in another case":    {cfg: &Config{VMSize: "STANDARD_D8ADS_V6", VMSizeSet: true}},
 		"a size short of a zone":    {cfg: &Config{VMSize: zoneRestrictedVMSize, VMSizeSet: true}},
 		"another region":            {cfg: &Config{Location: "eastus", LocationSet: true}, wantErr: "cannot be moved"},
-		"another subscription":      {cfg: &Config{SubscriptionID: "other"}, wantErr: "lives in subscription"},
+		"another subscription":      {cfg: &Config{SubscriptionID: "other"}, wantErr: "different subscription"},
 		"an empty size":             {cfg: &Config{VMSizeSet: true}, wantErr: "--azure-vm-size must not be empty"},
 		"another provider's config": {cfg: struct{}{}, wantErr: "unexpected config type"},
 		"a size Azure does not have": {
@@ -1393,7 +1393,7 @@ func TestUp_RefusesANetworkResourceNotTheBoxs(t *testing.T) {
 		}{
 			"untagged":             {nil, provider.ErrForeign},
 			"another box's":        {ownTags("other"), provider.ErrForeign},
-			"an earlier codebox's": {legacyTags("mybox"), provider.ErrLegacy},
+			"an earlier codebox's": {legacyTags("mybox"), provider.ErrConflict},
 		} {
 			t.Run(kind+", "+name, func(t *testing.T) {
 				t.Parallel()
@@ -1461,7 +1461,7 @@ func TestUp_KeepsTagsSomeoneGaveTheBoxsResources(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 
-	want := provider.Labels("mybox", "go", map[string]string{tagVMSize: DefaultVMSize, "cost-center": "42"})
+	want := provider.Labels("mybox", "go", Name, map[string]string{tagVMSize: DefaultVMSize, "cost-center": "42"})
 
 	for _, kind := range []string{kindVNet, kindPublicIP, kindNIC} {
 		if got := f.networkTags(t, rg, kind); !maps.Equal(got, want) {

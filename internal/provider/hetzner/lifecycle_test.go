@@ -41,7 +41,7 @@ func testPublicKey(t *testing.T) string {
 // ownLabels returns the labels of a resource of the box name's, created
 // with no profile and no settings.
 func ownLabels(name string) map[string]string {
-	return provider.Labels(name, "", nil)
+	return provider.Labels(name, "", Name, nil)
 }
 
 // defaultConfig is the configuration of a box created with the defaults.
@@ -90,7 +90,7 @@ func TestUp_CreatesKeyFirewallAndServer(t *testing.T) {
 	box := req.Box
 
 	// Every resource says what the box is, and what it was created with.
-	want := provider.Labels("devbox", "python", map[string]string{
+	want := provider.Labels("devbox", "python", Name, map[string]string{
 		"codebox-server-type": DefaultServerType, "codebox-location": DefaultLocation,
 	})
 
