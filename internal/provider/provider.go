@@ -65,6 +65,10 @@ const (
 	StatusUp   = "up"
 	StatusDown = "down"
 
+	// A provider can keep deleting resources after the command exits.
+	StatusDeleting = "deleting"
+	StatusFailed   = "failed"
+
 	// StatusIncomplete is a box with some of its resources, but no VM: one
 	// whose create was cut short, or whose VM was destroyed to rebuild it.
 	// Creating its VM finishes it.
@@ -84,7 +88,8 @@ type Box struct {
 
 	// Status is the box's, as its VM's says: StatusUp, StatusDown,
 	// StatusIncomplete for a box without one, or the VM's own, while it is
-	// changing. List also reports StatusLegacy and StatusConflict.
+	// changing. A resource group's deletion or failure takes precedence.
+	// List also reports StatusLegacy and StatusConflict.
 	Status string
 
 	// VMID identifies the box's VM, as its provider does: it is the same for
@@ -197,6 +202,10 @@ type Request struct {
 	// RejoinKey is set only when retrying a resume after ErrNeedsJoin.
 	RejoinKey Secret
 
+	// BackgroundDelete permits Delete to return once the provider accepts
+	// the request. In that case it sets Box.Status to StatusDeleting.
+	BackgroundDelete bool
+
 	// Progress, when set, receives successive steps synchronously.
 	Progress func(string)
 }
@@ -263,7 +272,7 @@ type Provider interface {
 	Down(ctx context.Context, req Request) error
 
 	// Delete removes all of the box's resources, and clears its record of
-	// each one it removes.
+	// each one it removes. See Request.BackgroundDelete for asynchronous deletion.
 	Delete(ctx context.Context, req Request) error
 
 	// DestroyVM deletes only the VM and its boot disk, leaving networks,

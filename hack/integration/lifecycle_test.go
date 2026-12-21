@@ -151,7 +151,7 @@ func TestLifecycle(t *testing.T) {
 		if !t.Failed() || !boxGone(cleanup, p, name) {
 			t.Logf("Deleting %s", name)
 
-			if err := codebox(cleanup, "rm", name, "--provider", p.Name(), "--yes").Run(); err != nil {
+			if err := codebox(cleanup, "rm", name, "--provider", p.Name(), "--yes", "--wait").Run(); err != nil {
 				t.Errorf("rm failed: %v", err)
 			}
 		}

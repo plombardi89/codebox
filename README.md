@@ -98,7 +98,7 @@ An Azure box runs a Fedora image from the [Fedora project's community gallery](h
 | `codebox auth github <name>` | Log the box's GitHub CLI in to GitHub |
 | `codebox filesync start <name> <local>:<remote>` | Sync local files with a box |
 | `codebox down <name>` | Stop a box |
-| `codebox rm <name>` | Delete a box and its cloud resources |
+| `codebox rm <name>` | Delete a box and its resources. On Azure, add `--wait` to wait for completion. |
 
 Every command has `--help`. [docs/USAGE.md](docs/USAGE.md) covers each in more detail, along with file sync, Herdr, Paseo and shell completion.
 

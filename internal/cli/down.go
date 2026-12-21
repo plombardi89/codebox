@@ -52,7 +52,10 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	// "stopped" does not say whether the VM is still billed, as an Azure VM
 	// stopped from inside the guest stays allocated. Down is idempotent.
 	l := lifecycle{cmd: cmd, log: log}
-	if err := l.shutdown("Stopping", dataDir, found, found.p.Down); err != nil {
+	err = found.p.Down(cmd.Context(), l.prepareShutdown("Stopping", dataDir, found))
+	l.end(err)
+
+	if err != nil {
 		return fmt.Errorf("stopping box: %w", explainRefusal(name, err))
 	}
 

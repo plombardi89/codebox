@@ -15,6 +15,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/tailnet"
+	"github.com/plombardi89/codebox/internal/terminal"
 )
 
 // adminConsole is where a tailnet's machines are removed.
@@ -26,7 +27,8 @@ func newRmCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 		Aliases: []string{"delete", "destroy"},
 		Short:   "Delete a codebox and its cloud resources",
 		Long: "Delete a codebox: its VM, and every resource its provider has of it. An Azure\n" +
-			"box's resource group is deleted, with everything in it.\n\n" +
+			"box's resource group is deleted, with everything in it. By default, rm returns\n" +
+			"when Azure accepts deletion. Use --wait to wait for completion.\n\n" +
 			"This is irreversible. Use 'codebox down' to stop a box without deleting it.\n\n" +
 			"A cloud box's machine stays on the tailnet, offline, until you remove it in the\n" +
 			"Tailscale admin console: codebox does not log a VM out, as a VM that outlived\n" +
@@ -40,6 +42,7 @@ func newRmCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 	}
 
 	addConfirmFlag(cmd)
+	cmd.Flags().Bool("wait", false, "wait for Azure to finish deleting the resource group")
 	addProviderFlag(cmd, reg, "", "the provider whose box to delete, should another not answer")
 	registerProviderFlags(cmd, reg)
 
@@ -81,13 +84,29 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	}
 
 	l := lifecycle{cmd: cmd, log: log}
-	if err := l.shutdown("Deleting", dataDir, found, found.p.Delete); err != nil {
+	req := l.prepareShutdown("Deleting", dataDir, found)
+	req.BackgroundDelete = !boolFlag(cmd, "wait")
+	err = found.p.Delete(cmd.Context(), req)
+	l.end(err)
+
+	if err != nil {
 		return fmt.Errorf("deleting box: %w; running the command again deletes what is left of box %q",
 			explainRefusal(name, err), name)
 	}
 
 	if err := sshconfig.RemoveBox(dataDir, name); err != nil {
 		log.Warn("could not remove the box's SSH config entry", "error", err)
+	}
+
+	if found.box.Status == provider.StatusDeleting {
+		out := terminal.New(cmd.OutOrStdout())
+		_, err = fmt.Fprintf(out, "Deletion requested for %s. %s is deleting resources in the background.\n",
+			out.Bold(name), providerName(found.p.Name()))
+
+		writeProgress(cmd.ErrOrStderr(), "Check 'codebox ls' for progress or run 'codebox rm %s --wait'.\n"+
+			"After deletion, remove this box's machine in the Tailscale admin console: %s\n", name, adminConsole)
+
+		return err
 	}
 
 	if err := lifecycleResult(cmd, name, "deleted"); err != nil {

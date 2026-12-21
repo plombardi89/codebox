@@ -533,6 +533,38 @@ func TestRm_DeletesTheBox(t *testing.T) {
 	}
 }
 
+func TestRm_BackgroundAndWait(t *testing.T) {
+	env := newTestEnv(t)
+	env.provider.asyncDelete = true
+	env.provider.addBox("mybox", provider.StatusUp)
+
+	if err := env.run("rm", "mybox", "--yes"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.out.String(); !strings.Contains(got, "Deletion requested for mybox") || strings.Contains(got, "deleted") {
+		t.Fatalf("expected acknowledgment only: %q", got)
+	}
+
+	if err := env.run("ls", "--json"); err != nil || !strings.Contains(env.out.String(), `"status": "deleting"`) {
+		t.Fatalf("listing pending deletion: %v, %q", err, env.out)
+	}
+
+	for _, args := range [][]string{{"up", "mybox"}, {"up", "mybox", "--recreate", "--yes", "--new"}} {
+		if err := env.run(args...); err == nil || !strings.Contains(err.Error(), "being deleted") {
+			t.Errorf("%v: expected deletion refusal, got %v", args, err)
+		}
+	}
+
+	if len(env.provider.upRequests)+len(env.provider.destroyRequests)+len(env.provider.rebuildRequests) != 0 {
+		t.Fatal("attempted to reuse a box undergoing deletion")
+	}
+
+	if err := env.run("rm", "mybox", "--wait", "--yes"); err != nil || env.out.String() != "mybox deleted.\n" || env.provider.box("mybox") != nil {
+		t.Errorf("waiting for deletion: %v, %q", err, env.out)
+	}
+}
+
 // TestDescribeResources: what rm asks to delete is listed by kind, with IDs
 // too long to read cut to their first twelve digits.
 func TestDescribeResources(t *testing.T) {

@@ -124,6 +124,8 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	switch {
 	case found.box == nil:
 		err = u.createNew(reg, found)
+	case found.box.Status == provider.StatusDeleting:
+		return fmt.Errorf("box %q is being deleted; check 'codebox ls' and wait for deletion to finish before reusing the name", name)
 	case boolFlag(cmd, "recreate"):
 		err = u.recreate()
 	case found.box.Status == provider.StatusIncomplete:

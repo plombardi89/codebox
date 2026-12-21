@@ -38,7 +38,7 @@ make integration PROVIDER=hetzner
 
 The suite builds `bin/codebox` and uses a random `it-` name and a temporary codebox data directory. It interrupts creation, retries `up`, checks both `ls` formats, connects over SSH, checks OpenCode and Paseo, and syncs a file in both directions. It checks that the SSH identity and a file survive `down` and `up` without a key. Then it rebuilds with a profile that installs `tree` and checks for a new identity and a clean home directory.
 
-The test attempts `rm` even on failure. Cleanup has 30 minutes, followed by a separate two-minute check for leftovers. Azure can still be deleting network resources after the virtual machine is gone. If cleanup is unconfirmed, check the box name in the test output and retry `rm` if needed.
+The test attempts `rm --wait` even on failure. Cleanup has 30 minutes, followed by a separate two-minute check for leftovers. Azure can still be deleting network resources after the virtual machine is gone. If cleanup is unconfirmed, check the box name in the test output and retry `rm --wait` if needed.
 
 Without an API token, or if setup failed before SSH recorded an identity, remove any leftover test machines from [Tailscale](https://login.tailscale.com/admin/machines) manually. Revoke the test keys when finished. `make test` and `make check` skip live runs.
 

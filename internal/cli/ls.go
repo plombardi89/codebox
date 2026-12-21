@@ -320,7 +320,7 @@ func boxStatus(out *terminal.Output, status string) string {
 		return out.Success(status)
 	case provider.StatusDown, "offline", statusElsewhere:
 		return out.Dim(status)
-	case provider.StatusConflict, "failed":
+	case provider.StatusConflict, provider.StatusFailed:
 		return out.Failure(status)
 	default:
 		return out.Warning(status)

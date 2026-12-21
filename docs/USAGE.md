@@ -23,9 +23,19 @@ A box's profile and settings, such as its size, apply only when the box is creat
 
 An interrupted or failed `up` can leave billable resources behind. Check `codebox ls`. If the box is `incomplete`, run `codebox up mybox` again to finish setup or `codebox rm mybox` to delete it.
 
-On Azure, `down` deallocates the virtual machine and `rm` deletes the entire resource group. Both can take several minutes. If you interrupt `rm`, Azure may continue deleting resources. Check `codebox ls` before retrying.
-
 If a provider can't be reached, for example because its credentials expired, `up`, `down` and `rm` refuse to act in case that provider has a box with the same name. Pass `--provider` to choose the provider explicitly.
+
+## Stopping and deleting boxes
+
+On Azure, `down` waits for the virtual machine to be deallocated. Stopping a new box can take longer while Fedora installs updates in the background. `rm` deletes the entire resource group, including anything added outside codebox. It returns when Azure accepts the request. Resources can still incur charges until deletion finishes.
+
+```sh
+codebox rm mybox                         # request deletion
+codebox rm mybox --wait                  # wait for deletion, including one already in progress
+codebox rm mybox --yes --wait            # wait for completion in a script
+```
+
+`codebox ls` shows `deleting` until the group disappears. Wait before reusing the name. If you interrupt `--wait`, Azure continues the operation. Check the Azure activity log if deletion fails, then retry `rm --wait`. Hetzner and Podman always wait for deletion.
 
 ## Listing boxes
 
@@ -34,6 +44,8 @@ If a provider can't be reached, for example because its credentials expired, `up
 | Status | Meaning |
 |---|---|
 | `up`, `down` | Running or stopped |
+| `deleting` | Azure is deleting the resource group. Check again before reusing the name. |
+| `failed` | An Azure resource group operation failed. Check the Azure activity log. |
 | `incomplete` | Creating or rebuilding the box was interrupted: run `up` to finish it, or `rm` |
 | `conflict` | Two resources claim the box: delete the wrong one in the provider's console |
 | `legacy` | Created by an older codebox: delete it in the provider's console |

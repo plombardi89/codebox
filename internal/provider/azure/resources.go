@@ -28,6 +28,23 @@ type boxResources struct {
 	vm *armcompute.VirtualMachine
 }
 
+// Group deletion outlives the VM. Azure's state survives the command that
+// requested deletion and is visible from every machine.
+func groupStatus(group *armresources.ResourceGroup) string {
+	if group == nil || group.Properties == nil {
+		return ""
+	}
+
+	switch strings.ToLower(deref(group.Properties.ProvisioningState)) {
+	case "deleting":
+		return provider.StatusDeleting
+	case "failed", "deletefailed":
+		return provider.StatusFailed
+	}
+
+	return ""
+}
+
 // Find implements provider.Provider: it reads every resource group tagged as
 // the box's, on every page, and the VMs in the one that is.
 func (a *azureProvider) Find(ctx context.Context, cfg provider.Config, name string) (*provider.Box, error) {
@@ -151,13 +168,6 @@ func (a *azureProvider) assemble(
 	group := groups[0]
 	rg := deref(group.Name)
 
-	vm, err := boxVM(ctx, c, rg, name)
-	if errors.Is(err, errGroupGone) {
-		return nil, nil
-	} else if err != nil {
-		return nil, err
-	}
-
 	b := &provider.Box{Name: name, Provider: Name, Status: provider.StatusIncomplete, Resources: map[string]string{
 		KeyResourceGroup:  rg,
 		KeySubscriptionID: c.subID,
@@ -171,6 +181,20 @@ func (a *azureProvider) assemble(
 	// its group does.
 	tags := tagsOf(group.Tags)
 
+	status := groupStatus(group)
+	if status == provider.StatusDeleting {
+		b.Status, b.Profile = status, tags[provider.LabelProfile]
+
+		return b, nil
+	}
+
+	vm, err := boxVM(ctx, c, rg, name)
+	if errors.Is(err, errGroupGone) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+
 	if vm != nil {
 		tags = tagsOf(vm.Tags)
 		powerState := powerStateOf(vm)
@@ -180,10 +204,16 @@ func (a *azureProvider) assemble(
 		b.Image = imageOf(vm)
 		b.Status = statusOf(powerState)
 
-		if powerState == "stopped" {
+		if powerState == "stopped" && status == "" {
 			a.log.Warn("VM is stopped but still allocated, so it is still billed; 'codebox down' deallocates it",
 				"name", name)
 		}
+	}
+
+	if status == provider.StatusFailed {
+		b.Status = status
+
+		a.log.Warn("resource group operation failed; check the Azure activity log before retrying", "name", name)
 	}
 
 	b.Profile = tags[provider.LabelProfile]
@@ -295,7 +325,7 @@ func captured(ctx context.Context, c *clients, box *provider.Box) (*boxResources
 	res.group = &resp.ResourceGroup
 
 	vmName := box.Resources[KeyVMName]
-	if vmName == "" {
+	if vmName == "" || groupStatus(res.group) == provider.StatusDeleting {
 		return res, nil
 	}
 
