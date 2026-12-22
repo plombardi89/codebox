@@ -30,6 +30,8 @@ type File struct {
 	Providers      map[string]provider.Settings `yaml:"providers"`
 }
 
+const DefaultAuthKey = "env://TAILSCALE_AUTHKEY"
+
 func Path(dir string) string { return filepath.Join(dir, "config.yaml") }
 
 func (f *File) Names() []string { return slices.Sorted(maps.Keys(f.Providers)) }
@@ -190,6 +192,7 @@ func (f *File) validate() error {
 	}
 
 	domains := make(map[string]string)
+	keys := make(map[string]string)
 
 	for _, name := range f.TailnetNames() {
 		if !provider.ValidInstanceName(name) {
@@ -219,11 +222,20 @@ func (f *File) validate() error {
 			return fmt.Errorf("tailnets.%s.tag must be a tag such as tag:codebox", name)
 		}
 
-		if ref, ok := n["auth-key"]; ok {
-			if _, err := provider.EnvName(ref); err != nil {
-				return fmt.Errorf("tailnets.%s.auth-key: %w", name, err)
-			}
+		ref, ok := n["auth-key"]
+		if !ok {
+			ref = DefaultAuthKey
 		}
+
+		if _, err := provider.EnvName(ref); err != nil {
+			return fmt.Errorf("tailnets.%s.auth-key: %w", name, err)
+		}
+
+		if other := keys[ref]; other != "" {
+			return fmt.Errorf("tailnets %q and %q share an auth key reference; use a distinct --auth-key env://VARIABLE for each tailnet", other, name)
+		}
+
+		keys[ref] = name
 	}
 
 	for _, name := range f.Names() {

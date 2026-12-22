@@ -13,6 +13,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
+	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/tailnet"
 	"github.com/plombardi89/codebox/internal/terminal"
 )
@@ -113,9 +114,20 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	net, err := networkForUp(cmd, found)
-	if err != nil {
-		return err
+	if found.box != nil && found.box.Status == provider.StatusDeleting {
+		return explain(nil, fmt.Sprintf("Box %q is being deleted.", name),
+			"Check 'codebox ls' and wait for deletion to finish before reusing the name.")
+	}
+
+	var net network
+	if found.box == nil || found.box.Status == provider.StatusIncomplete || boolFlag(cmd, "recreate") || wait > 0 || cmd.Flags().Changed("tailnet") {
+		net, err = networkForUp(cmd, found)
+		if err != nil {
+			return err
+		}
+	} else {
+		// The progress heading can still name the recorded network offline.
+		net.Name = found.file.TailnetForDomain(found.box.Network.Domain)
 	}
 
 	u := &upRun{
@@ -126,15 +138,12 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	switch {
 	case found.box == nil:
 		err = u.createNew(found)
-	case found.box.Status == provider.StatusDeleting:
-		return explain(nil, fmt.Sprintf("Box %q is being deleted.", name),
-			"Check 'codebox ls' and wait for deletion to finish before reusing the name.")
 	case boolFlag(cmd, "recreate"):
 		err = u.recreate()
 	case found.box.Status == provider.StatusIncomplete:
 		err = u.finishCreate()
 	default:
-		err = u.resume(wait > 0)
+		err = u.resume(wait > 0, found)
 	}
 
 	u.end(err)
@@ -268,7 +277,7 @@ func (u *upRun) recreate() error {
 // resume starts the box, which has a VM. It needs no auth key, profile or
 // cloud-init: those apply only to creating a VM, and a provider that finds
 // the VM gone asks for them with ErrNeedsCreate.
-func (u *upRun) resume(wait bool) error {
+func (u *upRun) resume(wait bool, found *lookup) error {
 	action := "Starting"
 	if u.box.Status == provider.StatusUp {
 		action = "Checking"
@@ -295,6 +304,16 @@ func (u *upRun) resume(wait bool) error {
 	u.log.Debug("calling provider.Up", "provider", u.instance, "name", u.name)
 
 	err := u.p.Up(u.cmd.Context(), req)
+	// A plain --wait 0 resume needs no local network unless the provider
+	// asks for a rejoin or a replacement machine.
+	if u.network.keyEnv == "" && (errors.Is(err, provider.ErrNeedsJoin) || errors.Is(err, provider.ErrNeedsCreate)) {
+		net, networkErr := networkForUp(u.cmd, found)
+		if networkErr != nil {
+			return networkErr
+		}
+
+		u.network, u.tailnetName = net, net.Name
+	}
 
 	if errors.Is(err, provider.ErrNeedsJoin) {
 		if err := u.checkNetwork(); err != nil {
@@ -364,7 +383,8 @@ func (u *upRun) finish(timeout time.Duration) error {
 			return explainUnreachable(u.name, err)
 		}
 
-		if err := recordMachine(u.dataDir, u.name, peer, u.network); err != nil {
+		pin := sshconfig.TailnetPin{Domain: u.network.Domain, ID: u.network.ID, ProviderVerified: u.box.Network.Domain != ""}
+		if err := recordMachine(u.dataDir, u.name, peer, pin); err != nil {
 			return err
 		}
 

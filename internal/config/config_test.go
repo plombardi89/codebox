@@ -37,6 +37,9 @@ func TestLoad(t *testing.T) {
 		"providers: {work: {type: hetzner, token: 'env://1BAD'}}", "providers: {work: {type: hetzner, token: 'bw://item'}}",
 		"tailnets: {a: {domain: work.ts.net}, b: {domain: work.ts.net}}", "default-tailnet: work",
 		"providers: {local: {type: podman, tailnet: work}}",
+		"tailnets: {a: {domain: a.ts.net}, b: {domain: b.ts.net}}",
+		"tailnets: {a: {domain: a.ts.net}, b: {domain: b.ts.net, auth-key: 'env://TAILSCALE_AUTHKEY'}}",
+		"tailnets: {a: {domain: a.ts.net, auth-key: 'env://SHARED'}, b: {domain: b.ts.net, auth-key: 'env://SHARED'}}",
 	} {
 		if err := os.WriteFile(config.Path(dir), []byte(text), 0o600); err != nil {
 			t.Fatal(err)

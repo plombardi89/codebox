@@ -112,10 +112,14 @@ func connectBox(
 	}
 
 	if err != nil {
+		if errors.Is(err, errWrongTailnet) {
+			return nil, withHint(err, fmt.Sprintf("If the box was replaced, run 'codebox up %s' to refresh its SSH pin.", name))
+		}
+
 		return nil, explainUnreachable(name, err)
 	}
 
-	if err := recordMachine(dataDir, name, peer, net); err != nil {
+	if err := recordMachine(dataDir, name, peer, sshconfig.TailnetPin{Domain: net.Domain, ID: net.ID}); err != nil {
 		return nil, err
 	}
 
@@ -127,13 +131,13 @@ func connectBox(
 // codebox's known_hosts, in place of any its earlier machines had: ssh
 // checks the key the box presents against them, and connects to nothing
 // else.
-func recordMachine(dataDir, name string, peer *tailnet.Peer, net network) error {
+func recordMachine(dataDir, name string, peer *tailnet.Peer, pin sshconfig.TailnetPin) error {
 	keys, err := peer.PublicKeys()
 	if err != nil {
 		return explainUnreachable(name, err)
 	}
 
-	if err := sshconfig.WriteBoxOn(dataDir, name, peer.Address(), peer.ID, keys, net.Domain, net.ID); err != nil {
+	if err := sshconfig.WriteBoxOn(dataDir, name, peer.Address(), peer.ID, keys, pin); err != nil {
 		return fmt.Errorf("writing the box's SSH config entry: %w", err)
 	}
 

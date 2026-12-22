@@ -42,7 +42,7 @@ func TestTailnetPinCannotBeReplaced(t *testing.T) {
 	dir := t.TempDir()
 
 	write := func(domain, network, node string) error {
-		return sshconfig.WriteBoxOn(dir, "mybox", "192.0.2.1", node, []ssh.PublicKey{testKey}, domain, network)
+		return sshconfig.WriteBoxOn(dir, "mybox", "192.0.2.1", node, []ssh.PublicKey{testKey}, sshconfig.TailnetPin{Domain: domain, ID: network})
 	}
 	if err := write("work.ts.net", "workID", "first"); err != nil {
 		t.Fatal(err)

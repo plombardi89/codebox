@@ -36,7 +36,7 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		{"pause", "Pause all file sync sessions for a box", "Pausing", "Paused", (*mutagen.Daemon).PauseSessions},
 		{"resume", "Resume all file sync sessions for a box", "Resuming", "Resumed", (*mutagen.Daemon).ResumeSessions},
 	} {
-		cmd.AddCommand(&cobra.Command{
+		action := &cobra.Command{
 			Use:               c.use + " <name>",
 			Short:             c.short,
 			Args:              withBoxName(cobra.ExactArgs(1)),
@@ -44,7 +44,12 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 			RunE: func(cmd *cobra.Command, args []string) error {
 				return runFileSyncAction(cmd, args[0], *dataDir, c.step, c.verb, c.act, log)
 			},
-		})
+		}
+		if c.use == "resume" {
+			addTailnetFlag(action)
+		}
+
+		cmd.AddCommand(action)
 	}
 
 	return cmd

@@ -47,7 +47,12 @@ func connectionNetwork(cmd *cobra.Command, dir, name string) (network, error) {
 		return network{}, err
 	}
 
-	return selectNetwork(cmd, f, provider.Network{Domain: domain, ID: id}, "")
+	n, err := selectNetwork(cmd, f, provider.Network{Domain: domain, ID: id}, "")
+	if err != nil && domain != "" {
+		return network{}, withHint(err, fmt.Sprintf("If the box was replaced on another tailnet, run 'codebox up %s' to refresh its SSH pin.", name))
+	}
+
+	return n, err
 }
 
 func selectNetwork(cmd *cobra.Command, f *config.File, recorded provider.Network, preferred string) (network, error) {
@@ -82,7 +87,7 @@ func selectNetwork(cmd *cobra.Command, f *config.File, recorded provider.Network
 
 	settings := f.Tailnets[name]
 
-	key, err := provider.EnvName(cmp.Or(settings["auth-key"], "env://TAILSCALE_AUTHKEY"))
+	key, err := provider.EnvName(cmp.Or(settings["auth-key"], config.DefaultAuthKey))
 	if err != nil {
 		return network{}, err
 	}
@@ -96,7 +101,8 @@ func selectNetwork(cmd *cobra.Command, f *config.File, recorded provider.Network
 }
 
 func matchesNetwork(n provider.Network, st *tailnet.Status) bool {
-	return (n.Domain == "" || n.Domain == st.Domain) && (n.ID == "" || n.ID == st.StableID)
+	// Older Tailscale clients report a domain but no stable ID.
+	return (n.Domain == "" || n.Domain == st.Domain) && (n.ID == "" || st.StableID == "" || n.ID == st.StableID)
 }
 
 // Bind an implicit selection to the first observation too: a switch during
@@ -107,7 +113,7 @@ func (n *network) check(st *tailnet.Status) error {
 			"Check 'tailscale switch --list', then run 'tailscale switch <account>' and retry.")
 	}
 
-	n.Domain, n.ID = st.Domain, st.StableID
+	n.Domain, n.ID = st.Domain, cmp.Or(st.StableID, n.ID)
 	if !n.Valid() {
 		return explain(errWrongTailnet, "Cannot verify the active Tailscale network.", "Check 'tailscale status'.")
 	}

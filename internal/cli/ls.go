@@ -90,7 +90,7 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 				boxes = append(boxes, listedBox{
 					Name: b.Name, Provider: a.resolve(b.Instance).Name, Type: b.Provider,
 					Status: b.Status, Profile: b.Profile, network: b.Network,
-					Tailnet: cmp.Or(d.file.TailnetForDomain(b.Network.Domain), b.Network.Name),
+					Tailnet: cmp.Or(d.file.TailnetForDomain(b.Network.Domain), b.Network.Domain),
 				})
 			}
 		}

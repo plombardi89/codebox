@@ -201,7 +201,13 @@ func PinOptions(dataDir, name, nodeID string) ([]Option, error) {
 // before. Both files are written under the lock on the data directory's SSH
 // configuration.
 func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) error {
-	return WriteBoxOn(dataDir, name, host, nodeID, keys, "", "")
+	return WriteBoxOn(dataDir, name, host, nodeID, keys, TailnetPin{})
+}
+
+// Only up can verify a reused box name against cloud resource metadata.
+type TailnetPin struct {
+	Domain, ID       string
+	ProviderVerified bool
 }
 
 // BoxTailnet reads the network of the existing SSH pin without consulting a
@@ -236,7 +242,7 @@ func pinnedTailnet(content, alias string) (string, string, error) {
 // WriteBoxOn binds the SSH entry to the verified local tailnet. Recheck
 // under the write lock so two concurrent first connections cannot repin
 // the same alias to different networks.
-func WriteBoxOn(dataDir, name, host, nodeID string, keys []ssh.PublicKey, domain, id string) (err error) {
+func WriteBoxOn(dataDir, name, host, nodeID string, keys []ssh.PublicKey, pin TailnetPin) (err error) {
 	opts, err := Options(dataDir, name, host, nodeID)
 	if err != nil {
 		return err
@@ -267,8 +273,13 @@ func WriteBoxOn(dataDir, name, host, nodeID string, keys []ssh.PublicKey, domain
 		return err
 	}
 
-	if previous != "" && previous != domain || stable != "" && stable != id {
-		return errors.New("the SSH entry is pinned to a different tailnet")
+	domain, id := pin.Domain, pin.ID
+	if previous == domain && id == "" {
+		id = stable // A client without StableID must not erase the pin.
+	}
+
+	if previous != "" && (previous != domain || stable != "" && stable != id) && (!pin.ProviderVerified || domain == "") {
+		return fmt.Errorf("cannot replace the SSH pin for %q without a verified tailnet; check the network in 'codebox ls'", name)
 	}
 
 	if domain != "" {

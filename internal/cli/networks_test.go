@@ -311,3 +311,90 @@ func TestTailnetCommandsAndCompletion(t *testing.T) {
 		t.Fatalf("active tailnet listing: %v, %s", err, env.out)
 	}
 }
+
+func TestOlderClientKeepsTheSSHNetworkPin(t *testing.T) {
+	env := twoTailnets(t)
+	env.onTailnet()
+
+	if err := env.run("ssh", "mybox", "--manual", "--tailnet", "work"); err != nil {
+		t.Fatal(err)
+	}
+
+	env.provider.addBox("mybox", provider.StatusUp)
+	env.provider.boxes["mybox"].Network = provider.Network{Domain: "tail.ts.net", Name: "work", ID: "netWork"}
+
+	env.tailnet.stableID = ""
+	if err := env.run("ls"); err != nil || !strings.Contains(lsRow(env, "mybox"), "work online") {
+		t.Fatalf("matching domain without stable ID: %v, %s", err, env.out)
+	}
+
+	if err := env.run("ssh", "mybox", "--manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, id, err := sshconfig.BoxTailnet(env.dataDir, "mybox"); err != nil || id != "netWork" {
+		t.Fatal("client without StableID removed a known ID")
+	}
+}
+
+func TestReusedBoxNameRefreshesStalePinOnlyOnUp(t *testing.T) {
+	env := twoTailnets(t)
+	env.onTailnet()
+
+	if err := env.run("ssh", "mybox", "--manual", "--tailnet", "work"); err != nil {
+		t.Fatal(err)
+	}
+
+	env.tailnet.domain, env.tailnet.stableID = "home.ts.net", "netHome"
+	_, peer := env.readyMachine(t, "mybox", "newNode")
+	peer.DNSName, peer.Tags = "codebox-mybox.home.ts.net", []string{"tag:personal"}
+	env.tailnet.set(peer)
+	env.provider.addBox("mybox", provider.StatusUp)
+
+	env.provider.boxes["mybox"].Network = provider.Network{Domain: "home.ts.net", Name: "home", ID: "netHome"}
+	if err := env.run("ssh", "mybox", "--tailnet", "home", "--manual"); err == nil || !strings.Contains(err.Error(), "codebox up mybox") {
+		t.Fatalf("expected guidance to verify replacement: %v", err)
+	}
+
+	if err := env.run("up", "mybox", "--wait", "5s"); err != nil {
+		t.Fatal(err)
+	}
+
+	if domain, id, err := sshconfig.BoxTailnet(env.dataDir, "mybox"); err != nil || domain != "home.ts.net" || id != "netHome" {
+		t.Fatal("verified replacement did not replace stale SSH pin")
+	}
+}
+
+func TestUnavailableTailnetDoesNotBlockCloudOnlyOperations(t *testing.T) {
+	env := twoTailnets(t)
+	env.provider.addBox("one", provider.StatusDown)
+
+	env.provider.boxes["one"].Network = provider.Network{Name: "work", Domain: "other.ts.net", ID: "anotherID"}
+	if err := env.run("ls"); err != nil || !strings.Contains(lsRow(env, "one"), "other.ts.net inactive") {
+		t.Fatalf("misleading local alias: %v, %s", err, env.out)
+	}
+
+	env.tailnet.fail(tailnet.ErrNotRunning)
+
+	if err := env.run("up", "one", "--wait", "0"); err != nil || len(env.provider.upRequests) != 1 {
+		t.Fatalf("cloud-only resume: %v", err)
+	}
+
+	env.provider.needsJoin = true
+	if err := env.run("up", "one", "--wait", "0"); err == nil || len(env.provider.upRequests) != 2 {
+		t.Fatal("sent a key for an unknown network")
+	}
+}
+
+func TestResumeSyncWithExplicitTailnet(t *testing.T) {
+	env := twoTailnets(t)
+
+	calls := fakeMutagen(t)
+	if err := env.run("filesync", "resume", "one"); err == nil || !strings.Contains(err.Error(), "--tailnet") {
+		t.Fatalf("unpinned session: %v", err)
+	}
+
+	if err := env.run("filesync", "resume", "one", "--tailnet", "work"); err != nil || len(calls()) != 1 {
+		t.Fatalf("explicit resume: %v", err)
+	}
+}

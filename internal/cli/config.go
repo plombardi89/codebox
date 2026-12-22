@@ -305,7 +305,7 @@ func printConfig(out io.Writer, f *config.File, reg *provider.Registry) error {
 
 		for _, name := range f.TailnetNames() {
 			n := f.Tailnets[name]
-			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, n["domain"], terminal.Line(configuredTag(n["tag"])), cmp.Or(n["auth-key"], "env://TAILSCALE_AUTHKEY")); err != nil {
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, n["domain"], terminal.Line(configuredTag(n["tag"])), cmp.Or(n["auth-key"], config.DefaultAuthKey)); err != nil {
 				return err
 			}
 		}

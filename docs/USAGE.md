@@ -62,7 +62,7 @@ codebox config set providers.azure-dev.tailnet work
 codebox config list
 ```
 
-For new boxes, `codebox up lab --tailnet work` overrides the provider's tailnet, then the global default. A single configured tailnet is the default. Existing boxes keep their original network, including on rebuild. Supply a fresh [auth key](TAILSCALE.md#auth-keys) for that network.
+For new boxes, `codebox up lab --tailnet work` overrides the provider's tailnet, which takes precedence over the global default. A single configured tailnet is the default. Existing boxes keep their original network, including on rebuild. Give each tailnet a different environment variable and supply a fresh [auth key](TAILSCALE.md#auth-keys) for that network.
 
 Codebox never switches accounts. Use `tailscale switch --list` and `tailscale switch <account>` before creating, rebuilding or connecting. With multiple networks and no local SSH entry, specify the network on first connection, e.g. `codebox ssh lab --tailnet work`. Codebox remembers it with the SSH host keys.
 
@@ -99,7 +99,9 @@ Before reusing a cloud box's name, wait for deletion to finish and [remove the o
 
 ## Listing boxes
 
-`codebox ls` shows the instance in `PROVIDER`, backend in `TYPE`, box state in `STATUS`, network in `TAILNET` and connectivity in `TAILSCALE`. JSON uses `provider`, `type`, `status`, `tailnet` and `tailscale` respectively. `inactive` means you're connected to a different tailnet. You can still stop or delete the box.
+`codebox ls` shows the instance in `PROVIDER`, backend in `TYPE`, box state in `STATUS`, network in `TAILNET` and connectivity in `TAILSCALE`. `inactive` means you're connected to a different tailnet. You can still stop or delete the box.
+
+In `ls --json`, `provider` now names the instance and `type` names the backend. Scripts that read `tailnet` for connectivity should use `tailscale` instead. `tailnet` now holds the local network name or its domain.
 
 | Status | Meaning |
 |---|---|
