@@ -23,7 +23,7 @@ func newDownCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobr
 		},
 	}
 
-	addProviderFlag(cmd, reg, "", "the provider whose box to stop, should another not answer")
+	addProviderFlag(cmd, reg, "provider instance to use if another account is unavailable")
 	registerProviderFlags(cmd, reg)
 
 	return cmd
@@ -39,7 +39,7 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 
 	defer release()
 
-	found, err := findBox(cmd, reg, name, log)
+	found, err := findBox(cmd, reg, dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -51,8 +51,8 @@ func runDown(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir 
 	// The provider is asked even for a box that is stopped: a status of
 	// "stopped" does not say whether the VM is still billed, as an Azure VM
 	// stopped from inside the guest stays allocated. Down is idempotent.
-	l := lifecycle{cmd: cmd, log: log}
-	err = found.p.Down(cmd.Context(), l.prepareShutdown("Stopping", dataDir, found))
+	l := lifecycle{cmd: cmd, log: log, instance: found.Name}
+	err = found.Backend.Down(cmd.Context(), l.prepareShutdown("Stopping", dataDir, found))
 	l.end(err)
 
 	if err != nil {

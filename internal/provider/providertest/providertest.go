@@ -108,6 +108,7 @@ var scenarios = []scenario{
 	{name: "operations on a box found before it was rebuilt leave the new VM alone", run: testStaleBox},
 	{name: "resources no longer labeled as the box's are refused", run: testNotOwnedRefused},
 	{name: "an earlier codebox's box is refused", run: testLegacy},
+	{name: "unknown ownership schema", run: testUnknownSchema},
 	{name: "a box two VMs claim is refused", run: testConflict},
 	{name: "a resource holding a name the create needs blocks it", run: testOccupied},
 	{name: "rebuild settings are checked before anything is destroyed", run: testCheckRebuild},
@@ -264,6 +265,8 @@ var operations = []struct {
 // it was created with.
 func testCreate(e *env) {
 	b := e.newBox("mybox")
+	b.Instance = "dev-west"
+	b.Network = provider.Network{Name: "office", Domain: "office.ts.net", ID: "netA"}
 	e.mustUp(e.create(b))
 
 	if b.Status != provider.StatusUp || b.VMID == "" {
@@ -271,6 +274,23 @@ func testCreate(e *env) {
 	}
 
 	found := e.expect(VMRunning, provider.StatusUp)
+	if found.Network != b.Network {
+		e.t.Fatal("discovery lost the box's tailnet")
+	}
+
+	if found.Instance != "dev-west" {
+		e.t.Errorf("Find instance = %q, want dev-west", found.Instance)
+	}
+
+	e.visitBox("mybox", func(labels map[string]string) {
+		if provider.NetworkOf(labels) != b.Network {
+			e.t.Error("resource missing the tailnet labels")
+		}
+
+		if labels[provider.LabelProvider] != "dev-west" {
+			e.t.Error("resource missing the provider instance label")
+		}
+	})
 
 	if found.Name != "mybox" || found.Provider != e.p.Name() || found.Profile != "python" || found.VMID != b.VMID {
 		e.t.Errorf("Find = %+v, want mybox of %s, with profile python and VMID %q", found, e.p.Name(), b.VMID)
@@ -552,11 +572,30 @@ func testLegacy(e *env) {
 		labels["codebox-key"] = "0123456789abcdef"
 	})
 
-	if b, err := e.p.Find(e.ctx, e.c.Config(), "mybox"); !errors.Is(err, provider.ErrLegacy) {
-		e.t.Errorf("Find = %+v, %v; want ErrLegacy", b, err)
+	if b, err := e.p.Find(e.ctx, e.c.Config(), "mybox"); !errors.Is(err, provider.ErrConflict) {
+		e.t.Errorf("Find = %+v, %v; want ErrConflict", b, err)
 	}
 
-	expectListed(e, "mybox", provider.StatusLegacy)
+	expectListed(e, "mybox", provider.StatusConflict)
+}
+
+func testUnknownSchema(e *env) {
+	e.createdBox("mybox")
+
+	writes := e.c.Writes()
+	for _, schema := range []string{"2", "future"} {
+		e.visitBox("mybox", func(labels map[string]string) { labels[provider.LabelSchema] = schema })
+
+		if _, err := e.p.Find(e.ctx, e.c.Config(), "mybox"); !errors.Is(err, provider.ErrConflict) {
+			e.t.Fatalf("Find with schema %s: %v, want conflict", schema, err)
+		}
+
+		expectListed(e, "mybox", provider.StatusConflict)
+	}
+
+	if e.c.Writes() != writes {
+		e.t.Error("discovery changed a box with an unknown schema")
+	}
 }
 
 // testConflict covers a box two VMs claim, as two machines creating it at

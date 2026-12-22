@@ -26,6 +26,7 @@ type Config struct {
 	VMSize         string
 	Location       string
 	SubscriptionID string
+	UseCLI         bool // authenticate with az against the resolved subscription
 
 	// Image is the image the VM is created from, by its name in the Fedora
 	// project's community gallery.
@@ -40,6 +41,10 @@ type Config struct {
 	// ImageSet records whether Image was given explicitly: a resume, which
 	// keeps the VM's own image, refuses one that is not the VM's.
 	ImageSet bool
+}
+
+func (cfg *Config) AccountKey() provider.AccountKey {
+	return provider.AccountKey{Kind: Name, ID: strings.ToLower(cfg.SubscriptionID)}
 }
 
 func (cfg *Config) CreationDetails(box *provider.Box) []provider.Detail {
@@ -63,11 +68,11 @@ func (a *azureProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String("azure-vm-size", DefaultVMSize, "Azure VM size")
 	fs.String("azure-location", DefaultLocation, "Azure region")
 	fs.String("azure-image", DefaultImage, "Azure image, by its name in the Fedora project's community gallery")
-	fs.String("azure-subscription-id", "", "Azure subscription ID (overrides AZURE_SUBSCRIPTION_ID)")
+	fs.String("azure-subscription-id", "", "Azure subscription ID or 'active' for the Azure CLI's current subscription")
 }
 
 // ParseConfig implements provider.Provider.
-func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) {
+func (a *azureProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings, _ provider.Secrets) (provider.Config, error) {
 	cfg := &Config{}
 
 	for _, f := range []struct {
@@ -84,7 +89,22 @@ func (a *azureProvider) ParseConfig(fs *pflag.FlagSet) (provider.Config, error) 
 			return nil, fmt.Errorf("reading --%s: %w", f.name, err)
 		}
 
+		if setting := defaults[strings.TrimPrefix(f.name, "azure-")]; setting != "" && !fs.Changed(f.name) {
+			v = setting
+		}
+
 		*f.dest = v
+	}
+
+	// A subscription is an account boundary, not a creation default. A
+	// selection flag must never redirect the other instances during discovery.
+	if defaults != nil {
+		cfg.SubscriptionID = defaults["subscription-id"]
+	}
+
+	cfg.UseCLI = cfg.SubscriptionID == ActiveSubscription
+	if cfg.SubscriptionID == "" {
+		cfg.SubscriptionID = os.Getenv("AZURE_SUBSCRIPTION_ID")
 	}
 
 	cfg.VMSizeSet = fs.Changed("azure-vm-size")
@@ -121,13 +141,14 @@ func configOf(cfg provider.Config) (*Config, error) {
 // in, and the provider is not configured (provider.ErrNotConfigured).
 func resolveSubscriptionID(cfg *Config, box *provider.Box) (string, error) {
 	flag := cfg.SubscriptionID
+	if flag == ActiveSubscription || (cfg.UseCLI && !ValidSubscriptionID(flag)) {
+		return "", errors.New("the active Azure CLI subscription has not been resolved")
+	}
 
 	if box != nil {
 		if found := box.Resources[KeySubscriptionID]; found != "" {
 			if flag != "" && !strings.EqualFold(flag, found) {
-				return "", fmt.Errorf(
-					"box %q lives in subscription %s, but --azure-subscription-id is %s; "+
-						"omit the flag to operate on this box", box.Name, found, flag)
+				return "", fmt.Errorf("box %q is in a different subscription; check the provider and --azure-subscription-id", box.Name)
 			}
 
 			return found, nil
@@ -178,7 +199,7 @@ func (a *azureProvider) clientsFor(cfg *Config, box *provider.Box) (*clients, er
 		return nil, err
 	}
 
-	cred, err := a.newCredential()
+	cred, err := a.newCredential(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("creating Azure credential: %w", err)
 	}

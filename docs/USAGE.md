@@ -17,6 +17,57 @@ codebox up lab --provider hetzner --hetzner-server-type cx43 --hetzner-location 
 
 Use `--azure-image` to select an image from [Fedora's Azure gallery](https://docs.fedoraproject.org/en-US/cloud/azure/). The image must match the VM architecture. To change Azure regions, create a new box.
 
+### Named providers
+
+Save the accounts you use in `~/.codebox/config.yaml`. **Once the file exists, codebox searches only the providers in it.** Add each subscription, project or local engine you want to use:
+
+```sh
+codebox config provider add azure-dev --type azure --azure-subscription-id "$DEV_SUBSCRIPTION_ID"
+codebox config provider add azure-test --type azure --azure-subscription-id "$TEST_SUBSCRIPTION_ID"
+codebox config provider add personal --type hetzner --token env://PERSONAL_HCLOUD_TOKEN
+codebox config provider add local --type podman
+codebox config set default-provider azure-dev
+codebox config list
+
+codebox up work                       # create on azure-dev
+codebox up lab --provider azure-test
+codebox ls                            # search all configured accounts
+codebox down lab                      # find lab by name
+```
+
+For a new box, `--provider` overrides the default. A single provider is automatically the default. Keep box names unique across accounts. Changing the default never moves an existing box.
+
+To follow the Azure CLI's current subscription, use `codebox config provider add work --type azure --azure-subscription-id active`. Codebox uses `az` for authentication and checks the active subscription once per command. After `az account set`, keep a fixed provider for the previous subscription if you still want its boxes listed.
+
+Azure uses `AZURE_SUBSCRIPTION_ID` only when no subscription is specified. For Hetzner tokens and Tailscale auth keys, use `env://VARIABLE` references. Your shell or password manager supplies the values. Defaults are `env://HCLOUD_TOKEN` and `env://TAILSCALE_AUTHKEY`. An explicit reference never falls back to another variable.
+
+```sh
+codebox config set providers.azure-dev.vm-size standard_d4ads_v6
+codebox config get providers.azure-dev.vm-size
+codebox config unset providers.azure-dev.vm-size
+codebox config provider remove local  # forget the provider, keep its boxes
+```
+
+Use `codebox config path` to locate the file and `codebox config validate` to check it locally. Both clouds support `location` and `image`. Use `vm-size` for Azure and `server-type` for Hetzner. Explicit flags override saved defaults. Rebuilds keep the box's recorded size and location unless you override them.
+
+### Named tailnets
+
+By default, new boxes use the active tailnet. To separate work and personal boxes, use each tailnet's MagicDNS suffix as its domain:
+
+```sh
+codebox config tailnet add home --domain home-example.ts.net --auth-key env://HOME_KEY
+codebox config tailnet add work --domain work-example.ts.net --auth-key env://WORK_KEY --tag tag:devbox
+codebox config set default-tailnet home
+codebox config set providers.azure-dev.tailnet work
+codebox config list
+```
+
+For new boxes, `codebox up lab --tailnet work` overrides the provider's tailnet, which takes precedence over the global default. A single configured tailnet is the default. Existing boxes keep their original network, including on rebuild. Give each tailnet a different environment variable and supply a fresh [auth key](TAILSCALE.md#auth-keys) for that network.
+
+Codebox never switches accounts. Use `tailscale switch --list` and `tailscale switch <account>` before creating, rebuilding or connecting. With multiple networks and no local SSH entry, specify the network on first connection, e.g. `codebox ssh lab --tailnet work`. Codebox remembers it with the SSH host keys.
+
+`codebox config tailnet remove work` forgets a network once you've removed its default and provider references. It doesn't delete boxes.
+
 ### Profiles
 
 Save extra packages in `~/.codebox/profiles/python.yaml`, then run `codebox up mybox --profile python` to create a box with them. Unavailable packages are skipped.
@@ -48,7 +99,9 @@ Before reusing a cloud box's name, wait for deletion to finish and [remove the o
 
 ## Listing boxes
 
-`codebox ls` shows the provider's view in `STATUS` and connectivity in `TAILSCALE`. In `codebox ls --json`, these fields are `status` and `tailnet`.
+`codebox ls` shows the instance in `PROVIDER`, backend in `TYPE`, box state in `STATUS`, network in `TAILNET` and connectivity in `TAILSCALE`. `inactive` means you're connected to a different tailnet. You can still stop or delete the box.
+
+In `ls --json`, `provider` now names the instance and `type` names the backend. Scripts that read `tailnet` for connectivity should use `tailscale` instead. `tailnet` now holds the local network name or its domain.
 
 | Status | Meaning |
 |---|---|
@@ -56,8 +109,7 @@ Before reusing a cloud box's name, wait for deletion to finish and [remove the o
 | `deleting` | Azure is deleting the resource group. |
 | `failed` | Check the Azure activity log for the failed operation. |
 | `incomplete` | Run `up` to finish creation or `rm` to delete the remaining resources. |
-| `conflict` | Multiple resources claim the box. Resolve the conflict in the provider console. |
-| `legacy` | Manage the box with the version that created it or the provider console. |
+| `conflict` | Resource labels are ambiguous or unrecognized. Codebox refuses to change the box. |
 | `elsewhere` | Tailscale lists the machine, but no configured provider found the box. |
 | `on the tailnet` | A provider lookup failed. Check the warnings before acting. |
 
@@ -119,7 +171,7 @@ In Paseo's desktop app, choose **Settings > Add host > Remote SSH**. For mobile,
 
 ## Local settings and scripts
 
-Profiles and SSH settings live in `~/.codebox`. Use `--data-dir` or `CODEBOX_DATA_DIR` to change the directory.
+Configuration, profiles and SSH settings live in `~/.codebox`. Use `--data-dir` or `CODEBOX_DATA_DIR` to change the directory.
 
 Results go to stdout. Progress, prompts, warnings and errors go to stderr. Redirected output is plain text. Set `NO_COLOR=1` to disable color or pass `--verbose` for timestamped diagnostics.
 

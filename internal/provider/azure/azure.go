@@ -144,7 +144,11 @@ func randomSuffix() (string, error) {
 
 // New returns a new Azure provider that logs to log.
 func New(log *slog.Logger) provider.Provider {
-	return &azureProvider{log: log, newCredential: func() (azcore.TokenCredential, error) {
+	return &azureProvider{log: log, newCredential: func(cfg *Config) (azcore.TokenCredential, error) {
+		if cfg.UseCLI {
+			return azidentity.NewAzureCLICredential(&azidentity.AzureCLICredentialOptions{Subscription: cfg.SubscriptionID})
+		}
+
 		return azidentity.NewDefaultAzureCredential(nil)
 	}}
 }
@@ -154,8 +158,8 @@ type azureProvider struct {
 	log *slog.Logger
 
 	// newCredential builds the credential used for every API call: the
-	// default Azure chain, or a fake in tests.
-	newCredential func() (azcore.TokenCredential, error)
+	// default Azure chain, a pinned CLI subscription, or a fake in tests.
+	newCredential func(*Config) (azcore.TokenCredential, error)
 
 	// clientOptions are passed to every SDK client. Tests set them to route
 	// requests to in-memory fakes; production leaves them nil, which
@@ -356,7 +360,7 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 // boxLabels returns the tags each of the resources of box, whose VM is
 // created with vmSize, carries.
 func boxLabels(box *provider.Box, vmSize string) map[string]string {
-	return provider.Labels(box.Name, box.Profile, map[string]string{tagVMSize: vmSize})
+	return box.Labels(map[string]string{tagVMSize: vmSize})
 }
 
 // vmSizeFor resolves the size to create the VM of box with: the one its tags
@@ -575,7 +579,7 @@ func checkCreate(
 // the box called name, which a create updates under their fixed names, and
 // records the tags of those that exist in plan. One that is not the box's
 // refuses the create, which would otherwise take it over: someone else's
-// (provider.ErrForeign), or an earlier codebox's (provider.ErrLegacy).
+// (provider.ErrForeign), or an unrecognized claim (provider.ErrConflict).
 func checkNetwork(ctx context.Context, c *clients, name, rg string, plan *createPlan) error {
 	for _, r := range []struct {
 		what string
@@ -605,9 +609,8 @@ func checkNetwork(ctx context.Context, c *clients, name, rg string, plan *create
 		tags := tagsOf(azTags)
 
 		switch {
-		case provider.IsLegacy(tags, name):
-			return fmt.Errorf("%s %s in resource group %s of box %q: %w; delete it with that release, or in the "+
-				"Azure portal", r.what, resourceName, rg, name, provider.ErrLegacy)
+		case provider.Unrecognized(tags, name):
+			return fmt.Errorf("%s %s in resource group %s of box %q: %w", r.what, resourceName, rg, name, provider.ErrConflict)
 		case !provider.OwnedBy(tags, name):
 			return fmt.Errorf("%s %s in resource group %s of box %q is not tagged as the box's: %w; codebox does "+
 				"not update it: delete it, or move it to another group, in the Azure portal", r.what, resourceName,

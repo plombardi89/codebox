@@ -53,7 +53,7 @@ func TestLs_EmptyListingAndJSON(t *testing.T) {
 	var boxes []listedBox
 	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil || len(boxes) != 1 ||
 		boxes[0] != (listedBox{
-			Name: "mybox", Provider: "hetzner", Status: "up", Tailnet: "online",
+			Name: "mybox", Provider: "hetzner", Type: "hetzner", Status: "up", Tailscale: "online",
 			Host: "codebox-mybox.tail.ts.net",
 		}) {
 		t.Errorf("JSON = %s (%v), want mybox, up, online", env.out, err)
@@ -187,9 +187,9 @@ func TestLs_JoinsTheTailnet(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
-		"mine":    "mine down hetzner - offline -",
-		"nowhere": "nowhere up hetzner - - -",
-		"other":   "other elsewhere - - online codebox-other.tail.ts.net",
+		"mine":    "mine down hetzner hetzner - - offline -",
+		"nowhere": "nowhere up hetzner hetzner - - - -",
+		"other":   "other elsewhere - - - - online codebox-other.tail.ts.net",
 		"theirs":  "",
 	} {
 		if got := lsRow(env, name); got != want {
@@ -235,7 +235,7 @@ func TestLs_DoesNotGuessWhoseMachineItIs(t *testing.T) {
 		}
 	}
 
-	if want := []string{"mybox up hetzner - online -", "mybox up podman - online -"}; !slices.Equal(rows, want) {
+	if want := []string{"mybox up hetzner hetzner - - online -", "mybox up podman podman - - online -"}; !slices.Equal(rows, want) {
 		t.Errorf("ls rows = %q, want %q", rows, want)
 	}
 }
@@ -272,10 +272,8 @@ func TestLs_ListsWithoutTheTailnet(t *testing.T) {
 	}
 }
 
-// TestLs_ReportsAnEarlierCodebosDirectories: an earlier codebox kept each
-// box's state in a directory of its own, which this one neither reads nor
-// removes, but reports, so that the box it records is deleted with that
-// release.
+// TestLs_ReportsAnEarlierCodebosDirectories: old local state must not affect
+// discovery, which uses only the configured accounts and the tailnet.
 func TestLs_ReportsAnEarlierCodebosDirectories(t *testing.T) {
 	env := newTestEnv(t)
 
@@ -296,8 +294,8 @@ func TestLs_ReportsAnEarlierCodebosDirectories(t *testing.T) {
 		t.Fatalf("ls: %v", err)
 	}
 
-	if !strings.Contains(env.errOut.String(), old) || strings.Contains(env.errOut.String(), "profiles") {
-		t.Errorf("stderr = %q, want %s reported, and nothing else", env.errOut, old)
+	if strings.Contains(env.errOut.String(), old) || strings.Contains(env.errOut.String(), "profiles") || env.out.Len() != 0 {
+		t.Errorf("unexpected local state in listing: %q, %q", env.out, env.errOut)
 	}
 }
 
@@ -767,7 +765,7 @@ func TestFindBox(t *testing.T) {
 	})
 
 	for status, want := range map[string]error{
-		provider.StatusLegacy: provider.ErrLegacy, provider.StatusConflict: provider.ErrConflict,
+		"legacy": provider.ErrConflict, provider.StatusConflict: provider.ErrConflict,
 	} {
 		t.Run(status, func(t *testing.T) {
 			env, hetzner, _ := setUp(t)

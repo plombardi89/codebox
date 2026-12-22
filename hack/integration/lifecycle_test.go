@@ -26,6 +26,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/provider/podman"
 	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
 var target = flag.String("provider", "", "live provider to test (creates and deletes real resources)")
@@ -65,6 +66,9 @@ func liveProvider(t *testing.T) provider.Provider {
 
 func codebox(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "../../bin/codebox", args...)
+	// Only the independent provider checks use the ambient subscription.
+	// The binary must find its subscription in the isolated config file.
+	cmd.Env = append(os.Environ(), "AZURE_SUBSCRIPTION_ID=")
 	cmd.Stderr = os.Stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = time.Minute
@@ -125,6 +129,28 @@ func TestLifecycle(t *testing.T) {
 	data := t.TempDir()
 	t.Setenv("CODEBOX_DATA_DIR", data)
 
+	st, err := tailnet.Read(ctx)
+	if err != nil || st.Domain == "" {
+		t.Fatalf("cannot identify the active tailnet: %v", err)
+	}
+
+	if err := codebox(ctx, "config", "tailnet", "add", "testnet", "--domain", st.Domain, "--auth-key", "env://CODEBOX_TEST_KEY").Run(); err != nil {
+		t.Fatalf("config tailnet add: %v", err)
+	}
+
+	// Both aliases point to the same account. The box's recorded instance
+	// must survive switching the default without appearing twice in ls.
+	for _, alias := range []string{"live", "other"} {
+		args := []string{"config", "provider", "add", alias, "--type", p.Name(), "--tailnet", "testnet"}
+		if p.Name() == azure.Name {
+			args = append(args, "--azure-subscription-id", os.Getenv("AZURE_SUBSCRIPTION_ID"))
+		}
+
+		if err := codebox(ctx, args...).Run(); err != nil {
+			t.Fatalf("config provider add %s: %v", alias, err)
+		}
+	}
+
 	if err := os.Mkdir(filepath.Join(data, "profiles"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +178,7 @@ func TestLifecycle(t *testing.T) {
 		if !t.Failed() || !boxGone(cleanup, p, name) {
 			t.Logf("Deleting %s", name)
 
-			if err := codebox(cleanup, "rm", name, "--provider", p.Name(), "--yes", "--wait").Run(); err != nil {
+			if err := codebox(cleanup, "rm", name, "--yes", "--wait").Run(); err != nil {
 				t.Errorf("rm failed: %v", err)
 			}
 		}
@@ -188,15 +214,16 @@ func TestLifecycle(t *testing.T) {
 	})
 
 	up := func(args ...string) *exec.Cmd {
-		cmd := codebox(ctx, append([]string{"up", name, "--provider", p.Name()}, args...)...)
-		cmd.Env = append(os.Environ(), "TAILSCALE_AUTHKEY="+key)
+		cmd := codebox(ctx, append([]string{"up", name}, args...)...)
+		cmd.Env = append(cmd.Env, "CODEBOX_TEST_KEY="+key)
 
 		return cmd
 	}
 
 	// Interrupt a real create once its first resource is visible. Avoid
 	// depending on log messages or how long a particular cloud takes.
-	interruptCreate(t, ctx, p, name, up())
+	interruptCreate(t, ctx, p, name, up("--provider", "live"))
+	run(t, codebox(ctx, "config", "set", "default-provider", "other"))
 	run(t, up())
 	first = pinnedNode(t, data)
 	checkListing(t, ctx, name, "up", "")
@@ -238,9 +265,9 @@ test -n "$(systemctl show dnf5-automatic.timer -p TimersCalendar --value)"`
 	ssh(health + "\n" + patched + "\ntouch ~/.integration-marker")
 
 	checkSync(t, ctx, name, data, local, ssh)
-	run(t, codebox(ctx, "down", name, "--provider", p.Name()))
+	run(t, codebox(ctx, "down", name))
 	checkListing(t, ctx, name, "down", "")
-	run(t, codebox(ctx, "up", name, "--provider", p.Name()))
+	run(t, codebox(ctx, "up", name))
 	ssh(health + "\ntest -f ~/.integration-marker")
 
 	if pinnedNode(t, data) != first {
@@ -343,19 +370,25 @@ func run(t *testing.T, cmd *exec.Cmd) string {
 func checkListing(t *testing.T, ctx context.Context, name, status, profile string) {
 	t.Helper()
 
-	var rows []struct{ Name, Provider, Status, Profile, Tailnet, Host string }
+	var rows []struct{ Name, Provider, Type, Status, Profile, Tailnet, Tailscale, Host string }
 	if err := json.Unmarshal([]byte(run(t, codebox(ctx, "ls", "--json"))), &rows); err != nil {
 		t.Fatal(err)
 	}
 
+	var matches int
+
 	for _, row := range rows {
-		if row.Name == name && row.Provider == *target && row.Status == status && row.Profile == profile &&
-			(status != "up" || (row.Tailnet == "online" && row.Host != "")) {
-			return
+		if row.Name == name && row.Provider == "live" && row.Type == *target && row.Status == status && row.Profile == profile &&
+			row.Tailnet == "testnet" && (status != "up" || (row.Tailscale == "online" && row.Host != "")) {
+			matches++
+		} else if row.Name == name {
+			t.Fatalf("unexpected provider or status for %s: %s (%s), %s", name, row.Provider, row.Type, row.Status)
 		}
 	}
 
-	t.Fatalf("expected %s on %s, status %s, profile %q", name, *target, status, profile)
+	if matches != 1 {
+		t.Fatalf("expected one %s on %s, status %s, profile %q", name, *target, status, profile)
+	}
 }
 
 func interruptCreate(t *testing.T, ctx context.Context, p provider.Provider, name string, cmd *exec.Cmd) {

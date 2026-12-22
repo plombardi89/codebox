@@ -36,7 +36,7 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		{"pause", "Pause all file sync sessions for a box", "Pausing", "Paused", (*mutagen.Daemon).PauseSessions},
 		{"resume", "Resume all file sync sessions for a box", "Resuming", "Resumed", (*mutagen.Daemon).ResumeSessions},
 	} {
-		cmd.AddCommand(&cobra.Command{
+		action := &cobra.Command{
 			Use:               c.use + " <name>",
 			Short:             c.short,
 			Args:              withBoxName(cobra.ExactArgs(1)),
@@ -44,7 +44,12 @@ func newFileSyncCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 			RunE: func(cmd *cobra.Command, args []string) error {
 				return runFileSyncAction(cmd, args[0], *dataDir, c.step, c.verb, c.act, log)
 			},
-		})
+		}
+		if c.use == "resume" {
+			addTailnetFlag(action)
+		}
+
+		cmd.AddCommand(action)
 	}
 
 	return cmd
@@ -104,6 +109,7 @@ func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		},
 	}
 
+	addTailnetFlag(cmd)
 	cmd.Flags().String("mode", mutagen.DefaultSyncMode,
 		"mutagen sync mode: two-way-safe, two-way-resolved, one-way-safe or one-way-replica")
 
@@ -247,6 +253,26 @@ func runFileSyncAction(
 ) error {
 	if err := requireMutagen(); err != nil {
 		return err
+	}
+
+	// Resume reconnects an existing, node-pinned session. Do not refresh
+	// the SSH entry here: a rebuilt box needs a new sync session.
+	if cmd.Name() == "resume" {
+		n, err := connectionNetwork(cmd, dataDir, name)
+		if err != nil {
+			return err
+		}
+
+		if n.Domain != "" {
+			st, err := readTailnet(cmd.Context())
+			if err != nil {
+				return explainUnreachable(name, err)
+			}
+
+			if err := n.check(st); err != nil {
+				return err
+			}
+		}
 	}
 
 	// The data directory's own daemon is asked, and no provider: a box's

@@ -8,7 +8,7 @@ Each box includes [OpenCode](https://opencode.ai), [Herdr](https://herdr.dev), [
 
 **Linux x86-64:** install the [latest stable release](https://github.com/plombardi89/codebox/releases/latest) in `~/.local/bin`.
 
-These docs follow `main`. To try features such as `rm --wait` and `--azure-image` before the next stable release, use [edge](https://github.com/plombardi89/codebox/releases/tag/edge): replace `releases/latest/download` below with `releases/download/edge`.
+These docs follow `main`. To try named providers before the next stable release, use [edge](https://github.com/plombardi89/codebox/releases/tag/edge): replace `releases/latest/download` below with `releases/download/edge`.
 
 ```sh
 (
@@ -47,6 +47,8 @@ Choose one provider, export its environment variable or install Podman, then run
 | Podman | Rootless Podman | `codebox up mybox --provider podman` |
 
 Hetzner defaults to `cx33` in `hel1`. Azure defaults to `standard_d2ads_v6` in `canadacentral` with a 64 GiB disk. See [provider settings](docs/USAGE.md#provider-settings) to customize a VM.
+
+To follow the Azure CLI's current subscription, run `codebox config provider add work --type azure --azure-subscription-id active`. Use a subscription ID instead of `active` to pin it. Once you [configure named providers](docs/USAGE.md#named-providers), codebox searches only those providers. You can also [choose a tailnet per provider](docs/USAGE.md#named-tailnets).
 
 ### Use your box
 

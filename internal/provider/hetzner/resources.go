@@ -33,8 +33,8 @@ type labeled struct {
 
 // Find implements provider.Provider: it reads every server, SSH key and
 // firewall labeled as the box's, on every page.
-func (h *hetznerProvider) Find(ctx context.Context, _ provider.Config, name string) (*provider.Box, error) {
-	client, err := h.newClient()
+func (h *hetznerProvider) Find(ctx context.Context, cfg provider.Config, name string) (*provider.Box, error) {
+	client, err := h.newClient(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -54,8 +54,8 @@ func (h *hetznerProvider) Find(ctx context.Context, _ provider.Config, name stri
 }
 
 // List implements provider.Provider.
-func (h *hetznerProvider) List(ctx context.Context, _ provider.Config) ([]*provider.Box, error) {
-	client, err := h.newClient()
+func (h *hetznerProvider) List(ctx context.Context, cfg provider.Config) ([]*provider.Box, error) {
+	client, err := h.newClient(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -71,8 +71,6 @@ func (h *hetznerProvider) List(ctx context.Context, _ provider.Config) ([]*provi
 		b, err := assemble(name, boxes[name])
 
 		switch {
-		case errors.Is(err, provider.ErrLegacy):
-			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusLegacy}
 		case errors.Is(err, provider.ErrConflict):
 			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusConflict}
 		case err != nil:
@@ -142,17 +140,21 @@ func listLabeled(ctx context.Context, client *hcloud.Client, selector string) (m
 	return boxes, nil
 }
 
-// assemble returns the box name, whose resources are g. A box with a
-// resource an earlier codebox labeled is ErrLegacy, and one with two
-// resources of a kind ErrConflict.
+// assemble refuses conflicting or unrecognized resource claims.
 func assemble(name string, g *labeled) (*provider.Box, error) {
-	var legacy, conflicts []string
+	var (
+		conflicts []string
+		network   *provider.Network
+	)
 
 	check := func(kind string, labels []map[string]string, names []string) {
 		for i, l := range labels {
-			if provider.IsLegacy(l, name) {
-				legacy = append(legacy, kind+" "+names[i])
+			n := provider.NetworkOf(l)
+			if provider.Unrecognized(l, name) || network != nil && *network != n {
+				conflicts = append(conflicts, kind+" "+names[i])
 			}
+
+			network = &n
 		}
 
 		if len(labels) > 1 {
@@ -167,13 +169,8 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 	check("firewall", labelsOf(g.firewalls, func(fw *hcloud.Firewall) map[string]string { return fw.Labels }),
 		namesOf(g.firewalls, func(fw *hcloud.Firewall) (string, int64) { return fw.Name, fw.ID }))
 
-	if len(legacy) > 0 {
-		return nil, fmt.Errorf("box %q: %s: %w; delete it with that release, or in the Hetzner console",
-			name, strings.Join(legacy, ", "), provider.ErrLegacy)
-	}
-
 	if len(conflicts) > 0 {
-		return nil, fmt.Errorf("box %q: %s: %w; delete the ones that are not the box's in the Hetzner console",
+		return nil, fmt.Errorf("box %q: %s: %w",
 			name, strings.Join(conflicts, "; "), provider.ErrConflict)
 	}
 
@@ -206,6 +203,8 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 	}
 
 	b.Profile = settings[provider.LabelProfile]
+	b.Instance = settings[provider.LabelProvider]
+	b.Network = provider.NetworkOf(settings)
 
 	for key, label := range settingLabels {
 		if v := settings[label]; v != "" {

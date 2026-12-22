@@ -84,8 +84,6 @@ func (a *azureProvider) List(ctx context.Context, cfg provider.Config) ([]*provi
 		b, err := a.assemble(ctx, c, name, boxes[name])
 
 		switch {
-		case errors.Is(err, provider.ErrLegacy):
-			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusLegacy}
 		case errors.Is(err, provider.ErrConflict):
 			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusConflict}
 		case err != nil:
@@ -139,25 +137,20 @@ func listGroups(ctx context.Context, c *clients, filter string) (map[string][]*a
 
 // assemble returns the box name, whose resource groups are groups, with the
 // VM in its group. A box with a group an earlier codebox tagged is
-// provider.ErrLegacy, and one with two groups, or two VMs, is
+// a conflict, as is one with two groups or two VMs:
 // provider.ErrConflict. It returns nil if the box's group was deleted while
 // it was read.
 func (a *azureProvider) assemble(
 	ctx context.Context, c *clients, name string, groups []*armresources.ResourceGroup,
 ) (*provider.Box, error) {
-	var legacy, names []string
+	var names []string
 
 	for _, g := range groups {
 		names = append(names, deref(g.Name))
 
-		if provider.IsLegacy(tagsOf(g.Tags), name) {
-			legacy = append(legacy, deref(g.Name))
+		if !provider.OwnedBy(tagsOf(g.Tags), name) {
+			return nil, fmt.Errorf("box %q: resource group %s: %w", name, deref(g.Name), provider.ErrConflict)
 		}
-	}
-
-	if len(legacy) > 0 {
-		return nil, fmt.Errorf("box %q: resource group %s: %w; delete it with that release, or in the Azure portal",
-			name, strings.Join(legacy, ", "), provider.ErrLegacy)
 	}
 
 	if len(groups) > 1 {
@@ -180,6 +173,8 @@ func (a *azureProvider) assemble(
 	// What the box was created with, as its VM says, or, without one, as
 	// its group does.
 	tags := tagsOf(group.Tags)
+	b.Instance = tags[provider.LabelProvider]
+	b.Network = provider.NetworkOf(tags)
 
 	status := groupStatus(group)
 	if status == provider.StatusDeleting {
@@ -197,6 +192,10 @@ func (a *azureProvider) assemble(
 
 	if vm != nil {
 		tags = tagsOf(vm.Tags)
+		if provider.NetworkOf(tags) != b.Network {
+			return nil, fmt.Errorf("box %q: VM and resource group disagree on the tailnet: %w", name, provider.ErrConflict)
+		}
+
 		powerState := powerStateOf(vm)
 
 		b.Resources[KeyVMName] = deref(vm.Name)
@@ -228,10 +227,10 @@ func (a *azureProvider) assemble(
 // boxVM returns the VM tagged as the box name's in its resource group rg,
 // with its instance view, or nil if it has none. It reads every page of the
 // group's VMs: two tagged as the box's are provider.ErrConflict, and one an
-// earlier codebox tagged as the box's is provider.ErrLegacy, as its group
+// earlier codebox tagged as the box's is a conflict too, as its group
 // would be.
 func boxVM(ctx context.Context, c *clients, rg, name string) (*armcompute.VirtualMachine, error) {
-	var owned, legacy []string
+	var owned []string
 
 	pager := c.vms.NewListPager(rg, nil)
 
@@ -251,15 +250,10 @@ func boxVM(ctx context.Context, c *clients, rg, name string) (*armcompute.Virtua
 			switch tags := tagsOf(vm.Tags); {
 			case provider.OwnedBy(tags, name):
 				owned = append(owned, deref(vm.Name))
-			case provider.IsLegacy(tags, name):
-				legacy = append(legacy, deref(vm.Name))
+			case provider.Unrecognized(tags, name):
+				return nil, fmt.Errorf("box %q: VM %s in resource group %s: %w", name, deref(vm.Name), rg, provider.ErrConflict)
 			}
 		}
-	}
-
-	if len(legacy) > 0 {
-		return nil, fmt.Errorf("box %q: VM %s in resource group %s: %w; delete it with that release, or in the "+
-			"Azure portal", name, strings.Join(legacy, ", "), rg, provider.ErrLegacy)
 	}
 
 	switch len(owned) {

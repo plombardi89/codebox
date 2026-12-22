@@ -62,8 +62,6 @@ func (p *podmanProvider) List(ctx context.Context, _ provider.Config) ([]*provid
 		b, err := assemble(name, boxes[name])
 
 		switch {
-		case errors.Is(err, provider.ErrLegacy):
-			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusLegacy}
 		case errors.Is(err, provider.ErrConflict):
 			b = &provider.Box{Name: name, Provider: Name, Status: provider.StatusConflict}
 		case err != nil:
@@ -180,8 +178,7 @@ func isBuild(img *image, name string) bool {
 }
 
 // assemble returns the box name, whose resources are g, or nil if none of
-// them is the box's. A box with a resource an earlier codebox labeled is
-// provider.ErrLegacy, and one with two containers, or a container made from
+// them is the box's. Unrecognized labels, two containers, or a container made from
 // an image that is not a build of its image, provider.ErrConflict.
 //
 // What the box was created with is what its container's labels say, or,
@@ -191,12 +188,18 @@ func isBuild(img *image, name string) bool {
 // container's image; and a network says what the create that made it was
 // made with, which a later one may not have been.
 func assemble(name string, g *labeled) (*provider.Box, error) {
-	var legacy []string
+	var (
+		invalid []string
+		network *provider.Network
+	)
 
 	note := func(what, ref string, labels map[string]string) {
-		if provider.IsLegacy(labels, name) {
-			legacy = append(legacy, what+" "+ref)
+		n := provider.NetworkOf(labels)
+		if provider.Unrecognized(labels, name) || network != nil && *network != n {
+			invalid = append(invalid, what+" "+ref)
 		}
+
+		network = &n
 	}
 
 	for _, c := range g.containers {
@@ -215,9 +218,8 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 		note("image", shortID(img.id), img.labels)
 	}
 
-	if len(legacy) > 0 {
-		return nil, fmt.Errorf("box %q: %s: %w; delete it with that release, or with podman", name,
-			strings.Join(legacy, ", "), provider.ErrLegacy)
+	if len(invalid) > 0 {
+		return nil, fmt.Errorf("box %q: %s: %w", name, strings.Join(invalid, ", "), provider.ErrConflict)
 	}
 
 	n := resourceNames(name)
@@ -270,6 +272,10 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 	}
 
 	for _, v := range g.volumes {
+		if settings == nil && ownedAs(v.labels, name, kindVolume) {
+			settings = v.labels
+		}
+
 		switch {
 		case !ownedAs(v.labels, name, kindVolume):
 		case v.name == n.homeVolume:
@@ -312,6 +318,8 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 
 	b.Image = b.Resources[KeyImage]
 	b.Profile = settings[provider.LabelProfile]
+	b.Instance = settings[provider.LabelProvider]
+	b.Network = provider.NetworkOf(settings)
 
 	return b, nil
 }

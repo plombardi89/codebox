@@ -91,8 +91,8 @@ func TestFind_TakesSettingsFromTheVMElseTheGroup(t *testing.T) {
 	p, f := newTestProvider(t)
 	rg, vmName := where(upBox(t, p).Box)
 
-	f.setGroupTags(rg, provider.Labels("mybox", "go", map[string]string{tagVMSize: "Standard_D8ads_v6"}))
-	f.setVMTags(rg, vmName, provider.Labels("mybox", "python", map[string]string{tagVMSize: "Standard_D4ads_v6"}))
+	f.setGroupTags(rg, provider.Labels("mybox", "go", Name, map[string]string{tagVMSize: "Standard_D8ads_v6"}))
+	f.setVMTags(rg, vmName, provider.Labels("mybox", "python", Name, map[string]string{tagVMSize: "Standard_D4ads_v6"}))
 
 	if b := found(t, p, defaultConfig(), false).Box; b.Profile != "python" ||
 		b.Resources[KeyVMSize] != "Standard_D4ads_v6" {
@@ -116,9 +116,9 @@ func TestFind_RefusesALegacyBox(t *testing.T) {
 	p, f := newTestProvider(t)
 	f.addResourceGroup("codebox-mybox", legacyTags("mybox"))
 
-	if _, err := p.Find(context.Background(), defaultConfig(), "mybox"); !errors.Is(err, provider.ErrLegacy) ||
+	if _, err := p.Find(context.Background(), defaultConfig(), "mybox"); !errors.Is(err, provider.ErrConflict) ||
 		!strings.Contains(err.Error(), "codebox-mybox") {
-		t.Errorf("Find = %v, want ErrLegacy naming the group", err)
+		t.Errorf("Find = %v, want ErrConflict naming the group", err)
 	}
 }
 
@@ -297,7 +297,7 @@ func TestList_ReadsEveryPage(t *testing.T) {
 		}
 	}
 
-	if want := "box0 incomplete, box1 down, box2 conflict, old legacy"; strings.Join(got, ", ") != want {
+	if want := "box0 incomplete, box1 down, box2 conflict, old conflict"; strings.Join(got, ", ") != want {
 		t.Errorf("List = %v, want %s", got, want)
 	}
 }
@@ -474,8 +474,8 @@ func TestFind_ReadsCodeboxsTagsWhateverTheirCase(t *testing.T) {
 
 	f.setGroupTags(rg, recased(legacyTags("mybox")))
 
-	if _, err := p.Find(context.Background(), defaultConfig(), "mybox"); !errors.Is(err, provider.ErrLegacy) {
-		t.Errorf("Find = %v, want ErrLegacy", err)
+	if _, err := p.Find(context.Background(), defaultConfig(), "mybox"); !errors.Is(err, provider.ErrConflict) {
+		t.Errorf("Find = %v, want ErrConflict", err)
 	}
 }
 
@@ -490,13 +490,13 @@ func TestFind_RefusesAnEarlierCodeboxsVMInTheBoxsGroup(t *testing.T) {
 
 	f.addVM(rg, "codebox-old", "running", legacyTags("mybox"))
 
-	if _, err := p.Find(context.Background(), defaultConfig(), "mybox"); !errors.Is(err, provider.ErrLegacy) ||
+	if _, err := p.Find(context.Background(), defaultConfig(), "mybox"); !errors.Is(err, provider.ErrConflict) ||
 		!strings.Contains(err.Error(), "codebox-old") {
-		t.Errorf("Find = %v, want ErrLegacy naming the VM", err)
+		t.Errorf("Find = %v, want ErrConflict naming the VM", err)
 	}
 
 	if boxes, err := p.List(context.Background(), defaultConfig()); err != nil || len(boxes) != 1 ||
-		boxes[0].Status != provider.StatusLegacy {
-		t.Errorf("List = %v, %v; want the box, legacy", boxes, err)
+		boxes[0].Status != provider.StatusConflict {
+		t.Errorf("List = %v, %v; want the box, conflict", boxes, err)
 	}
 }

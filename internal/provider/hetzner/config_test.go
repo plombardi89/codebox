@@ -3,6 +3,7 @@ package hetzner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 		t.Fatalf("parsing flags: %v", err)
 	}
 
-	raw, err := p.ParseConfig(fs)
+	raw, err := p.ParseConfig(fs, nil, nil)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
@@ -45,6 +46,63 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 	// 12 February 2027.
 	if cfg.Image != "fedora-45" {
 		t.Errorf("Image = %q, want fedora-45", cfg.Image)
+	}
+}
+
+func TestProjectIsolation(t *testing.T) {
+	t.Setenv("HCLOUD_TOKEN", "unrelated-credential")
+	t.Setenv("WORK_TOKEN", "")
+
+	p := New(slog.New(slog.DiscardHandler))
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	p.RegisterFlags(fs)
+
+	if err := fs.Parse([]string{"--hetzner-server-type", "cx43"}); err != nil {
+		t.Fatal(err)
+	}
+
+	secrets := make(provider.Secrets)
+
+	value, err := p.ParseConfig(fs, provider.Settings{"token": "env://WORK_TOKEN", "server-type": "cx33", "location": "fsn1", "image": "custom"}, secrets)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := value.(*Config)
+	if cfg.Location != "fsn1" || cfg.LocationSet || cfg.ServerType != "cx43" || !cfg.ServerTypeSet || cfg.Image != "custom" || cfg.ImageSet {
+		t.Fatal("incorrect instance defaults")
+	}
+
+	req := provider.Request{Box: &provider.Box{Name: "one", Provider: Name}, Config: cfg}
+	ctx := t.Context()
+	_, findErr := p.Find(ctx, cfg, "one")
+
+	_, listErr := p.List(ctx, cfg)
+	for _, failure := range []error{findErr, listErr, p.Up(ctx, req), p.CheckRebuild(ctx, req), p.DestroyVM(ctx, req), p.Down(ctx, req), p.Delete(ctx, req)} {
+		if !errors.Is(failure, provider.ErrNotConfigured) || !strings.Contains(failure.Error(), "WORK_TOKEN") || strings.Contains(failure.Error(), "unrelated-credential") {
+			t.Fatalf("unexpected configuration error: %v", failure)
+		}
+	}
+
+	t.Setenv("WORK_TOKEN", "work-credential")
+
+	if !secrets.Lookup("WORK_TOKEN").IsZero() {
+		t.Fatal("a missing credential changed within a command")
+	}
+
+	work, err := p.ParseConfig(fs, provider.Settings{"token": "env://WORK_TOKEN"}, make(provider.Secrets))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("WORK_TOKEN", "replacement")
+
+	if work.(*Config).Token.Reveal() != "work-credential" || !cfg.Token.IsZero() {
+		t.Fatal("project credentials changed after configuration was bound")
+	}
+
+	if strings.Contains(fmt.Sprintf("%#v", work), "work-credential") {
+		t.Fatal("provider config exposed the token")
 	}
 }
 

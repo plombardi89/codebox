@@ -44,6 +44,7 @@ func newSSHCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	}
 
 	cmd.Flags().Bool("manual", false, "print the ssh command instead of executing it")
+	addTailnetFlag(cmd)
 	cmd.Flags().Bool("user-ssh-config", false,
 		"include codebox's ssh_config in ~/.ssh/config, if it is not, and connect through your own SSH "+
 			"configuration; 'ssh codebox-<name>' then works too")

@@ -14,7 +14,6 @@ import (
 
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/sshconfig"
-	"github.com/plombardi89/codebox/internal/tailnet"
 	"github.com/plombardi89/codebox/internal/terminal"
 )
 
@@ -43,7 +42,7 @@ func newRmCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 
 	addConfirmFlag(cmd)
 	cmd.Flags().Bool("wait", false, "wait for Azure to finish deleting the resource group")
-	addProviderFlag(cmd, reg, "", "the provider whose box to delete, should another not answer")
+	addProviderFlag(cmd, reg, "provider instance to use if another account is unavailable")
 	registerProviderFlags(cmd, reg)
 
 	return cmd
@@ -59,7 +58,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 
 	defer release()
 
-	found, err := findBox(cmd, reg, name, log)
+	found, err := findBox(cmd, reg, dataDir, name, log)
 	if err != nil {
 		return err
 	}
@@ -68,10 +67,15 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	prompt := fmt.Sprintf("Delete box %q on %s (%s) and all of its resources?", name, providerName(found.p.Name()),
+	where := displayProvider(found.Name, found.box.Provider)
+	if network := found.file.TailnetForDomain(found.box.Network.Domain); network != "" {
+		where += " on tailnet " + network
+	}
+
+	prompt := fmt.Sprintf("Delete box %q on %s (%s) and all of its resources?", name, where,
 		describeResources(found.box))
 
-	if w, ok := found.p.(provider.DeleteWarner); ok {
+	if w, ok := found.Backend.(provider.DeleteWarner); ok {
 		if warning := w.DeleteWarning(found.box); warning != "" {
 			prompt += " " + warning
 		}
@@ -83,10 +87,10 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	l := lifecycle{cmd: cmd, log: log}
+	l := lifecycle{cmd: cmd, log: log, instance: found.Name}
 	req := l.prepareShutdown("Deleting", dataDir, found)
 	req.BackgroundDelete = !boolFlag(cmd, "wait")
-	err = found.p.Delete(cmd.Context(), req)
+	err = found.Backend.Delete(cmd.Context(), req)
 	l.end(err)
 
 	if err != nil {
@@ -100,7 +104,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	if found.box.Status == provider.StatusDeleting {
 		out := terminal.New(cmd.OutOrStdout())
 		_, err = fmt.Fprintf(out, "Deletion requested for %s. %s is deleting resources in the background.\n",
-			out.Bold(name), providerName(found.p.Name()))
+			out.Bold(name), where)
 
 		writeProgress(cmd.ErrOrStderr(), "Check 'codebox ls' for progress or run 'codebox rm %s --wait'.\n"+
 			"After deletion, remove this box's machine in the Tailscale admin console: %s\n", name, adminConsole)
@@ -112,7 +116,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	return reportMachineLeft(cmd, name, log)
+	return reportMachineLeft(cmd, found, log)
 }
 
 // longID matches an ID too long to read, such as a podman image's, which is
@@ -125,6 +129,10 @@ func describeResources(box *provider.Box) string {
 	var parts []string
 
 	for _, k := range slices.Sorted(maps.Keys(box.Resources)) {
+		if k == "subscription_id" {
+			continue
+		}
+
 		parts = append(parts, k+" "+longID.ReplaceAllString(box.Resources[k], "$1"))
 	}
 
@@ -140,7 +148,10 @@ func describeResources(box *provider.Box) string {
 // removes: most likely the box's, but the tailnet cannot tell them from
 // another account's box of the name. A tailnet that
 // cannot be read is passed over: the box is deleted all the same.
-func reportMachineLeft(cmd *cobra.Command, name string, log *slog.Logger) error {
+func reportMachineLeft(cmd *cobra.Command, found *lookup, log *slog.Logger) error {
+	name := found.box.Name
+	n := found.box.Network
+
 	ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 	defer cancel()
 
@@ -151,10 +162,17 @@ func reportMachineLeft(cmd *cobra.Command, name string, log *slog.Logger) error 
 		return nil
 	}
 
+	if !matchesNetwork(n, st) {
+		return nil
+	}
+
+	active := found.file.TailnetForDomain(st.Domain)
+	tag := configuredTag(found.file.Tailnets[active]["tag"])
+
 	var left []string
 
 	for _, p := range st.Namesakes(name) {
-		if p.Tagged(tailnet.Tag()) {
+		if p.Tagged(tag) {
 			left = append(left, p.Name())
 		}
 	}

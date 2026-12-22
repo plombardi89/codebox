@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 
 	"github.com/plombardi89/codebox/internal/profile"
 	"github.com/plombardi89/codebox/internal/provider"
-	"github.com/plombardi89/codebox/internal/provider/hetzner"
+	"github.com/plombardi89/codebox/internal/sshconfig"
 	"github.com/plombardi89/codebox/internal/tailnet"
 	"github.com/plombardi89/codebox/internal/terminal"
 )
@@ -27,14 +26,10 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 			"Starting an existing box reuses its profile and settings. Connect to\n" +
 			"Tailscale to wait for it, or use --wait 0 to skip the wait. --profile\n" +
 			"applies only when a box is created; use --recreate to change it.\n\n" +
-			"A box is created with --provider, once every provider configured here has\n" +
-			"said it has no box of the name, and the tailnet that no machine has the box's\n" +
-			"hostname: that would be a box of an account this machine has no credentials\n" +
-			"for, or a deleted box whose machine was not removed from the tailnet. --new\n" +
-			"creates the box all the same, unless such a machine reports no node ID, by\n" +
-			"which to tell the box's new machine from it. When a provider configured here\n" +
-			"cannot be searched, the box is created only with --provider given\n" +
-			"explicitly, once that provider has been.\n\n" +
+			"Codebox searches all configured accounts before creating a box. For a new\n" +
+			"box, use --provider to override the default shown by 'codebox config list'.\n" +
+			"If an account is unavailable, explicitly select an instance that responded.\n" +
+			"Use --new to create a box when another Tailscale machine has its hostname.\n\n" +
 			"--recreate destroys the box's VM and boot disk and builds a new one with\n" +
 			"fresh cloud-init configuration. It asks for confirmation; pass --yes in\n" +
 			"scripts.",
@@ -45,7 +40,8 @@ func newUpCmd(reg *provider.Registry, dataDir *string, log *slog.Logger) *cobra.
 		},
 	}
 
-	addProviderFlag(cmd, reg, hetzner.Name, "cloud provider to create a box with")
+	addProviderFlag(cmd, reg, "provider instance for a new box; defaults to Hetzner without config.yaml")
+	addTailnetFlag(cmd)
 	cmd.Flags().Bool("recreate", false, "destroy the box's VM and disk and recreate it with fresh cloud-init config")
 	cmd.Flags().Bool("new", false, "create the box even though a machine on the tailnet has its hostname")
 	cmd.Flags().String("profile", "", "box profile name to load from <data-dir>/profiles/<name>.yaml")
@@ -72,6 +68,8 @@ type upRun struct {
 	lifecycle
 	dataDir string
 	name    string
+	network network
+	secrets provider.Secrets
 
 	// p is the box's provider, cfg its configuration, and box the box.
 	p   provider.Provider
@@ -111,28 +109,41 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	// The lock is released early, before waiting for SSH.
 	defer release()
 
-	found, err := findBox(cmd, reg, name, log)
+	found, err := findBox(cmd, reg, dataDir, name, log)
 	if err != nil {
 		return err
 	}
 
+	if found.box != nil && found.box.Status == provider.StatusDeleting {
+		return explain(nil, fmt.Sprintf("Box %q is being deleted.", name),
+			"Check 'codebox ls' and wait for deletion to finish before reusing the name.")
+	}
+
+	var net network
+	if found.box == nil || found.box.Status == provider.StatusIncomplete || boolFlag(cmd, "recreate") || wait > 0 || cmd.Flags().Changed("tailnet") {
+		net, err = networkForUp(cmd, found)
+		if err != nil {
+			return err
+		}
+	} else {
+		// The progress heading can still name the recorded network offline.
+		net.Name = found.file.TailnetForDomain(found.box.Network.Domain)
+	}
+
 	u := &upRun{
-		lifecycle: lifecycle{cmd: cmd, log: log}, dataDir: dataDir, name: name,
-		p: found.p, cfg: found.cfg, box: found.box,
+		lifecycle: lifecycle{cmd: cmd, log: log, instance: found.Name, tailnetName: net.Name}, dataDir: dataDir, name: name,
+		p: found.Backend, cfg: found.Config, box: found.box, network: net, secrets: found.secrets,
 	}
 
 	switch {
 	case found.box == nil:
-		err = u.createNew(reg, found)
-	case found.box.Status == provider.StatusDeleting:
-		return explain(nil, fmt.Sprintf("Box %q is being deleted.", name),
-			"Check 'codebox ls' and wait for deletion to finish before reusing the name.")
+		err = u.createNew(found)
 	case boolFlag(cmd, "recreate"):
 		err = u.recreate()
 	case found.box.Status == provider.StatusIncomplete:
 		err = u.finishCreate()
 	default:
-		err = u.resume(wait > 0)
+		err = u.resume(wait > 0, found)
 	}
 
 	u.end(err)
@@ -154,14 +165,9 @@ func runUp(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 }
 
 // createNew creates the box, which no provider has, with --provider.
-func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
-	p, err := reg.Get(stringFlag(u.cmd, "provider"))
-	if err != nil {
-		return err
-	}
-
-	if found.unconfigured != nil {
-		return found.unconfigured
+func (u *upRun) createNew(found *lookup) error {
+	if errors.Is(found.selectedErr, provider.ErrNotConfigured) {
+		return fmt.Errorf("provider %q: %w", u.instance, found.selectedErr)
 	}
 
 	// A provider that could not be asked may have the box: creating it
@@ -169,7 +175,7 @@ func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
 	// same, once that provider has been asked: the tailnet still has the
 	// other box's machine, if it ever joined.
 	if len(found.failed) > 0 {
-		if !u.cmd.Flags().Changed("provider") || !slices.Contains(found.searched, p.Name()) {
+		if !u.cmd.Flags().Changed("provider") || found.selectedErr != nil {
 			if len(found.searched) == 0 {
 				return found.notFound()
 			}
@@ -178,10 +184,8 @@ func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
 		}
 
 		u.log.Warn("creating the box although a provider could not be searched for it", "name", u.name,
-			"provider", p.Name(), "error", errors.Join(found.failed...))
+			"provider", u.instance, "error", errors.Join(found.failed...))
 	}
-
-	u.p = p
 
 	return u.finishCreate()
 }
@@ -191,7 +195,7 @@ func (u *upRun) createNew(reg *provider.Registry, found *lookup) error {
 func (u *upRun) finishCreate() error {
 	fresh := u.box == nil
 	if fresh {
-		u.box = &provider.Box{Name: u.name, Provider: u.p.Name()}
+		u.box = &provider.Box{Name: u.name, Provider: u.p.Name(), Instance: u.instance}
 		u.heading("Creating", u.box, u.cfg)
 	} else {
 		u.heading("Finishing setup for", u.box, u.cfg)
@@ -204,8 +208,12 @@ func (u *upRun) finishCreate() error {
 		return err
 	}
 
-	if u.exclude, err = namesakes(u.cmd.Context(), u.name, fresh && !boolFlag(u.cmd, "new")); err != nil {
+	if u.exclude, err = u.namesakes(fresh && !boolFlag(u.cmd, "new")); err != nil {
 		return err
+	}
+
+	if fresh {
+		u.box.Network = u.network.Network
 	}
 
 	return u.up(req)
@@ -232,7 +240,7 @@ func (u *upRun) recreate() error {
 		return withHint(operationError("recreate", u.name, err), "Nothing was destroyed.")
 	}
 
-	if u.exclude, err = namesakes(u.cmd.Context(), u.name, false); err != nil {
+	if u.exclude, err = u.namesakes(false); err != nil {
 		return withHint(err, "Nothing was destroyed.")
 	}
 
@@ -249,6 +257,12 @@ func (u *upRun) recreate() error {
 		return errAborted
 	}
 
+	if u.network.Domain != "" {
+		if err := u.checkNetwork(); err != nil {
+			return withHint(err, "Nothing was destroyed.")
+		}
+	}
+
 	u.step("Checking existing resources")
 
 	if err := u.p.DestroyVM(u.cmd.Context(), req); err != nil {
@@ -263,7 +277,7 @@ func (u *upRun) recreate() error {
 // resume starts the box, which has a VM. It needs no auth key, profile or
 // cloud-init: those apply only to creating a VM, and a provider that finds
 // the VM gone asks for them with ErrNeedsCreate.
-func (u *upRun) resume(wait bool) error {
+func (u *upRun) resume(wait bool, found *lookup) error {
 	action := "Starting"
 	if u.box.Status == provider.StatusUp {
 		action = "Checking"
@@ -280,22 +294,36 @@ func (u *upRun) resume(wait bool) error {
 	// Creates already check the local client when looking for namesakes.
 	// A stopped VM need not be online yet; only our own client must be.
 	if wait {
-		if _, err := readTailnet(u.cmd.Context()); err != nil {
+		if err := u.checkNetwork(); err != nil {
 			return withHint(explainUnreachable(u.name, err), "Use --wait 0 to start the box without waiting for SSH.")
 		}
 	}
 
 	req := provider.Request{Box: u.box, Config: u.cfg, Progress: u.step}
 
-	u.log.Debug("calling provider.Up", "provider", u.p.Name(), "name", u.name)
+	u.log.Debug("calling provider.Up", "provider", u.instance, "name", u.name)
 
 	err := u.p.Up(u.cmd.Context(), req)
+	// A plain --wait 0 resume needs no local network unless the provider
+	// asks for a rejoin or a replacement machine.
+	if u.network.keyEnv == "" && (errors.Is(err, provider.ErrNeedsJoin) || errors.Is(err, provider.ErrNeedsCreate)) {
+		net, networkErr := networkForUp(u.cmd, found)
+		if networkErr != nil {
+			return networkErr
+		}
+
+		u.network, u.tailnetName = net, net.Name
+	}
 
 	if errors.Is(err, provider.ErrNeedsJoin) {
-		req.RejoinKey = provider.NewSecret(os.Getenv("TAILSCALE_AUTHKEY"))
+		if err := u.checkNetwork(); err != nil {
+			return err
+		}
+
+		req.RejoinKey = u.secrets.Lookup(u.network.keyEnv)
 		if req.RejoinKey.IsZero() {
 			return explain(err, fmt.Sprintf("Box %q needs to rejoin Tailscale.", u.name),
-				"Set TAILSCALE_AUTHKEY to a fresh, pre-approved key and retry. The box keeps its data.")
+				"Set "+u.network.keyEnv+" to a fresh, pre-approved key and retry. The box keeps its data.")
 		}
 
 		u.log.Warn("the box is not on the tailnet; joining it again", "name", u.name)
@@ -318,7 +346,7 @@ func (u *upRun) resume(wait bool) error {
 
 // up asks the provider to create the box's VM, as req says.
 func (u *upRun) up(req provider.Request) error {
-	u.log.Debug("calling provider.Up", "provider", u.p.Name(), "name", u.name)
+	u.log.Debug("calling provider.Up", "provider", u.instance, "name", u.name)
 
 	if err := u.p.Up(u.cmd.Context(), req); err != nil {
 		return operationError("create", u.name, err)
@@ -337,7 +365,9 @@ func (u *upRun) finish(timeout time.Duration) error {
 	)
 
 	if timeout > 0 {
-		find := func(ctx context.Context) (*tailnet.Peer, error) { return findMachine(ctx, u.name, u.exclude) }
+		find := func(ctx context.Context) (*tailnet.Peer, error) {
+			return findMachine(ctx, u.name, &u.network, u.exclude)
+		}
 
 		peer, err := waitForSSH(u.cmd.Context(), u.cmd.ErrOrStderr(), timeout, u.log, find)
 
@@ -353,7 +383,8 @@ func (u *upRun) finish(timeout time.Duration) error {
 			return explainUnreachable(u.name, err)
 		}
 
-		if err := recordMachine(u.dataDir, u.name, peer); err != nil {
+		pin := sshconfig.TailnetPin{Domain: u.network.Domain, ID: u.network.ID, ProviderVerified: u.box.Network.Domain != ""}
+		if err := recordMachine(u.dataDir, u.name, peer, pin); err != nil {
 			return err
 		}
 
@@ -383,7 +414,7 @@ func (u *upRun) finish(timeout time.Duration) error {
 	}
 
 	_, err := fmt.Fprintf(out, "Name:     %s\nProvider: %s\nStatus:   %s\nHost:     %s\n",
-		out.Bold(u.name), u.p.Name(), status, dash(host))
+		out.Bold(u.name), u.instance, status, dash(host))
 
 	return errors.Join(err, setupErr)
 }
@@ -398,10 +429,16 @@ func (u *upRun) finish(timeout time.Duration) error {
 // second box of the name would be one too many. A tailnet that cannot be
 // read refuses any create, and so does a machine of the name with no ID: the
 // new machine could not be told apart.
-func namesakes(ctx context.Context, name string, guard bool) ([]string, error) {
-	st, err := readTailnet(ctx)
+func (u *upRun) namesakes(guard bool) ([]string, error) {
+	name := u.name
+
+	st, err := readTailnet(u.cmd.Context())
 	if err != nil {
 		return nil, withHint(explainUnreachable(name, err), "Could not check for existing Tailscale machines; nothing was created.")
+	}
+
+	if err := u.network.check(st); err != nil {
+		return nil, err
 	}
 
 	peers := st.Namesakes(name)
@@ -434,13 +471,22 @@ func namesakes(ctx context.Context, name string, guard bool) ([]string, error) {
 	return ids, nil
 }
 
+func (u *upRun) checkNetwork() error {
+	st, err := readTailnet(u.cmd.Context())
+	if err != nil {
+		return err
+	}
+
+	return u.network.check(st)
+}
+
 // createRequest loads the inputs only creation needs. The provider validates
 // the packages as it prepares the VM or container, before any writes.
 func (u *upRun) createRequest() (provider.Request, error) {
-	key := os.Getenv("TAILSCALE_AUTHKEY")
-	if key == "" {
-		return provider.Request{}, explain(nil, "TAILSCALE_AUTHKEY is not set.",
-			fmt.Sprintf("Set it to a fresh, pre-approved key with the %s tag.\nGenerate a key at https://login.tailscale.com/admin/settings/keys", terminal.Line(tailnet.Tag())))
+	key := u.secrets.Lookup(u.network.keyEnv)
+	if key.IsZero() {
+		return provider.Request{}, explain(nil, u.network.keyEnv+" is not set.",
+			fmt.Sprintf("Set it to a fresh, pre-approved key with the %s tag.\nGenerate a key at https://login.tailscale.com/admin/settings/keys", terminal.Line(u.network.tag)))
 	}
 
 	// Keep the recorded profile unless overridden. --profile= clears it.
@@ -448,7 +494,7 @@ func (u *upRun) createRequest() (provider.Request, error) {
 		u.box.Profile = stringFlag(u.cmd, "profile")
 	}
 
-	in := &provider.CreateInputs{AuthKey: provider.NewSecret(key)}
+	in := &provider.CreateInputs{AuthKey: key}
 
 	if u.box.Profile != "" {
 		prof, err := profile.Load(u.dataDir, u.box.Profile)

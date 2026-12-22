@@ -19,7 +19,7 @@ type fakeProvider struct{ name string }
 
 func (f fakeProvider) Name() string                 { return f.name }
 func (f fakeProvider) RegisterFlags(*pflag.FlagSet) {}
-func (f fakeProvider) ParseConfig(*pflag.FlagSet) (provider.Config, error) {
+func (f fakeProvider) ParseConfig(*pflag.FlagSet, provider.Settings, provider.Secrets) (provider.Config, error) {
 	return nil, nil
 }
 

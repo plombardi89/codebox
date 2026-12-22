@@ -69,6 +69,7 @@ func newAuthGitHubCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		},
 	}
 
+	addTailnetFlag(cmd)
 	cmd.Flags().Bool("with-token", false,
 		"log in with a token read from standard input, checked with GitHub first, instead of in the browser")
 

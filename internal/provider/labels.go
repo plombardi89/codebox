@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
@@ -26,9 +27,13 @@ const (
 	// LabelBox is the name of the box the resource was created for.
 	LabelBox = "codebox-box"
 
-	// LabelSchema is how codebox marks and finds a box's resources: Schema.
-	// An earlier codebox's resources have no such label, and were found by
-	// what each machine recorded of them.
+	// LabelProvider identifies the instance used to create the resource.
+	LabelProvider  = "codebox-provider"
+	LabelTailnet   = "codebox-tailnet"
+	LabelDomain    = "codebox-tailnet-domain"
+	LabelTailnetID = "codebox-tailnet-id"
+
+	// LabelSchema identifies the ownership labels this version understands.
 	LabelSchema = "codebox-schema"
 
 	// LabelProfile is the profile the box was created with, when it was
@@ -37,7 +42,49 @@ const (
 )
 
 // Schema is LabelSchema's value on the resources this codebox creates.
-const Schema = "2"
+const Schema = "3"
+
+// Network records where the box joined. Name is a local alias; the domain
+// and (when available) Tailscale's stable ID identify the actual network.
+type Network struct {
+	Name, Domain, ID string
+}
+
+var stableID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,61}[a-zA-Z0-9]$`)
+
+func (n Network) Valid() bool {
+	return n == (Network{}) || (ValidDomain(n.Domain) && (n.Name == "" || ValidInstanceName(n.Name)) && (n.ID == "" || stableID.MatchString(n.ID)))
+}
+
+func NetworkOf(labels map[string]string) Network {
+	return Network{Name: labels[LabelTailnet], Domain: labels[LabelDomain], ID: labels[LabelTailnetID]}
+}
+
+func (b *Box) Labels(settings map[string]string) map[string]string {
+	labels := Labels(b.Name, b.Profile, b.InstanceName(), settings)
+	if b.Network.Name != "" {
+		labels[LabelTailnet] = b.Network.Name
+	}
+
+	if b.Network.Domain != "" {
+		labels[LabelDomain] = b.Network.Domain
+	}
+
+	if b.Network.ID != "" {
+		labels[LabelTailnetID] = b.Network.ID
+	}
+
+	return labels
+}
+
+// InstanceName is the label to use on new resources, including on rebuild.
+func (b *Box) InstanceName() string {
+	if b.Instance != "" {
+		return b.Instance
+	}
+
+	return b.Provider
+}
 
 // Labels returns the labels a resource of the box called name, created with
 // profile ("" for none) and settings, the provider's own labels of what the
@@ -47,8 +94,8 @@ const Schema = "2"
 // labels, profile names letters, digits, '.', '_' and '-', starting and
 // ending with a letter or digit, and settings a provider's names for server
 // types, sizes and regions.
-func Labels(name, profile string, settings map[string]string) map[string]string {
-	labels := map[string]string{LabelManaged: "true", LabelBox: name, LabelSchema: Schema}
+func Labels(name, profile, instance string, settings map[string]string) map[string]string {
+	labels := map[string]string{LabelManaged: "true", LabelBox: name, LabelSchema: Schema, LabelProvider: instance}
 
 	if profile != "" {
 		labels[LabelProfile] = profile
@@ -66,13 +113,12 @@ func Labels(name, profile string, settings map[string]string) map[string]string 
 // OwnedBy reports whether labels mark a resource as created by this codebox
 // for the box called name.
 func OwnedBy(labels map[string]string, name string) bool {
-	return labels[LabelManaged] == "true" && labels[LabelBox] == name && labels[LabelSchema] == Schema
+	return labels[LabelManaged] == "true" && labels[LabelBox] == name && labels[LabelSchema] == Schema && ValidInstanceName(labels[LabelProvider]) && NetworkOf(labels).Valid()
 }
 
-// IsLegacy reports whether labels mark a resource as created for the box
-// called name by an earlier codebox, whose boxes this one does not act on.
-func IsLegacy(labels map[string]string, name string) bool {
-	return labels[LabelManaged] == "true" && labels[LabelBox] == name && labels[LabelSchema] != Schema
+// Unrecognized reports a claim to this name without valid ownership labels.
+func Unrecognized(labels map[string]string, name string) bool {
+	return labels[LabelManaged] == "true" && labels[LabelBox] == name && !OwnedBy(labels, name)
 }
 
 // BoxOf returns the name of the box labels mark a resource as created for,
