@@ -33,7 +33,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 	add := &cobra.Command{
 		Use: "add <instance>", Short: "Add a named provider to config.yaml", Args: instanceArg,
 		Example: "  codebox config provider add work --type azure --azure-subscription-id <id>\n" +
-			"  codebox config provider add personal --type hetzner --token-env PERSONAL_HCLOUD_TOKEN\n" +
+			"  codebox config provider add personal --type hetzner --token env://PERSONAL_HCLOUD_TOKEN\n" +
 			"  codebox config provider add local --type podman",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			settings := provider.Settings{"type": stringFlag(cmd, "type")}
@@ -46,7 +46,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 				}
 
 				key := flag.Name
-				if key != "token-env" {
+				if key != "token" {
 					var ok bool
 
 					key, ok = strings.CutPrefix(key, settings["type"]+"-")
@@ -84,7 +84,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 		panic(err)
 	}
 
-	add.Flags().String("token-env", "", "environment variable holding a Hetzner token (default HCLOUD_TOKEN)")
+	add.Flags().String("token", "", "Hetzner token reference (default env://HCLOUD_TOKEN)")
 	registerProviderFlags(add, reg)
 	add.ValidArgsFunction = cobra.NoFileCompletions
 
@@ -242,7 +242,7 @@ func printConfig(out io.Writer, f *config.File, reg *provider.Registry) error {
 			}
 		case hetzner.Name:
 			size = get("server-type")
-			source = cmp.Or(p["token-env"], hetzner.DefaultTokenEnv)
+			source = cmp.Or(p["token"], "env://"+hetzner.DefaultTokenEnv)
 		}
 
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, kind, get("location"), size, get("image"), source); err != nil {

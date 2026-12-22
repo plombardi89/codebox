@@ -129,7 +129,7 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 		t.Fatalf("parsing flags: %v", err)
 	}
 
-	raw, err := p.ParseConfig(fs, nil)
+	raw, err := p.ParseConfig(fs, nil, nil)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestParseConfig_RecordsAnExplicitImage(t *testing.T) {
 		t.Fatalf("parsing flags: %v", err)
 	}
 
-	raw, err := p.ParseConfig(fs, nil)
+	raw, err := p.ParseConfig(fs, nil, nil)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}

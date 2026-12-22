@@ -127,7 +127,7 @@ func (f *fakeProvider) RegisterFlags(fs *pflag.FlagSet) {
 	fs.String(f.name+"-size", "small", "fake size")
 }
 
-func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings) (provider.Config, error) {
+func (f *fakeProvider) ParseConfig(fs *pflag.FlagSet, _ provider.Settings, _ provider.Secrets) (provider.Config, error) {
 	size, err := fs.GetString(f.name + "-size")
 	if err != nil {
 		// A command that does not register the provider's flags.

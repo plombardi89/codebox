@@ -163,7 +163,6 @@ func checkStrings(n *yaml.Node) error {
 
 var (
 	tagPattern     = regexp.MustCompile(`^tag:[a-zA-Z][a-zA-Z0-9-]*$`)
-	envPattern     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	settingPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 )
 
@@ -203,9 +202,9 @@ func validateProvider(p provider.Settings) error {
 			if value != azure.ActiveSubscription && !azure.ValidSubscriptionID(value) {
 				return errors.New("subscription-id must be an Azure subscription UUID or 'active'")
 			}
-		case kind == "hetzner" && key == "token-env":
-			if !envPattern.MatchString(value) {
-				return errors.New("token-env must name an environment variable")
+		case kind == "hetzner" && key == "token":
+			if _, err := provider.EnvName(value); err != nil {
+				return fmt.Errorf("token: %w", err)
 			}
 		case kind == "azure" && key == "vm-size", kind == "hetzner" && key == "server-type",
 			kind != "podman" && (key == "location" || key == "image"):

@@ -781,7 +781,7 @@ func TestNew(t *testing.T) {
 		t.Error("the podman provider has flags")
 	}
 
-	if cfg, err := p.ParseConfig(fs, nil); err != nil || cfg == nil {
+	if cfg, err := p.ParseConfig(fs, nil, nil); err != nil || cfg == nil {
 		t.Errorf("ParseConfig = %v, %v", cfg, err)
 	}
 }

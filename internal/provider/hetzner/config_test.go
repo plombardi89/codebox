@@ -24,7 +24,7 @@ func TestParseConfig_RecordsExplicitFlags(t *testing.T) {
 		t.Fatalf("parsing flags: %v", err)
 	}
 
-	raw, err := p.ParseConfig(fs, nil)
+	raw, err := p.ParseConfig(fs, nil, nil)
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
@@ -61,7 +61,9 @@ func TestProjectIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	value, err := p.ParseConfig(fs, provider.Settings{"token-env": "WORK_TOKEN", "server-type": "cx33", "location": "fsn1", "image": "custom"})
+	secrets := make(provider.Secrets)
+
+	value, err := p.ParseConfig(fs, provider.Settings{"token": "env://WORK_TOKEN", "server-type": "cx33", "location": "fsn1", "image": "custom"}, secrets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +86,11 @@ func TestProjectIsolation(t *testing.T) {
 
 	t.Setenv("WORK_TOKEN", "work-credential")
 
-	work, err := p.ParseConfig(fs, provider.Settings{"token-env": "WORK_TOKEN"})
+	if !secrets.Lookup("WORK_TOKEN").IsZero() {
+		t.Fatal("a missing credential changed within a command")
+	}
+
+	work, err := p.ParseConfig(fs, provider.Settings{"token": "env://WORK_TOKEN"}, make(provider.Secrets))
 	if err != nil {
 		t.Fatal(err)
 	}

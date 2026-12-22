@@ -203,8 +203,8 @@ func TestHetznerProjects(t *testing.T) {
 
 	for _, args := range [][]string{
 		{"config", "provider", "add", "home", "--type", "hetzner"},
-		{"config", "provider", "add", "work", "--type", "hetzner", "--token-env", "WORK_TOKEN"},
-		{"config", "provider", "add", "build", "--type", "hetzner", "--token-env", "SECOND_TOKEN", "--hetzner-server-type", "cx43"},
+		{"config", "provider", "add", "work", "--type", "hetzner", "--token", "env://WORK_TOKEN"},
+		{"config", "provider", "add", "build", "--type", "hetzner", "--token", "env://SECOND_TOKEN", "--hetzner-server-type", "cx43"},
 		{"up", "one", "--provider", "work", "--wait", "0"},
 		{"up", "two", "--provider", "home", "--wait", "0"},
 		{"down", "one"},

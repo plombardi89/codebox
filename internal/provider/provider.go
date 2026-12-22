@@ -250,7 +250,7 @@ type Provider interface {
 
 	// ParseConfig combines instance defaults and explicit flags without
 	// modifying the flag set shared by all the instances.
-	ParseConfig(fs *pflag.FlagSet, defaults Settings) (Config, error)
+	ParseConfig(fs *pflag.FlagSet, defaults Settings, secrets Secrets) (Config, error)
 
 	// Find returns the box called name, in the account cfg names, as its
 	// resources there say, or nil if it has none there. It returns

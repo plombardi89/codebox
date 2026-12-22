@@ -56,6 +56,7 @@ func (a *account) names() []string {
 }
 
 type discovery struct {
+	secrets  provider.Secrets
 	accounts []*account
 	named    bool
 	selected string   // explicit choice, otherwise the default for new boxes only
@@ -85,7 +86,7 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 		return nil, err
 	}
 
-	d := &discovery{named: f != nil, tag: tailnet.Tag()}
+	d := &discovery{named: f != nil, tag: tailnet.Tag(), secrets: make(provider.Secrets)}
 
 	names := reg.Names()
 	if f != nil {
@@ -138,7 +139,7 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 			return nil, err
 		}
 
-		cfg, err := backend.ParseConfig(cmd.Flags(), settings)
+		cfg, err := backend.ParseConfig(cmd.Flags(), settings, d.secrets)
 		if err != nil {
 			return nil, fmt.Errorf("provider %q: %w", name, err)
 		}

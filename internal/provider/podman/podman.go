@@ -199,7 +199,7 @@ func (p *podmanProvider) Name() string { return Name }
 
 func (p *podmanProvider) RegisterFlags(*pflag.FlagSet) {}
 
-func (p *podmanProvider) ParseConfig(*pflag.FlagSet, provider.Settings) (provider.Config, error) {
+func (p *podmanProvider) ParseConfig(*pflag.FlagSet, provider.Settings, provider.Secrets) (provider.Config, error) {
 	return &Config{}, nil
 }
 

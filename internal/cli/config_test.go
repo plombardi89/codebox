@@ -28,7 +28,7 @@ func TestConfigCommands(t *testing.T) {
 
 	for _, args := range [][]string{
 		{"provider", "add", "work", "--type", "azure", "--azure-subscription-id", devID},
-		{"provider", "add", "home", "--type", "hetzner", "--token-env", "MY_TOKEN", "--hetzner-location", "fsn1"},
+		{"provider", "add", "home", "--type", "hetzner", "--token", "env://MY_TOKEN", "--hetzner-location", "fsn1"},
 		{"provider", "add", "local", "--type", "podman"},
 		{"set", "default-provider", "work"},
 		{"set", "providers.work.vm-size", "large"},
@@ -46,13 +46,13 @@ func TestConfigCommands(t *testing.T) {
 		t.Fatal("configuration listing exposed an account ID or token")
 	}
 
-	for _, want := range []string{"Default provider work", "Tailscale tag tag:dev", "work azure canadacentral large " + azure.DefaultImage, "home hetzner fsn1 cx33 " + hetzner.DefaultImage + " MY_TOKEN"} {
+	for _, want := range []string{"Default provider work", "Tailscale tag tag:dev", "work azure canadacentral large " + azure.DefaultImage, "home hetzner fsn1 cx33 " + hetzner.DefaultImage + " env://MY_TOKEN"} {
 		if !strings.Contains(listing, want) {
 			t.Errorf("listing missing %q", want)
 		}
 	}
 
-	for key, want := range map[string]string{"providers.home.token-env": "MY_TOKEN", "providers.work.subscription-id": devID, "default-provider": "work", "providers.local.type": "podman", "tailscale.tag": "tag:dev"} {
+	for key, want := range map[string]string{"providers.home.token": "env://MY_TOKEN", "providers.work.subscription-id": devID, "default-provider": "work", "providers.local.type": "podman", "tailscale.tag": "tag:dev"} {
 		if err := env.run("config", "get", key); err != nil || env.out.String() != want+"\n" {
 			t.Errorf("get %s: %v", key, err)
 		}

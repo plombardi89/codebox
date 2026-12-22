@@ -75,9 +75,13 @@ func (h *hetznerProvider) RegisterFlags(fs *pflag.FlagSet) {
 }
 
 // ParseConfig implements provider.Provider.
-func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings) (provider.Config, error) {
-	key := cmp.Or(defaults["token-env"], DefaultTokenEnv)
-	cfg := &Config{TokenEnv: key, Token: provider.NewSecret(os.Getenv(key))}
+func (h *hetznerProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings, secrets provider.Secrets) (provider.Config, error) {
+	key, err := provider.EnvName(cmp.Or(defaults["token"], "env://"+DefaultTokenEnv))
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := &Config{TokenEnv: key, Token: secrets.Lookup(key)}
 
 	for _, f := range []struct {
 		name string

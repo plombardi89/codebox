@@ -72,7 +72,7 @@ func (a *azureProvider) RegisterFlags(fs *pflag.FlagSet) {
 }
 
 // ParseConfig implements provider.Provider.
-func (a *azureProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings) (provider.Config, error) {
+func (a *azureProvider) ParseConfig(fs *pflag.FlagSet, defaults provider.Settings, _ provider.Secrets) (provider.Config, error) {
 	cfg := &Config{}
 
 	for _, f := range []struct {
