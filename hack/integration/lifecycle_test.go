@@ -26,6 +26,7 @@ import (
 	"github.com/plombardi89/codebox/internal/provider/hetzner"
 	"github.com/plombardi89/codebox/internal/provider/podman"
 	"github.com/plombardi89/codebox/internal/sshconfig"
+	"github.com/plombardi89/codebox/internal/tailnet"
 )
 
 var target = flag.String("provider", "", "live provider to test (creates and deletes real resources)")
@@ -128,10 +129,19 @@ func TestLifecycle(t *testing.T) {
 	data := t.TempDir()
 	t.Setenv("CODEBOX_DATA_DIR", data)
 
+	st, err := tailnet.Read(ctx)
+	if err != nil || st.Domain == "" {
+		t.Fatalf("cannot identify the active tailnet: %v", err)
+	}
+
+	if err := codebox(ctx, "config", "tailnet", "add", "testnet", "--domain", st.Domain, "--auth-key", "env://CODEBOX_TEST_KEY").Run(); err != nil {
+		t.Fatalf("config tailnet add: %v", err)
+	}
+
 	// Both aliases point to the same account. The box's recorded instance
 	// must survive switching the default without appearing twice in ls.
 	for _, alias := range []string{"live", "other"} {
-		args := []string{"config", "provider", "add", alias, "--type", p.Name()}
+		args := []string{"config", "provider", "add", alias, "--type", p.Name(), "--tailnet", "testnet"}
 		if p.Name() == azure.Name {
 			args = append(args, "--azure-subscription-id", os.Getenv("AZURE_SUBSCRIPTION_ID"))
 		}
@@ -205,7 +215,7 @@ func TestLifecycle(t *testing.T) {
 
 	up := func(args ...string) *exec.Cmd {
 		cmd := codebox(ctx, append([]string{"up", name}, args...)...)
-		cmd.Env = append(cmd.Env, "TAILSCALE_AUTHKEY="+key)
+		cmd.Env = append(cmd.Env, "CODEBOX_TEST_KEY="+key)
 
 		return cmd
 	}
@@ -360,7 +370,7 @@ func run(t *testing.T, cmd *exec.Cmd) string {
 func checkListing(t *testing.T, ctx context.Context, name, status, profile string) {
 	t.Helper()
 
-	var rows []struct{ Name, Provider, Type, Status, Profile, Tailnet, Host string }
+	var rows []struct{ Name, Provider, Type, Status, Profile, Tailnet, Tailscale, Host string }
 	if err := json.Unmarshal([]byte(run(t, codebox(ctx, "ls", "--json"))), &rows); err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +379,7 @@ func checkListing(t *testing.T, ctx context.Context, name, status, profile strin
 
 	for _, row := range rows {
 		if row.Name == name && row.Provider == "live" && row.Type == *target && row.Status == status && row.Profile == profile &&
-			(status != "up" || (row.Tailnet == "online" && row.Host != "")) {
+			row.Tailnet == "testnet" && (status != "up" || (row.Tailscale == "online" && row.Host != "")) {
 			matches++
 		} else if row.Name == name {
 			t.Fatalf("unexpected provider or status for %s: %s (%s), %s", name, row.Provider, row.Type, row.Status)

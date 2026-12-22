@@ -48,7 +48,7 @@ Choose one provider, export its environment variable or install Podman, then run
 
 Hetzner defaults to `cx33` in `hel1`. Azure defaults to `standard_d2ads_v6` in `canadacentral` with a 64 GiB disk. See [provider settings](docs/USAGE.md#provider-settings) to customize a VM.
 
-To follow the Azure CLI's current subscription, run `codebox config provider add work --type azure --azure-subscription-id active`. Use a subscription ID instead of `active` to pin it. Once you [configure named providers](docs/USAGE.md#named-providers), codebox searches only those providers.
+To follow the Azure CLI's current subscription, run `codebox config provider add work --type azure --azure-subscription-id active`. Use a subscription ID instead of `active` to pin it. Once you [configure named providers](docs/USAGE.md#named-providers), codebox searches only those providers. You can also [choose a tailnet per provider](docs/USAGE.md#named-tailnets).
 
 ### Use your box
 
