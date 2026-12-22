@@ -14,10 +14,11 @@ import (
 // lifecycle keeps one active step across CLI checks and provider operations.
 // End it before a prompt, a separate readiness wait, or a final result.
 type lifecycle struct {
-	cmd        *cobra.Command
-	log        *slog.Logger
-	instance   string
-	finishStep func(error)
+	cmd         *cobra.Command
+	log         *slog.Logger
+	instance    string
+	tailnetName string
+	finishStep  func(error)
 }
 
 func (l *lifecycle) step(label string) {
@@ -62,12 +63,21 @@ func (l *lifecycle) heading(action string, box *provider.Box, create provider.Co
 	out := terminal.New(l.cmd.ErrOrStderr())
 
 	if create == nil {
-		writeProgress(out, "%s %s %s\n\n", action, out.Bold(box.Name), out.Dim("("+l.instance+")"))
+		where := l.instance
+		if l.tailnetName != "" {
+			where += ", tailnet " + l.tailnetName
+		}
+
+		writeProgress(out, "%s %s %s\n\n", action, out.Bold(box.Name), out.Dim("("+where+")"))
 
 		return
 	}
 
 	writeProgress(out, "%s %s\n\n  %-10s%s\n", action, out.Bold(box.Name), "Provider", name)
+
+	if l.tailnetName != "" {
+		writeProgress(out, "  %-10s%s\n", "Tailnet", l.tailnetName)
+	}
 
 	if cfg, ok := create.(provider.CreationDetails); ok {
 		for _, detail := range cfg.CreationDetails(box) {
@@ -80,6 +90,7 @@ func (l *lifecycle) heading(action string, box *provider.Box, create provider.Co
 
 // Stop file sync before stopping or deleting the host it would retry against.
 func (l *lifecycle) prepareShutdown(action, dataDir string, found *lookup) provider.Request {
+	l.tailnetName = found.file.TailnetForDomain(found.box.Network.Domain)
 	l.heading(action, found.box, nil)
 	stopSyncSessions(l.cmd, dataDir, found.box.Name, l.log)
 	l.step("Checking resources")

@@ -33,6 +33,7 @@ func newOpenCodeCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 	}
 
 	cmd.Flags().Int("port", 0, "local port to forward to the remote OpenCode server (default: a free port)")
+	addTailnetFlag(cmd)
 	cmd.Flags().String("dir", "", "working directory for the OpenCode TUI on the remote box")
 	cmd.Flags().StringP("session", "s", "", "session ID to continue")
 

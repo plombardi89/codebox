@@ -200,7 +200,43 @@ func PinOptions(dataDir, name, nodeID string) ([]Option, error) {
 // host keys, in dataDir's known_hosts in place of any recorded for the box
 // before. Both files are written under the lock on the data directory's SSH
 // configuration.
-func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) (err error) {
+func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) error {
+	return WriteBoxOn(dataDir, name, host, nodeID, keys, "", "")
+}
+
+// BoxTailnet reads the network of the existing SSH pin without consulting a
+// cloud provider. The binding is removed along with the Host block.
+func BoxTailnet(dataDir, name string) (string, string, error) {
+	data, err := readIfExists(ConfigPath(dataDir))
+	if err != nil {
+		return "", "", fmt.Errorf("reading SSH config: %w", err)
+	}
+
+	return pinnedTailnet(string(data), boxname.Hostname(name))
+}
+
+const networkComment = "# codebox-tailnet "
+
+func pinnedTailnet(content, alias string) (string, string, error) {
+	start, end, _ := findEntryBounds(content, alias)
+	for line := range strings.Lines(content[start:end]) {
+		if raw, ok := strings.CutPrefix(strings.TrimSpace(line), networkComment); ok {
+			domain, id, _ := strings.Cut(raw, " ")
+			if !hostNamePattern.MatchString(domain) || id != "" && !hostNamePattern.MatchString(id) {
+				return "", "", errors.New("invalid tailnet in the SSH pin")
+			}
+
+			return domain, id, nil
+		}
+	}
+
+	return "", "", nil
+}
+
+// WriteBoxOn binds the SSH entry to the verified local tailnet. Recheck
+// under the write lock so two concurrent first connections cannot repin
+// the same alias to different networks.
+func WriteBoxOn(dataDir, name, host, nodeID string, keys []ssh.PublicKey, domain, id string) (err error) {
 	opts, err := Options(dataDir, name, host, nodeID)
 	if err != nil {
 		return err
@@ -217,10 +253,6 @@ func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) (err err
 
 	defer func() { err = errors.Join(err, unlock()) }()
 
-	if err := writeKnownHosts(dataDir, name, NodeAlias(name, nodeID), keys); err != nil {
-		return err
-	}
-
 	configPath := ConfigPath(dataDir)
 	alias := boxname.Hostname(name)
 	entry := formatEntry(alias+" "+NodeAlias(name, nodeID), opts)
@@ -228,6 +260,27 @@ func WriteBox(dataDir, name, host, nodeID string, keys []ssh.PublicKey) (err err
 	existing, err := readIfExists(configPath)
 	if err != nil {
 		return fmt.Errorf("reading SSH config: %w", err)
+	}
+
+	previous, stable, err := pinnedTailnet(string(existing), alias)
+	if err != nil {
+		return err
+	}
+
+	if previous != "" && previous != domain || stable != "" && stable != id {
+		return errors.New("the SSH entry is pinned to a different tailnet")
+	}
+
+	if domain != "" {
+		if !hostNamePattern.MatchString(domain) || id != "" && !hostNamePattern.MatchString(id) {
+			return errors.New("invalid tailnet for SSH pin")
+		}
+
+		entry += "    " + networkComment + strings.TrimSpace(domain+" "+id) + "\n"
+	}
+
+	if err := writeKnownHosts(dataDir, name, NodeAlias(name, nodeID), keys); err != nil {
+		return err
 	}
 
 	updated := replaceOrAppendEntry(string(existing), alias, entry)

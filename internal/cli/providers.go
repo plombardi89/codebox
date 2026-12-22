@@ -56,12 +56,12 @@ func (a *account) names() []string {
 }
 
 type discovery struct {
+	file     *config.File
 	secrets  provider.Secrets
 	accounts []*account
 	named    bool
 	selected string   // explicit choice, otherwise the default for new boxes only
 	bound    *account // optional explicit subscription constraint
-	tag      string
 }
 
 func (d *discovery) label(name string) string {
@@ -86,13 +86,13 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 		return nil, err
 	}
 
-	d := &discovery{named: f != nil, tag: tailnet.Tag(), secrets: make(provider.Secrets)}
+	d := &discovery{named: f != nil, file: &config.File{}, secrets: make(provider.Secrets)}
 
 	names := reg.Names()
 	if f != nil {
 		names = f.Names()
 		d.selected = f.DefaultName()
-		d.tag = configuredTag(f.Tailnets[f.TailnetDefault()]["tag"])
+		d.file = f
 	} else if cmd.Name() == "up" {
 		d.selected = hetzner.Name
 	}
@@ -225,17 +225,4 @@ func (d *discovery) search(cmd *cobra.Command, name string) {
 
 func configuredTag(tag string) string {
 	return cmp.Or(os.Getenv(tailnet.TagEnv), tag, tailnet.DefaultTag)
-}
-
-func connectionTag(dir string) (string, error) {
-	if tag := os.Getenv(tailnet.TagEnv); tag != "" {
-		return tag, nil
-	}
-
-	f, err := config.LoadTailnets(dir)
-	if err != nil {
-		return "", err
-	}
-
-	return configuredTag(f.Tailnets[f.TailnetDefault()]["tag"]), nil
 }

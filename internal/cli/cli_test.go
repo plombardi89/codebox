@@ -53,7 +53,7 @@ func TestLs_EmptyListingAndJSON(t *testing.T) {
 	var boxes []listedBox
 	if err := json.Unmarshal(env.out.Bytes(), &boxes); err != nil || len(boxes) != 1 ||
 		boxes[0] != (listedBox{
-			Name: "mybox", Provider: "hetzner", Type: "hetzner", Status: "up", Tailnet: "online",
+			Name: "mybox", Provider: "hetzner", Type: "hetzner", Status: "up", Tailscale: "online",
 			Host: "codebox-mybox.tail.ts.net",
 		}) {
 		t.Errorf("JSON = %s (%v), want mybox, up, online", env.out, err)
@@ -187,9 +187,9 @@ func TestLs_JoinsTheTailnet(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
-		"mine":    "mine down hetzner hetzner - offline -",
-		"nowhere": "nowhere up hetzner hetzner - - -",
-		"other":   "other elsewhere - - - online codebox-other.tail.ts.net",
+		"mine":    "mine down hetzner hetzner - - offline -",
+		"nowhere": "nowhere up hetzner hetzner - - - -",
+		"other":   "other elsewhere - - - - online codebox-other.tail.ts.net",
 		"theirs":  "",
 	} {
 		if got := lsRow(env, name); got != want {
@@ -235,7 +235,7 @@ func TestLs_DoesNotGuessWhoseMachineItIs(t *testing.T) {
 		}
 	}
 
-	if want := []string{"mybox up hetzner hetzner - online -", "mybox up podman podman - online -"}; !slices.Equal(rows, want) {
+	if want := []string{"mybox up hetzner hetzner - - online -", "mybox up podman podman - - online -"}; !slices.Equal(rows, want) {
 		t.Errorf("ls rows = %q, want %q", rows, want)
 	}
 }

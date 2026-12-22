@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/plombardi89/codebox/internal/config"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/tailnet"
 	"github.com/plombardi89/codebox/internal/terminal"
@@ -59,11 +60,10 @@ type listedBox struct {
 	Status   string `json:"status"`
 	Profile  string `json:"profile"`
 
-	// Tailnet is whether the box's machine on the tailnet is "online" or
-	// "offline", or "" if the tailnet has none; Host is where it is
-	// reached, if it is online.
-	Tailnet string `json:"tailnet"`
-	Host    string `json:"host"`
+	Tailnet   string `json:"tailnet"`
+	Tailscale string `json:"tailscale"`
+	network   provider.Network
+	Host      string `json:"host"`
 }
 
 func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog.Logger) error {
@@ -89,7 +89,8 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 			for _, b := range a.boxes {
 				boxes = append(boxes, listedBox{
 					Name: b.Name, Provider: a.resolve(b.Instance).Name, Type: b.Provider,
-					Status: b.Status, Profile: b.Profile,
+					Status: b.Status, Profile: b.Profile, network: b.Network,
+					Tailnet: cmp.Or(d.file.TailnetForDomain(b.Network.Domain), b.Network.Name),
 				})
 			}
 		}
@@ -102,7 +103,7 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 		st = &tailnet.Status{}
 	}
 
-	listed := joinTailnet(boxes, st, d.tag, complete)
+	listed := joinTailnet(boxes, st, d.file, complete)
 
 	if boolFlag(cmd, "json") {
 		return writeBoxJSON(cmd.OutOrStdout(), listed)
@@ -142,8 +143,13 @@ func runLs(cmd *cobra.Command, reg *provider.Registry, dataDir string, log *slog
 //
 // The machines of a name two providers have each have are either's, as far
 // as the tailnet can tell: both are listed with them, and with no host.
-func joinTailnet(boxes []listedBox, st *tailnet.Status, tag string, everyProviderListed bool) []listedBox {
-	machines := st.Boxes(tag)
+func joinTailnet(boxes []listedBox, st *tailnet.Status, f *config.File, everyProviderListed bool) []listedBox {
+	active := f.TailnetForDomain(st.Domain)
+
+	var machines map[string][]*tailnet.Peer
+	if active != "" || len(f.Tailnets) == 0 {
+		machines = st.Boxes(configuredTag(f.Tailnets[active]["tag"]))
+	}
 
 	providers := make(map[string]int)
 	for _, b := range boxes {
@@ -152,7 +158,19 @@ func joinTailnet(boxes []listedBox, st *tailnet.Status, tag string, everyProvide
 
 	for i := range boxes {
 		b := &boxes[i]
-		b.Tailnet, b.Host = onTailnet(machines[b.Name])
+		if !matchesNetwork(b.network, st) {
+			if st.Domain != "" {
+				b.Tailscale = "inactive"
+			}
+
+			continue
+		}
+
+		if b.Status == provider.StatusConflict {
+			continue
+		}
+
+		b.Tailscale, b.Host = onTailnet(machines[b.Name])
 
 		if providers[b.Name] > 1 {
 			b.Host = ""
@@ -169,8 +187,8 @@ func joinTailnet(boxes []listedBox, st *tailnet.Status, tag string, everyProvide
 	}
 
 	for name, peers := range machines {
-		lb := listedBox{Name: name, Status: elsewhere}
-		lb.Tailnet, lb.Host = onTailnet(peers)
+		lb := listedBox{Name: name, Status: elsewhere, Tailnet: active}
+		lb.Tailscale, lb.Host = onTailnet(peers)
 		boxes = append(boxes, lb)
 	}
 
@@ -223,14 +241,14 @@ func writeBoxJSON(out io.Writer, boxes []listedBox) error {
 // Measure the plain cells before styling: tabwriter counts ANSI escapes as
 // visible characters, shifting columns whenever a status changes color.
 func writeBoxTable(w io.Writer, boxes []listedBox) error {
-	type row [7]string
+	type row [8]string
 
-	rows := []row{{"NAME", "STATUS", "PROVIDER", "TYPE", "PROFILE", "TAILSCALE", "HOST"}}
+	rows := []row{{"NAME", "STATUS", "PROVIDER", "TYPE", "PROFILE", "TAILNET", "TAILSCALE", "HOST"}}
 	for _, b := range boxes {
-		rows = append(rows, row{b.Name, b.Status, b.Provider, b.Type, b.Profile, b.Tailnet, b.Host})
+		rows = append(rows, row{b.Name, b.Status, b.Provider, b.Type, b.Profile, b.Tailnet, b.Tailscale, b.Host})
 	}
 
-	var widths [7]int
+	var widths [8]int
 
 	for i, cells := range rows {
 		for j, value := range cells {
@@ -251,7 +269,7 @@ func writeBoxTable(w io.Writer, boxes []listedBox) error {
 				line.WriteString(out.Bold(cell))
 			case cell == "-":
 				line.WriteString(out.Dim(cell))
-			case j == 1 || j == 5:
+			case j == 1 || j == 6:
 				line.WriteString(boxStatus(out, cell))
 			default:
 				line.WriteString(cell)
@@ -274,7 +292,7 @@ func boxStatus(out *terminal.Output, status string) string {
 	switch status {
 	case provider.StatusUp, "online":
 		return out.Success(status)
-	case provider.StatusDown, "offline", statusElsewhere:
+	case provider.StatusDown, "offline", "inactive", statusElsewhere:
 		return out.Dim(status)
 	case provider.StatusConflict, provider.StatusFailed:
 		return out.Failure(status)

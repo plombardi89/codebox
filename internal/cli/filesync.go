@@ -104,6 +104,7 @@ func newFileSyncStartCmd(dataDir *string, log *slog.Logger) *cobra.Command {
 		},
 	}
 
+	addTailnetFlag(cmd)
 	cmd.Flags().String("mode", mutagen.DefaultSyncMode,
 		"mutagen sync mode: two-way-safe, two-way-resolved, one-way-safe or one-way-replica")
 
@@ -247,6 +248,26 @@ func runFileSyncAction(
 ) error {
 	if err := requireMutagen(); err != nil {
 		return err
+	}
+
+	// Resume reconnects an existing, node-pinned session. Do not refresh
+	// the SSH entry here: a rebuilt box needs a new sync session.
+	if cmd.Name() == "resume" {
+		n, err := connectionNetwork(cmd, dataDir, name)
+		if err != nil {
+			return err
+		}
+
+		if n.Domain != "" {
+			st, err := readTailnet(cmd.Context())
+			if err != nil {
+				return explainUnreachable(name, err)
+			}
+
+			if err := n.check(st); err != nil {
+				return err
+			}
+		}
 	}
 
 	// The data directory's own daemon is asked, and no provider: a box's

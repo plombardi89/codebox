@@ -38,6 +38,40 @@ func mustKey(b64 string) ssh.PublicKey {
 	return key
 }
 
+func TestTailnetPinCannotBeReplaced(t *testing.T) {
+	dir := t.TempDir()
+
+	write := func(domain, network, node string) error {
+		return sshconfig.WriteBoxOn(dir, "mybox", "192.0.2.1", node, []ssh.PublicKey{testKey}, domain, network)
+	}
+	if err := write("work.ts.net", "workID", "first"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := write("work.ts.net", "workID", "replacement"); err != nil {
+		t.Fatalf("new node on the same network: %v", err)
+	}
+
+	for _, tc := range []struct{ domain, id string }{{"work.ts.net", "otherID"}, {"other.ts.net", "workID"}, {"", ""}} {
+		if err := write(tc.domain, tc.id, "wrong"); err == nil {
+			t.Fatal("overwrote a network pin")
+		}
+	}
+
+	keys, err := os.ReadFile(sshconfig.KnownHostsPath(dir))
+	if err != nil || !strings.Contains(string(keys), sshconfig.NodeAlias("mybox", "replacement")) {
+		t.Fatal("changed the host keys before checking the network")
+	}
+
+	if err := sshconfig.RemoveBox(dir, "mybox"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := write("other.ts.net", "otherID", "new"); err != nil {
+		t.Fatalf("old network pin survived removal: %v", err)
+	}
+}
+
 // writeBox writes the entry of the box name, reached at host as the machine
 // testNodeID, with testKey.
 func writeBox(t *testing.T, dataDir, name, host string) {

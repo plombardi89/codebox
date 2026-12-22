@@ -245,7 +245,7 @@ func (f *fakeProvider) Up(_ context.Context, req provider.Request) error {
 	}
 
 	if b == nil {
-		b = &provider.Box{Name: req.Box.Name, Provider: f.name, Instance: req.Box.Instance, Resources: map[string]string{"group": req.Box.Name}}
+		b = &provider.Box{Name: req.Box.Name, Provider: f.name, Instance: req.Box.Instance, Network: req.Box.Network, Resources: map[string]string{"group": req.Box.Name}}
 		f.boxes[b.Name] = b
 	}
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/plombardi89/codebox/internal/config"
 	"github.com/plombardi89/codebox/internal/lock"
 	"github.com/plombardi89/codebox/internal/provider"
 	"github.com/plombardi89/codebox/internal/terminal"
@@ -28,8 +29,9 @@ type lookup struct {
 
 	// The discovered instance, or the selected one for a new box.
 	provider.Instance
-	tag string
-	box *provider.Box
+	file    *config.File
+	secrets provider.Secrets
+	box     *provider.Box
 
 	// searched names the providers that were searched, and failed says
 	// why each that could not be was not.
@@ -76,7 +78,7 @@ func findBox(cmd *cobra.Command, reg *provider.Registry, dir, name string, log *
 	}
 
 	d.search(cmd, name)
-	l := &lookup{boxName: name, tag: d.tag}
+	l := &lookup{boxName: name, file: d.file, secrets: d.secrets}
 
 	var found []string
 

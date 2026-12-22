@@ -29,6 +29,14 @@ func TestLoad(t *testing.T) {
 		"providers: {work: {type: azure, vm-sze: small}}", "providers: {work: {type: hetzner, token-env: 'not valid'}}",
 		"providers: {work: {type: hetzner, token: private-value}}", "tailscale: {auth-key: private-value}",
 		"providers: {bad.name: {type: podman}}", "tailscale: {tag: no-prefix}",
+		"tailnets: {work: {}}", "tailnets: {wrong.name: {domain: work.ts.net}}",
+		"tailnets: {work: {domain: ../work.ts.net}}", "tailnets: {work: {domain: work.ts.net, tag: invalid}}",
+		"tailnets: {work: {domain: work.ts.net, auth-key: private-value}}",
+		"tailnets: {work: {domain: work.ts.net, auth-key: 'env://VAR/path'}}",
+		"tailnets: {work: {domain: work.ts.net, key: private-value}}",
+		"providers: {work: {type: hetzner, token: 'env://1BAD'}}", "providers: {work: {type: hetzner, token: 'bw://item'}}",
+		"tailnets: {a: {domain: work.ts.net}, b: {domain: work.ts.net}}", "default-tailnet: work",
+		"providers: {local: {type: podman, tailnet: work}}",
 	} {
 		if err := os.WriteFile(config.Path(dir), []byte(text), 0o600); err != nil {
 			t.Fatal(err)

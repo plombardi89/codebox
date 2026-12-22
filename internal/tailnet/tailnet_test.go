@@ -14,6 +14,14 @@ import (
 
 const runningHeader = `"BackendState": "Running", "CurrentTailnet": {"MagicDNSEnabled": true},`
 
+func TestNetworkIdentityWithoutMagicDNS(t *testing.T) {
+	st, err := parse([]byte(`{"BackendState":"Running","CurrentTailnet":{
+		"MagicDNSSuffix":"Work.ts.net.","StableID":"workID","MagicDNSEnabled":false}}`))
+	if err != nil || st.Domain != "work.ts.net" || st.StableID != "workID" {
+		t.Fatalf("expected a normalized network identity even with DNS disabled: %+v, %v", st, err)
+	}
+}
+
 // box finds the box mybox, tagged tag:codebox, in raw, the output of
 // 'tailscale status --json', excluding the machines exclude names.
 func box(raw string, exclude ...string) (*Peer, error) {

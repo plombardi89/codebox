@@ -68,6 +68,10 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 	}
 
 	where := displayProvider(found.Name, found.box.Provider)
+	if network := found.file.TailnetForDomain(found.box.Network.Domain); network != "" {
+		where += " on tailnet " + network
+	}
+
 	prompt := fmt.Sprintf("Delete box %q on %s (%s) and all of its resources?", name, where,
 		describeResources(found.box))
 
@@ -112,7 +116,7 @@ func runRm(cmd *cobra.Command, args []string, reg *provider.Registry, dataDir st
 		return err
 	}
 
-	return reportMachineLeft(cmd, name, found.tag, log)
+	return reportMachineLeft(cmd, found, log)
 }
 
 // longID matches an ID too long to read, such as a podman image's, which is
@@ -144,7 +148,10 @@ func describeResources(box *provider.Box) string {
 // removes: most likely the box's, but the tailnet cannot tell them from
 // another account's box of the name. A tailnet that
 // cannot be read is passed over: the box is deleted all the same.
-func reportMachineLeft(cmd *cobra.Command, name, tag string, log *slog.Logger) error {
+func reportMachineLeft(cmd *cobra.Command, found *lookup, log *slog.Logger) error {
+	name := found.box.Name
+	n := found.box.Network
+
 	ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 	defer cancel()
 
@@ -154,6 +161,13 @@ func reportMachineLeft(cmd *cobra.Command, name, tag string, log *slog.Logger) e
 
 		return nil
 	}
+
+	if !matchesNetwork(n, st) {
+		return nil
+	}
+
+	active := found.file.TailnetForDomain(st.Domain)
+	tag := configuredTag(found.file.Tailnets[active]["tag"])
 
 	var left []string
 

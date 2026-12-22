@@ -38,13 +38,17 @@ var boxSSHPort = 22
 // findMachine returns the box name's machine on the tailnet as it is now:
 // the one online machine with the box's hostname and tag, but for those
 // exclude names (see tailnet.Status.Box).
-func findMachine(ctx context.Context, name, tag string, exclude []string) (*tailnet.Peer, error) {
+func findMachine(ctx context.Context, name string, net *network, exclude []string) (*tailnet.Peer, error) {
 	st, err := readTailnet(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	return st.Box(name, tag, exclude)
+	if err := net.check(st); err != nil {
+		return nil, err
+	}
+
+	return st.Box(name, net.tag, exclude)
 }
 
 // explainUnreachable adds what to do next to an error about reaching the box
@@ -86,12 +90,12 @@ func explainUnreachable(name string, err error) error {
 func connectBox(
 	cmd *cobra.Command, dataDir, name string, wait time.Duration, log *slog.Logger,
 ) (*tailnet.Peer, error) {
-	tag, err := connectionTag(dataDir)
+	net, err := connectionNetwork(cmd, dataDir, name)
 	if err != nil {
 		return nil, err
 	}
 
-	find := func(ctx context.Context) (*tailnet.Peer, error) { return findMachine(ctx, name, tag, nil) }
+	find := func(ctx context.Context) (*tailnet.Peer, error) { return findMachine(ctx, name, &net, nil) }
 
 	var peer *tailnet.Peer
 
@@ -111,7 +115,7 @@ func connectBox(
 		return nil, explainUnreachable(name, err)
 	}
 
-	if err := recordMachine(dataDir, name, peer); err != nil {
+	if err := recordMachine(dataDir, name, peer, net); err != nil {
 		return nil, err
 	}
 
@@ -123,13 +127,13 @@ func connectBox(
 // codebox's known_hosts, in place of any its earlier machines had: ssh
 // checks the key the box presents against them, and connects to nothing
 // else.
-func recordMachine(dataDir, name string, peer *tailnet.Peer) error {
+func recordMachine(dataDir, name string, peer *tailnet.Peer, net network) error {
 	keys, err := peer.PublicKeys()
 	if err != nil {
 		return explainUnreachable(name, err)
 	}
 
-	if err := sshconfig.WriteBox(dataDir, name, peer.Address(), peer.ID, keys); err != nil {
+	if err := sshconfig.WriteBoxOn(dataDir, name, peer.Address(), peer.ID, keys, net.Domain, net.ID); err != nil {
 		return fmt.Errorf("writing the box's SSH config entry: %w", err)
 	}
 
@@ -171,7 +175,7 @@ func waitForSSH(
 
 		// Waiting can bring the box online, but cannot install or log in
 		// the local Tailscale client.
-		if errors.Is(err, errHostKeyNotListed) || errors.Is(err, tailnet.ErrCLINotFound) || errors.Is(err, tailnet.ErrNotRunning) {
+		if errors.Is(err, errWrongTailnet) || errors.Is(err, errHostKeyNotListed) || errors.Is(err, tailnet.ErrCLINotFound) || errors.Is(err, tailnet.ErrNotRunning) {
 			return nil, err
 		}
 
