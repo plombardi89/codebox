@@ -89,6 +89,7 @@ type Box struct {
 	// defaults, never an account to redirect a request to.
 	Provider string
 	Instance string
+	Network  Network
 
 	// Status is the box's, as its VM's says: StatusUp, StatusDown,
 	// StatusIncomplete for a box without one, or the VM's own, while it is

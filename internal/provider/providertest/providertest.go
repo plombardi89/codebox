@@ -266,6 +266,7 @@ var operations = []struct {
 func testCreate(e *env) {
 	b := e.newBox("mybox")
 	b.Instance = "dev-west"
+	b.Network = provider.Network{Name: "office", Domain: "office.ts.net", ID: "netA"}
 	e.mustUp(e.create(b))
 
 	if b.Status != provider.StatusUp || b.VMID == "" {
@@ -273,11 +274,19 @@ func testCreate(e *env) {
 	}
 
 	found := e.expect(VMRunning, provider.StatusUp)
+	if found.Network != b.Network {
+		e.t.Fatal("discovery lost the box's tailnet")
+	}
+
 	if found.Instance != "dev-west" {
 		e.t.Errorf("Find instance = %q, want dev-west", found.Instance)
 	}
 
 	e.visitBox("mybox", func(labels map[string]string) {
+		if provider.NetworkOf(labels) != b.Network {
+			e.t.Error("resource missing the tailnet labels")
+		}
+
 		if labels[provider.LabelProvider] != "dev-west" {
 			e.t.Error("resource missing the provider instance label")
 		}

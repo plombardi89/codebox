@@ -46,7 +46,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 				}
 
 				key := flag.Name
-				if key != "token" {
+				if key != "token" && key != "tailnet" {
 					var ok bool
 
 					key, ok = strings.CutPrefix(key, settings["type"]+"-")
@@ -85,6 +85,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 	}
 
 	add.Flags().String("token", "", "Hetzner token reference (default env://HCLOUD_TOKEN)")
+	addTailnetFlag(add)
 	registerProviderFlags(add, reg)
 	add.ValidArgsFunction = cobra.NoFileCompletions
 
@@ -108,7 +109,7 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 		},
 	})
 
-	cmd.AddCommand(providers, &cobra.Command{
+	cmd.AddCommand(providers, newConfigTailnetCmd(dir), &cobra.Command{
 		Use: "path", Short: "Print the configuration file path", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), config.Path(*dir))
@@ -137,13 +138,60 @@ func newConfigCmd(reg *provider.Registry, dir *string) *cobra.Command {
 	return cmd
 }
 
+func newConfigTailnetCmd(dir *string) *cobra.Command {
+	cmd := &cobra.Command{Use: "tailnet", Short: "Manage Tailscale networks"}
+	add := &cobra.Command{
+		Use: "add <tailnet>", Short: "Add a named tailnet", Args: instanceArg,
+		Example: "  codebox config tailnet add work --domain example.ts.net --auth-key env://WORK_TAILSCALE_AUTHKEY",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return config.Update(cmd.Context(), *dir, func(f *config.File) error {
+				name := args[0]
+				if f.Tailnets[name] != nil {
+					return fmt.Errorf("tailnet %q already exists", name)
+				}
+
+				n := provider.Settings{"domain": stringFlag(cmd, "domain")}
+				for _, field := range []string{"tag", "auth-key"} {
+					if cmd.Flags().Changed(field) {
+						n[field] = stringFlag(cmd, field)
+					}
+				}
+
+				f.Tailnets[name] = n
+
+				return nil
+			})
+		},
+	}
+	add.Flags().String("domain", "", "tailnet MagicDNS suffix (required)")
+	add.Flags().String("tag", "", "required box tag (default tag:codebox)")
+	add.Flags().String("auth-key", "", "auth key reference (default env://TAILSCALE_AUTHKEY)")
+	cmd.AddCommand(add, &cobra.Command{
+		Use: "remove <tailnet>", Short: "Remove an unreferenced tailnet from config.yaml", Args: instanceArg,
+		ValidArgsFunction: completeTailnets,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return config.Update(cmd.Context(), *dir, func(f *config.File) error {
+				if f.Tailnets[args[0]] == nil {
+					return fmt.Errorf("tailnet %q is not configured", args[0])
+				}
+
+				delete(f.Tailnets, args[0]) // Update validates remaining references.
+
+				return nil
+			})
+		},
+	})
+
+	return cmd
+}
+
 func instanceArg(cmd *cobra.Command, args []string) error {
 	if err := cobra.ExactArgs(1)(cmd, args); err != nil {
 		return err
 	}
 
 	if !provider.ValidInstanceName(args[0]) {
-		return fmt.Errorf("invalid provider name %q: use lowercase letters, digits and internal hyphens", args[0])
+		return fmt.Errorf("invalid %s name %q: use lowercase letters, digits and internal hyphens", cmd.Parent().Name(), args[0])
 	}
 
 	return nil
@@ -203,8 +251,8 @@ func runConfig(cmd *cobra.Command, args []string, dir string, reg *provider.Regi
 
 func printConfig(out io.Writer, f *config.File, reg *provider.Registry) error {
 	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintf(w, "Default provider\t%s\nTailscale tag\t%s\n\nPROVIDER\tTYPE\tLOCATION\tSIZE\tIMAGE\tACCOUNT\n",
-		dash(f.DefaultName()), terminal.Line(configuredTag(f.Tailscale.Tag))); err != nil {
+	if _, err := fmt.Fprintf(w, "Default provider\t%s\nDefault tailnet\t%s\n\nPROVIDER\tTYPE\tLOCATION\tSIZE\tIMAGE\tACCOUNT\tTAILNET\n",
+		dash(f.DefaultName()), dash(f.TailnetDefault())); err != nil {
 		return err
 	}
 
@@ -245,8 +293,21 @@ func printConfig(out io.Writer, f *config.File, reg *provider.Registry) error {
 			source = cmp.Or(p["token"], "env://"+hetzner.DefaultTokenEnv)
 		}
 
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", name, kind, get("location"), size, get("image"), source); err != nil {
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, kind, get("location"), size, get("image"), source, dash(cmp.Or(p["tailnet"], f.TailnetDefault()))); err != nil {
 			return err
+		}
+	}
+
+	if len(f.Tailnets) > 0 {
+		if _, err := fmt.Fprintln(w, "\nTAILNET\tDOMAIN\tTAG\tAUTH KEY"); err != nil {
+			return err
+		}
+
+		for _, name := range f.TailnetNames() {
+			n := f.Tailnets[name]
+			if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", name, n["domain"], terminal.Line(configuredTag(n["tag"])), cmp.Or(n["auth-key"], "env://TAILSCALE_AUTHKEY")); err != nil {
+				return err
+			}
 		}
 	}
 

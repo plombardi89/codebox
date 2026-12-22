@@ -92,7 +92,7 @@ func resolveProviders(cmd *cobra.Command, reg *provider.Registry, dir string) (*
 	if f != nil {
 		names = f.Names()
 		d.selected = f.DefaultName()
-		d.tag = configuredTag(f.Tailscale.Tag)
+		d.tag = configuredTag(f.Tailnets[f.TailnetDefault()]["tag"])
 	} else if cmd.Name() == "up" {
 		d.selected = hetzner.Name
 	}
@@ -232,7 +232,10 @@ func connectionTag(dir string) (string, error) {
 		return tag, nil
 	}
 
-	tag, err := config.ReadTag(dir)
+	f, err := config.LoadTailnets(dir)
+	if err != nil {
+		return "", err
+	}
 
-	return configuredTag(tag), err
+	return configuredTag(f.Tailnets[f.TailnetDefault()]["tag"]), nil
 }

@@ -143,10 +143,11 @@ func (e *testEnv) runComplete(args ...string) error {
 
 // fakeTailnet stands in for this machine's view of the tailnet.
 type fakeTailnet struct {
-	mu    sync.Mutex
-	peers []*tailnet.Peer
-	err   error
-	reads int
+	domain, stableID string
+	mu               sync.Mutex
+	peers            []*tailnet.Peer
+	err              error
+	reads            int
 
 	// onRead, if set, is called on every read, before it answers.
 	onRead func(reads int)
@@ -183,7 +184,7 @@ func (f *fakeTailnet) read(context.Context) (*tailnet.Status, error) {
 		return nil, f.err
 	}
 
-	st := &tailnet.Status{}
+	st := &tailnet.Status{Domain: f.domain, StableID: f.stableID}
 
 	for _, p := range f.peers {
 		peer := *p

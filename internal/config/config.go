@@ -24,16 +24,35 @@ import (
 )
 
 type File struct {
-	Default   string `yaml:"default-provider,omitempty"`
-	Tailscale struct {
-		Tag string `yaml:"tag,omitempty"`
-	} `yaml:"tailscale,omitempty"`
-	Providers map[string]provider.Settings `yaml:"providers"`
+	Default        string                       `yaml:"default-provider,omitempty"`
+	DefaultTailnet string                       `yaml:"default-tailnet,omitempty"`
+	Tailnets       map[string]provider.Settings `yaml:"tailnets,omitempty"`
+	Providers      map[string]provider.Settings `yaml:"providers"`
 }
 
 func Path(dir string) string { return filepath.Join(dir, "config.yaml") }
 
 func (f *File) Names() []string { return slices.Sorted(maps.Keys(f.Providers)) }
+
+func (f *File) TailnetNames() []string { return slices.Sorted(maps.Keys(f.Tailnets)) }
+
+func (f *File) TailnetDefault() string {
+	if len(f.Tailnets) == 1 {
+		return f.TailnetNames()[0]
+	}
+
+	return f.DefaultTailnet
+}
+
+func (f *File) TailnetForDomain(domain string) string {
+	for name, settings := range f.Tailnets {
+		if settings["domain"] == domain {
+			return name
+		}
+	}
+
+	return ""
+}
 
 func (f *File) DefaultName() string {
 	if f.Default == "" && len(f.Providers) == 1 {
@@ -49,18 +68,17 @@ func Load(dir string) (*File, error) {
 	return load(dir, false)
 }
 
-// ReadTag lets connection-only commands ignore broken provider settings.
-// Never guess a tag if the Tailscale section itself cannot be read.
-func ReadTag(dir string) (string, error) {
+// LoadTailnets lets connection-only commands ignore broken provider settings.
+func LoadTailnets(dir string) (*File, error) {
 	f, err := load(dir, true)
-	if f == nil {
-		return "", err
+	if f == nil && err == nil {
+		f = &File{}
 	}
 
-	return f.Tailscale.Tag, nil
+	return f, err
 }
 
-func load(dir string, tagOnly bool) (*File, error) {
+func load(dir string, networksOnly bool) (*File, error) {
 	path := Path(dir)
 
 	data, err := os.ReadFile(path) //nolint:gosec // G304: fixed filename under the selected data directory.
@@ -90,13 +108,13 @@ func load(dir string, tagOnly bool) (*File, error) {
 		return nil, fmt.Errorf("invalid %s: expected a YAML mapping", path)
 	}
 
-	if tagOnly {
+	if networksOnly {
 		// Keep only the connection settings. Credentials and even the schema
 		// of the other sections are irrelevant to a Tailscale connection.
 		var fields []*yaml.Node
 
 		for i := 0; i < len(root.Content); i += 2 {
-			if root.Content[i].Value == "tailscale" {
+			if k := root.Content[i].Value; k != "providers" && k != "default-provider" {
 				fields = append(fields, root.Content[i:i+2]...)
 			}
 		}
@@ -126,14 +144,10 @@ func checkMapping(root *yaml.Node) error {
 	for i := 0; i < len(root.Content); i += 2 {
 		key, value := root.Content[i], root.Content[i+1]
 		switch key.Value {
-		case "default-provider":
-		case "providers", "tailscale":
+		case "default-provider", "default-tailnet":
+		case "providers", "tailnets":
 			if value.Kind != yaml.MappingNode {
 				return fmt.Errorf("%s must be a mapping", key.Value)
-			}
-
-			if key.Value == "tailscale" && (len(value.Content) > 2 || len(value.Content) == 2 && value.Content[0].Value != "tag") {
-				return errors.New("expected tailscale.tag")
 			}
 		default:
 			return fmt.Errorf("unknown setting %q", key.Value)
@@ -171,8 +185,45 @@ func (f *File) validate() error {
 		return fmt.Errorf("default-provider %q does not name a configured provider", f.Default)
 	}
 
-	if tag := f.Tailscale.Tag; tag != "" && !tagPattern.MatchString(tag) {
-		return errors.New("tailscale.tag must be a tag such as tag:codebox")
+	if f.DefaultTailnet != "" && f.Tailnets[f.DefaultTailnet] == nil {
+		return errors.New("default-tailnet must name a configured tailnet")
+	}
+
+	domains := make(map[string]string)
+
+	for _, name := range f.TailnetNames() {
+		if !provider.ValidInstanceName(name) {
+			return fmt.Errorf("invalid tailnet name %q", name)
+		}
+
+		n := f.Tailnets[name]
+		for key := range n {
+			switch key {
+			case "domain", "tag", "auth-key":
+			default:
+				return fmt.Errorf("unknown tailnet setting %q", key)
+			}
+		}
+
+		domain := n["domain"]
+		if !provider.ValidDomain(domain) {
+			return fmt.Errorf("tailnets.%s.domain must be a lower-case MagicDNS suffix such as example.ts.net", name)
+		}
+
+		if other := domains[domain]; other != "" {
+			return fmt.Errorf("tailnets %q and %q have the same domain", other, name)
+		}
+
+		domains[domain] = name
+		if tag, ok := n["tag"]; ok && !tagPattern.MatchString(tag) {
+			return fmt.Errorf("tailnets.%s.tag must be a tag such as tag:codebox", name)
+		}
+
+		if ref, ok := n["auth-key"]; ok {
+			if _, err := provider.EnvName(ref); err != nil {
+				return fmt.Errorf("tailnets.%s.auth-key: %w", name, err)
+			}
+		}
 	}
 
 	for _, name := range f.Names() {
@@ -182,6 +233,10 @@ func (f *File) validate() error {
 
 		if err := validateProvider(f.Providers[name]); err != nil {
 			return fmt.Errorf("providers.%s.%w", name, err)
+		}
+
+		if network, ok := f.Providers[name]["tailnet"]; ok && f.Tailnets[network] == nil {
+			return fmt.Errorf("providers.%s.tailnet must name a configured tailnet", name)
 		}
 	}
 
@@ -197,7 +252,7 @@ func validateProvider(p provider.Settings) error {
 	for _, key := range slices.Sorted(maps.Keys(p)) {
 		value := p[key]
 		switch {
-		case key == "type":
+		case key == "type", key == "tailnet":
 		case kind == "azure" && key == "subscription-id":
 			if value != azure.ActiveSubscription && !azure.ValidSubscriptionID(value) {
 				return errors.New("subscription-id must be an Azure subscription UUID or 'active'")
@@ -244,6 +299,10 @@ func Update(ctx context.Context, dir string, change func(*File) error) (err erro
 		f.Providers = make(map[string]provider.Settings)
 	}
 
+	if f.Tailnets == nil {
+		f.Tailnets = make(map[string]provider.Settings)
+	}
+
 	if err := change(f); err != nil {
 		return err
 	}
@@ -267,10 +326,10 @@ func (f *File) Get(key string) (string, error) {
 	switch key {
 	case "default-provider":
 		value = f.Default
-	case "tailscale.tag":
-		value = f.Tailscale.Tag
+	case "default-tailnet":
+		value = f.DefaultTailnet
 	default:
-		p, field, err := f.providerField(key)
+		p, field, err := f.field(key)
 		if err != nil {
 			return "", err
 		}
@@ -285,13 +344,18 @@ func (f *File) Get(key string) (string, error) {
 	return value, nil
 }
 
-func (f *File) providerField(key string) (provider.Settings, string, error) {
+func (f *File) field(key string) (provider.Settings, string, error) {
 	parts := strings.Split(key, ".")
-	if len(parts) != 3 || parts[0] != "providers" || f.Providers[parts[1]] == nil {
-		return nil, "", fmt.Errorf("unknown setting %q", key)
+	if len(parts) == 3 {
+		switch {
+		case parts[0] == "providers" && f.Providers[parts[1]] != nil:
+			return f.Providers[parts[1]], parts[2], nil
+		case parts[0] == "tailnets" && f.Tailnets[parts[1]] != nil:
+			return f.Tailnets[parts[1]], parts[2], nil
+		}
 	}
 
-	return f.Providers[parts[1]], parts[2], nil
+	return nil, "", fmt.Errorf("unknown setting %q", key)
 }
 
 // Set changes a setting inside Update. An empty value unsets it.
@@ -305,10 +369,10 @@ func (f *File) Set(key, value string) error {
 	switch key {
 	case "default-provider":
 		f.Default = value
-	case "tailscale.tag":
-		f.Tailscale.Tag = value
+	case "default-tailnet":
+		f.DefaultTailnet = value
 	default:
-		p, field, err := f.providerField(key)
+		p, field, err := f.field(key)
 		if err != nil {
 			return err
 		}

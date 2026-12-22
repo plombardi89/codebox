@@ -627,7 +627,7 @@ func (p *podmanProvider) create(ctx context.Context, req provider.Request, res *
 	}
 
 	n := resourceNames(box.Name)
-	labels := provider.Labels(box.Name, box.Profile, box.InstanceName(), nil)
+	labels := box.Labels(nil)
 
 	if res.network == nil {
 		req.Step("Creating network")

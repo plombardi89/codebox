@@ -68,12 +68,17 @@ func completeBoxNames(log *slog.Logger) func(*cobra.Command, []string, string) (
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 
-		tag, err := connectionTag(cmd.Flag("data-dir").Value.String())
+		f, err := config.LoadTailnets(cmd.Flag("data-dir").Value.String())
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 
-		boxes := st.Boxes(tag)
+		active := f.TailnetForDomain(st.Domain)
+		if (len(f.Tailnets) > 0 && active == "") || (cmd.Flags().Changed("tailnet") && stringFlag(cmd, "tailnet") != active) {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+
+		boxes := st.Boxes(configuredTag(f.Tailnets[active]["tag"]))
 
 		var names []string
 
@@ -94,6 +99,23 @@ func completeBoxNames(log *slog.Logger) func(*cobra.Command, []string, string) (
 
 		return names, cobra.ShellCompDirectiveNoFileComp
 	}
+}
+
+func addTailnetFlag(cmd *cobra.Command) {
+	cmd.Flags().String("tailnet", "", "named Tailscale network (see 'codebox config list')")
+
+	if err := cmd.RegisterFlagCompletionFunc("tailnet", completeTailnets); err != nil {
+		panic(err)
+	}
+}
+
+func completeTailnets(cmd *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {
+	f, err := config.LoadTailnets(cmd.Flag("data-dir").Value.String())
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	return slices.DeleteFunc(f.TailnetNames(), func(s string) bool { return !strings.HasPrefix(s, prefix) }), cobra.ShellCompDirectiveNoFileComp
 }
 
 // completionTimeout bounds how long completing a box name waits for the

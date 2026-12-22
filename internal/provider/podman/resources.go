@@ -188,12 +188,18 @@ func isBuild(img *image, name string) bool {
 // container's image; and a network says what the create that made it was
 // made with, which a later one may not have been.
 func assemble(name string, g *labeled) (*provider.Box, error) {
-	var invalid []string
+	var (
+		invalid []string
+		network *provider.Network
+	)
 
 	note := func(what, ref string, labels map[string]string) {
-		if provider.Unrecognized(labels, name) {
+		n := provider.NetworkOf(labels)
+		if provider.Unrecognized(labels, name) || network != nil && *network != n {
 			invalid = append(invalid, what+" "+ref)
 		}
+
+		network = &n
 	}
 
 	for _, c := range g.containers {
@@ -313,6 +319,7 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 	b.Image = b.Resources[KeyImage]
 	b.Profile = settings[provider.LabelProfile]
 	b.Instance = settings[provider.LabelProvider]
+	b.Network = provider.NetworkOf(settings)
 
 	return b, nil
 }

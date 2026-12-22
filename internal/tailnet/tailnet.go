@@ -101,6 +101,8 @@ type status struct {
 	BackendState   string
 	Peer           map[string]*peerStatus
 	CurrentTailnet *struct {
+		StableID        string
+		MagicDNSSuffix  string
 		MagicDNSEnabled bool
 	}
 }
@@ -209,7 +211,9 @@ func (p *Peer) PublicKeys() ([]ssh.PublicKey, error) {
 
 // Status is the tailnet as this machine saw it at one moment.
 type Status struct {
-	Peers []*Peer
+	Domain   string
+	StableID string
+	Peers    []*Peer
 }
 
 // Read reads the tailnet through the local Tailscale CLI.
@@ -236,6 +240,10 @@ func parse(raw []byte) (*Status, error) {
 	magicDNS := st.CurrentTailnet == nil || st.CurrentTailnet.MagicDNSEnabled
 
 	out := &Status{}
+	if st.CurrentTailnet != nil {
+		out.Domain = strings.ToLower(strings.TrimSuffix(st.CurrentTailnet.MagicDNSSuffix, "."))
+		out.StableID = st.CurrentTailnet.StableID
+	}
 
 	for _, p := range st.Peer {
 		if p == nil {

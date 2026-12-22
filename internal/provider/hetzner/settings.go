@@ -51,7 +51,7 @@ func settingsFor(cfg *Config, box *provider.Box) (serverType, location, image st
 // boxLabels returns the labels each of the resources of box, whose server is
 // created with serverType in location, carries.
 func boxLabels(box *provider.Box, serverType, location string) map[string]string {
-	return provider.Labels(box.Name, box.Profile, box.InstanceName(), map[string]string{
+	return box.Labels(map[string]string{
 		settingLabels[KeyServerType]: serverType,
 		settingLabels[KeyLocation]:   location,
 	})

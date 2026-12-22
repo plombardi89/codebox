@@ -142,13 +142,19 @@ func listLabeled(ctx context.Context, client *hcloud.Client, selector string) (m
 
 // assemble refuses conflicting or unrecognized resource claims.
 func assemble(name string, g *labeled) (*provider.Box, error) {
-	var conflicts []string
+	var (
+		conflicts []string
+		network   *provider.Network
+	)
 
 	check := func(kind string, labels []map[string]string, names []string) {
 		for i, l := range labels {
-			if provider.Unrecognized(l, name) {
+			n := provider.NetworkOf(l)
+			if provider.Unrecognized(l, name) || network != nil && *network != n {
 				conflicts = append(conflicts, kind+" "+names[i])
 			}
+
+			network = &n
 		}
 
 		if len(labels) > 1 {
@@ -198,6 +204,7 @@ func assemble(name string, g *labeled) (*provider.Box, error) {
 
 	b.Profile = settings[provider.LabelProfile]
 	b.Instance = settings[provider.LabelProvider]
+	b.Network = provider.NetworkOf(settings)
 
 	for key, label := range settingLabels {
 		if v := settings[label]; v != "" {

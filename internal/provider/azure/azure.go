@@ -360,7 +360,7 @@ func (a *azureProvider) create(ctx context.Context, c *clients, cfg *Config, req
 // boxLabels returns the tags each of the resources of box, whose VM is
 // created with vmSize, carries.
 func boxLabels(box *provider.Box, vmSize string) map[string]string {
-	return provider.Labels(box.Name, box.Profile, box.InstanceName(), map[string]string{tagVMSize: vmSize})
+	return box.Labels(map[string]string{tagVMSize: vmSize})
 }
 
 // vmSizeFor resolves the size to create the VM of box with: the one its tags

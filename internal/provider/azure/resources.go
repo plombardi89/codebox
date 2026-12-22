@@ -174,6 +174,7 @@ func (a *azureProvider) assemble(
 	// its group does.
 	tags := tagsOf(group.Tags)
 	b.Instance = tags[provider.LabelProvider]
+	b.Network = provider.NetworkOf(tags)
 
 	status := groupStatus(group)
 	if status == provider.StatusDeleting {
@@ -191,6 +192,10 @@ func (a *azureProvider) assemble(
 
 	if vm != nil {
 		tags = tagsOf(vm.Tags)
+		if provider.NetworkOf(tags) != b.Network {
+			return nil, fmt.Errorf("box %q: VM and resource group disagree on the tailnet: %w", name, provider.ErrConflict)
+		}
+
 		powerState := powerStateOf(vm)
 
 		b.Resources[KeyVMName] = deref(vm.Name)

@@ -32,7 +32,9 @@ func TestConfigCommands(t *testing.T) {
 		{"provider", "add", "local", "--type", "podman"},
 		{"set", "default-provider", "work"},
 		{"set", "providers.work.vm-size", "large"},
-		{"set", "tailscale.tag", "tag:dev"},
+		{"tailnet", "add", "office", "--domain", "office.ts.net", "--auth-key", "env://WORK_KEY"},
+		{"set", "tailnets.office.tag", "tag:dev"},
+		{"set", "providers.work.tailnet", "office"},
 		{"validate"},
 		{"list"},
 	} {
@@ -46,13 +48,13 @@ func TestConfigCommands(t *testing.T) {
 		t.Fatal("configuration listing exposed an account ID or token")
 	}
 
-	for _, want := range []string{"Default provider work", "Tailscale tag tag:dev", "work azure canadacentral large " + azure.DefaultImage, "home hetzner fsn1 cx33 " + hetzner.DefaultImage + " env://MY_TOKEN"} {
+	for _, want := range []string{"Default provider work", "office office.ts.net tag:dev env://WORK_KEY", "work azure canadacentral large " + azure.DefaultImage, "home hetzner fsn1 cx33 " + hetzner.DefaultImage + " env://MY_TOKEN"} {
 		if !strings.Contains(listing, want) {
 			t.Errorf("listing missing %q", want)
 		}
 	}
 
-	for key, want := range map[string]string{"providers.home.token": "env://MY_TOKEN", "providers.work.subscription-id": devID, "default-provider": "work", "providers.local.type": "podman", "tailscale.tag": "tag:dev"} {
+	for key, want := range map[string]string{"providers.home.token": "env://MY_TOKEN", "providers.work.subscription-id": devID, "default-provider": "work", "providers.local.type": "podman", "tailnets.office.tag": "tag:dev"} {
 		if err := env.run("config", "get", key); err != nil || env.out.String() != want+"\n" {
 			t.Errorf("get %s: %v", key, err)
 		}
@@ -68,6 +70,12 @@ func TestConfigCommands(t *testing.T) {
 
 	for _, args := range [][]string{
 		{"provider", "remove", "work"},
+		{"tailnet", "remove", "office"},
+		{"tailnet", "add", "copy", "--domain", "office.ts.net"},
+		{"set", "tailnets.office.auth-key", "private-token-value"},
+		{"set", "tailnets.office.auth-key", "bw://item/password"},
+		{"set", "providers.home.tailnet", "absent"},
+		{"set", "default-tailnet", "absent"},
 		{"provider", "add", "missing-type"},
 		{"provider", "add", "local", "--type", "podman"},
 		{"provider", "add", "bad", "--type", "podman", "--azure-location", "eastus"},
@@ -106,7 +114,8 @@ func TestSessionsUseConfiguredTagWithoutProviderAccess(t *testing.T) {
 	peer.Tags = []string{"tag:testing"}
 	env.tailnet.add(peer)
 
-	if err := os.WriteFile(config.Path(env.dataDir), []byte("tailscale: {tag: 'tag:testing'}\nproviders: {bad: {type: missing}}\n"), 0o600); err != nil {
+	env.tailnet.domain = "tail.ts.net"
+	if err := os.WriteFile(config.Path(env.dataDir), []byte("tailnets: {office: {domain: tail.ts.net, tag: 'tag:testing'}}\nproviders: {bad: {type: missing}}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

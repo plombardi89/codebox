@@ -1,6 +1,9 @@
 package provider
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 // Settings are the non-secret defaults for one named provider in config.yaml.
 // They are not explicit CLI overrides of a box's recorded settings.
@@ -33,3 +36,18 @@ var instanceName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // ValidInstanceName restricts names to one CLI path component and label value.
 func ValidInstanceName(name string) bool { return instanceName.MatchString(name) }
+
+// ValidDomain accepts DNS suffixes that fit all backends' label values.
+func ValidDomain(domain string) bool {
+	if len(domain) > 63 || !strings.Contains(domain, ".") {
+		return false
+	}
+
+	for _, label := range strings.Split(domain, ".") {
+		if !ValidInstanceName(label) {
+			return false
+		}
+	}
+
+	return true
+}
